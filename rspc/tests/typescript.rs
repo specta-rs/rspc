@@ -1,107 +1,114 @@
-// TODO: Sort this out
-// use std::{
-//     path::PathBuf,
-//     process::{Command, Stdio},
-// };
+#![cfg(feature = "typescript")]
 
-// use async_stream::stream;
-// use rspc::{Config, Router, Type};
-// use serde::{Deserialize, Serialize};
+use futures_util::stream;
+use rspc::{Error, Procedure, ProcedureError, ResolverError, Router, Typescript};
+use serde::{Deserialize, Serialize};
+use specta::Type;
 
-// #[derive(Type, Deserialize)]
-// pub struct PaginatedQueryArg {
-//     cursor: String,
-// }
+#[allow(dead_code)]
+#[derive(Debug, Serialize, Type)]
+#[serde(tag = "code", content = "detail")]
+enum AppError {
+    NotFound { id: u32 },
+    InvalidName(String),
+}
 
-// #[derive(Type, Deserialize)]
-// pub struct PaginatedQueryArg2 {
-//     cursor: String,
-//     my_param: i32,
-// }
+impl Error for AppError {
+    fn into_procedure_error(self) -> ProcedureError {
+        ResolverError::new(self, None::<std::io::Error>).into()
+    }
+}
 
-// #[derive(Type, Serialize)]
-// pub struct MyPaginatedData {
-//     data: Vec<String>,
-//     next_cursor: Option<String>,
-// }
+#[allow(dead_code)]
+#[derive(Deserialize, Type)]
+struct CreateUserInput {
+    name: String,
+    age: Option<u8>,
+}
 
-// fn export_rspc_types() {
-//     let _r = <Router>::new()
-//         .config(Config::new().export_ts_bindings(
-//             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("./examples/astro/test/bindings.ts"),
-//         ))
-//         .query("noArgQuery", |t| t(|_, _: ()| "demo"))
-//         .query("singleArgQuery", |t| t(|_, i: i32| i))
-//         .query("paginatedQueryOnlyCursor", |t| {
-//             t(|_, _: PaginatedQueryArg| MyPaginatedData {
-//                 data: vec!["a".to_string(), "b".to_string(), "c".to_string()],
-//                 next_cursor: None,
-//             })
-//         })
-//         .query("paginatedQueryCursorAndArg", |t| {
-//             t(|_, _: PaginatedQueryArg2| MyPaginatedData {
-//                 data: vec!["a".to_string(), "b".to_string(), "c".to_string()],
-//                 next_cursor: None,
-//             })
-//         })
-//         .mutation("noArgMutation", |t| t(|_, _: ()| "demo"))
-//         .mutation("singleArgMutation", |t| t(|_, i: i32| i))
-//         .subscription("noArgSubscription", |t| {
-//             t(|_ctx, _args: ()| {
-//                 stream! {
-//                     yield "ping".to_string();
-//                 }
-//             })
-//         })
-//         .subscription("singleArgSubscription", |t| {
-//             t(|_ctx, input: bool| {
-//                 stream! {
-//                     yield input;
-//                 }
-//             })
-//         })
-//         .build();
-// }
+#[derive(Serialize, Type)]
+struct User {
+    id: u32,
+    name: String,
+}
 
-// pub enum JSXMode {
-//     React,
-//     Solid,
-// }
+fn build_sample_router() -> Router<()> {
+    let users = Router::new()
+        .procedure(
+            "get",
+            Procedure::builder::<AppError>().query(|_, id: u32| async move {
+                Ok(User {
+                    id,
+                    name: "Alice".to_string(),
+                })
+            }),
+        )
+        .procedure(
+            "create",
+            Procedure::builder::<AppError>().mutation(|_, input: CreateUserInput| async move {
+                Ok(User {
+                    id: 1,
+                    name: input.name,
+                })
+            }),
+        );
 
-// fn tsc(file: &str, jsx_mode: JSXMode) {
-//     let output = Command::new("tsc")
-//         .arg("--esModuleInterop")
-//         .arg("--strict")
-//         .arg("--jsx")
-//         .arg(match jsx_mode {
-//             JSXMode::React => "react",
-//             JSXMode::Solid => "preserve",
-//         })
-//         .arg("--lib")
-//         .arg("es2015,dom")
-//         .arg("--noEmit")
-//         .arg(file)
-//         .stdin(Stdio::null())
-//         .stdout(Stdio::inherit())
-//         .output()
-//         .expect("failed to execute process");
-//     assert!(output.status.success());
-// }
+    let events = Router::new().procedure(
+        "ticks",
+        Procedure::builder::<AppError>().subscription(|_, _: ()| async move {
+            Ok(stream::once(async { Ok::<_, AppError>(1u32) }))
+        }),
+    );
 
-// #[test]
-// fn test_typescript_client() {
-//     export_rspc_types();
-//     tsc("examples/astro/test/client.test.ts", JSXMode::React);
-// }
+    Router::new()
+        .procedure(
+            "version",
+            Procedure::builder::<AppError>().query(|_, _: ()| async move { Ok("0.5.0") }),
+        )
+        .nest("users", users)
+        .merge(Router::new().nest("events", events))
+}
 
-// #[test]
-// fn test_typescript_react() {
-//     export_rspc_types();
-//     tsc("examples/astro/test/react.test.tsx", JSXMode::React);
-// }
+#[test]
+fn typescript_bindings_snapshot() {
+    let (_, types) = build_sample_router().build().expect("router should build");
 
-// #[test]
-// fn test_typescript_sold() {
-//     export_rspc_types();
-//     tsc("examples/astro/test/solid.test.tsx", JSXMode::Solid);
-// }
+    let out_path = std::env::temp_dir().join(format!(
+        "rspc_ts_snapshot_{}_{}.ts",
+        std::process::id(),
+        cfg!(feature = "legacy")
+    ));
+
+    Typescript::default()
+        .export_to(&out_path, &types)
+        .expect("export_to should succeed");
+
+    let actual = std::fs::read_to_string(&out_path).expect("bindings file should exist");
+    let _ = std::fs::remove_file(&out_path);
+
+    let expected = concat!(
+        "// This file was generated by [rspc](https://github.com/specta-rs/rspc). Do not edit this file manually.\n",
+        "\n",
+        "export type AppError = { code: \"NotFound\"; detail: { id: number } } | { code: \"InvalidName\"; detail: string }\n",
+        "\n",
+        "export type Procedures = {\n",
+        "\tevents: {\n",
+        "\tticks: { kind: \"subscription\", input: null, output: number, error: AppError },\n",
+        "},\n",
+        "\tusers: {\n",
+        "\tcreate: { kind: \"mutation\", input: { name: string; age: number | null }, output: { id: number; name: string }, error: AppError },\n",
+        "\tget: { kind: \"query\", input: number, output: { id: number; name: string }, error: AppError },\n",
+        "},\n",
+        "\tversion: { kind: \"query\", input: null, output: string, error: AppError },\n",
+        "}",
+    );
+
+    #[cfg(not(feature = "legacy"))]
+    assert_eq!(actual, expected);
+
+    #[cfg(feature = "legacy")]
+    {
+        assert!(actual.contains("export type ProceduresLegacy = "));
+        assert!(actual.contains("export type Procedures = {"));
+    }
+}

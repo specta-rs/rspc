@@ -18,11 +18,24 @@ use futures_util::StreamExt;
 /// This means it would be well suited for streaming the result of a computation or database query while a subscription would be well suited for a chat room.
 ///
 /// ## Usage
-/// **WARNING**: This example shows the low-level procedure API. You should refer to [`Rspc`](crate::Rspc) for the high-level API.
 /// ```rust
-/// use futures::stream::once;
+/// use futures_util::stream::once;
+/// use rspc::{Error, Procedure, ProcedureError, ResolverError};
+/// use serde::Serialize;
+/// use specta::Type;
 ///
-/// <Procedure>::builder().query(|_, _: ()| async move { rspc::Stream(once(async move { 42 })) });
+/// #[derive(Debug, Serialize, Type)]
+/// struct MyError(String);
+///
+/// impl Error for MyError {
+///     fn into_procedure_error(self) -> ProcedureError {
+///         ResolverError::new(self, None::<std::io::Error>).into()
+///     }
+/// }
+///
+/// let _proc = Procedure::builder::<MyError>().query(|_: (), _: ()| async move {
+///     Ok(rspc::Stream(once(async move { Ok::<_, MyError>(42i32) })))
+/// });
 /// ```
 ///
 pub struct Stream<S: futures_util::Stream>(pub S);
