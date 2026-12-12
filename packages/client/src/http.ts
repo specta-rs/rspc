@@ -109,8 +109,15 @@ function isEventStream(headers: Headers): boolean {
 	return essence === "text/event-stream";
 }
 
-function normalizeBaseUrl(url: string): string {
-	return url.replace(/\/+$/, "");
+function splitBaseUrl(url: string): { path: string; query: string } {
+	// Strip the fragment first: a "#" may contain "?" but never belongs on the wire.
+	const hashIndex = url.indexOf("#");
+	const withoutFragment = hashIndex === -1 ? url : url.slice(0, hashIndex);
+	const queryIndex = withoutFragment.indexOf("?");
+	const path =
+		queryIndex === -1 ? withoutFragment : withoutFragment.slice(0, queryIndex);
+	const query = queryIndex === -1 ? "" : withoutFragment.slice(queryIndex + 1);
+	return { path: path.replace(/\/+$/, ""), query };
 }
 
 function serializeInput(input: unknown): string {
@@ -125,7 +132,7 @@ function serializeInput(input: unknown): string {
 }
 
 function buildRequestUrl(
-	baseUrl: string,
+	base: { path: string; query: string },
 	path: string,
 	method: "GET" | "POST",
 	input: unknown,
@@ -138,9 +145,9 @@ function buildRequestUrl(
 			cause,
 		});
 	}
-	const endpoint = `${baseUrl}/${encodedPath}`;
+	const endpoint = `${base.path}/${encodedPath}`;
 	if (method === "POST" || input === null || input === undefined) {
-		return endpoint;
+		return base.query.length > 0 ? `${endpoint}?${base.query}` : endpoint;
 	}
 	let serialized: string | undefined;
 	try {
@@ -151,9 +158,13 @@ function buildRequestUrl(
 		});
 	}
 	if (serialized === undefined) {
-		return endpoint;
+		return base.query.length > 0 ? `${endpoint}?${base.query}` : endpoint;
 	}
-	return `${endpoint}?input=${encodeURIComponent(serialized)}`;
+	const inputParam = `input=${encodeURIComponent(serialized)}`;
+	// Keep any query string from the configured base URL; input goes last.
+	return base.query.length > 0
+		? `${endpoint}?${base.query}&${inputParam}`
+		: `${endpoint}?${inputParam}`;
 }
 
 function applyHeadersRecord(
@@ -215,26 +226,67 @@ async function resolveHeaders(
 	return headers;
 }
 
-function throwIfAborted(signal: AbortSignal | undefined): void {
-	if (!signal?.aborted) return;
-	if (typeof signal.throwIfAborted === "function") {
-		signal.throwIfAborted();
-	}
-	throw (
+function abortReason(signal: AbortSignal): unknown {
+	return (
 		signal.reason ??
 		new DOMException("The operation was aborted.", "AbortError")
 	);
 }
 
+function throwIfAborted(signal: AbortSignal | undefined): void {
+	if (!signal?.aborted) return;
+	if (typeof signal.throwIfAborted === "function") {
+		signal.throwIfAborted();
+	}
+	throw abortReason(signal);
+}
+
+/**
+ * Resolves headers, but rejects with the exact abort reason as soon as the
+ * signal aborts instead of waiting for a slow `headers()` promise to settle.
+ */
+async function resolveHeadersOrAbort(
+	transportHeaders: HeadersInput | undefined,
+	callHeaders: HeadersRecord | undefined,
+	method: "GET" | "POST",
+	signal: AbortSignal | undefined,
+): Promise<Headers> {
+	const resolving = resolveHeaders(transportHeaders, callHeaders, method);
+	if (!signal) return resolving;
+
+	return new Promise<Headers>((resolve, reject) => {
+		const onAbort = () => {
+			reject(abortReason(signal));
+		};
+		signal.addEventListener("abort", onAbort, { once: true });
+		resolving.then(
+			(value) => {
+				signal.removeEventListener("abort", onAbort);
+				resolve(value);
+			},
+			(err) => {
+				signal.removeEventListener("abort", onAbort);
+				reject(err);
+			},
+		);
+		// Attach the rejection handler above before rejecting a pre-aborted signal,
+		// so the abandoned headers promise never becomes an unhandled rejection.
+		if (signal.aborted) onAbort();
+	});
+}
+
+/**
+ * Reports an error thrown by a user callback. Prefers `globalThis.reportError`;
+ * when it is missing (for example in Node SSR) it logs with `console.error`
+ * instead of rethrowing, which would crash the process.
+ */
 function reportCallbackError(err: unknown): void {
 	const reporter = (globalThis as { reportError?: (error: unknown) => void })
 		.reportError;
 	if (typeof reporter === "function") {
 		reporter(err);
 	} else {
-		queueMicrotask(() => {
-			throw err;
-		});
+		console.error("rspc: subscription callback threw an error", err);
 	}
 }
 
@@ -245,7 +297,7 @@ function reportCallbackError(err: unknown): void {
  * keeps no module-level mutable state, and looks up `globalThis.fetch` on each call.
  */
 export function httpTransport(options: HttpTransportOptions): Transport {
-	const baseUrl = normalizeBaseUrl(options.url);
+	const base = splitBaseUrl(options.url);
 	const defaultQueryMethod = options.queryMethod ?? "GET";
 	const defaultSubscriptionMethod = options.subscriptionMethod ?? "GET";
 	const maxSseBufferSize =
@@ -269,14 +321,20 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 		// PROTOCOL.md CLIENT-07: already-aborted signal rejects with its abort reason immediately.
 		throwIfAborted(signal);
 
-		const url = buildRequestUrl(baseUrl, path, method, input);
+		const url = buildRequestUrl(base, path, method, input);
 		const body = method === "POST" ? serializeInput(input) : undefined;
 
 		let headers: Headers;
 		try {
-			headers = await resolveHeaders(options.headers, opts?.headers, method);
+			headers = await resolveHeadersOrAbort(
+				options.headers,
+				opts?.headers,
+				method,
+				signal,
+			);
 		} catch (cause) {
-			if (signal?.aborted) throw cause;
+			// PROTOCOL.md CLIENT-07: an abort during header resolution rejects with the exact abort value.
+			throwIfAborted(signal);
 			throw new RspcTransportError("failed to resolve request headers", {
 				cause,
 			});
@@ -433,7 +491,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 				let fetchFn: FetchLike;
 
 				try {
-					url = buildRequestUrl(baseUrl, path, method, input);
+					url = buildRequestUrl(base, path, method, input);
 					body = method === "POST" ? serializeInput(input) : undefined;
 					headers = await resolveHeaders(
 						options.headers,
