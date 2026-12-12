@@ -26,5 +26,11 @@ erased-serde = { workspace = true, default-features = false, features = [
 ] }
 pin-project-lite = { workspace = true, default-features = false }
 
+[dev-dependencies]
+futures-util = { workspace = true }
+futures-executor = "0.3"
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
+
 [lints]
 workspace = true

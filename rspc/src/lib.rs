@@ -40,7 +40,7 @@ pub use types::Types;
 
 // We only re-export types that are useful for a general user.
 pub use rspc_procedure::{
-    flush, DynInput, ProcedureError, ProcedureStream, Procedures, ResolverError, State,
+    DynInput, ProcedureError, ProcedureStream, Procedures, ResolverError, State,
 };
 
 // TODO: Potentially remove these once Axum stuff is sorted.

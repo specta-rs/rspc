@@ -59,6 +59,13 @@ impl<'a> DynOutput<'a> {
 
 impl<'a> fmt::Debug for DynOutput<'a> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!();
+        let kind = match self.inner {
+            Repr::Serialize(_) => "Serialize",
+            Repr::Value(_) => "Value",
+        };
+        f.debug_struct("DynOutput")
+            .field("kind", &kind)
+            .field("type_name", &self.type_name)
+            .finish()
     }
 }

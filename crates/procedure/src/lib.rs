@@ -31,4 +31,4 @@ pub use error::{DeserializeError, DowncastError, ProcedureError, ResolverError};
 pub use procedure::Procedure;
 pub use procedures::Procedures;
 pub use state::State;
-pub use stream::{flush, ProcedureStream, ProcedureStreamMap};
+pub use stream::{ProcedureStream, ProcedureStreamMap};
