@@ -15,9 +15,8 @@ use crate::{procedure::ErasedProcedure, types::TypesOrType, ProcedureKind, State
 /// TODO: Examples exporting types and with `rspc_axum`
 pub struct Router<TCtx = ()> {
     setup: Vec<Box<dyn FnOnce(&mut State) + 'static>>,
-    // TODO: Seal these once `rspc-legacy` is gone.
-    pub(crate) types: TypeCollection,
-    pub(crate) procedures: BTreeMap<Vec<Cow<'static, str>>, ErasedProcedure<TCtx>>,
+    types: TypeCollection,
+    procedures: BTreeMap<Vec<Cow<'static, str>>, ErasedProcedure<TCtx>>,
     errors: Vec<DuplicateProcedureKeyError>,
 }
 

@@ -24,11 +24,11 @@ jobs:
       - name: Test rspc-procedure
         run: cargo test -p rspc-procedure
 
-      - name: Test rspc (typescript feature, no legacy)
-        run: cargo test -p rspc --no-default-features --features typescript
+      - name: Test rspc
+        run: cargo test -p rspc --all-features
 
       - name: Test rspc-axum
         run: cargo test -p rspc-axum
 
       - name: Clippy
-        run: cargo clippy -p rspc-procedure -p rspc-axum --all-targets
+        run: cargo clippy -p rspc-procedure -p rspc --all-features -p rspc-axum --all-targets
