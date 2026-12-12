@@ -12,6 +12,10 @@ serde_json = { workspace = true }
 jsonwebtoken = { version = "10.3.0", default-features = false }
 cookie = { version = "0.18.1", features = ["percent-encode"] }
 
+[dev-dependencies]
+rspc = { path = "../../rspc", features = ["typescript"] }
+serde_json = { workspace = true, features = ["std"] }
+
 # /bin/sh RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --all-features
 [package.metadata."docs.rs"]
 all-features = true

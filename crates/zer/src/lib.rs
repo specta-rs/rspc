@@ -16,9 +16,12 @@ use std::{
 
 use cookie::Cookie;
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
-use rspc::{ProcedureError, ResolverError};
+use rspc::ProcedureError;
 use serde::{de::DeserializeOwned, ser::SerializeStruct, Serialize};
-use specta::Type;
+use specta::{
+    datatype::{DataType, Enum, Field, Struct, Variant},
+    Type,
+};
 
 type ResponseCookie = Arc<Mutex<Option<String>>>;
 
@@ -159,7 +162,67 @@ impl Serialize for UnauthorizedError {
 }
 
 impl Type for UnauthorizedError {
-    fn definition(_types: &mut specta::Types) -> specta::datatype::DataType {
-        specta::datatype::DataType::Primitive(specta::datatype::Primitive::str)
+    fn definition(_types: &mut specta::Types) -> DataType {
+        // Mirrors the `Serialize` impl: `{ "error": "Unauthorized" }`.
+        let mut error = Enum::default();
+        error
+            .variants
+            .push(("Unauthorized".into(), Variant::unit()));
+
+        Struct::named()
+            .field("error", Field::new(DataType::Enum(error)))
+            .build()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use rspc::{Procedure, Router, Typescript};
+    use serde_json::json;
+    use specta::Types;
+
+    /// Stand-in for an application error type which carries [`UnauthorizedError`].
+    struct TestError;
+
+    impl rspc::Error for TestError {
+        fn into_procedure_error(self) -> ProcedureError {
+            unreachable!("TestError is never constructed")
+        }
+    }
+
+    impl Type for TestError {
+        fn definition(types: &mut Types) -> specta::datatype::DataType {
+            UnauthorizedError::definition(types)
+        }
+    }
+
+    #[test]
+    fn typescript_type_matches_the_serialized_error() {
+        let (_, types) = Router::<()>::new()
+            .procedure(
+                "unauthorized",
+                Procedure::builder::<TestError>().query(|_, _: ()| async move { Ok(()) }),
+            )
+            .build()
+            .expect("router should build");
+        let ts = Typescript::default()
+            .export(&types)
+            .expect("export should succeed");
+
+        assert!(
+            ts.contains("error: {"),
+            "the error type should describe an object, got:\n{ts}"
+        );
+        assert!(
+            ts.contains("error: \"Unauthorized\""),
+            "the error type should describe the `error` field, got:\n{ts}"
+        );
+
+        assert_eq!(
+            serde_json::to_value(UnauthorizedError).expect("should serialize"),
+            json!({ "error": "Unauthorized" })
+        );
     }
 }
