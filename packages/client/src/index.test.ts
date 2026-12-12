@@ -917,3 +917,145 @@ describe("Audit regressions: B2, I1–I8, and edge cases", () => {
 		);
 	});
 });
+
+describe("Base URL query/fragment handling and headers abort races", () => {
+	it("preserves base query strings, drops fragments, and keeps relative URLs (CLIENT-01)", async () => {
+		const urls: string[] = [];
+		const mockFetch: FetchLike = async (input) => {
+			urls.push(String(input));
+			return jsonResponse({ type: "ok", data: "ok" });
+		};
+		const clientFor = (url: string) =>
+			createClient<TestProcedures>({
+				transport: httpTransport({ url, fetch: mockFetch }),
+			});
+
+		await clientFor("https://api/rspc?token=abc").users.get.query({ id: 1 });
+		await clientFor("https://api/rspc?token=abc").users.get.query(
+			{ id: 1 },
+			{ method: "POST" },
+		);
+		await clientFor("https://api/rspc#frag").version.query();
+		await clientFor("https://api/rspc/?a=1").version.query();
+		await clientFor("/rspc?x=1").version.query();
+
+		expect(urls).toEqual([
+			`https://api/rspc/users.get?token=abc&input=${encodeURIComponent('{"id":1}')}`,
+			"https://api/rspc/users.get?token=abc",
+			"https://api/rspc/version",
+			"https://api/rspc/version?a=1",
+			"/rspc/version?x=1",
+		]);
+	});
+
+	it("rejects with the exact abort reason when headers() rejects after the signal aborts (CLIENT-07)", async () => {
+		const ac = new AbortController();
+		const reason = { tag: "ABORTED_DURING_HEADERS" };
+		const headersError = new Error("headers failed");
+
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({
+				url: "/rspc",
+				headers: async () => {
+					ac.abort(reason);
+					throw headersError;
+				},
+				fetch: async () => jsonResponse({ type: "ok", data: "ok" }),
+			}),
+		});
+
+		await expect(
+			client.version.query(undefined, { signal: ac.signal }),
+		).rejects.toBe(reason);
+	});
+
+	it("rejects promptly with the abort reason when headers() never settles (CLIENT-07)", async () => {
+		const ac = new AbortController();
+		const reason = new Error("aborted while headers pending");
+		let markStarted: () => void = () => {};
+		const started = new Promise<void>((resolve) => {
+			markStarted = resolve;
+		});
+
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({
+				url: "/rspc",
+				headers: () => {
+					markStarted();
+					return new Promise(() => {});
+				},
+				fetch: async () => jsonResponse({ type: "ok", data: "ok" }),
+			}),
+		});
+
+		const promise = client.version.query(undefined, { signal: ac.signal });
+		await started;
+		ac.abort(reason);
+
+		const outcome = await Promise.race([
+			promise.then(
+				() => "resolved" as const,
+				(err: unknown) => err,
+			),
+			new Promise<"timed-out">((resolve) => {
+				setTimeout(() => resolve("timed-out"), 100);
+			}),
+		]);
+
+		expect(outcome).toBe(reason);
+	});
+
+	it("logs callback errors with console.error when reportError is unavailable (CLIENT-11)", async () => {
+		const holder = globalThis as { reportError?: unknown };
+		const original = holder.reportError;
+		delete holder.reportError;
+
+		const consoleError = vi
+			.spyOn(console, "error")
+			.mockImplementation(() => {});
+
+		try {
+			const boom = new Error("onData exploded");
+			let canceled = false;
+
+			const client = createClient<TestProcedures>({
+				transport: httpTransport({
+					url: "/rspc",
+					fetch: async () =>
+						sseResponse(
+							[
+								new TextEncoder().encode(
+									'data: {"type":"ok","data":"one"}\n\n',
+								),
+							],
+							{
+								onCancel: () => {
+									canceled = true;
+								},
+							},
+						),
+				}),
+			});
+
+			client.events.ping.subscribe(undefined, {
+				onData: () => {
+					throw boom;
+				},
+			});
+
+			await new Promise((resolve) => setTimeout(resolve, 30));
+
+			expect(consoleError.mock.calls.some((call) => call.includes(boom))).toBe(
+				true,
+			);
+			expect(canceled).toBe(true);
+		} finally {
+			consoleError.mockRestore();
+			if (original === undefined) {
+				delete holder.reportError;
+			} else {
+				holder.reportError = original;
+			}
+		}
+	});
+});
