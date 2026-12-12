@@ -163,8 +163,8 @@ pub fn evaluate_head<'a, TCtx>(
             }
 
             // ORD-01 step 4 / IN-05: reject Content-Length above limit without reading the body.
-            if exceeds_content_length(&parts.headers, body_limit) {
-                return HeadDecision::Respond(payload_too_large_response());
+            if let Some(resp) = content_length_rejection(&parts.headers, body_limit) {
+                return HeadDecision::Respond(resp);
             }
 
             HeadDecision::ReadBody {
@@ -192,17 +192,30 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
     saw_any
 }
 
-fn exceeds_content_length(headers: &HeaderMap, limit: usize) -> bool {
+/// ORD-01 step 4 / IN-05: reject a `Content-Length` that cannot be a permitted body size without
+/// reading the body.
+///
+/// - A syntactically valid length above `limit`, or one that overflows `usize` (so it is larger
+///   than any possible limit), becomes `413 PayloadTooLarge`.
+/// - A value that is not a non-negative decimal integer becomes `400 BadInput` (`IN-06` permits
+///   the HTTP layer to reject bad framing before routing).
+fn content_length_rejection(headers: &HeaderMap, limit: usize) -> Option<Response<Vec<u8>>> {
     for val in headers.get_all(header::CONTENT_LENGTH) {
-        if let Ok(s) = val.to_str() {
-            if let Ok(len) = s.trim().parse::<usize>() {
-                if len > limit {
-                    return true;
-                }
-            }
+        let Ok(s) = val.to_str() else {
+            return Some(bad_input_response("invalid Content-Length header"));
+        };
+        let s = s.trim();
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(bad_input_response("invalid Content-Length header"));
+        }
+        match s.parse::<usize>() {
+            Ok(len) if len > limit => return Some(payload_too_large_response()),
+            Ok(_) => {}
+            // A decimal digit string too large for `usize` is certainly above the limit.
+            Err(_) => return Some(payload_too_large_response()),
         }
     }
-    false
+    None
 }
 
 fn decode_form_component_strict(raw: &[u8]) -> Result<String, String> {
