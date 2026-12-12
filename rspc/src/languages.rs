@@ -10,4 +10,4 @@ mod typescript;
 // pub use rust::Rust; // TODO
 #[cfg(feature = "typescript")]
 #[cfg_attr(docsrs, doc(cfg(feature = "typescript")))]
-pub use typescript::Typescript;
+pub use typescript::{Layout, Typescript};

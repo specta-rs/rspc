@@ -1,6 +1,6 @@
 use std::{panic::Location, sync::Arc};
 
-use specta::TypeCollection;
+use specta::Types as SpectaTypes;
 
 use crate::{procedure::ProcedureType, ProcedureKind, State};
 
@@ -11,7 +11,7 @@ pub struct ErasedProcedure<TCtx> {
     pub(crate) inner: Box<
         dyn FnOnce(
             Arc<State>,
-            &mut TypeCollection,
+            &mut SpectaTypes,
         ) -> (rspc_procedure::Procedure<TCtx>, ProcedureType),
     >,
 }

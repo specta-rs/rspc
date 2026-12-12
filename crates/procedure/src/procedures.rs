@@ -44,9 +44,9 @@ impl<TCtx> Clone for Procedures<TCtx> {
     }
 }
 
-impl<TCtx> Into<Procedures<TCtx>> for &Procedures<TCtx> {
-    fn into(self) -> Procedures<TCtx> {
-        self.clone()
+impl<TCtx> From<&Procedures<TCtx>> for Procedures<TCtx> {
+    fn from(val: &Procedures<TCtx>) -> Self {
+        val.clone()
     }
 }
 

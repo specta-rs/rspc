@@ -6,7 +6,7 @@ use std::{
     sync::Arc,
 };
 
-use specta::TypeCollection;
+use specta::Types as SpectaTypes;
 
 use rspc_procedure::Procedures;
 
@@ -15,7 +15,7 @@ use crate::{procedure::ErasedProcedure, types::TypesOrType, ProcedureKind, State
 /// TODO: Examples exporting types and with `rspc_axum`
 pub struct Router<TCtx = ()> {
     setup: Vec<Box<dyn FnOnce(&mut State) + 'static>>,
-    types: TypeCollection,
+    types: SpectaTypes,
     procedures: BTreeMap<Vec<Cow<'static, str>>, ErasedProcedure<TCtx>>,
     errors: Vec<DuplicateProcedureKeyError>,
 }
@@ -82,7 +82,7 @@ impl<TCtx> Router<TCtx> {
                 path.extend(e.path);
                 DuplicateProcedureKeyError { path, ..e }
             }));
-            self.types.extend(other.types);
+            self.types.extend(&other.types);
             self.procedures
                 .extend(other.procedures.into_iter().map(|(k, v)| {
                     let mut key = vec![prefix.clone()];
@@ -108,7 +108,7 @@ impl<TCtx> Router<TCtx> {
 
         self.setup.append(&mut other.setup);
         self.procedures.extend(other.procedures.into_iter());
-        self.types.extend(other.types);
+        self.types.extend(&other.types);
         self.errors.extend(other.errors);
 
         self

@@ -14,12 +14,13 @@ members = [
 
 [workspace.dependencies]
 # Private
-specta-typescript = { version = "0.0.9", default-features = false }
+specta-typescript = { version = "=0.0.16", default-features = false }
+specta-serde = { version = "=0.0.16", default-features = false }
 pin-project-lite = { version = "0.2", default-features = false }
 erased-serde = { version = "0.4", default-features = false }
 
 # Public
-specta = { version = "=2.0.0-rc.22", default-features = false }
+specta = { version = "=2.0.0-rc.29", default-features = false }
 serde = { version = "1", default-features = false }
 serde_json = { version = "1", default-features = false }
 futures = { version = "0.3", default-features = false }

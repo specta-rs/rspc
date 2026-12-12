@@ -34,19 +34,19 @@
 // TODO: Maybe rename?
 
 use serde::de::DeserializeOwned;
-use specta::{datatype::DataType, Type, TypeCollection};
+use specta::{datatype::DataType, Type, Types as SpectaTypes};
 
 /// TODO: Restore the above docs but check they are correct
 pub trait ResolverInput: Sized + Send + 'static {
-    fn data_type(types: &mut TypeCollection) -> DataType;
+    fn data_type(types: &mut SpectaTypes) -> DataType;
 
     /// Convert the [`DynInput`] into the type the user specified for the procedure.
     fn from_input(input: rspc_procedure::DynInput) -> Result<Self, rspc_procedure::ProcedureError>;
 }
 
 impl<T: DeserializeOwned + Type + Send + 'static> ResolverInput for T {
-    fn data_type(types: &mut TypeCollection) -> DataType {
-        T::inline(types, specta::Generics::Definition)
+    fn data_type(types: &mut SpectaTypes) -> DataType {
+        T::definition(types)
     }
 
     fn from_input(input: rspc_procedure::DynInput) -> Result<Self, rspc_procedure::ProcedureError> {
