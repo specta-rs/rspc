@@ -63,28 +63,31 @@ impl Typescript {
             std::fs::create_dir_all(parent)?;
         }
 
-        let mut bindings = self.export(types)?;
-        if self.generate_source_maps {
-            println!(
-                "WARNING: Typescript source maps in an unstable feature. Use at your own discretion!"
-            );
-
-            bindings += "export { Procedures } from './bindings_t';";
+        let bindings = if self.generate_source_maps {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("bindings");
+            let mut bindings = self.inner.export(&types.types)?;
+            bindings += &format!("export {{ Procedures }} from './{stem}_t';");
+            bindings
         } else {
-            generate_bindings(&mut bindings, self, types, |_, _, _| {});
-        }
-        std::fs::write(&path, bindings)?;
-        self.inner.format(&path)?;
+            self.export(types)?
+        };
+        std::fs::write(path, bindings)?;
+        self.inner.format(path)?;
 
         if self.generate_source_maps {
-            let stem = path.file_stem().unwrap().to_str().unwrap().to_string(); // TODO: Error handling
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("bindings")
+                .to_string();
             let d_ts_file_name = format!("{stem}_t.d.ts");
             let d_ts_map_file_name = format!("{stem}_t.d.ts.map");
-            let d_ts_path = path.parent().unwrap().join(&d_ts_file_name); // TODO: Error handling
-            let d_ts_map_path = path.parent().unwrap().join(&d_ts_map_file_name); // TODO: Error handling
-
-            // let mut bindings = construct_file(self);
-            // bindings += "export * from './bindings_t';";
+            let parent = path.parent().unwrap_or_else(|| Path::new("."));
+            let d_ts_path = parent.join(&d_ts_file_name);
+            let d_ts_map_path = parent.join(&d_ts_map_file_name);
 
             let mut source_map = SourceMap::default();
             let mut d_ts_file = construct_file(self);
@@ -93,7 +96,6 @@ impl Typescript {
                     name.to_string(),
                     pos,
                     (
-                        // TODO: Don't cast
                         procedure_type.location.line() as usize,
                         procedure_type.location.column() as usize,
                     ),
@@ -102,14 +104,10 @@ impl Typescript {
             });
             d_ts_file += &format!("\n//# sourceMappingURL={d_ts_map_file_name}");
 
-            // std::fs::write(&path, bindings)?;
             std::fs::write(&d_ts_path, d_ts_file)?;
             std::fs::write(
                 &d_ts_map_path,
-                source_map.generate(
-                    d_ts_file_name.into(),
-                    "".into(), // TODO
-                ),
+                source_map.generate(d_ts_file_name.into(), "".into()),
             )?;
 
             self.inner.format(&d_ts_path)?;
@@ -119,7 +117,9 @@ impl Typescript {
     }
 
     pub fn export(&self, types: &Types) -> Result<String, ExportError> {
-        self.inner.export(&types.types)
+        let mut bindings = self.inner.export(&types.types)?;
+        generate_bindings(&mut bindings, self, types, |_, _, _| {});
+        Ok(bindings)
     }
 
     // pub fn export_ // TODO: Source map (can we make it be inline?)
@@ -280,38 +280,27 @@ impl SourceMap {
                         mappings.push(',');
                     }
 
-                    let col = last_col.map(|l| actual_col - l).unwrap_or(*actual_col);
+                    let col = (*actual_col as i64) - last_col.map(|l| l as i64).unwrap_or(0);
                     last_col = Some(*actual_col);
 
-                    let actual_source_line = *actual_source_line - 1;
-                    let source_line = last_source_line
-                        .map(|l| actual_source_line - l)
-                        .unwrap_or(actual_source_line);
+                    let actual_source_line = actual_source_line.saturating_sub(1);
+                    let source_line = (actual_source_line as i64)
+                        - last_source_line.map(|l| l as i64).unwrap_or(0);
                     last_source_line = Some(actual_source_line);
 
-                    let source_col = last_source_col
-                        .map(|l| actual_source_col - l)
-                        .unwrap_or(*actual_source_col);
+                    let source_col = (*actual_source_col as i64)
+                        - last_source_col.map(|l| l as i64).unwrap_or(0);
                     last_source_col = Some(*actual_source_col);
 
-                    let source_file = last_source_file
-                        .map(|l| actual_source_file - l)
-                        .unwrap_or(*actual_source_file);
+                    let source_file = (*actual_source_file as i64)
+                        - last_source_file.map(|l| l as i64).unwrap_or(0);
                     last_source_file = Some(*actual_source_file);
 
-                    let name_id = last_name_id
-                        .map(|l| actual_name_id - l)
-                        .unwrap_or(*actual_name_id);
+                    let name_id =
+                        (*actual_name_id as i64) - last_name_id.map(|l| l as i64).unwrap_or(0);
                     last_name_id = Some(*actual_name_id);
 
-                    // TODO: Don't integer cast
-                    let input = [
-                        col as i64,
-                        source_file as i64,
-                        source_line as i64,
-                        source_col as i64,
-                        name_id as i64,
-                    ];
+                    let input = [col, source_file, source_line, source_col, name_id];
 
                     mappings.push_str(&generate_vlq_segment(&input));
                 }

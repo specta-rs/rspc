@@ -1,7 +1,6 @@
 use std::fmt;
 
 use rspc::{Procedure, ProcedureError, Router};
-use rspc_procedure::ResolverError;
 use serde::Serialize;
 use specta::Type;
 
@@ -19,7 +18,7 @@ fn errors() {
 
     assert_eq!(
         format!("{:?}", router.build().unwrap_err()),
-        "[Duplicate procedure at path [\"abc\"]. Original: rspc/tests/router.rs:13:13 Duplicate: rspc/tests/router.rs:15:10\n]"
+        "[Duplicate procedure at path [\"abc\"]. Original: rspc/tests/router.rs:12:13 Duplicate: rspc/tests/router.rs:14:10\n]"
     );
 
     let router = <Router>::new()
@@ -32,7 +31,7 @@ fn errors() {
             Procedure::builder().query(|_, _: ()| async { Ok::<_, Infallible>(()) }),
         ));
 
-    assert_eq!(format!("{:?}", router.build().unwrap_err()), "[Duplicate procedure at path [\"abc\"]. Original: rspc/tests/router.rs:32:13 Duplicate: rspc/tests/router.rs:28:13\n]");
+    assert_eq!(format!("{:?}", router.build().unwrap_err()), "[Duplicate procedure at path [\"abc\"]. Original: rspc/tests/router.rs:31:13 Duplicate: rspc/tests/router.rs:27:13\n]");
 
     let router = <Router>::new()
         .nest(
@@ -50,7 +49,7 @@ fn errors() {
             ),
         );
 
-    assert_eq!(format!("{:?}", router.build().unwrap_err()), "[Duplicate procedure at path [\"abc\"]. Original: rspc/tests/router.rs:42:17 Duplicate: rspc/tests/router.rs:45:10\n]");
+    assert_eq!(format!("{:?}", router.build().unwrap_err()), "[Duplicate procedure at path [\"abc\"]. Original: rspc/tests/router.rs:41:17 Duplicate: rspc/tests/router.rs:44:10\n]");
 }
 
 #[derive(Type, Debug)]

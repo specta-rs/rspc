@@ -100,4 +100,49 @@ fn typescript_bindings_snapshot() {
     );
 
     assert_eq!(actual, expected);
+    assert_eq!(
+        Typescript::default()
+            .export(&types)
+            .expect("export should succeed"),
+        expected
+    );
+}
+
+#[test]
+fn source_maps_handle_non_monotonic_procedure_lines() {
+    // Define "z_first" on an earlier line than "a_second"; BTreeMap orders "a_second" before "z_first",
+    // which previously panicked with unsigned subtraction underflow in SourceMap::generate.
+    let (_, types) = Router::<()>::new()
+        .procedure(
+            "z_first",
+            Procedure::builder::<AppError>().query(|_, _: ()| async move { Ok(1u32) }),
+        )
+        .procedure(
+            "a_second",
+            Procedure::builder::<AppError>().query(|_, _: ()| async move { Ok(2u32) }),
+        )
+        .build()
+        .expect("router should build");
+
+    let base = std::env::temp_dir().join(format!("rspc_sm_test_{}", std::process::id()));
+    let bindings_path = base.with_extension("ts");
+    let d_ts_path = base.with_file_name(format!("rspc_sm_test_{}_t.d.ts", std::process::id()));
+    let map_path = base.with_file_name(format!("rspc_sm_test_{}_t.d.ts.map", std::process::id()));
+
+    Typescript::default()
+        .enable_source_maps()
+        .export_to(&bindings_path, &types)
+        .expect("source map export should succeed");
+
+    let bindings = std::fs::read_to_string(&bindings_path).unwrap();
+    let d_ts = std::fs::read_to_string(&d_ts_path).unwrap();
+    let map = std::fs::read_to_string(&map_path).unwrap();
+
+    assert!(bindings.contains("export { Procedures } from './rspc_sm_test_"));
+    assert!(d_ts.contains("export type Procedures = {"));
+    assert!(map.contains("\"version\":3"));
+
+    let _ = std::fs::remove_file(&bindings_path);
+    let _ = std::fs::remove_file(&d_ts_path);
+    let _ = std::fs::remove_file(&map_path);
 }

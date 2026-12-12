@@ -72,6 +72,13 @@ impl<'a, 'de> DynInput<'a, 'de> {
 
 impl<'a, 'de> fmt::Debug for DynInput<'a, 'de> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        todo!();
+        let kind = match self.inner {
+            Repr::Value(_) => "Value",
+            Repr::Deserializer(_) => "Deserializer",
+        };
+        f.debug_struct("DynInput")
+            .field("kind", &kind)
+            .field("type_name", &self.type_name)
+            .finish()
     }
 }

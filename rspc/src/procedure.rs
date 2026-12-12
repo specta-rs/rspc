@@ -30,7 +30,7 @@ use std::{borrow::Cow, marker::PhantomData, panic::Location, sync::Arc};
 
 use futures_util::{FutureExt, TryStreamExt};
 
-use specta::{datatype::DataType, Generics, Type};
+use specta::{datatype::DataType, Type};
 
 use crate::{Error, Extension, ProcedureKind, State};
 
@@ -67,7 +67,7 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
         TInput: ResolverInput,
         TOutput: ResolverOutput<TError>,
     {
-        let location = Location::caller().clone();
+        let location = *Location::caller();
         ProcedureBuilder {
             build: Box::new(move |kind, setup, handler| {
                 ErasedProcedure {
@@ -79,7 +79,7 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                                 Box::new(move |state: &mut State| {
                                     let key: Cow<'static, str> = "todo".to_string().into(); // TODO: Work this out properly
                                     let meta = ProcedureMeta::new(
-                                        key.into(),
+                                        key,
                                         kind,
                                         Arc::new(State::default()), // TODO: Can we configure a panic instead of this!
                                     );
@@ -95,17 +95,17 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
 
                         (
                             rspc_procedure::Procedure::new(move |ctx, input| {
+                                let input = match TInput::from_input(input) {
+                                    Ok(input) => input,
+                                    Err(err) => return err.into(),
+                                };
                                 TOutput::into_procedure_stream(
-                                    handler(
-                                        ctx,
-                                        TInput::from_input(input).unwrap(), // TODO: Error handling
-                                        meta.clone(),
-                                    )
-                                    .into_stream()
-                                    .map_ok(|v| v.into_stream())
-                                    .map_err(|err| err.into_procedure_error())
-                                    .try_flatten()
-                                    .into_stream(),
+                                    handler(ctx, input, meta.clone())
+                                        .into_stream()
+                                        .map_ok(|v| v.into_stream())
+                                        .map_err(|err| err.into_procedure_error())
+                                        .try_flatten()
+                                        .into_stream(),
                                 )
                             }),
                             ProcedureType {
