@@ -14,6 +14,7 @@ mod sse;
 
 use std::time::Duration;
 
+use response::domain_error_response;
 use rspc_procedure::ProcedureError;
 
 pub use http;
@@ -40,6 +41,7 @@ pub const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(15);
 pub fn handle_immediate_error(err: ProcedureError) -> (http::Response<Vec<u8>>, Option<String>) {
     match err {
         ProcedureError::Deserialize(de_err) => (bad_input_response(&de_err.to_string()), None),
+        ProcedureError::Resolver(err) => domain_error_response(&err.value()),
         other => (
             internal_error_response(),
             Some(format!(

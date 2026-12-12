@@ -154,6 +154,8 @@ These technical names and technical verbs have fixed meanings in this document:
   - If the stream produces no items, the server sends `500 Internal`.
 - **RES-03** Every failure found before execution (ORD-01 steps 1 to 7) uses
   the RES-01 format. This applies to every kind, which includes subscriptions.
+  A domain error produced before execution starts uses the RES-01 format with
+  status `422`.
 
 ## 6. Subscription responses (SSE)
 

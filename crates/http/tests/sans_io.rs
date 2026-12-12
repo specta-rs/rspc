@@ -357,6 +357,34 @@ fn res_01_02_and_env_06_unary_collector_state_machine() {
 }
 
 #[test]
+fn handle_immediate_error_resolver_uses_res_01_envelope() {
+    // RES-03: an immediate domain error uses the RES-01 error envelope with status 422.
+    let (resp, log_msg) = handle_immediate_error(ProcedureError::Resolver(ResolverError::new(
+        DomainErr { code: "IMMEDIATE" },
+        None::<std::io::Error>,
+    )));
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(resp.headers()[header::CONTENT_TYPE], JSON_CONTENT_TYPE);
+    assert_eq!(resp.headers()[header::CACHE_CONTROL], JSON_CACHE_CONTROL);
+    assert!(log_msg.is_none());
+    assert_eq!(
+        parse_json(&resp),
+        json!({ "type": "error", "error": { "code": "IMMEDIATE" } })
+    );
+
+    // A failing Serialize impl falls back to 500 Internal with log detail and no leak.
+    let (resp, log_msg) = handle_immediate_error(ProcedureError::Resolver(ResolverError::new(
+        PanickingErr,
+        None::<std::io::Error>,
+    )));
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(log_msg
+        .expect("serialization failure should be logged")
+        .contains("failed to serialize domain error"));
+    assert!(!String::from_utf8_lossy(resp.body()).contains("TOP_SECRET"));
+}
+
+#[test]
 fn sse_01_to_09_headers_and_framer_state_machine() {
     assert_eq!(SSE_KEEPALIVE_COMMENT, ": keepalive\n\n");
 
