@@ -16,7 +16,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 http = "1"
-rspc-procedure = { version = "0.0.1", path = "../procedure" }
+rspc-procedure = { version = "0.5.0-alpha.0", path = "../procedure" }
 percent-encoding = "2"
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
