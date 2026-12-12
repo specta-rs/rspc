@@ -2,30 +2,25 @@
 //! This is more to prove it's possible than something you should actually copy.
 
 use axum::{
-    body::Body,
-    http::{header, request::Parts, HeaderMap},
+    body::{to_bytes, Body},
+    http::{header, request::Parts, HeaderMap, Response as HttpResponse},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
-use futures::TryStreamExt;
 use rspc::{DynInput, Procedure, ProcedureBuilder, Procedures, ResolverInput, ResolverOutput};
 use rspc_binario::BinarioOutput;
 use specta::Type;
 use std::{convert::Infallible, marker::PhantomData};
-use tokio_util::compat::FuturesAsyncReadCompatExt;
 use tower_http::cors::{Any, CorsLayer};
 
-#[derive(Type)]
-pub enum Error {
-    Binario(#[specta(skip)] rspc_binario::DeserializeError),
-}
-impl From<rspc_binario::DeserializeError> for Error {
-    fn from(err: rspc_binario::DeserializeError) -> Self {
-        Error::Binario(err)
-    }
-}
+/// The application's error type. Binario input errors never become this type; they are
+/// reported as `ProcedureError::Deserialize` (and therefore `400 BadInput`) by the framework.
+#[derive(Debug, Type)]
+pub struct Error;
+
 impl rspc::Error for Error {
     fn into_procedure_error(self) -> rspc::ProcedureError {
-        todo!(); // TODO: Work this out
+        rspc::ResolverError::new("domain error", None::<std::io::Error>).into()
     }
 }
 
@@ -91,6 +86,11 @@ async fn main() {
         .unwrap();
 }
 
+fn into_axum_response(response: HttpResponse<Vec<u8>>) -> Response {
+    let (parts, body) = response.into_parts();
+    Response::from_parts(parts, Body::from(body))
+}
+
 pub fn rspc_binario_handler(procedures: Procedures<()>) -> axum::Router {
     // This endpoint lacks batching, SFMs and more but that's not really the point of this example.
     axum::Router::new().route(
@@ -113,13 +113,27 @@ pub fn rspc_binario_handler(procedures: Procedures<()>) -> axum::Router {
 
                 let procedure = procedures.get(&procedure_name).unwrap(); // TODO: Error handling
 
-                let mut input = Some(rspc_binario::BinarioInput::from_stream(
-                    body.into_data_stream()
-                        .map_err(|_err| todo!()) // TODO: Error handling
-                        .into_async_read()
-                        .compat(),
-                ));
-                let stream = procedure.exec(ctx.clone(), DynInput::new_value(&mut input));
+                // The body is buffered because Binario's decode futures are not `Send`. A failure
+                // to read it is a `400 BadInput` (`PROTOCOL.md` IN-07).
+                let bytes = match to_bytes(body, 2 * 1024 * 1024).await {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        return into_axum_response(rspc_http::bad_input_response(
+                            "failed reading request body",
+                        ))
+                    }
+                };
+
+                let mut input = Some(rspc_binario::BinarioInput::from_bytes(bytes.to_vec()));
+                let mut stream = procedure.exec(ctx.clone(), DynInput::new_value(&mut input));
+
+                // Input deserialization happens before the procedure runs, so a malformed body is
+                // reported as `400 BadInput` instead of a `422` domain error.
+                if let Some(err) = stream.take_immediate_error() {
+                    let (response, _detail) = rspc_http::handle_immediate_error(err);
+                    return into_axum_response(response);
+                }
+
                 let mut headers = HeaderMap::new();
                 headers.insert(header::CONTENT_TYPE, "text/x-binario".parse().unwrap());
 
@@ -129,7 +143,9 @@ pub fn rspc_binario_handler(procedures: Procedures<()>) -> axum::Router {
                     Body::from_stream(stream.map(move |v| {
                         let mut buf = match v {
                             Ok(v) => v.as_value::<BinarioOutput>().unwrap().0,
-                            Err(err) => todo!("{err:?}"),
+                            // The response has already started, so the error can only be
+                            // reported in the body.
+                            Err(err) => format!("{err:?}").into_bytes(),
                         };
 
                         if first {
@@ -143,6 +159,7 @@ pub fn rspc_binario_handler(procedures: Procedures<()>) -> axum::Router {
                         Ok::<_, Infallible>(buf)
                     })),
                 )
+                    .into_response()
             }
         }),
     )

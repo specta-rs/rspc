@@ -9,8 +9,11 @@ publish = false                          # TODO: Crate metadata & publish
 binario = "0.0.3"
 futures-util.workspace = true
 rspc = { path = "../../rspc" }
+rspc-procedure = { version = "0.5.0-alpha.0", path = "../procedure" }
 specta = { workspace = true }
-tokio = { version = "1.43.0", features = ["io-util"] }
+
+[dev-dependencies]
+futures-executor = "0.3"
 
 # /bin/sh RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --all-features
 [package.metadata."docs.rs"]

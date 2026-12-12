@@ -8,7 +8,12 @@ publish = false # TODO: Crate metadata & publish
 rspc = { path = "../../rspc" }
 serde = { workspace = true }
 specta = { workspace = true }
+specta-typescript = { workspace = true }
 validator = "0.20"
+
+[dev-dependencies]
+rspc = { path = "../../rspc", features = ["typescript"] }
+serde_json = { workspace = true, features = ["std"] }
 
 # /bin/sh RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --all-features
 [package.metadata."docs.rs"]

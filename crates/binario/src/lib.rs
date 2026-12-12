@@ -2,7 +2,8 @@
 //!
 //! TODO:
 //!  - Support for streaming the result. Right now we encode into a buffer.
-//!  - `BinarioDeserializeError` should end up as a `ProcedureError::Deserialize` not `ProcedureError::Resolver`
+//!  - Support streaming the input. The request body is buffered because Binario's decode
+//!    futures are not `Send`.
 //!  - Binario needs impl for `()` for procedures with no input.
 //!  - Client integration
 //!  - Cleanup HTTP endpoint on `example-binario`. Maybe don't use HTTP cause Axum's model doesn't mesh with Binario?
@@ -15,7 +16,7 @@
     html_favicon_url = "https://github.com/specta-rs/rspc/blob/main/.github/logo.png?raw=true"
 )]
 
-use std::{error, fmt, marker::PhantomData, pin::Pin};
+use std::marker::PhantomData;
 
 use binario::{encode, Decode, Encode};
 use futures_util::FutureExt;
@@ -24,27 +25,24 @@ use rspc::{
     middleware::Middleware, DynInput, ProcedureError, ProcedureStream, ResolverInput,
     ResolverOutput,
 };
+use rspc_procedure::DeserializeError;
 use specta::{datatype::DataType, Type, Types};
-use tokio::io::{AsyncRead, AsyncReadExt};
 
-enum Repr {
-    Bytes(Vec<u8>),
-    Stream(Pin<Box<dyn AsyncRead + Send>>),
-}
-
-pub struct BinarioInput(Repr);
+/// The raw bytes of a Binario-encoded request.
+///
+/// The body is buffered by the HTTP layer because Binario's `Decode` futures are not `Send`
+/// (see [`decode_from_slice`]). Decoding happens in [`TypedBinarioInput::from_input`] so that a
+/// malformed body becomes a [`ProcedureError::Deserialize`], which HTTP integrations map to
+/// `400 BadInput`, instead of being turned into the application's domain error.
+pub struct BinarioInput(Vec<u8>);
 
 impl BinarioInput {
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
-        Self(Repr::Bytes(bytes))
-    }
-
-    pub fn from_stream(stream: impl AsyncRead + Send + 'static) -> Self {
-        Self(Repr::Stream(Box::pin(stream)))
+        Self(bytes)
     }
 }
 
-pub struct TypedBinarioInput<T>(pub BinarioInput, pub PhantomData<T>);
+pub struct TypedBinarioInput<T>(pub T);
 
 impl<T: Decode + Type + Send + 'static> ResolverInput for TypedBinarioInput<T> {
     fn data_type(types: &mut Types) -> DataType {
@@ -52,10 +50,14 @@ impl<T: Decode + Type + Send + 'static> ResolverInput for TypedBinarioInput<T> {
     }
 
     fn from_input(mut input: DynInput) -> Result<Self, ProcedureError> {
-        Ok(Self(
-            input.value::<Option<_>>()?.take().expect("unreachable"),
-            PhantomData,
-        ))
+        let input = input
+            .value::<Option<BinarioInput>>()?
+            .take()
+            .expect("unreachable");
+
+        decode_from_slice::<T>(&input.0)
+            .map(Self)
+            .map_err(|err| ProcedureError::Deserialize(DeserializeError::custom(err)))
     }
 }
 
@@ -122,7 +124,7 @@ pub(crate) mod sealed {
         fn into_stream(
             self,
         ) -> impl Stream<Item = Result<Self::T, ProcedureError>> + Send + 'static {
-            self.0.map(|v| Ok(v))
+            self.0.map(Ok)
         }
     }
 }
@@ -139,7 +141,14 @@ impl<TError, M: 'static, T: sealed::ValidBinarioOutput<M>> ResolverOutput<TError
     fn into_stream(self) -> impl Stream<Item = Result<Self::T, ProcedureError>> + Send + 'static {
         // TODO: Encoding into a buffer is not how Binario is intended to work but it's how rspc needs it.
         self.0.into_stream().then(|v| async move {
-            let buf = encode_to_vec(&v?).unwrap(); // TODO: Error handling
+            let buf = encode_to_vec(&v?).map_err(|err| {
+                // There is no dedicated serializer variant yet. An encode failure is a framework
+                // failure (`PROTOCOL.md` ENV-06: `Internal`), not a domain error, so report it
+                // through the same variant a panic would produce.
+                ProcedureError::Unwind(Box::new(format!(
+                    "failed to encode procedure output as binario: {err}"
+                )))
+            })?;
             Ok(BinarioOutput(buf))
         })
     }
@@ -161,54 +170,29 @@ pub fn binario<TError, TCtx, TInput, TResult, M>() -> Middleware<
     TResult,
 >
 where
-    TError: From<DeserializeError> + Send + 'static,
+    TError: 'static,
     TCtx: Send + 'static,
     TInput: Decode + Send + 'static,
     TResult: sealed::ValidBinarioOutput<M>,
 {
     Middleware::new(
         move |ctx: TCtx, input: TypedBinarioInput<TInput>, next| async move {
-            // TODO: Buffering the stream is not how Binario is intended to work, but its decode
-            // futures are not `Send` (refer to `decode_from_slice`).
-            let bytes = match input.0 .0 {
-                Repr::Bytes(bytes) => bytes,
-                Repr::Stream(mut stream) => {
-                    let mut bytes = Vec::new();
-                    stream
-                        .read_to_end(&mut bytes)
-                        .await
-                        .map_err(DeserializeError)?;
-                    bytes
-                }
-            };
-            let input = decode_from_slice::<TInput>(&bytes).map_err(DeserializeError)?;
-
-            next.exec(ctx, input)
+            next.exec(ctx, input.0)
                 .await
                 .map(|v| TypedBinarioOutput(v, PhantomData))
         },
     )
 }
 
-pub struct DeserializeError(pub std::io::Error);
-
-impl fmt::Debug for DeserializeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl fmt::Display for DeserializeError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl error::Error for DeserializeError {}
-
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
+
+    use std::fmt;
+
+    use rspc::ResolverError;
 
     #[test]
     fn in_memory_round_trip_completes_synchronously() {
@@ -216,5 +200,80 @@ mod tests {
         let bytes = encode_to_vec(&value).unwrap();
         let decoded: Vec<String> = decode_from_slice(&bytes).unwrap();
         assert_eq!(decoded, value);
+    }
+
+    #[derive(binario::Encode, binario::Decode)]
+    struct TestInput {
+        name: String,
+    }
+
+    impl Type for TestInput {
+        fn definition(_types: &mut Types) -> DataType {
+            DataType::Primitive(specta::datatype::Primitive::str)
+        }
+    }
+
+    /// Stand-in for an application error type.
+    #[derive(Debug)]
+    struct DomainError;
+
+    impl fmt::Display for DomainError {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("domain error")
+        }
+    }
+
+    impl std::error::Error for DomainError {}
+
+    impl From<DeserializeError> for DomainError {
+        fn from(_: DeserializeError) -> Self {
+            Self
+        }
+    }
+
+    impl rspc::Error for DomainError {
+        fn into_procedure_error(self) -> ProcedureError {
+            ResolverError::new("domain error", None::<std::io::Error>).into()
+        }
+    }
+
+    impl Type for DomainError {
+        fn definition(_types: &mut Types) -> DataType {
+            DataType::Primitive(specta::datatype::Primitive::str)
+        }
+    }
+
+    fn procedures() -> rspc::Procedures<()> {
+        rspc::Router::<()>::new()
+            .procedure(
+                "binario",
+                rspc::Procedure::builder::<DomainError>()
+                    .with(binario())
+                    .query(|_, input: TestInput| async move { Ok(input) }),
+            )
+            .build()
+            .expect("router should build")
+            .0
+    }
+
+    #[test]
+    fn malformed_input_is_classified_as_a_deserialize_error() {
+        let procedures = procedures();
+        let procedure = procedures.get("binario").expect("procedure should exist");
+
+        let mut input = Some(BinarioInput::from_bytes(Vec::new()));
+        let mut stream = procedure.exec((), DynInput::new_value(&mut input));
+
+        let err = match stream.take_immediate_error() {
+            Some(err) => err,
+            None => futures_executor::block_on(stream.next())
+                .expect("stream should yield an item")
+                .expect_err("malformed input should fail"),
+        };
+
+        assert!(
+            matches!(err, ProcedureError::Deserialize(_)),
+            "expected `ProcedureError::Deserialize` (BadInput), got {err:?}"
+        );
     }
 }
