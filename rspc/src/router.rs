@@ -58,7 +58,15 @@ impl<TCtx> Router<TCtx> {
         self
     }
 
-    // TODO: Document the order this is run in for `build`
+    /// Registers a hook which is run when the router is built.
+    ///
+    /// Every router-level setup hook (registered here, or on a router which is later nested or
+    /// merged in) runs before any procedure-level setup hook (see
+    /// [`crate::ProcedureBuilder::setup`]). Router-level hooks run in registration order, while
+    /// procedure-level hooks run in sorted key order using the procedure's full flattened key.
+    ///
+    /// Setup hooks receive a mutable reference to the router's [`State`], making them the place to
+    /// initialise shared resources (e.g. a database connection pool) for use in your resolvers.
     pub fn setup(mut self, func: impl FnOnce(&mut State) + 'static) -> Self {
         self.setup.push(Box::new(func));
         self
