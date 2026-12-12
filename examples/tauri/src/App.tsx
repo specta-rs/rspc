@@ -1,11 +1,11 @@
-import { createClient } from "@rspc/client/next";
-import { tauriExecute } from "@rspc/tauri/next";
+import { createClient } from "@rspc/client";
+import { tauriTransport } from "@rspc/tauri";
 
-import { Procedures } from "../../bindings";
+import type { Procedures } from "../../bindings";
 
 import "./App.css";
 
-const client = createClient<Procedures>(tauriExecute);
+const client = createClient<Procedures>({ transport: tauriTransport() });
 
 function App() {
 	client.sendMsg.query("bruh").then(console.log);
