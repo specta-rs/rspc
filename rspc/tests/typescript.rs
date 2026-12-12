@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use futures_util::stream;
-use rspc::{Error, Layout, Procedure, ProcedureError, ResolverError, Router, Typescript};
+use rspc::{Error, Layout, Procedure, ProcedureError, ResolverError, Router, Types, Typescript};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
@@ -245,4 +245,322 @@ fn source_maps_handle_non_monotonic_lines_and_import_types() {
     let _ = std::fs::remove_file(&bindings_path);
     let _ = std::fs::remove_file(&d_ts_path);
     let _ = std::fs::remove_file(&map_path);
+}
+
+/// Types nested in distinct modules so `Layout::ModulePrefixedName` and
+/// `Layout::Namespaces` render prefixes that differ from the bare type name.
+mod smtest {
+    use super::*;
+
+    pub mod alpha {
+        use super::*;
+
+        #[allow(dead_code)]
+        #[derive(Debug, Serialize, Type)]
+        #[serde(tag = "code", content = "detail")]
+        pub enum E {
+            NotFound { id: u32 },
+            InvalidName(String),
+        }
+
+        #[derive(Serialize, Type)]
+        pub struct User {
+            pub id: u32,
+            pub name: String,
+        }
+    }
+
+    pub mod beta {
+        use super::*;
+
+        #[allow(dead_code)]
+        #[derive(Deserialize, Serialize, Type)]
+        pub struct Thing {
+            pub label: String,
+        }
+    }
+}
+
+impl Error for smtest::alpha::E {
+    fn into_procedure_error(self) -> ProcedureError {
+        ResolverError::new(self, None::<std::io::Error>).into()
+    }
+}
+
+fn build_module_layout_router() -> Types {
+    let (_, types) = Router::<()>::new()
+        .procedure(
+            "plain",
+            Procedure::builder::<smtest::alpha::E>().query(|_, _: ()| async move { Ok(1u32) }),
+        )
+        .procedure(
+            "nested",
+            Procedure::builder::<smtest::alpha::E>().mutation(
+                |_, input: smtest::beta::Thing| async move {
+                    Ok(smtest::alpha::User {
+                        id: 1,
+                        name: input.label,
+                    })
+                },
+            ),
+        )
+        .build()
+        .expect("router should build");
+    types
+}
+
+struct SourceMapOutput {
+    dir: std::path::PathBuf,
+    bindings: String,
+    d_ts: String,
+}
+
+impl Drop for SourceMapOutput {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn export_with_source_maps(layout: Layout, tag: &str) -> SourceMapOutput {
+    let types = build_module_layout_router();
+    let dir = std::env::temp_dir().join(format!(
+        "rspc_sm_{tag}_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bindings_path = dir.join("bindings.ts");
+
+    Typescript::default()
+        .layout(layout)
+        .enable_source_maps()
+        .export_to(&bindings_path, &types)
+        .expect("source map export should succeed");
+
+    let bindings = std::fs::read_to_string(&bindings_path).expect("bindings file should exist");
+    let d_ts = std::fs::read_to_string(dir.join("bindings_t.d.ts"))
+        .expect("type declaration file should exist");
+
+    SourceMapOutput {
+        dir,
+        bindings,
+        d_ts,
+    }
+}
+
+/// Type names the generated `.d.ts` references from procedure `input`/`output`/`error`
+/// positions, reduced to the first identifier (the root that must be in scope).
+fn referenced_type_roots(d_ts: &str) -> std::collections::BTreeSet<String> {
+    let mut roots = std::collections::BTreeSet::new();
+    for key in ["input: ", "output: ", "error: "] {
+        let mut rest = d_ts;
+        while let Some(idx) = rest.find(key) {
+            rest = &rest[idx + key.len()..];
+            let end = rest.find([',', '\n', '}']).unwrap_or(rest.len());
+            let ident: String = rest[..end]
+                .trim()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+                .collect();
+            if !ident.is_empty() {
+                roots.insert(ident);
+            }
+        }
+    }
+    roots
+}
+
+fn named_type_imports(d_ts: &str) -> std::collections::BTreeSet<String> {
+    let mut imports = std::collections::BTreeSet::new();
+    for line in d_ts.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("import type {") else {
+            continue;
+        };
+        let Some((names, _)) = rest.split_once("} from ") else {
+            continue;
+        };
+        for name in names.split(',') {
+            let name = name.trim();
+            if !name.is_empty() {
+                imports.insert(name.to_string());
+            }
+        }
+    }
+    imports
+}
+
+fn is_typescript_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "null"
+            | "number"
+            | "string"
+            | "boolean"
+            | "unknown"
+            | "any"
+            | "never"
+            | "bigint"
+            | "void"
+            | "undefined"
+            | "object"
+    )
+}
+
+/// Typecheck the generated output with `tsc` when it is installed, so identifiers that are
+/// referenced but not in scope fail here rather than in a user's project.
+fn assert_typechecks(output: &SourceMapOutput) {
+    let tsc_available = std::process::Command::new("tsc")
+        .arg("--version")
+        .output()
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+    if !tsc_available {
+        return;
+    }
+
+    let result = std::process::Command::new("tsc")
+        .current_dir(&output.dir)
+        .args(["--noEmit", "--strict", "bindings_t.d.ts"])
+        .output()
+        .expect("tsc should run");
+    assert!(
+        result.status.success(),
+        "tsc rejected the generated output:\n{}\n--- bindings.ts ---\n{}\n--- bindings_t.d.ts ---\n{}",
+        String::from_utf8_lossy(&result.stdout),
+        output.bindings,
+        output.d_ts
+    );
+}
+
+#[test]
+fn source_maps_module_prefixed_name_imports_prefixed_types() {
+    let output = export_with_source_maps(Layout::ModulePrefixedName, "module_prefixed");
+
+    let roots = referenced_type_roots(&output.d_ts);
+    assert!(
+        roots.contains("typescript_smtest_alpha_User"),
+        "expected prefixed reference, got {roots:?}:\n{}",
+        output.d_ts
+    );
+    assert!(
+        output
+            .bindings
+            .contains("export type typescript_smtest_alpha_User"),
+        "bindings.ts should export the prefixed type:\n{}",
+        output.bindings
+    );
+
+    let imports = named_type_imports(&output.d_ts);
+    for root in roots.iter().filter(|root| !is_typescript_builtin(root)) {
+        assert!(
+            imports.contains(root),
+            "`{root}` is referenced by the .d.ts but never imported:\n{}",
+            output.d_ts
+        );
+        assert!(
+            output.bindings.contains(&format!("export type {root}")),
+            "bindings.ts does not export `{root}`:\n{}",
+            output.bindings
+        );
+    }
+    assert!(
+        !imports.contains("User") && !imports.contains("E") && !imports.contains("Thing"),
+        "raw type names were imported even though the body references prefixed names:\n{}",
+        output.d_ts
+    );
+
+    assert_typechecks(&output);
+}
+
+#[test]
+fn source_maps_namespaces_import_the_namespace_root() {
+    let output = export_with_source_maps(Layout::Namespaces, "namespaces");
+
+    let roots = referenced_type_roots(&output.d_ts);
+    assert!(
+        roots.contains("$s$"),
+        "expected namespaced references, got {roots:?}:\n{}",
+        output.d_ts
+    );
+    assert!(
+        output
+            .d_ts
+            .contains("import type * as $s$ from './bindings';"),
+        "the `$s$` namespace root must be in scope:\n{}",
+        output.d_ts
+    );
+    assert!(
+        output
+            .bindings
+            .contains("export import typescript = $s$.typescript;"),
+        "bindings.ts should re-export the top-level namespace:\n{}",
+        output.bindings
+    );
+
+    // References use `$s$.<top-level segment>...`; every top-level segment that is
+    // referenced must be exported by bindings.ts so the namespace import resolves.
+    for (idx, _) in output.d_ts.match_indices("$s$.") {
+        let segment: String = output.d_ts[idx + 4..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+            .collect();
+        assert!(
+            output
+                .bindings
+                .contains(&format!("export import {segment} = $s$.{segment};")),
+            "bindings.ts does not re-export the `{segment}` namespace:\n{}",
+            output.bindings
+        );
+    }
+
+    for root in roots
+        .iter()
+        .filter(|root| *root != "$s$" && !is_typescript_builtin(root))
+    {
+        assert!(
+            named_type_imports(&output.d_ts).contains(root),
+            "`{root}` is referenced by the .d.ts but never imported:\n{}",
+            output.d_ts
+        );
+    }
+
+    assert_typechecks(&output);
+}
+
+#[test]
+fn source_maps_reject_layout_files_before_writing_anything() {
+    let types = build_module_layout_router();
+    let dir = std::env::temp_dir().join(format!(
+        "rspc_sm_files_rejected_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let err = Typescript::default()
+        .layout(Layout::Files)
+        .enable_source_maps()
+        .export_to(dir.join("bindings.ts"), &types)
+        .expect_err("source maps with Layout::Files should be rejected");
+
+    let message = err.to_string();
+    assert!(
+        message.contains("Layout::Files"),
+        "error should name the layout: {message}"
+    );
+    assert!(
+        message.contains("source map"),
+        "error should mention source maps: {message}"
+    );
+    assert!(
+        !dir.exists(),
+        "the exporter should fail before writing anything"
+    );
 }
