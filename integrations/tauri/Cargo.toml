@@ -18,7 +18,7 @@ rustc-args = ["--cfg", "docsrs"]
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-rspc-procedure = { version = "0.0.1", path = "../../crates/procedure" }
+rspc-procedure = { version = "0.5.0-alpha.0", path = "../../crates/procedure" }
 tauri = "2"
 serde = { version = "1", features = [
 	"derive",
