@@ -55,6 +55,14 @@ where
         mw.build(self)
     }
 
+    /// Registers a hook which is run when the router is built, before this procedure is called.
+    ///
+    /// It runs after every router-level setup hook (see [`crate::Router::setup`]) and receives a
+    /// [`ProcedureMeta`] containing the procedure's full flattened key, e.g. `"users.get"` for a
+    /// procedure nested under `"users"`. Procedure-level hooks run in sorted key order.
+    ///
+    /// *Note:* [`ProcedureMeta::state`] returns a fresh, empty [`State`] which is not the state
+    /// populated by the router's setup hooks.
     pub fn setup(self, func: impl FnOnce(&mut State, ProcedureMeta) + 'static) -> Self {
         Self {
             build: Box::new(|ty, mut setups, handler| {

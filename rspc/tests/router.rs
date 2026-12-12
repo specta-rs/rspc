@@ -52,6 +52,50 @@ fn errors() {
     assert_eq!(format!("{:?}", router.build().unwrap_err()), "[Duplicate procedure at path [\"abc\"]. Original: rspc/tests/router.rs:41:17 Duplicate: rspc/tests/router.rs:44:10\n]");
 }
 
+#[test]
+fn setup_runs_router_first_then_procedures_in_key_order() {
+    use std::sync::{Arc, Mutex};
+
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let procedure = || {
+        Procedure::builder()
+            .setup({
+                let seen = seen.clone();
+                move |_state, meta| {
+                    seen.lock()
+                        .unwrap()
+                        .push(format!("procedure:{}", meta.name()))
+                }
+            })
+            .query(|_, _: ()| async { Ok::<_, Infallible>(()) })
+    };
+
+    let router = <Router>::new()
+        .setup({
+            let seen = seen.clone();
+            move |_state| seen.lock().unwrap().push("router".to_string())
+        })
+        .nest(
+            "users",
+            <Router>::new()
+                // Registered out of order to assert procedure setup runs in sorted key order.
+                .procedure("list", procedure())
+                .procedure("get", procedure()),
+        );
+
+    router.build().unwrap();
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            "router".to_string(),
+            "procedure:users.get".to_string(),
+            "procedure:users.list".to_string(),
+        ]
+    );
+}
+
 #[derive(Type, Debug)]
 pub enum Infallible {}
 
