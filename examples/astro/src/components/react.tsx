@@ -1,107 +1,99 @@
-import { createClient, FetchTransport, WebsocketTransport } from "@rspc/client";
-import { createReactQueryHooks } from "@rspc/react-query";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import React, { useState } from "react";
+import { createClient, httpTransport } from "@rspc/client";
+import { createTanstackQueryUtils } from "@rspc/tanstack-query";
+import {
+	QueryClient,
+	QueryClientProvider,
+	useMutation,
+	useQuery,
+} from "@tanstack/react-query";
+import React, { useEffect, useState } from "react";
 
 // Export from Rust. Run `cargo run -p example-axum` to start server and export it!
 import type { Procedures } from "../../../bindings";
 
-export const rspc = createReactQueryHooks<Procedures>();
+const queryClient = new QueryClient();
 
-export const fetchQueryClient = new QueryClient();
-const fetchClient = createClient<Procedures>({
-  transport: new FetchTransport("http://localhost:4000/rspc"),
+const transport = httpTransport({
+	url: "http://localhost:4000/rspc",
+	// Include cookies for cross-origin requests:
+	//   credentials: "include",
 });
 
-// Custom fetch parameters
-// const fetchClient = createClient<Procedures>({
-//   transport: new FetchTransport("http://localhost:4000/rspc", (input, init) =>
-//     fetch(input, { ...init, credentials: "include" }) // Include Cookies for cross-origin requests
-//   ),
-// });
+const client = createClient<Procedures>({ transport });
 
-const evtSource = new EventSource("http://[::]:4000/rspc/pings", {
-  // withCredentials: true,
-});
-console.log(evtSource);
-evtSource.addEventListener("message", (event) => {
-  console.log(event);
-});
-
-export const wsQueryClient = new QueryClient();
-const wsClient = createClient<Procedures>({
-  transport: new WebsocketTransport("ws://localhost:4000/rspc/ws"),
-});
+export const utils = createTanstackQueryUtils(client);
 
 function Example({ name }: { name: string }) {
-  const [rerenderProp, setRendererProp] = useState(Date.now().toString());
-  const { data: version } = rspc.useQuery(["version"]);
-  const { data: transformMe } = rspc.useQuery(["transformMe"]);
-  const { data: echo } = rspc.useQuery(["echo", "Hello From Frontend!"]);
-  const { mutate, isPending } = rspc.useMutation("sendMsg");
-  const { error } = rspc.useQuery(["error"], {
-    retry: false,
-  });
+	const [rerenderProp, setRendererProp] = useState(Date.now().toString());
+	const { data: version } = useQuery(utils.newstuff.queryOptions());
+	const { data: cached } = useQuery(utils.cached.queryOptions());
+	const { data: echo } = useQuery(
+		utils.sendMsg.queryOptions("Hello From Frontend!"),
+	);
+	const { error } = useQuery(
+		utils.validator.queryOptions({ mail: "not-an-email" }, { retry: false }),
+	);
+	// The example router doesn't declare any mutation procedures, so call the query directly.
+	// For a mutation procedure you would write: `useMutation(utils.sendMsg.mutationOptions())`.
+	const { mutate, isPending } = useMutation({
+		mutationFn: (message: string) => client.sendMsg.query(message),
+	});
 
-  return (
-    <div
-      style={{
-        border: "black 1px solid",
-      }}
-    >
-      <h1>{name}</h1>
-      <p>Using rspc version: {version}</p>
-      <p>Echo response: {echo}</p>
-      <p>
-        Error returned: {error?.code} {error?.message}
-      </p>
-      <p>Transformed Query: {transformMe}</p>
-      <ExampleSubscription rerenderProp={rerenderProp} />
-      <button onClick={() => setRendererProp(Date.now().toString())}>
-        Rerender subscription
-      </button>
-      <button onClick={() => mutate("Hello!")} disabled={isPending}>
-        Send Msg!
-      </button>
-    </div>
-  );
+	return (
+		<div
+			style={{
+				border: "black 1px solid",
+			}}
+		>
+			<h1>{name}</h1>
+			<p>Using rspc version: {version}</p>
+			<p>Echo response: {echo}</p>
+			<p>Error returned: {error?.message}</p>
+			<p>Cached query: {cached}</p>
+			<ExampleSubscription rerenderProp={rerenderProp} />
+			<button onClick={() => setRendererProp(Date.now().toString())}>
+				Rerender subscription
+			</button>
+			<button onClick={() => mutate("Hello!")} disabled={isPending}>
+				Send Msg!
+			</button>
+		</div>
+	);
 }
 
 function ExampleSubscription({ rerenderProp }: { rerenderProp: string }) {
-  const [i, setI] = useState(0);
-  rspc.useSubscription(["pings"], {
-    onData(msg) {
-      setI((i) => i + 1);
-    },
-  });
+	const [i, setI] = useState(0);
 
-  return (
-    <p>
-      Pings received: {i} {rerenderProp}
-    </p>
-  );
+	useEffect(() => {
+		// The example router doesn't declare any subscription procedures, so subscribe over the
+		// transport here. For a subscription procedure `pings` you would write:
+		//   const subscription = utils.pings.subscribe(null, { onData: () => setI((i) => i + 1) });
+		const subscription = transport.subscription("pings", null, {
+			onData: () => setI((i) => i + 1),
+		});
+		return () => subscription.unsubscribe();
+	}, [rerenderProp]);
+
+	return (
+		<p>
+			Pings received: {i} {rerenderProp}
+		</p>
+	);
 }
 
 export default function App() {
-  return (
-    <React.StrictMode>
-      <div
-        style={{
-          backgroundColor: "rgba(50, 205, 50, .5)",
-        }}
-      >
-        <h1>React</h1>
-        <QueryClientProvider client={fetchQueryClient}>
-          <rspc.Provider client={fetchClient} queryClient={fetchQueryClient}>
-            <Example name="Fetch Transport" />
-          </rspc.Provider>
-        </QueryClientProvider>
-        <rspc.Provider client={wsClient} queryClient={wsQueryClient}>
-          <QueryClientProvider client={wsQueryClient}>
-            <Example name="Websocket Transport" />
-          </QueryClientProvider>
-        </rspc.Provider>
-      </div>
-    </React.StrictMode>
-  );
+	return (
+		<React.StrictMode>
+			<div
+				style={{
+					backgroundColor: "rgba(50, 205, 50, .5)",
+				}}
+			>
+				<h1>React</h1>
+				<QueryClientProvider client={queryClient}>
+					<Example name="HTTP Transport" />
+				</QueryClientProvider>
+			</div>
+		</React.StrictMode>
+	);
 }

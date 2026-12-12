@@ -1,123 +1,67 @@
 /** @jsxImportSource solid-js */
-import { RSPCError, Client, createClient, NoOpTransport } from "@rspc/client";
-import { createSolidQueryHooks } from "@rspc/solid-query";
-import { QueryClient } from "@tanstack/solid-query";
-import { Procedures } from "./bindings";
+import {
+	type Client,
+	type RspcError,
+	createClient,
+	httpTransport,
+} from "@rspc/client";
+import { createTanstackQueryUtils } from "@rspc/tanstack-query";
+import {
+	QueryClient,
+	QueryClientProvider,
+	createMutation,
+	createQuery,
+} from "@tanstack/solid-query";
+import type { Error as AppError, Procedures } from "../../bindings";
 
-export const rspc = createSolidQueryHooks<Procedures>();
+export const client = createClient<Procedures>({
+	transport: httpTransport({ url: "http://localhost:4000/rspc" }),
+});
+
+export const utils = createTanstackQueryUtils(client);
 
 function assert<T>(t: T) {}
 
-// createContext
-assert<Client<Procedures>>(rspc.useContext().client);
+// client
+assert<Client<Procedures>>(client);
 
 // createQuery
-const { data, error } = rspc.createQuery(() => ["noArgQuery"], {
-	onSuccess(data) {
-		assert<string>(data);
-	},
-	onError(err) {
-		assert<RSPCError>(err);
-	},
-});
+const { data, error } = createQuery(() => utils.newstuff.queryOptions());
 assert<string | undefined>(data);
-assert<RSPCError | null>(error);
+assert<RspcError<AppError> | null>(error);
 
-const { data: data2, error: error2 } = rspc.createQuery(
-	() => ["singleArgQuery", 42],
-	{
-		onSuccess(data) {
-			assert<number>(data);
-		},
-		onError(err) {
-			assert<RSPCError>(err);
-		},
-	},
+const { data: data2, error: error2 } = createQuery(() =>
+	utils.sendMsg.queryOptions("Hello!"),
 );
-assert<number | undefined>(data2);
-assert<RSPCError | null>(error2);
-
-// createInfiniteQuery
-// TODO
-// rspc.createInfiniteQuery(["paginatedQueryOnlyCursor"]);
-// rspc.createInfiniteQuery(["paginatedQueryCursorAndArg", { my_param: 42 }]);
+assert<string | undefined>(data2);
+assert<RspcError<AppError> | null>(error2);
 
 // createMutation
-const {
-	mutate,
-	error: error3,
-	data: data3,
-} = rspc.createMutation("noArgMutation", {
-	onSuccess(data) {
-		assert<string>(data);
-	},
-	onError(err) {
-		assert<RSPCError>(err);
-	},
-});
-mutate(undefined);
-assert<RSPCError | null>(error3);
+// The example router doesn't declare mutations, so build the mutation from the typed client.
+// With a mutation procedure you would write
+// `createMutation(() => utils.sendMsg.mutationOptions())`.
+const { mutate, error: error3, data: data3 } = createMutation<
+	string,
+	RspcError<AppError>,
+	string
+>(() => ({
+	mutationFn: (message: string) => client.sendMsg.query(message),
+}));
+mutate("Hello!");
+assert<RspcError<AppError> | null>(error3);
 assert<string | undefined>(data3);
 
-const {
-	mutate: mutate2,
-	error: error4,
-	data: data4,
-} = rspc.createMutation("singleArgMutation", {
-	onSuccess(data) {
-		assert<number>(data);
-	},
-	onError(err) {
-		assert<RSPCError>(err);
-	},
-});
-mutate2(42);
-assert<RSPCError | null>(error4);
-assert<number | undefined>(data4);
-
 // createSubscription
-// rspc.createSubscription(() => ["noArgSubscription"], {
-//   onStarted() {},
-//   onData(data) {
-//     assert<string>(data);
-//   },
-//   onError(err) {
-//     assert<RSPCError>(err);
-//   },
-//   enabled: false,
-// });
-
-// rspc.createSubscription(() => ["singleArgSubscription", true], {
-//   onStarted() {},
-//   onData(data) {
-//     assert<boolean>(data);
-//   },
-//   onError(err) {
-//     assert<RSPCError>(err);
-//   },
-//   enabled: false,
-// });
+// The example router doesn't declare subscriptions. With a subscription procedure you would use
+// `utils.pings.subscribe(null, { onData, onError, onStarted })` inside `createEffect`.
 
 // Provider
 const queryClient = new QueryClient();
-const client = createClient<Procedures>({
-	transport: new NoOpTransport(),
-});
 
-function NoChildrenWithProvider() {
+function WithProvider() {
 	return (
-		<div>
-			<rspc.Provider client={client} queryClient={queryClient} />
-		</div>
-	);
-}
-
-function ChildrenWithProvider() {
-	return (
-		<div>
-			<rspc.Provider client={client} queryClient={queryClient}>
-				<h1>My App</h1>
-			</rspc.Provider>
-		</div>
+		<QueryClientProvider client={queryClient}>
+			<h1>My App</h1>
+		</QueryClientProvider>
 	);
 }

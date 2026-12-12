@@ -1,11 +1,15 @@
 import { NextPage } from "next";
 import Head from "next/head";
-import { useMutation } from "../src/rspc";
+import { useMutation } from "@tanstack/react-query";
+import { client } from "../src/rspc";
 import styles from "../styles/Home.module.css";
 
 const UsingUseMutation: NextPage = () => {
+	// The example router only declares `sendMsg` as a query, so we call it directly here.
+	// For a mutation procedure you would write:
+	//   useMutation(utils.sendMsg.mutationOptions())
 	const { mutate, data, isPending, error } = useMutation({
-		mutationKey: "sendMsg",
+		mutationFn: (message: string) => client.sendMsg.query(message),
 	});
 
 	const handleSubmit = async (

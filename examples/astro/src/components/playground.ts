@@ -1,6 +1,6 @@
 // TODO: Remove this in the future
 
-import { Procedures } from "../../../bindings";
+import type { Procedures } from "../../../bindings";
 
 function createProxy<T>(): { [K in keyof T]: () => T[K] } {
   return undefined as any;
@@ -8,6 +8,6 @@ function createProxy<T>(): { [K in keyof T]: () => T[K] } {
 
 const procedures = createProxy<Procedures>();
 
-procedures.version();
-
 procedures.newstuff();
+
+procedures.sendMsg();
