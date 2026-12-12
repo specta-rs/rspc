@@ -50,3 +50,40 @@ jobs:
 
       - name: Clippy (rspc)
         run: cargo clippy -p rspc --all-features --all-targets -- -A clippy::cargo_common_metadata -A clippy::multiple_crate_versions
+
+  typescript:
+    name: TypeScript (@rspc/client + @rspc/tanstack-query + E2E)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --filter @rspc/client... --filter @rspc/tanstack-query...
+
+      - name: Build & typecheck TypeScript packages
+        run: |
+          pnpm --filter @rspc/client build
+          pnpm --filter @rspc/client typecheck
+          pnpm --filter @rspc/tanstack-query build
+          pnpm --filter @rspc/tanstack-query typecheck
+
+      - name: Unit tests
+        run: |
+          pnpm --filter @rspc/client test
+          pnpm --filter @rspc/tanstack-query test
+
+      - name: Live E2E tests (TS <-> rspc-axum)
+        run: |
+          pnpm --filter @rspc/client test:e2e
+          pnpm --filter @rspc/tanstack-query test:e2e
