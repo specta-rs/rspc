@@ -53,14 +53,10 @@ async fn main() {
 
     let app = axum::Router::new()
         .route("/", get(|| async { "rspc 🤝 Axum!" }))
-        .merge(rspc_axum::endpoint(
-            "/rspc",
-            procedures,
-            |parts: Parts| {
-                println!("Client requested operation '{}'", parts.uri.path());
-                Ctx {}
-            },
-        ))
+        .merge(rspc_axum::endpoint("/rspc", procedures, |parts: Parts| {
+            println!("Client requested operation '{}'", parts.uri.path());
+            Ctx {}
+        }))
         .layer(cors);
 
     let addr = "[::]:4000".parse::<std::net::SocketAddr>().unwrap(); // This listens on IPv6 and IPv4

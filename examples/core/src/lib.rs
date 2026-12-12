@@ -34,7 +34,6 @@ pub struct ValidatedType {
 
 #[derive(Type, Serialize)]
 #[serde(tag = "type")]
-#[specta(export = false)]
 pub enum DeserializationError {
     // Is not a map-type so invalid.
     A(String),
@@ -116,7 +115,7 @@ pub fn mount() -> Router<Ctx> {
                 .query(|_, _: ()| async { Ok(env!("CARGO_PKG_VERSION")) })
         })
         .procedure("newstuffpanic", {
-            <BaseProcedure>::builder().query(|_, _: ()| async move { Ok(todo!()) })
+            <BaseProcedure>::builder().query(|_, _: ()| async move { Ok::<(), Error>(todo!()) })
         })
         .procedure("newstuffser", {
             <BaseProcedure>::builder().query(|_, _: ()| async move { Ok(SerialisationError) })

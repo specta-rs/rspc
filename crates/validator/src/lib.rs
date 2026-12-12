@@ -10,7 +10,10 @@ use std::fmt;
 
 use rspc::middleware::Middleware;
 use serde::{ser::SerializeStruct, Serialize};
-use specta::{datatype::DataType, Type};
+use specta::{
+    datatype::{DataType, Primitive},
+    Type,
+};
 use validator::{Validate, ValidationErrors};
 
 /// TODO
@@ -60,10 +63,7 @@ impl Serialize for RspcValidatorError {
 
 // TODO: Proper implementation
 impl Type for RspcValidatorError {
-    fn inline(
-        _type_map: &mut specta::TypeCollection,
-        _generics: specta::Generics,
-    ) -> specta::datatype::DataType {
-        DataType::Any
+    fn definition(_types: &mut specta::Types) -> DataType {
+        DataType::Primitive(Primitive::str)
     }
 }

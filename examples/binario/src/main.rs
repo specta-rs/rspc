@@ -127,25 +127,20 @@ pub fn rspc_binario_handler(procedures: Procedures<()>) -> axum::Router {
                 (
                     headers,
                     Body::from_stream(stream.map(move |v| {
-                        let buf = match v {
-                            Ok(v) => Ok(Ok::<_, Infallible>(
-                                v.as_value::<BinarioOutput>().unwrap().0,
-                            )),
+                        let mut buf = match v {
+                            Ok(v) => v.as_value::<BinarioOutput>().unwrap().0,
                             Err(err) => todo!("{err:?}"),
                         };
 
                         if first {
                             first = false;
-                            buf
                         } else {
-                            buf.map(|v| {
-                                v.map(|mut v| {
-                                    let mut buf = vec!['\n' as u8, '\n' as u8];
-                                    buf.append(&mut v);
-                                    buf
-                                })
-                            })
+                            let mut framed = vec![b'\n', b'\n'];
+                            framed.append(&mut buf);
+                            buf = framed;
                         }
+
+                        Ok::<_, Infallible>(buf)
                     })),
                 )
             }
