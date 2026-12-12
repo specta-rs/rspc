@@ -1,12 +1,13 @@
 import "../styles/globals.css";
 import type { AppProps } from "next/app";
-import { client, queryClient, RSPCProvider } from "../src/rspc";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { queryClient } from "../src/rspc";
 
 function MyApp({ Component, pageProps }: AppProps) {
   return (
-    <RSPCProvider client={client} queryClient={queryClient}>
+    <QueryClientProvider client={queryClient}>
       <Component {...pageProps} />
-    </RSPCProvider>
+    </QueryClientProvider>
   );
 }
 

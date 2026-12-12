@@ -1,10 +1,14 @@
 import { NextPage } from "next";
 import Head from "next/head";
-import { useQuery } from "../src/rspc";
+import { useQuery } from "@tanstack/react-query";
+import { utils } from "../src/rspc";
 import styles from "../styles/Home.module.css";
 
 const UsingUseQuery: NextPage = () => {
-	const { data, isLoading, error } = useQuery({ queryKey: ["echo", "Hello!"] });
+	// `queryOptions` builds the query key and query function for the `sendMsg` procedure.
+	const { data, isLoading, error } = useQuery(
+		utils.sendMsg.queryOptions("Hello!"),
+	);
 
 	return (
 		<div className={styles.container}>

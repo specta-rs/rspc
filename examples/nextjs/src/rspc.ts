@@ -1,15 +1,14 @@
-import { createClient, FetchTransport, WebsocketTransport } from "@rspc/client";
-import { createReactQueryHooks } from "@rspc/react-query";
+import { createClient, httpTransport } from "@rspc/client";
+import { createTanstackQueryUtils } from "@rspc/tanstack-query";
 import { QueryClient } from "@tanstack/react-query";
+
+// Export from Rust. Run `cargo run -p example-axum` to start the server and export it!
 import type { Procedures } from "../../bindings";
 
+export const transport = httpTransport({ url: "http://localhost:4000/rspc" });
+
 export const client = createClient<Procedures>({
-	transport:
-		typeof window === "undefined"
-			? // WebsocketTransport can not be used Server Side, so we provide FetchTransport instead.
-				// If you do not plan on using Subscriptions you can use FetchTransport on Client Side as well.
-				new FetchTransport("http://localhost:4000/rspc")
-			: new WebsocketTransport("ws://localhost:4000/rspc/ws"),
+	transport,
 });
 
 export const queryClient = new QueryClient({
@@ -20,10 +19,5 @@ export const queryClient = new QueryClient({
 	},
 });
 
-export const {
-	useContext,
-	useMutation,
-	useQuery,
-	useSubscription,
-	Provider: RSPCProvider,
-} = createReactQueryHooks<Procedures>();
+// Per-procedure TanStack Query helpers, for example `utils.sendMsg.queryOptions("Hello!")`.
+export const utils = createTanstackQueryUtils(client);
