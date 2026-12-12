@@ -10,7 +10,7 @@ binario = "0.0.3"
 futures-util.workspace = true
 rspc = { path = "../../rspc" }
 specta = { workspace = true }
-tokio = "1.43.0"
+tokio = { version = "1.43.0", features = ["io-util"] }
 
 # /bin/sh RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --all-features
 [package.metadata."docs.rs"]

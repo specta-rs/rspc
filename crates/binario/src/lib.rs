@@ -18,13 +18,14 @@
 use std::{error, fmt, marker::PhantomData, pin::Pin};
 
 use binario::{encode, Decode, Encode};
+use futures_util::FutureExt;
 use futures_util::{stream, Stream, StreamExt};
 use rspc::{
     middleware::Middleware, DynInput, ProcedureError, ProcedureStream, ResolverInput,
     ResolverOutput,
 };
-use specta::{datatype::DataType, Generics, Type, TypeCollection};
-use tokio::io::AsyncRead;
+use specta::{datatype::DataType, Type, Types};
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 enum Repr {
     Bytes(Vec<u8>),
@@ -46,8 +47,8 @@ impl BinarioInput {
 pub struct TypedBinarioInput<T>(pub BinarioInput, pub PhantomData<T>);
 
 impl<T: Decode + Type + Send + 'static> ResolverInput for TypedBinarioInput<T> {
-    fn data_type(types: &mut TypeCollection) -> DataType {
-        T::inline(types, Generics::Definition)
+    fn data_type(types: &mut Types) -> DataType {
+        T::definition(types)
     }
 
     fn from_input(mut input: DynInput) -> Result<Self, ProcedureError> {
@@ -61,6 +62,29 @@ impl<T: Decode + Type + Send + 'static> ResolverInput for TypedBinarioInput<T> {
 // TODO: This should probs be a stream not a buffer.
 // Binario currently only supports `impl AsyncRead` not `impl Stream`
 pub struct BinarioOutput(pub Vec<u8>);
+
+// Binario's `Encode`/`Decode` futures are not `Send`, so they can't be held across an
+// `.await` in rspc's `Send` futures. Against an in-memory buffer they never return
+// `Poll::Pending`, so we drive them to completion synchronously instead.
+fn decode_from_slice<T: Decode>(bytes: &[u8]) -> std::io::Result<T> {
+    binario::decode::<T, _>(bytes)
+        .now_or_never()
+        .unwrap_or_else(|| {
+            Err(std::io::Error::other(
+                "binario decode did not complete synchronously",
+            ))
+        })
+}
+
+fn encode_to_vec<T: Encode>(value: &T) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    encode(value, &mut buf).now_or_never().unwrap_or_else(|| {
+        Err(std::io::Error::other(
+            "binario encode did not complete synchronously",
+        ))
+    })?;
+    Ok(buf)
+}
 pub struct TypedBinarioOutput<T, M>(pub T, pub PhantomData<fn() -> M>);
 
 pub(crate) mod sealed {
@@ -68,7 +92,7 @@ pub(crate) mod sealed {
 
     pub trait ValidBinarioOutput<M>: Send + 'static {
         type T: Encode + Send + Sync + 'static;
-        fn data_type(types: &mut TypeCollection) -> DataType;
+        fn data_type(types: &mut Types) -> DataType;
         fn into_stream(
             self,
         ) -> impl Stream<Item = Result<Self::T, ProcedureError>> + Send + 'static;
@@ -76,8 +100,8 @@ pub(crate) mod sealed {
     pub enum ValueMarker {}
     impl<T: Encode + Type + Send + Sync + 'static> ValidBinarioOutput<ValueMarker> for T {
         type T = T;
-        fn data_type(types: &mut TypeCollection) -> DataType {
-            T::inline(types, Generics::Definition)
+        fn data_type(types: &mut Types) -> DataType {
+            T::definition(types)
         }
         fn into_stream(
             self,
@@ -92,8 +116,8 @@ pub(crate) mod sealed {
     {
         type T = S::Item;
 
-        fn data_type(types: &mut TypeCollection) -> DataType {
-            S::Item::inline(types, Generics::Definition)
+        fn data_type(types: &mut Types) -> DataType {
+            S::Item::definition(types)
         }
         fn into_stream(
             self,
@@ -108,15 +132,14 @@ impl<TError, M: 'static, T: sealed::ValidBinarioOutput<M>> ResolverOutput<TError
 {
     type T = BinarioOutput;
 
-    fn data_type(types: &mut TypeCollection) -> DataType {
+    fn data_type(types: &mut Types) -> DataType {
         T::data_type(types)
     }
 
     fn into_stream(self) -> impl Stream<Item = Result<Self::T, ProcedureError>> + Send + 'static {
         // TODO: Encoding into a buffer is not how Binario is intended to work but it's how rspc needs it.
         self.0.into_stream().then(|v| async move {
-            let mut buf = Vec::new();
-            encode(&v?, &mut buf).await.unwrap(); // TODO: Error handling
+            let buf = encode_to_vec(&v?).unwrap(); // TODO: Error handling
             Ok(BinarioOutput(buf))
         })
     }
@@ -145,11 +168,20 @@ where
 {
     Middleware::new(
         move |ctx: TCtx, input: TypedBinarioInput<TInput>, next| async move {
-            let input = match input.0 .0 {
-                Repr::Bytes(bytes) => binario::decode::<TInput, _>(bytes.as_slice()).await,
-                Repr::Stream(stream) => binario::decode::<TInput, _>(stream).await,
-            }
-            .map_err(DeserializeError)?;
+            // TODO: Buffering the stream is not how Binario is intended to work, but its decode
+            // futures are not `Send` (refer to `decode_from_slice`).
+            let bytes = match input.0 .0 {
+                Repr::Bytes(bytes) => bytes,
+                Repr::Stream(mut stream) => {
+                    let mut bytes = Vec::new();
+                    stream
+                        .read_to_end(&mut bytes)
+                        .await
+                        .map_err(DeserializeError)?;
+                    bytes
+                }
+            };
+            let input = decode_from_slice::<TInput>(&bytes).map_err(DeserializeError)?;
 
             next.exec(ctx, input)
                 .await
@@ -173,3 +205,16 @@ impl fmt::Display for DeserializeError {
 }
 
 impl error::Error for DeserializeError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_memory_round_trip_completes_synchronously() {
+        let value = vec!["hello".to_string(), "world".to_string()];
+        let bytes = encode_to_vec(&value).unwrap();
+        let decoded: Vec<String> = decode_from_slice(&bytes).unwrap();
+        assert_eq!(decoded, value);
+    }
+}
