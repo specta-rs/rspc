@@ -20,8 +20,11 @@ use std::{
 use axum::http::request::Parts;
 use futures_core::Stream;
 use futures_util::stream;
-use rspc::{Error, Procedure, ProcedureError, ResolverError, Router};
+use rspc::{
+    Error, Procedure, ProcedureError, ProcedureKind, ProcedureStream, ResolverError, Router,
+};
 use rspc_axum::Endpoint;
+use rspc_procedure::Procedure as LowLevelProcedure;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use specta::Type;
@@ -409,7 +412,31 @@ async fn spawn_test_server(body_limit: usize, keep_alive: Duration) -> TestServe
             }),
         );
 
-    let (procedures, _) = router.build().unwrap();
+    let (mut procedures, _) = router.build().unwrap();
+
+    // Low-level procedures whose handlers fail synchronously with a domain error, so the
+    // immediate-error path (ORD-01 step 7) sees a `ProcedureError::Resolver` (RES-03).
+    procedures.insert(
+        "immediate.domain".into(),
+        LowLevelProcedure::new(ProcedureKind::Query, |_, _| {
+            ProcedureStream::from(ProcedureError::Resolver(ResolverError::new(
+                AppError::Boom {
+                    reason: "immediate".into(),
+                },
+                None::<std::io::Error>,
+            )))
+        }),
+    );
+    procedures.insert(
+        "immediate.sub.domain".into(),
+        LowLevelProcedure::new(ProcedureKind::Subscription, |_, _| {
+            ProcedureStream::from(ProcedureError::Resolver(ResolverError::new(
+                AppError::NameEmpty,
+                None::<std::io::Error>,
+            )))
+        }),
+    );
+
     let ctx_calls_c = ctx_calls.clone();
 
     let app = axum::Router::new().merge(
@@ -674,6 +701,33 @@ async fn res_01_02_ord_03_env_06_domain_errors_panics_and_stream_violations() {
     let res = send_raw(srv.addr, &req).await;
     assert_eq!(res.status, 422);
     assert_eq!(res.header("cache-control"), Some("no-store"));
+    assert_eq!(
+        res.json(),
+        json!({ "type": "error", "error": { "code": "NameEmpty" } })
+    );
+
+    // RES-03: an immediate domain error for a query uses the RES-01/422 JSON envelope.
+    let res = send_raw(
+        srv.addr,
+        "GET /rspc/immediate.domain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 422);
+    assert_eq!(res.header("content-type"), Some("application/json"));
+    assert_eq!(res.header("cache-control"), Some("no-store"));
+    assert_eq!(
+        res.json(),
+        json!({ "type": "error", "error": { "code": "Boom", "detail": { "reason": "immediate" } } })
+    );
+
+    // RES-03: the same applies to a subscription before its SSE stream starts.
+    let res = send_raw(
+        srv.addr,
+        "GET /rspc/immediate.sub.domain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 422);
+    assert_eq!(res.header("content-type"), Some("application/json"));
     assert_eq!(
         res.json(),
         json!({ "type": "error", "error": { "code": "NameEmpty" } })

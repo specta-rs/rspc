@@ -137,6 +137,27 @@ pub fn internal_error_response() -> Response<Vec<u8>> {
     )
 }
 
+/// Serialize a domain error into a `422 Unprocessable Entity` `error` envelope (`RES-01`,
+/// `RES-02`, `RES-03`). Falls back to `500 Internal` plus log detail when serialization fails
+/// (`ENV-06`).
+pub(crate) fn domain_error_response<E: Serialize>(
+    error: &E,
+) -> (Response<Vec<u8>>, Option<String>) {
+    match serialize_vec_checked(&ErrorEnvelope {
+        kind: "error",
+        error,
+    }) {
+        Ok(bytes) => (
+            json_response(false, StatusCode::UNPROCESSABLE_ENTITY, None, bytes),
+            None,
+        ),
+        Err(reason) => (
+            internal_error_response(),
+            Some(format!("failed to serialize domain error: {reason}")),
+        ),
+    }
+}
+
 /// Outcome of feeding one item from a unary (query or mutation) `ProcedureStream` into
 /// [`UnaryCollector`].
 #[derive(Debug)]
@@ -186,23 +207,10 @@ impl UnaryCollector {
                 log_error: Some("query or mutation yielded zero items".to_string()),
             },
             Some(Err(ProcedureError::Resolver(err))) => {
-                match serialize_vec_checked(&ErrorEnvelope {
-                    kind: "error",
-                    error: err.value(),
-                }) {
-                    Ok(bytes) => UnaryStep::Respond {
-                        response: json_response(
-                            false,
-                            StatusCode::UNPROCESSABLE_ENTITY,
-                            None,
-                            bytes,
-                        ),
-                        log_error: None,
-                    },
-                    Err(reason) => UnaryStep::Respond {
-                        response: internal_error_response(),
-                        log_error: Some(format!("failed to serialize domain error: {reason}")),
-                    },
+                let (response, log_error) = domain_error_response(&err.value());
+                UnaryStep::Respond {
+                    response,
+                    log_error,
                 }
             }
             Some(Err(ProcedureError::Deserialize(de_err))) => UnaryStep::Respond {
