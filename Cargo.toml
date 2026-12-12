@@ -8,7 +8,6 @@ members = [
     "./examples/axum",
     "./examples/client",
     "./examples/tauri/src-tauri",
-    "./examples/legacy",
     "./examples/binario",
     "./examples/anyhow",
 ]

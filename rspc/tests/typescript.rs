@@ -73,11 +73,7 @@ fn build_sample_router() -> Router<()> {
 fn typescript_bindings_snapshot() {
     let (_, types) = build_sample_router().build().expect("router should build");
 
-    let out_path = std::env::temp_dir().join(format!(
-        "rspc_ts_snapshot_{}_{}.ts",
-        std::process::id(),
-        cfg!(feature = "legacy")
-    ));
+    let out_path = std::env::temp_dir().join(format!("rspc_ts_snapshot_{}.ts", std::process::id()));
 
     Typescript::default()
         .export_to(&out_path, &types)
@@ -103,12 +99,5 @@ fn typescript_bindings_snapshot() {
         "}",
     );
 
-    #[cfg(not(feature = "legacy"))]
     assert_eq!(actual, expected);
-
-    #[cfg(feature = "legacy")]
-    {
-        assert!(actual.contains("export type ProceduresLegacy = "));
-        assert!(actual.contains("export type Procedures = {"));
-    }
 }

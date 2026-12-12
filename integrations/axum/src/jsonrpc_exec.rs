@@ -332,27 +332,11 @@ async fn next(
                 data: None,
             },
             ProcedureError::Downcast(_) => unimplemented!(), // Isn't supported by this executor
-            ProcedureError::Resolver(resolver_err) => {
-                let legacy_error = resolver_err
-                    .error()
-                    .and_then(|v| v.downcast_ref::<rspc_procedure::LegacyErrorInterop>())
-                    .cloned();
-
-                jsonrpc::JsonRPCError {
-                    code: match err {
-                        ProcedureError::NotFound => 404,
-                        ProcedureError::Deserialize(_) => 400,
-                        ProcedureError::Downcast(_) => 400,
-                        ProcedureError::Resolver(_) => 500, // This is a breaking change. It previously came from the user.
-                        ProcedureError::Unwind(_) => 500,
-                    },
-                    message: legacy_error
-                        .map(|v| v.0.clone())
-                        // This probally isn't a great format but we are assuming your gonna use the new router with a new executor for typesafe errors.
-                        .unwrap_or_else(|| err.to_string()),
-                    data: None,
-                }
-            }
+            ProcedureError::Resolver(_resolver_err) => jsonrpc::JsonRPCError {
+                code: 500,
+                message: err.to_string(),
+                data: None,
+            },
             ProcedureError::Unwind(err) => panic!("{err:?}"), // Restore previous behavior lol
                                                               // ProcedureError::Serializer(err) => panic!("{err:?}"),
         })

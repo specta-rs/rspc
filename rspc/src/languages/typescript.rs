@@ -1,15 +1,11 @@
-use std::{borrow::Cow, collections::BTreeMap, iter::once, path::Path};
+use std::{borrow::Cow, collections::BTreeMap, path::Path};
 
 use serde_json::json;
-use specta::{datatype::DataType, NamedType, Type};
 use specta_typescript::{
-    datatype, export_named_datatype, BigIntExportBehavior, CommentFormatterFn, ExportError,
-    FormatterFn,
+    datatype, BigIntExportBehavior, CommentFormatterFn, ExportError, FormatterFn,
 };
 
-use crate::{
-    procedure::ProcedureType, types::TypesOrType, util::literal_object, ProcedureKind, Types,
-};
+use crate::{procedure::ProcedureType, types::TypesOrType, ProcedureKind, Types};
 
 pub struct Typescript {
     inner: specta_typescript::Typescript,
@@ -62,25 +58,6 @@ impl Typescript {
     }
 
     pub fn export_to(&self, path: impl AsRef<Path>, types: &Types) -> Result<(), ExportError> {
-        let mut typess = types.types.clone();
-
-        #[cfg(feature = "legacy")]
-        {
-            let legacy_types = crate::legacy::construct_legacy_bindings_type(&types.procedures);
-
-            #[derive(Type)]
-            struct ProceduresLegacy;
-
-            let s = literal_object(
-                "ProceduresLegacy".into(),
-                Some(ProceduresLegacy::sid()),
-                legacy_types.into_iter(),
-            );
-            let mut ndt = ProceduresLegacy::definition_named_data_type(&mut typess);
-            ndt.inner = s.into();
-            typess.insert(ProceduresLegacy::sid(), ndt);
-        }
-
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -142,26 +119,7 @@ impl Typescript {
     }
 
     pub fn export(&self, types: &Types) -> Result<String, ExportError> {
-        let mut typess = types.types.clone();
-
-        #[cfg(feature = "legacy")]
-        {
-            let legacy_types = crate::legacy::construct_legacy_bindings_type(&types.procedures);
-
-            #[derive(Type)]
-            struct ProceduresLegacy;
-
-            let s = literal_object(
-                "ProceduresLegacy".into(),
-                Some(ProceduresLegacy::sid()),
-                legacy_types.into_iter(),
-            );
-            let mut ndt = ProceduresLegacy::definition_named_data_type(&mut typess);
-            ndt.inner = s.into();
-            typess.insert(ProceduresLegacy::sid(), ndt);
-        }
-
-        self.inner.export(&typess)
+        self.inner.export(&types.types)
     }
 
     // pub fn export_ // TODO: Source map (can we make it be inline?)

@@ -24,11 +24,6 @@ mod procedure_kind;
 mod router;
 mod stream;
 mod types;
-pub(crate) mod util;
-
-#[cfg(feature = "legacy")]
-#[cfg_attr(docsrs, doc(cfg(feature = "legacy")))]
-pub mod legacy;
 
 pub use as_date::AsDate;
 pub use error::Error;
