@@ -27,6 +27,16 @@ type WireRequest =
  */
 type WireResponse = { code: number; value: unknown } | null;
 
+/**
+ * The value `invoke` resolves with. Pre-execution failures (unknown path,
+ * bad input, a synchronous handler panic) are returned here instead of being
+ * sent on the channel, so the client knows whether execution started.
+ */
+type WireCommandResult =
+	| { type: "started" }
+	| { type: "failed"; code: number; value: unknown }
+	| { type: "aborted" };
+
 /** Marker that `ProcedureError` uses to tag non-domain failures. */
 const FRAMEWORK_MARKER = "~rspc";
 
@@ -94,6 +104,33 @@ function parseResponse(raw: unknown): WireResponse | RspcTransportError {
 		);
 	}
 	return { code: raw.code, value: raw.value };
+}
+
+function parseCommandResult(
+	raw: unknown,
+): WireCommandResult | RspcTransportError {
+	if (!isRecord(raw) || typeof raw.type !== "string") {
+		return new RspcTransportError(
+			"rspc tauri command returned an invalid result",
+		);
+	}
+	switch (raw.type) {
+		case "started":
+			return { type: "started" };
+		case "aborted":
+			return { type: "aborted" };
+		case "failed":
+			if (typeof raw.code !== "number" || !("value" in raw)) {
+				return new RspcTransportError(
+					"rspc tauri command returned an invalid failure",
+				);
+			}
+			return { type: "failed", code: raw.code, value: raw.value };
+		default:
+			return new RspcTransportError(
+				`rspc tauri command returned an unknown result type "${raw.type}"`,
+			);
+	}
 }
 
 function toRspcError(response: { code: number; value: unknown }): RspcError {
@@ -179,8 +216,19 @@ function executeUnary(
 		signal?.addEventListener("abort", onAbort, { once: true });
 
 		invokeCommand(request(path, input), channel).then(
-			() => {
+			(raw) => {
 				invoked = true;
+				if (!settled) {
+					const result = parseCommandResult(raw);
+					if (result instanceof RspcTransportError) {
+						settle(reject, result);
+					} else if (result.type === "failed") {
+						settle(
+							reject,
+							toRspcError({ code: result.code, value: result.value }),
+						);
+					}
+				}
 				// The plugin registers the call before `invoke` resolves, so the
 				// abort is guaranteed to find it now.
 				if (abortRequested) sendAbort(channel);
@@ -267,7 +315,8 @@ function executeSubscription(
 	};
 
 	// Frames can arrive before `invoke` resolves; hold them so `onStarted`
-	// always runs first, matching the HTTP transport's header semantics.
+	// always runs first. Pre-execution failures arrive through the command
+	// result instead, so they never queue a frame.
 	const flush = () => {
 		const pending = queue;
 		queue = [];
@@ -300,10 +349,27 @@ function executeSubscription(
 	opts?.signal?.addEventListener("abort", onAbort, { once: true });
 
 	invokeCommand(request(path, input), channel).then(
-		() => {
+		(raw) => {
 			invoked = true;
 			if (abortRequested) {
 				sendAbort(channel);
+				return;
+			}
+
+			const result = parseCommandResult(raw);
+			if (result instanceof RspcTransportError) {
+				fail(result);
+				return;
+			}
+			if (result.type === "failed") {
+				// Execution never started, so unlike the HTTP transport there is
+				// no stream to establish and no `onStarted`.
+				queue = [];
+				fail(toRspcError({ code: result.code, value: result.value }));
+				return;
+			}
+			if (result.type === "aborted") {
+				stop();
 				return;
 			}
 			markStarted();
@@ -330,10 +396,17 @@ function executeSubscription(
  * - Calls go through `invoke("plugin:rspc|handle_rpc", { req, channel })`.
  *   `req` is `{ method: "request", params: { path, input } }` or
  *   `{ method: "abort", params: channelId }`.
+ * - `invoke` resolves with `{ type: "started" }` when execution started,
+ *   `{ type: "failed", code, value }` when it failed before execution (unknown
+ *   path, bad input, a synchronous handler panic), or `{ type: "aborted" }`
+ *   for an abort request. `onStarted` only runs for `"started"`; a
+ *   `"failed"` result goes to `onError` (or rejects a unary call) without
+ *   `onStarted`.
  * - The plugin answers on the `Channel` with `{ code, value }` frames and
  *   sends `null` (`Response::Done`) to finish. The channel id is the
  *   request/subscription id, so `unsubscribe()` and an aborted signal send an
- *   abort for it.
+ *   abort for it. Frames can arrive before `invoke` resolves, so they are
+ *   buffered until `onStarted` has run.
  *
  * Response mapping:
  * - `200`: `value` is the procedure output.

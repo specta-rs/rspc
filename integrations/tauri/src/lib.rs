@@ -38,8 +38,15 @@ use tauri::{
     Manager,
 };
 
+struct Subscription {
+    handle: JoinHandle<()>,
+    // Identifies this task's own entry, so a task whose id was reused by a
+    // newer call cannot remove the newer subscription when it finishes.
+    token: Arc<()>,
+}
+
 struct RpcHandler<R, TCtxFn, TCtx> {
-    subscriptions: Mutex<HashMap<u32, JoinHandle<()>>>,
+    subscriptions: Mutex<HashMap<u32, Subscription>>,
     ctx_fn: TCtxFn,
     procedures: Procedures<TCtx>,
     phantom: std::marker::PhantomData<fn() -> R>,
@@ -51,7 +58,7 @@ where
     TCtxFn: Fn(tauri::Window<R>) -> TCtx + Send + Sync + 'static,
     TCtx: Send + 'static,
 {
-    fn subscriptions(&self) -> MutexGuard<HashMap<u32, JoinHandle<()>>> {
+    fn subscriptions(&self) -> MutexGuard<'_, HashMap<u32, Subscription>> {
         self.subscriptions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -62,29 +69,14 @@ where
         window: tauri::Window<R>,
         channel: tauri::ipc::Channel<IpcResultResponse>,
         req: Request,
-    ) {
+    ) -> CommandResult {
         match req {
             Request::Request { path, input } => {
                 let id = channel.id();
                 let ctx = (self.ctx_fn)(window);
 
                 let Some(procedure) = self.procedures.get(&Cow::Borrowed(&*path)) else {
-                    let err = ProcedureError::NotFound;
-                    send(
-                        &channel,
-                        Response::Value {
-                            code: match err {
-                                ProcedureError::NotFound => 404,
-                                ProcedureError::Deserialize(_) => 400,
-                                ProcedureError::Downcast(_) => 400,
-                                ProcedureError::Resolver(_) => 500, // This is a breaking change. It previously came from the user.
-                                ProcedureError::Unwind(_) => 500,
-                            },
-                            value: &err,
-                        },
-                    );
-                    send::<()>(&channel, Response::Done);
-                    return;
+                    return CommandResult::failed(ProcedureError::NotFound);
                 };
 
                 let mut stream = match input {
@@ -92,46 +84,76 @@ where
                     None => procedure.exec_with_deserializer(ctx, serde_json::Value::Null),
                 };
 
+                // Input deserialization and synchronous handler panics are
+                // immediate failures. Report them through the command result
+                // (before execution starts) rather than on the channel, so the
+                // client does not call `onStarted` for a call that never ran.
+                if let Some(err) = stream.take_immediate_error() {
+                    return CommandResult::failed(err);
+                }
+
+                // Register the handle before the task can remove it. The task
+                // blocks on this same lock until `insert` has run, so a fast
+                // resolver cannot remove the entry after it was spawned but
+                // before it was inserted.
+                let mut subscriptions = self.subscriptions();
                 let this = self.clone();
+                let token = Arc::new(());
+                let task_token = token.clone();
                 let handle = spawn(async move {
                     while let Some(value) = stream.next().await {
-                        match value {
-                            Ok(v) => send(
-                                &channel,
-                                Response::Value {
-                                    code: 200,
-                                    value: &v.as_serialize().unwrap(),
-                                },
-                            ),
+                        let sent = match value {
+                            Ok(v) => match v.as_serialize() {
+                                Some(value) => send(
+                                    &channel,
+                                    Response::Value {
+                                        code: 200,
+                                        value: &value,
+                                    },
+                                ),
+                                None => false,
+                            },
                             Err(err) => send(
                                 &channel,
                                 Response::Value {
-                                    code: match err {
-                                        ProcedureError::NotFound => 404,
-                                        ProcedureError::Deserialize(_) => 400,
-                                        ProcedureError::Downcast(_) => 400,
-                                        ProcedureError::Resolver(_) => 500, // This is a breaking change. It previously came from the user.
-                                        ProcedureError::Unwind(_) => 500,
-                                    },
+                                    code: error_code(&err),
                                     value: &err,
                                 },
                             ),
+                        };
+
+                        // The webview that started the call is gone (reload or
+                        // close). Stop the stream and drop the procedure stream
+                        // instead of leaking the subscription.
+                        if !sent {
+                            break;
                         }
                     }
 
-                    this.subscriptions().remove(&id);
+                    let mut subscriptions = this.subscriptions();
+                    if subscriptions
+                        .get(&id)
+                        .is_some_and(|current| Arc::ptr_eq(&current.token, &task_token))
+                    {
+                        subscriptions.remove(&id);
+                    }
+                    drop(subscriptions);
+
                     send::<()>(&channel, Response::Done);
                 });
 
-                // if the client uses an existing ID, we will assume the previous subscription is no longer required
-                if let Some(old) = self.subscriptions().insert(id, handle) {
-                    old.abort();
+                // If the client uses an existing ID, we assume the previous subscription is no longer required.
+                if let Some(old) = subscriptions.insert(id, Subscription { handle, token }) {
+                    old.handle.abort();
                 }
+
+                CommandResult::Started
             }
             Request::Abort(id) => {
                 if let Some(h) = self.subscriptions().remove(&id) {
-                    h.abort();
+                    h.handle.abort();
                 }
+                CommandResult::Aborted
             }
         }
     }
@@ -143,7 +165,7 @@ trait HandleRpc<R: tauri::Runtime>: Send + Sync {
         window: tauri::Window<R>,
         channel: tauri::ipc::Channel<IpcResultResponse>,
         req: Request,
-    );
+    ) -> CommandResult;
 }
 
 impl<R, TCtxFn, TCtx> HandleRpc<R> for RpcHandler<R, TCtxFn, TCtx>
@@ -157,8 +179,8 @@ where
         window: tauri::Window<R>,
         channel: tauri::ipc::Channel<IpcResultResponse>,
         req: Request,
-    ) {
-        Self::handle_rpc_impl(self, window, channel, req);
+    ) -> CommandResult {
+        Self::handle_rpc_impl(self, window, channel, req)
     }
 }
 
@@ -174,8 +196,8 @@ fn handle_rpc<R: tauri::Runtime>(
     window: tauri::Window<R>,
     channel: tauri::ipc::Channel<IpcResultResponse>,
     req: Request,
-) {
-    state.0.clone().handle_rpc(window, channel, req);
+) -> CommandResult {
+    state.0.clone().handle_rpc(window, channel, req)
 }
 
 pub fn init<R, TCtxFn, TCtx>(
@@ -198,7 +220,7 @@ where
                 procedures,
                 phantom: Default::default(),
             }))) {
-                panic!("Attempted to mount `rspc_tauri::plugin` multiple times. Please ensure you only mount it once!");
+                return Err("Attempted to mount `rspc_tauri::plugin` multiple times. Please ensure you only mount it once!".into());
             }
 
             Ok(())
@@ -227,14 +249,53 @@ enum Response<'a, T: Serialize> {
     Done,
 }
 
-fn send<'a, T: Serialize>(channel: &Channel<IpcResultResponse>, value: Response<'a, T>) {
+/// The value `invoke` resolves with.
+///
+/// Pre-execution failures are reported here, not on the channel, so the client
+/// can tell whether a subscription ever started.
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+enum CommandResult {
+    Started,
+    Failed { code: u16, value: serde_json::Value },
+    Aborted,
+}
+
+impl CommandResult {
+    fn failed(err: ProcedureError) -> Self {
+        let code = error_code(&err);
+        // `ProcedureError` is always serializable, but never panic in the IPC
+        // path if a user's resolver error value is not.
+        let value = serde_json::to_value(&err).unwrap_or_else(|_| {
+            serde_json::json!({
+                "~rspc": true,
+                "variant": "ResolverPanic",
+                "message": "procedure error could not be serialized",
+            })
+        });
+        Self::Failed { code, value }
+    }
+}
+
+// This is a breaking change. Resolver errors previously came from the user.
+fn error_code(err: &ProcedureError) -> u16 {
+    match err {
+        ProcedureError::NotFound => 404,
+        ProcedureError::Deserialize(_) => 400,
+        ProcedureError::Downcast(_) => 400,
+        ProcedureError::Resolver(_) => 500,
+        ProcedureError::Unwind(_) => 500,
+    }
+}
+
+fn send<'a, T: Serialize>(channel: &Channel<IpcResultResponse>, value: Response<'a, T>) -> bool {
     channel
         .send(IpcResultResponse(
             serde_json::to_string(&value)
-                .map(|value| InvokeResponseBody::Json(value))
+                .map(InvokeResponseBody::Json)
                 .map_err(|err| err.to_string()),
         ))
-        .ok();
+        .is_ok()
 }
 
 #[derive(Clone)]
@@ -243,5 +304,34 @@ struct IpcResultResponse(Result<InvokeResponseBody, String>);
 impl IpcResponse for IpcResultResponse {
     fn body(self) -> tauri::Result<InvokeResponseBody> {
         self.0.map_err(|err| serde_json::Error::custom(err).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_results_match_the_client_wire_format() {
+        assert_eq!(
+            serde_json::to_value(CommandResult::Started).ok(),
+            Some(serde_json::json!({ "type": "started" }))
+        );
+        assert_eq!(
+            serde_json::to_value(CommandResult::Aborted).ok(),
+            Some(serde_json::json!({ "type": "aborted" }))
+        );
+        assert_eq!(
+            serde_json::to_value(CommandResult::failed(ProcedureError::NotFound)).ok(),
+            Some(serde_json::json!({
+                "type": "failed",
+                "code": 404,
+                "value": {
+                    "~rspc": true,
+                    "variant": "NotFound",
+                    "message": "procedure not found",
+                },
+            }))
+        );
     }
 }
