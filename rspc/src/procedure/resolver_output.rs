@@ -32,7 +32,7 @@
 use futures_util::{Stream, TryStreamExt};
 use rspc_procedure::{ProcedureError, ProcedureStream};
 use serde::Serialize;
-use specta::{datatype::DataType, Generics, Type, TypeCollection};
+use specta::{datatype::DataType, Type, Types as SpectaTypes};
 
 use crate::Error;
 
@@ -43,7 +43,7 @@ pub trait ResolverOutput<TError>: Sized + Send + 'static {
     type T;
 
     // TODO: Be an associated type instead so we can constrain later for better errors????
-    fn data_type(types: &mut TypeCollection) -> DataType;
+    fn data_type(types: &mut SpectaTypes) -> DataType;
 
     /// Convert the procedure into a [`Stream`].
     fn into_stream(self) -> impl Stream<Item = Result<Self::T, ProcedureError>> + Send + 'static;
@@ -61,8 +61,8 @@ where
 {
     type T = T;
 
-    fn data_type(types: &mut TypeCollection) -> DataType {
-        T::inline(types, Generics::Definition)
+    fn data_type(types: &mut SpectaTypes) -> DataType {
+        T::definition(types)
     }
 
     fn into_stream(self) -> impl Stream<Item = Result<Self::T, ProcedureError>> + Send + 'static {
@@ -84,7 +84,7 @@ where
 {
     type T = T::T;
 
-    fn data_type(types: &mut TypeCollection) -> DataType {
+    fn data_type(types: &mut SpectaTypes) -> DataType {
         T::data_type(types) // TODO: Do we need to do anything special here so the frontend knows this is a stream?
     }
 

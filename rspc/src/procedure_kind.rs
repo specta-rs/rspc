@@ -1,9 +1,6 @@
 use std::fmt;
 
-use specta::Type;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Type)]
-#[specta(rename_all = "camelCase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ProcedureKind {
     Query,
     Mutation,

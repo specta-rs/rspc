@@ -33,7 +33,7 @@ fn fallible() -> Result<String, anyhow::Error> {
 #[error(transparent)]
 struct AnyhowError(
     #[from]
-    #[serde(skip)]
+    #[specta(skip)]
     anyhow::Error,
 );
 

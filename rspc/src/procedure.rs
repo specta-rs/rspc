@@ -113,7 +113,7 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                                 location,
                                 input: TInput::data_type(types),
                                 output: TOutput::data_type(types),
-                                error: <TError as Type>::reference(types, &[]).inner,
+                                error: <TError as Type>::definition(types),
                             },
                         )
                     }),

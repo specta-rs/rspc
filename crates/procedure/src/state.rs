@@ -26,6 +26,7 @@ impl Hasher for NoOpHasher {
     }
 }
 
+#[derive(Default)]
 pub struct State(
     HashMap<TypeId, Box<dyn Any + Send + Sync + 'static>, BuildHasherDefault<NoOpHasher>>,
 );
@@ -33,12 +34,6 @@ pub struct State(
 impl fmt::Debug for State {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("State").field(&self.0.keys()).finish()
-    }
-}
-
-impl Default for State {
-    fn default() -> Self {
-        Self(Default::default())
     }
 }
 

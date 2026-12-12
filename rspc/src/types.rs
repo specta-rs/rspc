@@ -1,6 +1,6 @@
 use std::{borrow::Cow, collections::BTreeMap, fmt};
 
-use specta::TypeCollection;
+use specta::Types as SpectaTypes;
 
 use crate::procedure::ProcedureType;
 
@@ -11,7 +11,7 @@ pub(crate) enum TypesOrType {
 }
 
 pub struct Types {
-    pub(crate) types: TypeCollection,
+    pub(crate) types: SpectaTypes,
     pub(crate) procedures: BTreeMap<Cow<'static, str>, TypesOrType>,
 }
 

@@ -19,7 +19,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = []
 
-typescript = ["dep:specta-typescript", "dep:serde_json"]
+typescript = ["dep:specta-typescript", "dep:specta-serde", "dep:serde_json"]
 rust = [] # TODO: "dep:specta-rust"]
 
 [dependencies]
@@ -27,15 +27,12 @@ rust = [] # TODO: "dep:specta-rust"]
 rspc-procedure = { version = "0.0.1", path = "../crates/procedure" }
 serde = { workspace = true }
 futures-util = { workspace = true, features = ["alloc"] }
-specta = { workspace = true, features = [
-    "serde",
-    "serde_json",
-    "derive",     # TODO: remove this
-] }
+specta = { workspace = true, features = ["derive"] }
 
 # Private
 specta-typescript = { workspace = true, optional = true, features = [] }
-serde_json = { workspace = true, optional = true }
+specta-serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true, features = ["std"] }
 # specta-rust = { git = "https://github.com/specta-rs/specta", optional = true, rev = "bf3a0937cceb29eca11df207076b9e1b942ba7bb" }
 
 [dev-dependencies]
