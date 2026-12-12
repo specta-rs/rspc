@@ -19,6 +19,7 @@
 mod dyn_input;
 mod dyn_output;
 mod error;
+mod kind;
 mod logger;
 mod procedure;
 mod procedures;
@@ -28,6 +29,7 @@ mod stream;
 pub use dyn_input::DynInput;
 pub use dyn_output::DynOutput;
 pub use error::{DeserializeError, DowncastError, ProcedureError, ResolverError};
+pub use kind::ProcedureKind;
 pub use procedure::Procedure;
 pub use procedures::Procedures;
 pub use state::State;

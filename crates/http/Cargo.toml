@@ -1,0 +1,28 @@
+[package]
+name = "rspc-http"
+description = "Sans-I/O HTTP + SSE protocol implementation for rspc (PROTOCOL.md v1)"
+version = "0.5.0-alpha.0"
+authors = ["Oscar Beaumont <oscar@otbeaumont.me>"]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/specta-rs/rspc"
+documentation = "https://docs.rs/rspc-http/latest/rspc-http"
+keywords = ["http", "sse", "sans-io", "rpc", "rspc"]
+categories = ["web-programming", "network-programming"]
+
+[package.metadata."docs.rs"]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+http = "1"
+rspc-procedure = { version = "0.0.1", path = "../procedure" }
+percent-encoding = "2"
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+serde = { workspace = true, features = ["derive", "std"] }
+
+[lints]
+workspace = true

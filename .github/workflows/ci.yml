@@ -22,17 +22,22 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        run: cargo fmt -p rspc-procedure -p rspc -- --check
+        run: cargo fmt -p rspc-procedure -p rspc-http -p rspc -p rspc-axum -- --check
 
       - name: Check feature combinations (without dev-deps)
         run: |
           cargo check -p rspc-procedure
+          cargo check -p rspc-http
           cargo check -p rspc --no-default-features
           cargo check -p rspc --features typescript
+          cargo check -p rspc-axum
           cargo check -p example-anyhow
 
       - name: Test rspc-procedure
         run: cargo test -p rspc-procedure
+
+      - name: Test rspc-http (sans-I/O)
+        run: cargo test -p rspc-http
 
       - name: Test rspc
         run: cargo test -p rspc --all-features
@@ -40,8 +45,8 @@ jobs:
       - name: Test rspc-axum
         run: cargo test -p rspc-axum
 
-      - name: Clippy (strict on rspc-procedure)
-        run: cargo clippy -p rspc-procedure --all-targets -- -D warnings -A clippy::cargo_common_metadata -A clippy::multiple_crate_versions
+      - name: Clippy (strict on rspc-procedure, rspc-http & rspc-axum)
+        run: cargo clippy --no-deps -p rspc-procedure -p rspc-http -p rspc-axum --all-targets -- -D warnings -A clippy::cargo_common_metadata -A clippy::multiple_crate_versions
 
       - name: Clippy (rspc)
         run: cargo clippy -p rspc --all-features --all-targets -- -A clippy::cargo_common_metadata -A clippy::multiple_crate_versions

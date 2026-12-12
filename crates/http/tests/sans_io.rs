@@ -1,0 +1,419 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::panic_in_result_fn
+)]
+
+use std::{collections::HashMap, sync::Arc};
+
+use rspc_http::{
+    apply_sse_headers, evaluate_head, format_panic, handle_immediate_error,
+    http::{header, HeaderMap, HeaderValue, Method, Request, Response, StatusCode},
+    normalize_prefix, BodyReader, HeadDecision, SseFramer, UnaryCollector, UnaryStep,
+    JSON_CACHE_CONTROL, JSON_CONTENT_TYPE, SSE_CACHE_CONTROL, SSE_KEEPALIVE_COMMENT,
+    SSE_X_ACCEL_BUFFERING,
+};
+use rspc_procedure::{
+    DynOutput, Procedure, ProcedureError, ProcedureKind, ProcedureStream, Procedures,
+    ResolverError, State,
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+
+#[derive(Debug, Serialize)]
+struct DomainErr {
+    code: &'static str,
+}
+
+struct FailingSerialize;
+impl Serialize for FailingSerialize {
+    fn serialize<S: serde::Serializer>(&self, _s: S) -> Result<S::Ok, S::Error> {
+        Err(serde::ser::Error::custom("TOP_SECRET_SER_ERR"))
+    }
+}
+
+struct PanickingSerialize;
+impl Serialize for PanickingSerialize {
+    fn serialize<S: serde::Serializer>(&self, _s: S) -> Result<S::Ok, S::Error> {
+        panic!("TOP_SECRET_SER_PANIC");
+    }
+}
+
+#[derive(Debug)]
+struct PanickingErr;
+impl Serialize for PanickingErr {
+    fn serialize<S: serde::Serializer>(&self, _s: S) -> Result<S::Ok, S::Error> {
+        panic!("TOP_SECRET_ERR_PANIC");
+    }
+}
+
+fn noop_stream() -> ProcedureStream {
+    ProcedureStream::from_future(async { Ok(()) })
+}
+
+fn sample_procedures() -> Procedures<()> {
+    let mut map = HashMap::new();
+    map.insert(
+        "users.get".into(),
+        Procedure::new(ProcedureKind::Query, |_, _| noop_stream()),
+    );
+    map.insert(
+        "users.create".into(),
+        Procedure::new(ProcedureKind::Mutation, |_, _| noop_stream()),
+    );
+    map.insert(
+        "events.ticks".into(),
+        Procedure::new(ProcedureKind::Subscription, |_, _| noop_stream()),
+    );
+    map.insert(
+        "space key".into(),
+        Procedure::new(ProcedureKind::Query, |_, _| noop_stream()),
+    );
+    Procedures::new(map, Arc::new(State::default()))
+}
+
+fn req_parts(
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+) -> rspc_http::http::request::Parts {
+    let mut builder = Request::builder().method(method).uri(uri);
+    for &(k, v) in headers {
+        builder = builder.header(k, v);
+    }
+    builder.body(()).unwrap().into_parts().0
+}
+
+fn parse_json(resp: &Response<Vec<u8>>) -> Value {
+    serde_json::from_slice(resp.body()).expect("response body must be JSON")
+}
+
+#[test]
+fn normalize_prefix_variants() {
+    assert_eq!(normalize_prefix("/"), "");
+    assert_eq!(normalize_prefix(""), "");
+    assert_eq!(normalize_prefix("///"), "");
+    assert_eq!(normalize_prefix("rspc"), "/rspc");
+    assert_eq!(normalize_prefix("/rspc"), "/rspc");
+    assert_eq!(normalize_prefix("/rspc///"), "/rspc");
+    assert_eq!(normalize_prefix("/api/rspc/"), "/api/rspc");
+}
+
+#[test]
+fn http_01_to_05_routing_methods_and_head_without_io() {
+    let procs = sample_procedures();
+
+    // HTTP-01: percent-decoded key matches, case-sensitive
+    let parts = req_parts(Method::GET, "/rspc/space%20key", &[]);
+    let dec = evaluate_head("/rspc", &parts, &procs, 1024);
+    match dec {
+        HeadDecision::Ready {
+            procedure,
+            raw_json,
+        } => {
+            assert_eq!(procedure.kind(), ProcedureKind::Query);
+            assert_eq!(raw_json, "null");
+        }
+        _ => panic!("expected Ready"),
+    }
+
+    // HTTP-01 / HTTP-02: case mismatch, double slash, trailing slash, encoded slash, empty segment
+    for bad_path in [
+        "/rspc",
+        "/rspc/",
+        "/rspc//users.get",
+        "/rspc/Users.get",
+        "/rspc/users.get/",
+        "/rspc/users.get/extra",
+        "/rspc/users%2Fget",
+    ] {
+        let parts = req_parts(Method::GET, bad_path, &[]);
+        let HeadDecision::Respond(resp) = evaluate_head("/rspc", &parts, &procs, 1024) else {
+            panic!("expected 404 for {bad_path}");
+        };
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "path {bad_path}");
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], JSON_CONTENT_TYPE);
+        assert_eq!(resp.headers()[header::CACHE_CONTROL], JSON_CACHE_CONTROL);
+        assert_eq!(parse_json(&resp)["code"], "NotFound");
+    }
+
+    // HTTP-03 / HTTP-04 / HTTP-05: method matrix + HEAD empty body preserving Content-Length
+    let parts = req_parts(Method::HEAD, "/rspc/users.create", &[]);
+    let HeadDecision::Respond(resp) = evaluate_head("/rspc", &parts, &procs, 1024) else {
+        panic!("expected 405");
+    };
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(resp.headers()[header::ALLOW], "POST");
+    assert!(resp.body().is_empty());
+    let content_len: usize = resp.headers()[header::CONTENT_LENGTH]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(content_len > 0);
+
+    let parts = req_parts(Method::DELETE, "/rspc/events.ticks", &[]);
+    let HeadDecision::Respond(resp) = evaluate_head("/rspc", &parts, &procs, 1024) else {
+        panic!("expected 405");
+    };
+    assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(resp.headers()[header::ALLOW], "GET, POST");
+    assert_eq!(parse_json(&resp)["code"], "MethodNotAllowed");
+}
+
+#[test]
+fn in_02_to_06_get_query_post_headers_and_body_reader_sans_io() {
+    let procs = sample_procedures();
+
+    // IN-02: GET strict UTF-8 & duplicate input checks
+    for bad_q in [
+        "input=%22%FF%22",
+        "input=%22%GG%22",
+        "input=%2",
+        "input=1&input=2",
+        "input=1+2",
+        "input=+++",
+    ] {
+        let uri = format!("/rspc/users.get?{bad_q}");
+        let parts = req_parts(Method::GET, &uri, &[]);
+        let HeadDecision::Respond(resp) = evaluate_head("/rspc", &parts, &procs, 1024) else {
+            panic!("expected 400 for query {bad_q}");
+        };
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "query {bad_q}");
+        assert_eq!(parse_json(&resp)["code"], "BadInput");
+    }
+
+    // IN-03: non-UTF-8 or conflicting Content-Type -> 415
+    let mut parts = req_parts(Method::POST, "/rspc/users.create", &[]);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_bytes(&[0xff]).unwrap(),
+    );
+    let HeadDecision::Respond(resp) = evaluate_head("/rspc", &parts, &procs, 1024) else {
+        panic!("expected 415");
+    };
+    assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    let parts = req_parts(
+        Method::POST,
+        "/rspc/users.create",
+        &[
+            ("Content-Type", "application/json"),
+            ("Content-Type", "text/plain"),
+        ],
+    );
+    let HeadDecision::Respond(resp) = evaluate_head("/rspc", &parts, &procs, 1024) else {
+        panic!("expected 415");
+    };
+    assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // IN-03 + IN-05: OWS around `;` accepted; Content-Length > limit rejected without reading body
+    let parts = req_parts(
+        Method::POST,
+        "/rspc/users.create",
+        &[
+            ("Content-Type", "APPLICATION/JSON ; charset=utf-8"),
+            ("Content-Length", "33"),
+        ],
+    );
+    let HeadDecision::Respond(resp) = evaluate_head("/rspc", &parts, &procs, 32) else {
+        panic!("expected 413");
+    };
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(parse_json(&resp)["code"], "PayloadTooLarge");
+
+    // BodyReader: streaming chunks, exact limit, limit+1, empty -> null, invalid JSON, fail_io
+    let mut reader = BodyReader::new(9);
+    assert_eq!(reader.limit(), 9);
+    reader.push(b"{\"a\":").unwrap();
+    reader.push(b"123}").unwrap();
+    assert_eq!(reader.finish().unwrap(), r#"{"a":123}"#);
+
+    let mut overflow = BodyReader::new(8);
+    overflow.push(b"12345678").unwrap();
+    let err = overflow.push(b"9").unwrap_err();
+    assert_eq!(err.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    assert_eq!(BodyReader::new(8).finish().unwrap(), "null");
+
+    let mut ws = BodyReader::new(8);
+    ws.push(b"   ").unwrap();
+    assert_eq!(ws.finish().unwrap_err().status(), StatusCode::BAD_REQUEST);
+
+    let io_resp = BodyReader::new(8).fail_io();
+    assert_eq!(io_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        parse_json(&io_resp),
+        json!({ "type": "failure", "code": "BadInput", "message": "failed reading request body" })
+    );
+}
+
+#[test]
+fn res_01_02_and_env_06_unary_collector_state_machine() {
+    // Exactly 1 item -> PollEnd then 200 OK
+    let mut c = UnaryCollector::new();
+    let mut val = 42u32;
+    assert!(matches!(
+        c.on_next(Some(Ok(DynOutput::new_serialize(&mut val)))),
+        UnaryStep::PollEnd
+    ));
+    let UnaryStep::Respond {
+        response,
+        log_error,
+    } = c.on_next(None)
+    else {
+        panic!("expected Respond");
+    };
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(log_error.is_none());
+    assert_eq!(parse_json(&response), json!({ "type": "ok", "data": 42 }));
+
+    // Zero items -> 500 Internal
+    let mut c = UnaryCollector::new();
+    let UnaryStep::Respond {
+        response,
+        log_error,
+    } = c.on_next(None)
+    else {
+        panic!("expected Respond");
+    };
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(log_error.is_some());
+
+    // Two items -> 500 Internal
+    let mut c = UnaryCollector::new();
+    let mut v1 = 1u32;
+    let mut v2 = 2u32;
+    assert!(matches!(
+        c.on_next(Some(Ok(DynOutput::new_serialize(&mut v1)))),
+        UnaryStep::PollEnd
+    ));
+    let UnaryStep::Respond {
+        response,
+        log_error,
+    } = c.on_next(Some(Ok(DynOutput::new_serialize(&mut v2))))
+    else {
+        panic!("expected Respond");
+    };
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(log_error.is_some());
+
+    // Domain error -> 422
+    let mut c = UnaryCollector::new();
+    let err = ProcedureError::Resolver(ResolverError::new(
+        DomainErr { code: "E1" },
+        None::<std::io::Error>,
+    ));
+    let UnaryStep::Respond {
+        response,
+        log_error,
+    } = c.on_next(Some(Err(err)))
+    else {
+        panic!("expected Respond");
+    };
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(log_error.is_none());
+    assert_eq!(
+        parse_json(&response),
+        json!({ "type": "error", "error": { "code": "E1" } })
+    );
+
+    // Failing & panicking Serialize impls -> 500 Internal with NO secret leak
+    let mut fail_ser = FailingSerialize;
+    let mut panic_ser = PanickingSerialize;
+    for item in [
+        Some(Ok(DynOutput::new_serialize(&mut fail_ser))),
+        Some(Ok(DynOutput::new_serialize(&mut panic_ser))),
+        Some(Err(ProcedureError::Resolver(ResolverError::new(
+            PanickingErr,
+            None::<std::io::Error>,
+        )))),
+    ] {
+        let mut c = UnaryCollector::new();
+        let UnaryStep::Respond {
+            response,
+            log_error,
+        } = c.on_next(item)
+        else {
+            panic!("expected Respond");
+        };
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(log_error.is_some());
+        assert!(!String::from_utf8_lossy(response.body()).contains("TOP_SECRET"));
+        assert_eq!(
+            parse_json(&response),
+            json!({ "type": "failure", "code": "Internal", "message": "internal server error" })
+        );
+    }
+
+    // Immediate unwind error -> 500 Internal without leaking panic payload
+    let (resp, log_msg) =
+        handle_immediate_error(ProcedureError::Unwind(Box::new("TOP_SECRET_SYNC")));
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(log_msg.unwrap().contains("TOP_SECRET_SYNC"));
+    assert!(!String::from_utf8_lossy(resp.body()).contains("TOP_SECRET"));
+    assert_eq!(format_panic(&"boom"), "boom");
+}
+
+#[test]
+fn sse_01_to_09_headers_and_framer_state_machine() {
+    assert_eq!(SSE_KEEPALIVE_COMMENT, ": keepalive\n\n");
+
+    let mut headers = HeaderMap::new();
+    apply_sse_headers(&mut headers);
+    assert_eq!(headers[header::CACHE_CONTROL], SSE_CACHE_CONTROL);
+    assert_eq!(headers["x-accel-buffering"], SSE_X_ACCEL_BUFFERING);
+
+    // Clean stream: ok, done, then None forever (SSE-03, SSE-04, SSE-07)
+    let mut f = SseFramer::new();
+    let mut v1 = 1u32;
+    let f1 = f
+        .on_next(Some(Ok(DynOutput::new_serialize(&mut v1))))
+        .unwrap();
+    assert!(!f1.is_terminal);
+    assert_eq!(
+        String::from_utf8(f1.into_sse_bytes()).unwrap(),
+        "data: {\"type\":\"ok\",\"data\":1}\n\n"
+    );
+
+    let done = f.on_next(None).unwrap();
+    assert!(done.is_terminal);
+    assert!(f.is_finished());
+    assert_eq!(
+        String::from_utf8(done.into_sse_bytes()).unwrap(),
+        "data: {\"type\":\"done\"}\n\n"
+    );
+    let mut v2 = 2u32;
+    assert!(f
+        .on_next(Some(Ok(DynOutput::new_serialize(&mut v2))))
+        .is_none());
+    assert!(f.on_next(None).is_none());
+
+    // Domain error is terminal: no done follows (SSE-05)
+    let mut f = SseFramer::new();
+    let err = ProcedureError::Resolver(ResolverError::new(
+        DomainErr { code: "BAD" },
+        None::<std::io::Error>,
+    ));
+    let frame = f.on_next(Some(Err(err))).unwrap();
+    assert!(frame.is_terminal);
+    assert!(frame.log_error.is_none());
+    assert_eq!(frame.data, r#"{"type":"error","error":{"code":"BAD"}}"#);
+    assert!(f.on_next(None).is_none());
+
+    // Panicking Serialize in SSE -> terminal Internal failure, no leak, no done (SSE-06, ENV-06)
+    let mut f = SseFramer::new();
+    let mut panic_ser = PanickingSerialize;
+    let frame = f
+        .on_next(Some(Ok(DynOutput::new_serialize(&mut panic_ser))))
+        .unwrap();
+    assert!(frame.is_terminal);
+    assert!(frame.log_error.unwrap().contains("TOP_SECRET_SER_PANIC"));
+    assert!(!frame.data.contains("TOP_SECRET"));
+    assert_eq!(
+        frame.data,
+        r#"{"type":"failure","code":"Internal","message":"internal server error"}"#
+    );
+    assert!(f.on_next(None).is_none());
+}

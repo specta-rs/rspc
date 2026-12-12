@@ -2,7 +2,9 @@
 
 use futures_executor::block_on;
 use futures_util::{stream, StreamExt};
-use rspc_procedure::{DynInput, Procedure, ProcedureError, ProcedureStream, ResolverError};
+use rspc_procedure::{
+    DynInput, Procedure, ProcedureError, ProcedureKind, ProcedureStream, ResolverError,
+};
 
 #[test]
 fn immediate_error_stream_yields_once_then_ends() {
@@ -21,7 +23,7 @@ fn immediate_error_stream_yields_once_then_ends() {
 #[test]
 fn sync_panic_in_procedure_yields_unwind_error_without_repanicking() {
     block_on(async {
-        let proc = Procedure::<()>::new(|_, _| {
+        let proc = Procedure::<()>::new(ProcedureKind::Query, |_, _| {
             panic!("boom during sync handler setup");
         });
 

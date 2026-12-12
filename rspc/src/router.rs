@@ -51,8 +51,7 @@ impl<TCtx> Router<TCtx> {
                 duplicate: Location::caller().clone(),
             });
         } else {
-            let mut procedure = procedure.into();
-            self.setup.extend(procedure.setup.drain(..));
+            let procedure = procedure.into();
             self.procedures.insert(vec![key], procedure);
         }
 
@@ -136,6 +135,14 @@ impl<TCtx> Router<TCtx> {
         for setup in self.setup {
             setup(&mut state);
         }
+
+        // Run procedure-level setup hooks now that final nested keys are known.
+        for (key, p) in self.procedures.iter_mut() {
+            let full_key = get_flattened_name(key);
+            for setup in p.setup.drain(..) {
+                setup(&mut state, full_key.clone());
+            }
+        }
         let state = Arc::new(state);
 
         let mut procedure_types = BTreeMap::new();
@@ -143,7 +150,8 @@ impl<TCtx> Router<TCtx> {
             .procedures
             .into_iter()
             .map(|(key, p)| {
-                let (procedure, ty) = (p.inner)(state.clone(), &mut self.types);
+                let full_key = get_flattened_name(&key);
+                let (procedure, ty) = (p.inner)(full_key.clone(), state.clone(), &mut self.types);
 
                 let mut current = &mut procedure_types;
                 // TODO: if `key.len()` is `0` we might run into issues here. It shouldn't but probs worth protecting.
@@ -158,7 +166,7 @@ impl<TCtx> Router<TCtx> {
                 }
                 current.insert(key[key.len() - 1].clone(), TypesOrType::Type(ty));
 
-                (get_flattened_name(&key), procedure)
+                (full_key, procedure)
             })
             .collect::<HashMap<_, _>>();
 

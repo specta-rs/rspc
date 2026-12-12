@@ -3,7 +3,8 @@
 use futures_executor::block_on;
 use futures_util::stream;
 use rspc::{
-    middleware::Middleware, DynInput, Error, Procedure, ProcedureError, ResolverError, Router,
+    middleware::Middleware, DynInput, Error, Procedure, ProcedureError, ProcedureKind,
+    ResolverError, Router,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -159,4 +160,86 @@ fn domain_error_and_middleware_and_subscription_execution() {
         assert!(matches!(err, ProcedureError::Unwind(_)));
         assert!(s.next().await.is_none());
     });
+}
+
+#[test]
+fn procedure_meta_key_kind_and_immediate_error_work_across_nesting() {
+    use std::sync::{Arc, Mutex};
+
+    let setup_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let mw_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let setup_seen_clone = setup_seen.clone();
+    let mw_seen_clone = mw_seen.clone();
+
+    let mw = Middleware::<AppError, (), AddInput, i32>::new(move |ctx, input, next| {
+        let mw_seen = mw_seen_clone.clone();
+        async move {
+            mw_seen.lock().unwrap().push(next.meta().name().to_string());
+            next.exec(ctx, input).await
+        }
+    })
+    .setup(move |_state, meta| {
+        setup_seen_clone
+            .lock()
+            .unwrap()
+            .push(meta.name().to_string());
+    });
+
+    let users = Router::<()>::new()
+        .procedure(
+            "add",
+            Procedure::builder::<AppError>()
+                .with(mw)
+                .query(|_, input: AddInput| async move { Ok(input.a + input.b) }),
+        )
+        .procedure(
+            "create",
+            Procedure::builder::<AppError>().mutation(|_, _: ()| async move { Ok(()) }),
+        )
+        .procedure(
+            "stream",
+            Procedure::builder::<AppError>().subscription(|_, _: AddInput| async move {
+                Ok(stream::empty::<Result<i32, AppError>>())
+            }),
+        );
+
+    let (procedures, _) = Router::new().nest("users", users).build().unwrap();
+
+    assert_eq!(*setup_seen.lock().unwrap(), vec!["users.add".to_string()]);
+    assert_eq!(
+        procedures.get("users.add").unwrap().kind(),
+        ProcedureKind::Query
+    );
+    assert_eq!(
+        procedures.get("users.create").unwrap().kind(),
+        ProcedureKind::Mutation
+    );
+    assert_eq!(
+        procedures.get("users.stream").unwrap().kind(),
+        ProcedureKind::Subscription
+    );
+
+    // Invalid input on subscription produces an immediate Deserialize error without polling the async body
+    let mut bad_sub = procedures
+        .get("users.stream")
+        .unwrap()
+        .exec_with_deserializer((), json!({ "a": "oops" }));
+    assert!(matches!(
+        bad_sub.take_immediate_error(),
+        Some(ProcedureError::Deserialize(_))
+    ));
+    assert!(bad_sub.take_immediate_error().is_none());
+
+    // Valid call records final nested key in middleware meta
+    block_on(async {
+        let mut s = procedures
+            .get("users.add")
+            .unwrap()
+            .exec_with_deserializer((), json!({ "a": 4, "b": 6 }));
+        let v =
+            serde_json::to_value(s.next().await.unwrap().unwrap().as_serialize().unwrap()).unwrap();
+        assert_eq!(v, json!(10));
+    });
+    assert_eq!(*mw_seen.lock().unwrap(), vec!["users.add".to_string()]);
 }

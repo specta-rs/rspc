@@ -1,0 +1,304 @@
+# rspc HTTP + SSE protocol, version 1
+
+This document specifies the protocol between an rspc server (`rspc-axum`) and an
+rspc client (`@rspc/client`). Each rule has an ID. Tests reference the ID of
+each rule that they check.
+
+This document uses ASD-STE100 Simplified Technical English. The keywords
+`MUST`, `MUST NOT`, `SHOULD`, and `MAY` have the meanings in RFC 2119.
+
+This protocol has no version exchange on the wire. The client and the server
+use the same protocol version.
+
+## 1. Terms
+
+These technical names and technical verbs have fixed meanings in this document:
+
+- **Prefix**: the URL path where the server mounts the transport, for example
+  `/rspc`.
+- **Key**: the dot-joined name of a procedure, for example `users.get`.
+- **Kind**: `query`, `mutation`, or `subscription`. The router sets the kind
+  when it builds the procedures.
+- **Item**: one output value or one error that a procedure produces.
+- **Envelope**: one of the JSON objects in Section 4.
+- **Application code**: the context function, middleware, resolvers, and their
+  `Serialize` and `Deserialize` implementations.
+- **Drop** (verb): stop a procedure, stop all polls of its future or stream,
+  and run its destructors.
+
+## 2. Routing and methods
+
+- **HTTP-01** The server maps a procedure with key `K` to `{prefix}/{K}`. The
+  server gets the single path segment after the prefix and applies
+  percent-decoding to it. The server compares the decoded segment byte for byte
+  against each procedure key. This comparison is case-sensitive. A client
+  cannot call a key that contains `/`.
+- **HTTP-02** For every other path under the prefix, the server sends status
+  `404` with code `NotFound`. This applies for any HTTP method. Other paths
+  include an unknown key, an empty segment, extra segments, and a `/` at the
+  end.
+- **HTTP-03** Permitted HTTP methods depend only on the procedure kind:
+
+  | Kind           | Permitted methods | `Allow` header value |
+  | -------------- | ----------------- | -------------------- |
+  | `query`        | `GET`, `POST`     | `GET, POST`          |
+  | `mutation`     | `POST`            | `POST`               |
+  | `subscription` | `GET`, `POST`     | `GET, POST`          |
+
+- **HTTP-04** For any other HTTP method on a procedure in the router, the
+  server sends status `405` with code `MethodNotAllowed`. The server includes
+  the `Allow` header from HTTP-03. This includes `HEAD`, `OPTIONS`, `PUT`,
+  `PATCH`, `DELETE`, and `GET` on a mutation.
+- **HTTP-05** For a `HEAD` request, the server sends the status and headers
+  from HTTP-02 or HTTP-04 with an empty body.
+- **HTTP-06** The server does not use the `Accept` header. The response format
+  depends only on the procedure kind and the result (RES-01, RES-03, SSE-01).
+
+## 3. Input
+
+- **IN-01** Each procedure uses one JSON value as input. If input is not
+  present, the server uses `null`.
+- **IN-02** On `GET`, the server reads the input from the `input` query
+  parameter. The server decodes it as `application/x-www-form-urlencoded` with
+  strict percent-decoding and UTF-8 checks. If a `%` escape is incorrect or the
+  bytes are not UTF-8, the server sends `400 BadInput`. If `input` is missing
+  or empty, the server uses `null`. If the query string contains more than one
+  `input` parameter, the server sends `400 BadInput`. The server does not use
+  other query parameters. The server does not read the request body.
+- **IN-03** On `POST`, the request MUST include a `Content-Type` header. Its
+  media type MUST be `application/json` (case-insensitive). The server does not
+  use parameters after `;`, for example `; charset=utf-8`. If not, the server
+  sends status `415` with code `UnsupportedMediaType`. This check applies even
+  when the body is empty. This check is a CSRF guard. An HTML form cannot send
+  `application/json`, and a cross-origin `fetch` causes a CORS preflight.
+- **IN-04** On `POST`, the server reads the input from the request body. If the
+  body length is zero, the server uses `null`. The server does not use the
+  query string.
+- **IN-05** The default body limit is 2 MiB (2,097,152 bytes). You can change
+  this limit. If a body is larger than the limit, the server sends status `413`
+  with code `PayloadTooLarge`. If `Content-Length` is larger than the limit,
+  the server rejects the request and does not read the body. The server MUST
+  NOT buffer more bytes than the limit.
+- **IN-06** Non-empty input MUST be UTF-8 text that contains one JSON value
+  (RFC 8259). The server permits optional whitespace before or after the value. If not,
+  the server sends status `400` with code `BadInput`. Input that contains only
+  whitespace is not empty and gets `400 BadInput`. If the server gets an error
+  when it reads the request body, it sends `400 BadInput`. Examples include
+  incorrect chunk framing and an incomplete body. The HTTP layer can reject
+  incorrect HTTP framing before routing, for example non-numeric
+  `Content-Length` or non-UTF-8 URI bytes. In those cases, the HTTP layer MAY
+  send a plain `400` response with no envelope.
+- **IN-07** The server deserializes the JSON value into the input type of the
+  procedure. If deserialization fails, the server sends status `400` with code
+  `BadInput`. The server completes this check before it sends any response byte
+  for every kind. `BadInput` MUST NOT occur inside an SSE stream.
+
+## 4. Envelope
+
+- **ENV-01** Each JSON response body and each SSE `data` payload is one
+  envelope:
+
+  | `type`    | Shape                                         | Meaning                                    |
+  | --------- | --------------------------------------------- | ------------------------------------------ |
+  | `ok`      | `{"type":"ok","data":<T>}`                    | One output value from the procedure.       |
+  | `error`   | `{"type":"error","error":<E>}`                | One typed error from the procedure.        |
+  | `failure` | `{"type":"failure","code":<C>,"message":<S>}` | The framework could not complete the call. |
+  | `done`    | `{"type":"done"}`                             | SSE only: the stream ended normally.       |
+
+- **ENV-02** The server sends only the keys shown in ENV-01. The `data` and
+  `error` keys MUST be present even when their value is `null`.
+- **ENV-03** `<E>` is the serialized error value of the procedure. The server
+  MUST NOT create an `error` envelope by itself.
+- **ENV-04** The `code` value is one of the codes in this table. Version 1 has
+  no other failure codes.
+
+  | `code`                 | HTTP status | `message`                               |
+  | ---------------------- | ----------- | --------------------------------------- |
+  | `NotFound`             | `404`       | `procedure not found`                   |
+  | `MethodNotAllowed`     | `405`       | `method not allowed`                    |
+  | `UnsupportedMediaType` | `415`       | `content-type must be application/json` |
+  | `PayloadTooLarge`      | `413`       | `request body too large`                |
+  | `BadInput`             | `400`       | changes, refer to ENV-05                |
+  | `Internal`             | `500`       | `internal server error`                 |
+
+- **ENV-05** The `BadInput` message is text for humans. The server builds it
+  only from the request input and the deserializer error. Its text is not
+  stable across versions.
+- **ENV-06** `Internal` applies to these failures:
+  - A context build failure.
+  - A panic in application code.
+  - A failure to serialize a value or a domain error.
+  - A failure to obey RES-02.
+  - Any other error that is not a domain error and not `BadInput`.
+
+  Its `message` is always the constant in ENV-04. Panic payloads, error
+  sources, type names, and backtraces MUST NOT be in any response. The server
+  SHOULD log them.
+- **ENV-07** The `message` field is for humans. Clients MUST NOT use `message`
+  to select program logic.
+
+## 5. Query and mutation responses
+
+- **RES-01** For a query or a mutation, the server sends one JSON response. The
+  response includes `Content-Type: application/json`, `Cache-Control: no-store`,
+  and one envelope in the body. The HTTP status is `200` for `ok`, `422` for
+  `error`, and the ENV-04 status for `failure`. The server completes
+  serialization of the full body before it sends the status.
+- **RES-02** A query or a mutation MUST produce one item. A query or a mutation
+  does not support `rspc::Stream` in version 1.
+  - If the first item is an error, the server sends `422` immediately and drops
+    the procedure.
+  - If the first item is a value, the server polls the stream one more time. If
+    the stream ends, the server sends `200`. If the stream produces a second
+    item of any type, the server drops the procedure and sends `500 Internal`.
+  - If the stream produces no items, the server sends `500 Internal`.
+- **RES-03** Every failure found before execution (ORD-01 steps 1 to 7) uses
+  the RES-01 format. This applies to every kind, which includes subscriptions.
+
+## 6. Subscription responses (SSE)
+
+- **SSE-01** When ORD-01 steps 1 to 7 pass for a subscription, the server sends
+  status `200`. The response headers include `Content-Type: text/event-stream`,
+  `Cache-Control: no-cache, no-transform`, and `X-Accel-Buffering: no`. The
+  server sends the response headers before it gets the first item. The HTTP
+  status is always `200`. The frames contain the result.
+- **SSE-02** Each frame is `data: <envelope>\n\n`, with the JSON envelope on
+  one line. The server MUST NOT send `event:`, `id:`, or `retry:` fields. The
+  envelope `type` field is the only field that identifies the frame type.
+- **SSE-03** A stream contains zero or more `ok` frames, then one terminal
+  frame. The terminal frame is `done`, `error`, or `failure`.
+- **SSE-04** The server sends `done` when the procedure stream ends normally.
+- **SSE-05** The first domain error is terminal. The server sends the `error`
+  frame and drops the procedure. The server MUST NOT send `done` after it. This
+  includes a domain error that occurs before the first value.
+- **SSE-06** A panic, a serialization failure, or any other non-domain error
+  after the stream starts is terminal. The server sends a `failure` frame with
+  code `Internal` and drops the procedure. The server MUST NOT send `done`
+  after it. `Internal` is the only failure code that can occur in a stream.
+- **SSE-07** After the server sends the terminal frame, it closes the response
+  body and sends no more bytes.
+- **SSE-08** If a response body ends with no terminal frame, the stream is
+  incomplete. An incomplete stream is not a normal completion.
+- **SSE-09** The default keepalive interval is 15 seconds. You can change this
+  interval. When the server sends no bytes for one interval, it sends the
+  comment `: keepalive\n\n`. Comments have no effect on the stream state.
+
+## 7. Order of checks
+
+- **ORD-01** The server runs these checks in order and sends the first failure:
+
+  | Step | Check                                  | Failure                    |
+  | ---- | -------------------------------------- | -------------------------- |
+  | 1    | Path matches a key (HTTP-01)           | `404 NotFound`             |
+  | 2    | Method permitted for the kind          | `405 MethodNotAllowed`     |
+  | 3    | `POST` content type (IN-03)            | `415 UnsupportedMediaType` |
+  | 4    | `POST` body size (IN-05)               | `413 PayloadTooLarge`      |
+  | 5    | Input is one JSON value (IN-02, IN-06) | `400 BadInput`             |
+  | 6    | Context build succeeds                 | `500 Internal`             |
+  | 7    | Input deserializes (IN-07)             | `400 BadInput`             |
+  | 8    | Execute procedure                      | RES-01, RES-02, or Sec. 6  |
+
+- **ORD-02** Steps 1 to 5 MUST NOT run any application code.
+- **ORD-03** A panic in application code MUST NOT close the connection with no
+  response and MUST NOT stop the server. The server changes the panic into
+  `Internal` (RES-01 or SSE-06).
+
+## 8. Cancellation
+
+- **CANCEL-01** When the client closes the connection before the response ends,
+  the server drops the procedure. This rule applies to every kind. A mutation
+  can stop before completion if the client disconnects.
+- **CANCEL-02** The server detects a closed connection no later than its next
+  write. As a result, the server drops an idle subscription within one
+  keepalive interval.
+- **CANCEL-03** This protocol has no cancel message. To cancel a call, the
+  client closes the connection.
+
+## 9. Client rules
+
+- **CLIENT-01** Queries use `GET` by default and MAY use `POST`. Mutations use
+  `POST`. Subscriptions use `GET` or `POST`. On `GET`, if the input is `null`
+  or `undefined`, the client does not include the `input` parameter. If not,
+  the URL ends with `?input=` + `encodeURIComponent(JSON.stringify(input))`. On
+  `POST`, the client sends `Content-Type: application/json` and the body
+  `JSON.stringify(input ?? null)`.
+- **CLIENT-02** Subscriptions MUST use `fetch` and read the response
+  `ReadableStream` through an SSE parser (`eventsource-parser`). The client
+  MUST NOT use `EventSource`.
+- **CLIENT-03** If the response `Content-Type` is `text/event-stream`, the
+  client reads SSE frames (Section 6). If not, the client reads the full body
+  as one envelope. A subscription request can get either format (RES-03). If a
+  query or a mutation gets `text/event-stream`, the client cancels the body and
+  reports a `transport` error.
+- **CLIENT-04** An `ok` envelope is a successful result. Every other result is
+  an `RspcError` with a `kind` field:
+
+  | `kind`      | Case                                                                                                                        | Fields                       |
+  | ----------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
+  | `domain`    | `error` envelope                                                                                                            | `error`, `status`            |
+  | `framework` | `failure` envelope                                                                                                          | `code`, `message`, `status`  |
+  | `transport` | `fetch` rejects; body or frame is not a correct envelope; unknown `type`; `done` outside a stream; incomplete stream (SSE-08) | `cause`, `status` (if known) |
+
+- **CLIENT-05** The envelope determines the error kind. The client records the
+  HTTP status in `status`. The client does not use `status` to determine the
+  error kind. If a body is not a correct envelope, the client produces a
+  `transport` error. One example is an HTML error page from a proxy.
+- **CLIENT-06** A `failure` envelope with a `code` outside ENV-04 is a
+  `framework` error. The client keeps the same `code` value.
+- **CLIENT-07** The client passes the caller `AbortSignal` to `fetch`. When the
+  signal aborts, the client MUST NOT create an `RspcError`. A query or a
+  mutation rejects with the exact abort value from `fetch` or the body read. A
+  subscription sends no more callbacks.
+- **CLIENT-08** The client cancels the body reader if a subscription aborts,
+  unsubscribes, gets a terminal frame, or gets a transport error. This closes
+  the connection (CANCEL-01). The client disregards any bytes after a terminal
+  frame.
+- **CLIENT-09** The client disregards SSE comments and the `event`, `id`, and
+  `retry` fields.
+- **CLIENT-10** The client MUST NOT retry and MUST NOT reconnect. The caller
+  controls retry logic.
+- **CLIENT-11** The client MUST be safe during server-side rendering. It keeps
+  no module-level mutable state and reads or changes no globals at import time.
+  It MUST NOT use `window`, `document`, or `EventSource`. The caller can give a
+  custom `fetch` function. By default, the client reads `globalThis.fetch` on
+  each call.
+
+## 10. Non-goals in version 1
+
+Version 1 does not include these features:
+
+- **NG-01** WebSockets.
+- **NG-02** Tauri IPC.
+- **NG-03** More than one call in one request (batch or multiplex requests).
+- **NG-04** `Last-Event-ID`, resumable streams, and automatic SSE reconnect.
+- **NG-05** Multipart requests and file uploads.
+- **NG-06** Compatibility with the `rspc-legacy` JSON-RPC protocol.
+- **NG-07** Stream results from queries or mutations (RES-02).
+- **NG-08** Permission for a resolver to set response headers, cookies, or
+  status (`flush`).
+- **NG-09** CORS. Applications put a CORS layer before the transport. That
+  layer sends responses to preflight `OPTIONS` requests before HTTP-04 applies.
+
+## 11. Examples
+
+```text
+GET /rspc/users.get?input=%7B%22id%22%3A1%7D
+200  application/json
+{"type":"ok","data":{"id":1,"name":"Ada"}}
+
+POST /rspc/users.create        Content-Type: text/plain
+415  application/json
+{"type":"failure","code":"UnsupportedMediaType","message":"content-type must be application/json"}
+
+POST /rspc/users.create        Content-Type: application/json        {"name":""}
+422  application/json
+{"type":"error","error":{"code":"NameEmpty"}}
+
+GET /rspc/chat.messages
+200  text/event-stream
+data: {"type":"ok","data":"hello"}
+
+: keepalive
+
+data: {"type":"done"}
+```

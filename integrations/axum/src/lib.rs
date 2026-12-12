@@ -1,5 +1,6 @@
-//! rspc-axum: [Axum](https://docs.rs/axum) integration for [rspc](https://rspc.dev).
+//! rspc-axum: [Axum](https://docs.rs/axum) HTTP + SSE integration for [rspc](https://github.com/specta-rs/rspc).
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![doc(
     html_logo_url = "https://github.com/specta-rs/rspc/raw/main/.github/logo.png",
@@ -8,12 +9,6 @@
 
 mod endpoint;
 mod extractors;
-mod jsonrpc;
-mod jsonrpc_exec;
-// mod legacy;
-mod request;
-mod v2;
 
-// pub use endpoint::Endpoint;
-pub use request::AxumRequest;
-pub use v2::endpoint;
+pub use endpoint::{endpoint, Endpoint, DEFAULT_BODY_LIMIT, DEFAULT_KEEP_ALIVE};
+pub use extractors::TCtxFunc;
