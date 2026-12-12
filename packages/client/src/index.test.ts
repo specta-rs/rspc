@@ -1,0 +1,919 @@
+import { describe, expect, it, vi } from "vitest";
+import {
+	createClient,
+	type FetchLike,
+	httpTransport,
+	isRspcError,
+	RspcDomainError,
+	RspcError,
+	RspcFrameworkError,
+	RspcTransportError,
+} from "./index";
+
+type AppError =
+	| { code: "NotFound"; detail: { id: number } }
+	| { code: "EmptyName" };
+
+type TestProcedures = {
+	version: {
+		kind: "query";
+		input: null;
+		output: string;
+		error: AppError;
+	};
+	"space key": {
+		kind: "query";
+		input: null;
+		output: string;
+		error: AppError;
+	};
+	users: {
+		get: {
+			kind: "query";
+			input: { id: number } | null;
+			output: { id: number; name: string } | null;
+			error: AppError;
+		};
+		create: {
+			kind: "mutation";
+			input: { name: string };
+			output: { id: number; name: string };
+			error: AppError;
+		};
+	};
+	events: {
+		ticks: {
+			kind: "subscription";
+			input: number;
+			output: string;
+			error: AppError;
+		};
+		ping: {
+			kind: "subscription";
+			input: null;
+			output: string;
+			error: AppError;
+		};
+	};
+};
+
+function jsonResponse(body: unknown, status = 200): Response {
+	return new Response(typeof body === "string" ? body : JSON.stringify(body), {
+		status,
+		headers: { "Content-Type": "application/json" },
+	});
+}
+
+function sseResponse(
+	chunks: Uint8Array[],
+	options?: {
+		status?: number;
+		contentType?: string;
+		onCancel?: () => void;
+		onPull?: (index: number) => void | Promise<void>;
+	},
+): Response {
+	let idx = 0;
+	const stream = new ReadableStream<Uint8Array>({
+		async pull(controller) {
+			if (idx < chunks.length) {
+				await options?.onPull?.(idx);
+				controller.enqueue(chunks[idx++]!);
+			} else {
+				controller.close();
+			}
+		},
+		cancel() {
+			options?.onCancel?.();
+		},
+	});
+
+	return new Response(stream, {
+		status: options?.status ?? 200,
+		headers: {
+			"Content-Type": options?.contentType ?? "text/event-stream",
+		},
+	});
+}
+
+function splitOneByteAtATime(text: string): Uint8Array[] {
+	const bytes = new TextEncoder().encode(text);
+	const out: Uint8Array[] = [];
+	for (let i = 0; i < bytes.length; i++) {
+		out.push(bytes.subarray(i, i + 1));
+	}
+	return out;
+}
+
+describe("CLIENT-01: URL construction, methods, inputs, headers", () => {
+	it("omits ?input= on GET for null/undefined and encodes JSON otherwise", async () => {
+		const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+		const mockFetch: FetchLike = async (input, init) => {
+			calls.push({ url: String(input), init });
+			return jsonResponse({ type: "ok", data: "ok" });
+		};
+
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({
+				url: "https://api.example.com/rspc/",
+				fetch: mockFetch,
+			}),
+		});
+
+		await client.version.query();
+		await client.version.query(null);
+		await client["space key"].query();
+		await client.users.get.query({ id: 42 });
+
+		expect(calls[0]!.url).toBe("https://api.example.com/rspc/version");
+		expect(calls[0]!.init?.method).toBe("GET");
+		expect(calls[1]!.url).toBe("https://api.example.com/rspc/version");
+		expect(calls[2]!.url).toBe("https://api.example.com/rspc/space%20key");
+		expect(calls[3]!.url).toBe(
+			`https://api.example.com/rspc/users.get?input=${encodeURIComponent('{"id":42}')}`,
+		);
+	});
+
+	it("sends POST with Content-Type: application/json and JSON body for mutations and POST queries", async () => {
+		const calls: Array<{
+			url: string;
+			method?: string;
+			ct: string | null;
+			body: unknown;
+		}> = [];
+		const mockFetch: FetchLike = async (input, init) => {
+			const headers = new Headers(init?.headers);
+			calls.push({
+				url: String(input),
+				method: init?.method,
+				ct: headers.get("content-type"),
+				body: init?.body,
+			});
+			return jsonResponse({ type: "ok", data: { id: 1, name: "Ada" } });
+		};
+
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({
+				url: "/rspc",
+				fetch: mockFetch,
+				headers: async () => ({ Authorization: "Bearer tok" }),
+			}),
+		});
+
+		await client.users.create.mutate({ name: "Ada" });
+		await client.version.query(undefined, { method: "POST" });
+
+		expect(calls[0]).toEqual({
+			url: "/rspc/users.create",
+			method: "POST",
+			ct: "application/json",
+			body: '{"name":"Ada"}',
+		});
+		expect(calls[1]).toEqual({
+			url: "/rspc/version",
+			method: "POST",
+			ct: "application/json",
+			body: "null",
+		});
+	});
+
+	it("merges async transport headers with per-call headers and forces application/json on POST", async () => {
+		let seenHeaders: Headers | undefined;
+		const mockFetch: FetchLike = async (_input, init) => {
+			seenHeaders = new Headers(init?.headers);
+			return jsonResponse({ type: "ok", data: { id: 1, name: "Ada" } });
+		};
+
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({
+				url: "/rspc",
+				fetch: mockFetch,
+				headers: async () => ({
+					"X-Shared": "from-transport",
+					"X-Override": "old",
+					"Content-Type": "text/plain",
+				}),
+			}),
+		});
+
+		await client.users.create.mutate(
+			{ name: "Ada" },
+			{ headers: { "X-Override": "new", "X-Call": "yes" } },
+		);
+
+		expect(seenHeaders?.get("x-shared")).toBe("from-transport");
+		expect(seenHeaders?.get("x-override")).toBe("new");
+		expect(seenHeaders?.get("x-call")).toBe("yes");
+		expect(seenHeaders?.get("content-type")).toBe("application/json");
+	});
+});
+
+describe("CLIENT-04 / CLIENT-05 / CLIENT-06: Error discrimination and envelope validation", () => {
+	it("throws RspcDomainError on error envelope regardless of HTTP status", async () => {
+		const mockFetch: FetchLike = async () =>
+			jsonResponse({ type: "error", error: { code: "EmptyName" } }, 422);
+
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({ url: "/rspc", fetch: mockFetch }),
+		});
+
+		await expect(client.users.create.mutate({ name: "" })).rejects.toSatisfy(
+			(err: unknown) => {
+				expect(err).toBeInstanceOf(Error);
+				expect(err).toBeInstanceOf(RspcError);
+				expect(err).toBeInstanceOf(RspcDomainError);
+				expect(isRspcError(err)).toBe(true);
+				if (isRspcError<AppError>(err) && err.kind === "domain") {
+					expect(err.error).toEqual({ code: "EmptyName" });
+					expect(err.status).toBe(422);
+					return true;
+				}
+				return false;
+			},
+		);
+	});
+
+	it("throws RspcFrameworkError and preserves unknown future codes (CLIENT-06)", async () => {
+		const mockFetch: FetchLike = async () =>
+			jsonResponse(
+				{ type: "failure", code: "RateLimited", message: "slow down" },
+				429,
+			);
+
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({ url: "/rspc", fetch: mockFetch }),
+		});
+
+		try {
+			await client.version.query();
+			expect.unreachable("should have thrown");
+		} catch (err) {
+			expect(err).toBeInstanceOf(RspcError);
+			expect(err).toBeInstanceOf(RspcFrameworkError);
+			if (isRspcError(err) && err.kind === "framework") {
+				expect(err.code).toBe("RateLimited");
+				expect(err.message).toBe("slow down");
+				expect(err.status).toBe(429);
+			} else {
+				expect.unreachable("expected framework error");
+			}
+		}
+	});
+
+	it("throws RspcTransportError for HTML proxy pages, invalid envelopes, done outside stream, and fetch rejection", async () => {
+		const badBodies: Array<{ body: string; status: number }> = [
+			{ body: "<html>502 Bad Gateway</html>", status: 502 },
+			{ body: "null", status: 200 },
+			{ body: "[]", status: 200 },
+			{ body: '{"type":"ok"}', status: 200 },
+			{ body: '{"type":"error"}', status: 422 },
+			{ body: '{"type":"failure","code":"Internal"}', status: 500 },
+			{ body: '{"type":"done"}', status: 200 },
+			{ body: '{"type":"mystery"}', status: 200 },
+		];
+
+		for (const { body, status } of badBodies) {
+			const client = createClient<TestProcedures>({
+				transport: httpTransport({
+					url: "/rspc",
+					fetch: async () => new Response(body, { status }),
+				}),
+			});
+
+			try {
+				await client.version.query();
+				expect.unreachable(`body ${body} should fail`);
+			} catch (err) {
+				expect(err).toBeInstanceOf(RspcTransportError);
+				if (isRspcError(err) && err.kind === "transport") {
+					expect(err.status).toBe(status);
+				} else {
+					expect.unreachable("expected transport error");
+				}
+			}
+		}
+
+		const networkErr = new TypeError("Failed to fetch");
+		const netClient = createClient<TestProcedures>({
+			transport: httpTransport({
+				url: "/rspc",
+				fetch: async () => {
+					throw networkErr;
+				},
+			}),
+		});
+
+		try {
+			await netClient.version.query();
+			expect.unreachable("should reject");
+		} catch (err) {
+			expect(err).toBeInstanceOf(RspcTransportError);
+			if (isRspcError(err) && err.kind === "transport") {
+				expect(err.cause).toBe(networkErr);
+				expect(err.status).toBeUndefined();
+			}
+		}
+	});
+
+	it("follows CLIENT-05: envelope decides kind even with mismatched HTTP status", async () => {
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({
+				url: "/rspc",
+				fetch: async () => jsonResponse({ type: "ok", data: "weird-500" }, 500),
+			}),
+		});
+		expect(await client.version.query()).toBe("weird-500");
+	});
+});
+
+describe("CLIENT-02 / CLIENT-03 / CLIENT-08 / CLIENT-09 / CLIENT-10: SSE subscriptions", () => {
+	it("parses 1-byte-split UTF-8 SSE frames, ignores comments/event/id/retry, and cancels reader on done", async () => {
+		let canceled = false;
+		const wire = [
+			": keepalive\n\n",
+			'event: custom\nid: 99\nretry: 5000\ndata: {"type":"ok","data":"hello 🚀 世界"}\n\n',
+			'data: {"type":"ok","data":"second"}\n\n',
+			'data: {"type":"done"}\n\n',
+			'data: {"type":"ok","data":"TRAILING_MUST_BE_IGNORED"}\n\n',
+		].join("");
+
+		const fetchMock = vi.fn<FetchLike>(async () =>
+			sseResponse(splitOneByteAtATime(wire), {
+				contentType: "text/event-stream; charset=utf-8",
+				onCancel: () => {
+					canceled = true;
+				},
+			}),
+		);
+
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({ url: "/rspc", fetch: fetchMock }),
+		});
+
+		const received: string[] = [];
+		let started = 0;
+		let completed = 0;
+		let errorSeen: unknown = null;
+
+		await new Promise<void>((resolve) => {
+			client.events.ping.subscribe(undefined, {
+				onStarted: () => {
+					started++;
+				},
+				onData: (val) => {
+					received.push(val);
+				},
+				onError: (err) => {
+					errorSeen = err;
+					resolve();
+				},
+				onComplete: () => {
+					completed++;
+					resolve();
+				},
+			});
+		});
+
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(started).toBe(1);
+		expect(completed).toBe(1);
+		expect(errorSeen).toBeNull();
+		expect(received).toEqual(["hello 🚀 世界", "second"]);
+		expect(canceled).toBe(true);
+	});
+
+	it("stops immediately when unsubscribe() is called synchronously inside onData with multiple frames in one chunk (CLIENT-08)", async () => {
+		let canceled = false;
+		const singleChunk = new TextEncoder().encode(
+			'data: {"type":"ok","data":"first"}\n\n' +
+				'data: {"type":"ok","data":"second"}\n\n' +
+				'data: {"type":"done"}\n\n',
+		);
+
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({
+				url: "/rspc",
+				fetch: async () =>
+					sseResponse([singleChunk], {
+						onCancel: () => {
+							canceled = true;
+						},
+					}),
+			}),
+		});
+
+		const received: string[] = [];
+		let completed = false;
+		let errored = false;
+
+		await new Promise<void>((resolve) => {
+			const sub = client.events.ping.subscribe(undefined, {
+				onData(val) {
+					received.push(val);
+					sub.unsubscribe();
+					queueMicrotask(resolve);
+				},
+				onComplete() {
+					completed = true;
+				},
+				onError() {
+					errored = true;
+				},
+			});
+		});
+
+		expect(received).toEqual(["first"]);
+		expect(completed).toBe(false);
+		expect(errored).toBe(false);
+		expect(canceled).toBe(true);
+	});
+
+	it("reports SSE truncation (EOF without terminal frame) as RspcTransportError and never reconnects (SSE-08, CLIENT-10)", async () => {
+		const fetchMock = vi.fn<FetchLike>(async () =>
+			sseResponse([
+				new TextEncoder().encode('data: {"type":"ok","data":"partial"}\n\n'),
+			]),
+		);
+
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({ url: "/rspc", fetch: fetchMock }),
+		});
+
+		const received: string[] = [];
+		const err = await new Promise<unknown>((resolve) => {
+			client.events.ping.subscribe(undefined, {
+				onData: (v) => received.push(v),
+				onError: (e) => resolve(e),
+				onComplete: () => resolve("unexpected-complete"),
+			});
+		});
+
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(received).toEqual(["partial"]);
+		expect(err).toBeInstanceOf(RspcTransportError);
+		if (isRspcError(err) && err.kind === "transport") {
+			expect(err.status).toBe(200);
+		}
+	});
+
+	it("handles pre-stream non-SSE error/failure/HTML responses on subscriptions (CLIENT-03 / RES-03)", async () => {
+		const cases: Array<{
+			res: () => Response;
+			kind: "framework" | "transport";
+		}> = [
+			{
+				res: () =>
+					jsonResponse(
+						{ type: "failure", code: "BadInput", message: "bad" },
+						400,
+					),
+				kind: "framework",
+			},
+			{
+				res: () => new Response("<html>503</html>", { status: 503 }),
+				kind: "transport",
+			},
+			{
+				res: () => jsonResponse({ type: "ok", data: "wrong-ct" }, 200),
+				kind: "transport",
+			},
+		];
+
+		for (const c of cases) {
+			const client = createClient<TestProcedures>({
+				transport: httpTransport({ url: "/rspc", fetch: async () => c.res() }),
+			});
+			let started = false;
+			const err = await new Promise<unknown>((resolve) => {
+				client.events.ticks.subscribe(1, {
+					onStarted: () => {
+						started = true;
+					},
+					onError: (e) => resolve(e),
+				});
+			});
+			expect(started).toBe(false);
+			expect(isRspcError(err) && err.kind === c.kind).toBe(true);
+		}
+	});
+});
+
+describe("CLIENT-07: AbortSignal semantics", () => {
+	it("rethrows the exact abort reason on unary calls without wrapping in RspcError", async () => {
+		const ac = new AbortController();
+		const customReason = { tag: "MY_CUSTOM_ABORT" };
+
+		const mockFetch: FetchLike = async (_url, init) => {
+			expect(init?.signal).toBe(ac.signal);
+			ac.abort(customReason);
+			throw init?.signal?.reason;
+		};
+
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({ url: "/rspc", fetch: mockFetch }),
+		});
+
+		try {
+			await client.version.query(undefined, { signal: ac.signal });
+			expect.unreachable("should have rejected");
+		} catch (err) {
+			expect(err).toBe(customReason);
+			expect(isRspcError(err)).toBe(false);
+		}
+	});
+
+	it("delivers nothing and does not call fetch when subscription signal is already aborted", () => {
+		const ac = new AbortController();
+		ac.abort();
+		const fetchMock = vi.fn<FetchLike>();
+
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({ url: "/rspc", fetch: fetchMock }),
+		});
+
+		const onStarted = vi.fn();
+		const onData = vi.fn();
+		const onError = vi.fn();
+		const onComplete = vi.fn();
+
+		client.events.ping.subscribe(undefined, {
+			signal: ac.signal,
+			onStarted,
+			onData,
+			onError,
+			onComplete,
+		});
+
+		expect(fetchMock).not.toHaveBeenCalled();
+		expect(onStarted).not.toHaveBeenCalled();
+		expect(onData).not.toHaveBeenCalled();
+		expect(onError).not.toHaveBeenCalled();
+		expect(onComplete).not.toHaveBeenCalled();
+	});
+
+	it("cancels reader and delivers nothing further when subscription signal aborts mid-stream", async () => {
+		const ac = new AbortController();
+		let canceled = false;
+		let releaseSecond: (() => void) | undefined;
+
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({
+				url: "/rspc",
+				fetch: async () =>
+					sseResponse(
+						[
+							new TextEncoder().encode('data: {"type":"ok","data":"one"}\n\n'),
+							new TextEncoder().encode('data: {"type":"ok","data":"two"}\n\n'),
+						],
+						{
+							onPull: async (idx) => {
+								if (idx === 1) {
+									await new Promise<void>((r) => {
+										releaseSecond = r;
+									});
+								}
+							},
+							onCancel: () => {
+								canceled = true;
+								releaseSecond?.();
+							},
+						},
+					),
+			}),
+		});
+
+		const received: string[] = [];
+		const onError = vi.fn();
+		const onComplete = vi.fn();
+
+		await new Promise<void>((resolve) => {
+			client.events.ping.subscribe(undefined, {
+				signal: ac.signal,
+				onData(val) {
+					received.push(val);
+					ac.abort();
+					setTimeout(resolve, 20);
+				},
+				onError,
+				onComplete,
+			});
+		});
+
+		expect(received).toEqual(["one"]);
+		expect(canceled).toBe(true);
+		expect(onError).not.toHaveBeenCalled();
+		expect(onComplete).not.toHaveBeenCalled();
+	});
+});
+
+describe("CLIENT-11 & Proxy hygiene", () => {
+	it("looks up globalThis.fetch dynamically on each call", async () => {
+		const origFetch = globalThis.fetch;
+		try {
+			const client = createClient<TestProcedures>({
+				transport: httpTransport({ url: "http://example.test/rspc" }),
+			});
+
+			globalThis.fetch = (async () =>
+				jsonResponse({ type: "ok", data: "v1" })) as typeof fetch;
+			expect(await client.version.query()).toBe("v1");
+
+			globalThis.fetch = (async () =>
+				jsonResponse({ type: "ok", data: "v2" })) as typeof fetch;
+			expect(await client.version.query()).toBe("v2");
+		} finally {
+			globalThis.fetch = origFetch;
+		}
+	});
+
+	it("keeps proxy paths immutable across detached method reuse and does not trap Promise.resolve", async () => {
+		const seen: string[] = [];
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({
+				url: "/rspc",
+				fetch: async (url) => {
+					seen.push(String(url));
+					return jsonResponse({ type: "ok", data: "ok" });
+				},
+			}),
+		});
+
+		// Must not hang when returned from an async function (`client.then` is undefined).
+		const awaitedClient = await Promise.resolve(client);
+		expect(awaitedClient).toBe(client);
+
+		// Reusing a detached procedure method must not mutate its path array.
+		const getVersion = client.version.query;
+		await getVersion();
+		await getVersion();
+		expect(seen).toEqual(["/rspc/version", "/rspc/version"]);
+	});
+});
+
+describe("Audit regressions: B2, I1–I8, and edge cases", () => {
+	it("B2: unary call rejects immediately on text/event-stream and cancels body", async () => {
+		let canceled = false;
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({
+				url: "/rspc",
+				fetch: async () =>
+					sseResponse([new TextEncoder().encode(": keepalive\n\n")], {
+						onCancel: () => {
+							canceled = true;
+						},
+					}),
+			}),
+		});
+
+		try {
+			await client.version.query();
+			expect.unreachable("should reject");
+		} catch (err) {
+			// I1: `instanceof RspcError` narrows directly to the union!
+			if (err instanceof RspcError && err.kind === "transport") {
+				expect(err.status).toBe(200);
+			} else {
+				expect.unreachable("expected RspcTransportError");
+			}
+		}
+		expect(canceled).toBe(true);
+	});
+
+	it("I1 & I5: instanceof RspcError narrows union, works via global brand symbol, and omits cause when unset", () => {
+		const errNoCause = new RspcTransportError("no cause", { status: 502 });
+		expect("cause" in errNoCause).toBe(false);
+		expect(Object.keys(errNoCause)).not.toContain("name");
+
+		const errWithCause = new RspcTransportError("with cause", {
+			cause: new Error("boom"),
+		});
+		expect("cause" in errWithCause).toBe(true);
+
+		// Simulate an error created in another module realm (ESM vs CJS) with the same brand symbol.
+		const foreignError = Object.assign(new Error("from cjs"), {
+			[Symbol.for("rspc.error")]: true,
+			kind: "framework",
+			code: "NotFound",
+			status: 404,
+		});
+		expect(isRspcError(foreignError)).toBe(true);
+		expect(foreignError instanceof RspcError).toBe(true);
+		expect(foreignError instanceof RspcFrameworkError).toBe(true);
+		expect(foreignError instanceof RspcDomainError).toBe(false);
+		expect(foreignError instanceof RspcTransportError).toBe(false);
+
+		const unknownErr: unknown = new RspcFrameworkError("BadInput", "bad", 400);
+		if (unknownErr instanceof RspcError) {
+			if (unknownErr.kind === "framework") {
+				expect(unknownErr.code).toBe("BadInput");
+				expect(unknownErr.status).toBe(400);
+			} else {
+				expect.unreachable("expected framework");
+			}
+		}
+	});
+
+	it("I2: procedures with input: any accept arbitrary values", async () => {
+		type AnyProcs = {
+			dynamic: {
+				kind: "query";
+				input: any;
+				output: string;
+				error: null;
+			};
+			dynSub: {
+				kind: "subscription";
+				input: any;
+				output: string;
+				error: null;
+			};
+		};
+
+		const urls: string[] = [];
+		const client = createClient<AnyProcs>({
+			transport: httpTransport({
+				url: "/rspc",
+				fetch: async (url) => {
+					urls.push(url);
+					return jsonResponse({ type: "ok", data: "ok" });
+				},
+			}),
+		});
+
+		await client.dynamic.query({ hello: 123 });
+		await client.dynamic.query();
+		expect(urls[0]).toContain("input=");
+		expect(urls[1]).toBe("/rspc/dynamic");
+	});
+
+	it("I3: throwing subscription callback stops stream, aborts fetch, and reports via reportError without unhandledRejection", async () => {
+		const reported: unknown[] = [];
+		const origReportError = (globalThis as { reportError?: unknown })
+			.reportError;
+		(globalThis as { reportError?: (e: unknown) => void }).reportError = (
+			e,
+		) => {
+			reported.push(e);
+		};
+
+		let canceled = false;
+		let fetchSignalAborted = false;
+
+		try {
+			const client = createClient<TestProcedures>({
+				transport: httpTransport({
+					url: "/rspc",
+					fetch: async (_url, init) => {
+						init?.signal?.addEventListener("abort", () => {
+							fetchSignalAborted = true;
+						});
+						return sseResponse(
+							[
+								new TextEncoder().encode(
+									'data: {"type":"ok","data":"first"}\n\ndata: {"type":"ok","data":"second"}\n\n',
+								),
+							],
+							{
+								onCancel: () => {
+									canceled = true;
+								},
+							},
+						);
+					},
+				}),
+			});
+
+			const boom = new Error("user callback exploded");
+			const onError = vi.fn();
+			const received: string[] = [];
+
+			client.events.ping.subscribe(undefined, {
+				onData(val) {
+					received.push(val);
+					throw boom;
+				},
+				onError,
+			});
+
+			await new Promise((r) => setTimeout(r, 30));
+
+			expect(received).toEqual(["first"]);
+			expect(reported).toEqual([boom]);
+			expect(onError).not.toHaveBeenCalled();
+			expect(canceled).toBe(true);
+			expect(fetchSignalAborted).toBe(true);
+		} finally {
+			(globalThis as { reportError?: unknown }).reportError = origReportError;
+		}
+	});
+
+	it("I4: onError fires asynchronously after subscribe() returns even for BigInt input", async () => {
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({
+				url: "/rspc",
+				fetch: async () => jsonResponse({ type: "ok", data: "unused" }),
+			}),
+		});
+
+		const err = await new Promise<unknown>((resolve) => {
+			// Accessing `sub` inside `onError` would throw TDZ ReferenceError if synchronous!
+			const sub = (client.events.ticks.subscribe as any)(123n, {
+				onError(e: unknown) {
+					sub.unsubscribe();
+					resolve(e);
+				},
+			});
+		});
+
+		expect(err instanceof RspcError && err.kind === "transport").toBe(true);
+	});
+
+	it("I7 & I8: detached .call/.apply/.bind work, clients do not share proxy targets, and coercion/constructor calls are safe", async () => {
+		const urls: string[] = [];
+		const transport = httpTransport({
+			url: "/rspc",
+			fetch: async (url) => {
+				urls.push(url);
+				return jsonResponse({ type: "ok", data: "ok" });
+			},
+		});
+		const clientA = createClient<TestProcedures>({ transport });
+		const clientB = createClient<TestProcedures>({ transport });
+
+		// I8: freezing clientA must not affect clientB.
+		Object.freeze(clientA);
+		expect(await clientB.version.query()).toBe("ok");
+
+		// I7: .call / .apply / .bind on detached procedure methods.
+		const fn = clientB.users.get.query;
+		await fn.call(null, { id: 1 });
+		await fn.apply(null, [{ id: 2 }]);
+		const bound = fn.bind(null, { id: 3 });
+		await bound();
+
+		expect(urls).toEqual([
+			"/rspc/version",
+			`/rspc/users.get?input=${encodeURIComponent('{"id":1}')}`,
+			`/rspc/users.get?input=${encodeURIComponent('{"id":2}')}`,
+			`/rspc/users.get?input=${encodeURIComponent('{"id":3}')}`,
+		]);
+
+		// Coercion & Object.prototype guardrails
+		expect(String(clientB)).toContain("rspcClient");
+		expect(JSON.stringify({ client: clientB })).toBe("{}");
+		expect(() => (clientB.users as any).constructor()).toThrow(
+			/Invalid rspc client call/,
+		);
+	});
+
+	it("strips Content-Type on GET, handles already-aborted unary calls before BigInt/headers, and rejects invalid UTF-8 in SSE", async () => {
+		let seenGetCt: string | null = "not-checked";
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({
+				url: "/rspc",
+				headers: { "Content-Type": "application/json", "X-Custom": "1" },
+				fetch: async (_url, init) => {
+					const h = new Headers(init?.headers as HeadersInit);
+					seenGetCt = h.get("content-type");
+					return jsonResponse({ type: "ok", data: "ok" });
+				},
+			}),
+		});
+		await client.version.query();
+		expect(seenGetCt).toBeNull();
+
+		// Already-aborted unary call rejects with abort reason even with BigInt input
+		const ac = new AbortController();
+		const reason = new Error("pre-aborted");
+		ac.abort(reason);
+		const headersSpy = vi.fn(() => ({}));
+		const abortClient = createClient<TestProcedures>({
+			transport: httpTransport({
+				url: "/rspc",
+				headers: headersSpy,
+				fetch: async () => jsonResponse({ type: "ok", data: "ok" }),
+			}),
+		});
+		await expect(
+			(abortClient.users.create.mutate as any)(123n, { signal: ac.signal }),
+		).rejects.toBe(reason);
+		expect(headersSpy).not.toHaveBeenCalled();
+
+		// Invalid UTF-8 bytes in SSE stream -> RspcTransportError
+		const badUtf8Client = createClient<TestProcedures>({
+			transport: httpTransport({
+				url: "/rspc",
+				fetch: async () =>
+					sseResponse([new Uint8Array([0xff, 0xfe, 0x0a, 0x0a])]),
+			}),
+		});
+		const utf8Err = await new Promise<unknown>((resolve) => {
+			badUtf8Client.events.ping.subscribe(undefined, {
+				onError: (e) => resolve(e),
+			});
+		});
+		expect(utf8Err instanceof RspcError && utf8Err.kind === "transport").toBe(
+			true,
+		);
+	});
+});

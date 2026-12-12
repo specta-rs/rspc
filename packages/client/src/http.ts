@@ -1,0 +1,752 @@
+import { createParser } from "eventsource-parser";
+import {
+	RspcDomainError,
+	type RspcError,
+	RspcFrameworkError,
+	RspcTransportError,
+} from "./error";
+import type {
+	CallOptions,
+	FetchLike,
+	FetchRequestInit,
+	HeadersInput,
+	HeadersRecord,
+	HttpTransportOptions,
+	SubscriptionOptions,
+	Transport,
+	Unsubscribable,
+} from "./types";
+
+const DEFAULT_MAX_SSE_BUFFER_SIZE = 16 * 1024 * 1024;
+
+type ParsedEnvelope =
+	| { type: "ok"; data: unknown }
+	| { type: "error"; error: unknown }
+	| { type: "failure"; code: string; message: string }
+	| { type: "done" };
+
+function hasOwn(obj: object, key: string): boolean {
+	return Object.hasOwn(obj, key);
+}
+
+function parseEnvelope(
+	rawText: string,
+	status: number,
+	inStream: boolean,
+): ParsedEnvelope | RspcTransportError {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(rawText);
+	} catch (cause) {
+		return new RspcTransportError("rspc response is not valid JSON", {
+			cause,
+			status,
+		});
+	}
+
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+		return new RspcTransportError("rspc response is not an envelope object", {
+			status,
+		});
+	}
+
+	const record = parsed as Record<string, unknown>;
+	switch (record.type) {
+		case "ok":
+			if (!hasOwn(record, "data")) {
+				return new RspcTransportError(
+					'rspc "ok" envelope is missing "data" field',
+					{ status },
+				);
+			}
+			return { type: "ok", data: record.data };
+
+		case "error":
+			if (!hasOwn(record, "error")) {
+				return new RspcTransportError(
+					'rspc "error" envelope is missing "error" field',
+					{ status },
+				);
+			}
+			return { type: "error", error: record.error };
+
+		case "failure":
+			if (
+				typeof record.code !== "string" ||
+				typeof record.message !== "string"
+			) {
+				return new RspcTransportError(
+					'rspc "failure" envelope requires string "code" and "message"',
+					{ status },
+				);
+			}
+			return {
+				type: "failure",
+				code: record.code,
+				message: record.message,
+			};
+
+		case "done":
+			if (!inStream) {
+				return new RspcTransportError(
+					'rspc "done" envelope is only valid inside an SSE stream',
+					{ status },
+				);
+			}
+			return { type: "done" };
+
+		default:
+			return new RspcTransportError("rspc envelope has unknown type", {
+				status,
+			});
+	}
+}
+
+function isEventStream(headers: Headers): boolean {
+	const ct = headers.get("content-type");
+	if (!ct) return false;
+	const essence = ct.split(";", 1)[0]?.trim().toLowerCase();
+	return essence === "text/event-stream";
+}
+
+function normalizeBaseUrl(url: string): string {
+	return url.replace(/\/+$/, "");
+}
+
+function serializeInput(input: unknown): string {
+	try {
+		const serialized = JSON.stringify(input ?? null);
+		return serialized === undefined ? "null" : serialized;
+	} catch (cause) {
+		throw new RspcTransportError("failed to serialize rspc input to JSON", {
+			cause,
+		});
+	}
+}
+
+function buildRequestUrl(
+	baseUrl: string,
+	path: string,
+	method: "GET" | "POST",
+	input: unknown,
+): string {
+	let encodedPath: string;
+	try {
+		encodedPath = encodeURIComponent(path);
+	} catch (cause) {
+		throw new RspcTransportError("failed to encode rspc procedure path", {
+			cause,
+		});
+	}
+	const endpoint = `${baseUrl}/${encodedPath}`;
+	if (method === "POST" || input === null || input === undefined) {
+		return endpoint;
+	}
+	let serialized: string | undefined;
+	try {
+		serialized = JSON.stringify(input);
+	} catch (cause) {
+		throw new RspcTransportError("failed to serialize rspc input to JSON", {
+			cause,
+		});
+	}
+	if (serialized === undefined) {
+		return endpoint;
+	}
+	return `${endpoint}?input=${encodeURIComponent(serialized)}`;
+}
+
+function applyHeadersRecord(
+	target: Headers,
+	source: HeadersRecord,
+	overrideExisting: boolean,
+): void {
+	if (Array.isArray(source)) {
+		if (overrideExisting) {
+			for (const [key] of source) {
+				target.delete(key);
+			}
+		}
+		for (const [key, value] of source) {
+			target.append(key, value);
+		}
+	} else if ("forEach" in source && typeof source.forEach === "function") {
+		(
+			source as {
+				forEach(callbackfn: (value: string, key: string) => void): void;
+			}
+		).forEach((value, key) => {
+			target.set(key, value);
+		});
+	} else {
+		for (const [key, value] of Object.entries(source)) {
+			target.set(key, value);
+		}
+	}
+}
+
+async function resolveHeaders(
+	transportHeaders: HeadersInput | undefined,
+	callHeaders: HeadersRecord | undefined,
+	method: "GET" | "POST",
+): Promise<Headers> {
+	const headers = new Headers();
+
+	if (transportHeaders !== undefined) {
+		const resolved =
+			typeof transportHeaders === "function"
+				? await transportHeaders()
+				: transportHeaders;
+		applyHeadersRecord(headers, resolved, false);
+	}
+
+	if (callHeaders !== undefined) {
+		applyHeadersRecord(headers, callHeaders, true);
+	}
+
+	if (method === "POST") {
+		// PROTOCOL.md CLIENT-01 / IN-03: POST must carry application/json.
+		headers.set("Content-Type", "application/json");
+	} else {
+		// Avoid unnecessary cross-origin CORS preflights on GET.
+		headers.delete("content-type");
+	}
+
+	return headers;
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+	if (!signal?.aborted) return;
+	if (typeof signal.throwIfAborted === "function") {
+		signal.throwIfAborted();
+	}
+	throw (
+		signal.reason ??
+		new DOMException("The operation was aborted.", "AbortError")
+	);
+}
+
+function reportCallbackError(err: unknown): void {
+	const reporter = (globalThis as { reportError?: (error: unknown) => void })
+		.reportError;
+	if (typeof reporter === "function") {
+		reporter(err);
+	} else {
+		queueMicrotask(() => {
+			throw err;
+		});
+	}
+}
+
+/**
+ * Stateless, SSR-safe HTTP + SSE transport implementing PROTOCOL.md v1.
+ *
+ * Uses `fetch` + `ReadableStream` + `eventsource-parser` (never `EventSource`),
+ * keeps no module-level mutable state, and looks up `globalThis.fetch` on each call.
+ */
+export function httpTransport(options: HttpTransportOptions): Transport {
+	const baseUrl = normalizeBaseUrl(options.url);
+	const defaultQueryMethod = options.queryMethod ?? "GET";
+	const defaultSubscriptionMethod = options.subscriptionMethod ?? "GET";
+	const maxSseBufferSize =
+		options.maxSseBufferSize ?? DEFAULT_MAX_SSE_BUFFER_SIZE;
+
+	function getFetch(): FetchLike {
+		const fn = options.fetch ?? (globalThis.fetch as FetchLike | undefined);
+		if (typeof fn !== "function") {
+			throw new RspcTransportError("no fetch implementation available");
+		}
+		return fn;
+	}
+
+	async function executeUnary(
+		path: string,
+		input: unknown,
+		method: "GET" | "POST",
+		opts?: CallOptions,
+	): Promise<unknown> {
+		const signal = opts?.signal;
+		// PROTOCOL.md CLIENT-07: already-aborted signal rejects with its abort reason immediately.
+		throwIfAborted(signal);
+
+		const url = buildRequestUrl(baseUrl, path, method, input);
+		const body = method === "POST" ? serializeInput(input) : undefined;
+
+		let headers: Headers;
+		try {
+			headers = await resolveHeaders(options.headers, opts?.headers, method);
+		} catch (cause) {
+			if (signal?.aborted) throw cause;
+			throw new RspcTransportError("failed to resolve request headers", {
+				cause,
+			});
+		}
+		throwIfAborted(signal);
+
+		const fetchFn = getFetch();
+		let response: Response;
+		try {
+			const init: FetchRequestInit = {
+				method,
+				headers,
+			};
+			if (body !== undefined) init.body = body;
+			if (signal !== undefined) init.signal = signal;
+			if (options.credentials !== undefined) {
+				init.credentials = options.credentials;
+			}
+			response = await fetchFn(url, init);
+		} catch (cause) {
+			// PROTOCOL.md CLIENT-07: rethrow the exact abort value, never wrap in RspcError.
+			if (signal?.aborted) throw cause;
+			throw new RspcTransportError("rspc request failed", { cause });
+		}
+		if (signal?.aborted) {
+			void response.body?.cancel().catch(() => {});
+			throwIfAborted(signal);
+		}
+
+		// PROTOCOL.md CLIENT-03: an SSE response on a unary call must not hang on response.text().
+		if (isEventStream(response.headers)) {
+			void response.body?.cancel().catch(() => {});
+			throw new RspcTransportError(
+				"expected JSON envelope for unary call, got text/event-stream",
+				{ status: response.status },
+			);
+		}
+
+		let text: string;
+		try {
+			text = await response.text();
+		} catch (cause) {
+			if (signal?.aborted) throw cause;
+			throw new RspcTransportError("failed to read rspc response body", {
+				cause,
+				status: response.status,
+			});
+		}
+		throwIfAborted(signal);
+
+		const envelope = parseEnvelope(text, response.status, false);
+		if (envelope instanceof RspcTransportError) {
+			throw envelope;
+		}
+
+		switch (envelope.type) {
+			case "ok":
+				return envelope.data;
+			case "error":
+				throw new RspcDomainError(envelope.error, response.status);
+			case "failure":
+				throw new RspcFrameworkError(
+					envelope.code,
+					envelope.message,
+					response.status,
+				);
+			default:
+				throw new RspcTransportError("rspc envelope has unknown type", {
+					status: response.status,
+				});
+		}
+	}
+
+	function executeSubscription(
+		path: string,
+		input: unknown,
+		opts?: SubscriptionOptions<unknown, unknown>,
+	): Unsubscribable {
+		// PROTOCOL.md CLIENT-07: already-aborted signal delivers nothing and does not fetch.
+		if (opts?.signal?.aborted) {
+			return { unsubscribe() {} };
+		}
+
+		const method = opts?.method ?? defaultSubscriptionMethod;
+		// Derived controller forwards the caller's abort reason and also aborts on unsubscribe().
+		const controller = new AbortController();
+		let stopped = false;
+		let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+
+		const cancelReader = () => {
+			const current = reader;
+			reader = undefined;
+			if (current) {
+				void current.cancel().catch(() => {});
+			}
+		};
+
+		const onExternalAbort = () => {
+			stop(opts?.signal?.reason);
+		};
+
+		const stop = (abortReason?: unknown) => {
+			if (stopped) return;
+			stopped = true;
+			if (opts?.signal) {
+				opts.signal.removeEventListener("abort", onExternalAbort);
+			}
+			cancelReader();
+			if (!controller.signal.aborted) {
+				controller.abort(abortReason);
+			}
+		};
+
+		const invokeCallback = (
+			fn: (() => void) | undefined,
+			stopOnThrow: boolean,
+		): boolean => {
+			if (!fn) return true;
+			try {
+				fn();
+				return true;
+			} catch (err) {
+				if (stopOnThrow) {
+					stop();
+				}
+				reportCallbackError(err);
+				return false;
+			}
+		};
+
+		const fail = (err: RspcError<unknown>) => {
+			if (stopped) return;
+			stop();
+			invokeCallback(
+				opts?.onError ? () => opts.onError!(err) : undefined,
+				false,
+			);
+		};
+
+		if (opts?.signal) {
+			opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+		}
+
+		void (async () => {
+			try {
+				// Always yield one microtask before running fallible prep so `subscribe()`
+				// returns its `Unsubscribable` handle before `onError` can ever fire.
+				await Promise.resolve();
+				if (stopped) return;
+
+				let url: string;
+				let body: string | undefined;
+				let headers: Headers;
+				let fetchFn: FetchLike;
+
+				try {
+					url = buildRequestUrl(baseUrl, path, method, input);
+					body = method === "POST" ? serializeInput(input) : undefined;
+					headers = await resolveHeaders(
+						options.headers,
+						opts?.headers,
+						method,
+					);
+					fetchFn = getFetch();
+				} catch (cause) {
+					if (stopped) return;
+					if (cause instanceof RspcTransportError) {
+						fail(cause);
+					} else {
+						fail(
+							new RspcTransportError("failed to prepare subscription request", {
+								cause,
+							}),
+						);
+					}
+					return;
+				}
+
+				if (stopped) return;
+
+				let response: Response;
+				try {
+					const init: FetchRequestInit = {
+						method,
+						headers,
+						signal: controller.signal,
+					};
+					if (body !== undefined) init.body = body;
+					if (options.credentials !== undefined) {
+						init.credentials = options.credentials;
+					}
+					response = await fetchFn(url, init);
+				} catch (cause) {
+					if (stopped) return;
+					fail(
+						new RspcTransportError("rspc subscription request failed", {
+							cause,
+						}),
+					);
+					return;
+				}
+
+				if (stopped) {
+					void response.body?.cancel().catch(() => {});
+					return;
+				}
+
+				// PROTOCOL.md CLIENT-03 / RES-03: non-SSE response is parsed as a single envelope.
+				if (!isEventStream(response.headers)) {
+					let text: string;
+					try {
+						text = await response.text();
+					} catch (cause) {
+						if (stopped) return;
+						fail(
+							new RspcTransportError("failed to read rspc response body", {
+								cause,
+								status: response.status,
+							}),
+						);
+						return;
+					}
+
+					if (stopped) return;
+					const envelope = parseEnvelope(text, response.status, false);
+					if (envelope instanceof RspcTransportError) {
+						fail(envelope);
+						return;
+					}
+
+					switch (envelope.type) {
+						case "error":
+							fail(new RspcDomainError(envelope.error, response.status));
+							return;
+						case "failure":
+							fail(
+								new RspcFrameworkError(
+									envelope.code,
+									envelope.message,
+									response.status,
+								),
+							);
+							return;
+						default:
+							fail(
+								new RspcTransportError(
+									"expected text/event-stream for subscription",
+									{ status: response.status },
+								),
+							);
+							return;
+					}
+				}
+
+				if (!response.body) {
+					fail(
+						new RspcTransportError("rspc SSE response had no body", {
+							status: response.status,
+						}),
+					);
+					return;
+				}
+
+				let decoder: TextDecoder;
+				let batch: string[] = [];
+				let parserError: RspcTransportError | undefined;
+				let parser: ReturnType<typeof createParser>;
+				try {
+					reader = response.body.getReader();
+					decoder = new TextDecoder("utf-8", { fatal: true });
+					parser = createParser({
+						maxBufferSize: maxSseBufferSize,
+						onEvent(event) {
+							// PROTOCOL.md CLIENT-09: ignore event/id/retry; only read data.
+							batch.push(event.data);
+						},
+						onError(err) {
+							// PROTOCOL.md CLIENT-09: ignore invalid-retry / unknown-field,
+							// but abort if the SSE buffer exceeds maxSseBufferSize.
+							if (err.type === "max-buffer-size-exceeded") {
+								parserError = new RspcTransportError(
+									"rspc SSE frame exceeded maximum buffer size",
+									{ cause: err, status: response.status },
+								);
+							}
+						},
+					});
+				} catch (cause) {
+					if (stopped) return;
+					fail(
+						new RspcTransportError("failed to initialize SSE stream reader", {
+							cause,
+							status: response.status,
+						}),
+					);
+					return;
+				}
+
+				if (!invokeCallback(opts?.onStarted, true) || stopped) return;
+
+				const processBatch = (): boolean => {
+					const items = batch;
+					batch = [];
+					for (const raw of items) {
+						if (stopped) return true;
+						const envelope = parseEnvelope(raw, response.status, true);
+						if (envelope instanceof RspcTransportError) {
+							fail(envelope);
+							return true;
+						}
+						switch (envelope.type) {
+							case "ok":
+								if (
+									!invokeCallback(
+										opts?.onData
+											? () => opts.onData!(envelope.data)
+											: undefined,
+										true,
+									) ||
+									stopped
+								) {
+									return true;
+								}
+								break;
+							case "error":
+								fail(new RspcDomainError(envelope.error, response.status));
+								return true;
+							case "failure":
+								fail(
+									new RspcFrameworkError(
+										envelope.code,
+										envelope.message,
+										response.status,
+									),
+								);
+								return true;
+							case "done":
+								// PROTOCOL.md CLIENT-08: cancel reader and ignore any trailing bytes.
+								stop();
+								invokeCallback(opts?.onComplete, false);
+								return true;
+						}
+					}
+					if (parserError) {
+						fail(parserError);
+						return true;
+					}
+					return false;
+				};
+
+				while (!stopped) {
+					let readResult: ReadableStreamReadResult<Uint8Array>;
+					try {
+						const activeReader = reader;
+						if (!activeReader) return;
+						readResult = await activeReader.read();
+					} catch (cause) {
+						if (stopped) return;
+						fail(
+							new RspcTransportError("rspc subscription stream read failed", {
+								cause,
+								status: response.status,
+							}),
+						);
+						return;
+					}
+
+					if (stopped) return;
+
+					if (readResult.done) {
+						let tail: string;
+						try {
+							tail = decoder.decode();
+						} catch (cause) {
+							fail(
+								new RspcTransportError(
+									"rspc SSE stream contained invalid UTF-8",
+									{
+										cause,
+										status: response.status,
+									},
+								),
+							);
+							return;
+						}
+						if (tail.length > 0) {
+							try {
+								parser.feed(tail);
+							} catch (cause) {
+								fail(
+									parserError ??
+										new RspcTransportError("rspc SSE parser failed", {
+											cause,
+											status: response.status,
+										}),
+								);
+								return;
+							}
+						}
+						if (processBatch()) return;
+						// PROTOCOL.md SSE-08 / CLIENT-04: EOF without terminal frame is truncation.
+						fail(
+							new RspcTransportError(
+								"rspc stream ended without a terminal frame",
+								{ status: response.status },
+							),
+						);
+						return;
+					}
+
+					if (readResult.value) {
+						let decoded: string;
+						try {
+							decoded = decoder.decode(readResult.value, { stream: true });
+						} catch (cause) {
+							fail(
+								new RspcTransportError(
+									"rspc SSE stream contained invalid UTF-8",
+									{
+										cause,
+										status: response.status,
+									},
+								),
+							);
+							return;
+						}
+						try {
+							parser.feed(decoded);
+						} catch (cause) {
+							fail(
+								parserError ??
+									new RspcTransportError("rspc SSE parser failed", {
+										cause,
+										status: response.status,
+									}),
+							);
+							return;
+						}
+						if (processBatch()) return;
+					}
+				}
+			} finally {
+				if (opts?.signal) {
+					opts.signal.removeEventListener("abort", onExternalAbort);
+				}
+				cancelReader();
+			}
+		})();
+
+		return {
+			unsubscribe() {
+				stop();
+			},
+		};
+	}
+
+	return {
+		query(path, input, opts) {
+			return executeUnary(
+				path,
+				input,
+				opts?.method ?? defaultQueryMethod,
+				opts,
+			);
+		},
+		mutation(path, input, opts) {
+			return executeUnary(path, input, "POST", opts);
+		},
+		subscription(path, input, opts) {
+			return executeSubscription(path, input, opts);
+		},
+	};
+}
