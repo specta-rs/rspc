@@ -12,17 +12,17 @@ cd crates/procedure/
 cargo publish
 cd ../../
 
-cd crates/legacy/
+cd crates/http/
 cargo publish
 cd ../../
 
 cd integrations/axum/
 cargo publish
-cd ..
+cd ../../
 
 cd integrations/tauri/
 cargo publish
-cd ..
+cd ../../
 
 cd rspc/
 cargo publish
