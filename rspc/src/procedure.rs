@@ -69,55 +69,48 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
     {
         let location = *Location::caller();
         ProcedureBuilder {
-            build: Box::new(move |kind, setup, handler| {
-                ErasedProcedure {
-                    kind,
-                    setup: setup
-                        .into_iter()
-                        .map(|setup| {
-                            let v: Box<dyn FnOnce(&mut State)> =
-                                Box::new(move |state: &mut State| {
-                                    let key: Cow<'static, str> = "todo".to_string().into(); // TODO: Work this out properly
-                                    let meta = ProcedureMeta::new(
-                                        key,
-                                        kind,
-                                        Arc::new(State::default()), // TODO: Can we configure a panic instead of this!
-                                    );
-                                    setup(state, meta);
-                                });
-                            v
-                        })
-                        .collect::<Vec<_>>(),
-                    location,
-                    inner: Box::new(move |state, types| {
-                        let key: Cow<'static, str> = "todo".to_string().into(); // TODO: Work this out properly
-                        let meta = ProcedureMeta::new(key.clone(), kind, state);
+            build: Box::new(move |kind, setup, handler| ErasedProcedure {
+                kind,
+                setup: setup
+                    .into_iter()
+                    .map(|setup| {
+                        let v: erased::ProcedureSetupFn =
+                            Box::new(move |state: &mut State, key: Cow<'static, str>| {
+                                let meta =
+                                    ProcedureMeta::new(key, kind, Arc::new(State::default()));
+                                setup(state, meta);
+                            });
+                        v
+                    })
+                    .collect::<Vec<_>>(),
+                location,
+                inner: Box::new(move |key, state, types| {
+                    let meta = ProcedureMeta::new(key, kind, state);
 
-                        (
-                            rspc_procedure::Procedure::new(move |ctx, input| {
-                                let input = match TInput::from_input(input) {
-                                    Ok(input) => input,
-                                    Err(err) => return err.into(),
-                                };
-                                TOutput::into_procedure_stream(
-                                    handler(ctx, input, meta.clone())
-                                        .into_stream()
-                                        .map_ok(|v| v.into_stream())
-                                        .map_err(|err| err.into_procedure_error())
-                                        .try_flatten()
-                                        .into_stream(),
-                                )
-                            }),
-                            ProcedureType {
-                                kind,
-                                location,
-                                input: TInput::data_type(types),
-                                output: TOutput::data_type(types),
-                                error: <TError as Type>::definition(types),
-                            },
-                        )
-                    }),
-                }
+                    (
+                        rspc_procedure::Procedure::new(kind, move |ctx, input| {
+                            let input = match TInput::from_input(input) {
+                                Ok(input) => input,
+                                Err(err) => return err.into(),
+                            };
+                            TOutput::into_procedure_stream(
+                                handler(ctx, input, meta.clone())
+                                    .into_stream()
+                                    .map_ok(|v| v.into_stream())
+                                    .map_err(|err| err.into_procedure_error())
+                                    .try_flatten()
+                                    .into_stream(),
+                            )
+                        }),
+                        ProcedureType {
+                            kind,
+                            location,
+                            input: TInput::data_type(types),
+                            output: TOutput::data_type(types),
+                            error: <TError as Type>::definition(types),
+                        },
+                    )
+                }),
             }),
             phantom: PhantomData,
         }

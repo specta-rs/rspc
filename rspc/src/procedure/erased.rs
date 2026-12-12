@@ -1,15 +1,18 @@
-use std::{panic::Location, sync::Arc};
+use std::{borrow::Cow, panic::Location, sync::Arc};
 
 use specta::Types as SpectaTypes;
 
 use crate::{procedure::ProcedureType, ProcedureKind, State};
 
+pub type ProcedureSetupFn = Box<dyn FnOnce(&mut State, Cow<'static, str>) + 'static>;
+
 pub struct ErasedProcedure<TCtx> {
-    pub(crate) setup: Vec<Box<dyn FnOnce(&mut State) + 'static>>,
+    pub(crate) setup: Vec<ProcedureSetupFn>,
     pub(crate) location: Location<'static>,
     pub(crate) kind: ProcedureKind,
     pub(crate) inner: Box<
         dyn FnOnce(
+            Cow<'static, str>,
             Arc<State>,
             &mut SpectaTypes,
         ) -> (rspc_procedure::Procedure<TCtx>, ProcedureType),

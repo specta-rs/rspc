@@ -20,7 +20,6 @@ mod error;
 mod extension;
 mod languages;
 mod procedure;
-mod procedure_kind;
 mod router;
 mod stream;
 mod types;
@@ -33,14 +32,13 @@ pub use languages::*;
 pub use procedure::{
     ErasedProcedure, Procedure, ProcedureBuilder, ProcedureMeta, ResolverInput, ResolverOutput,
 };
-pub use procedure_kind::ProcedureKind;
 pub use router::Router;
 pub use stream::Stream;
 pub use types::Types;
 
 // We only re-export types that are useful for a general user.
 pub use rspc_procedure::{
-    DynInput, ProcedureError, ProcedureStream, Procedures, ResolverError, State,
+    DynInput, ProcedureError, ProcedureKind, ProcedureStream, Procedures, ResolverError, State,
 };
 
 // TODO: Potentially remove these once Axum stuff is sorted.

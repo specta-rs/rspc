@@ -1,5 +1,6 @@
 use std::fmt;
 
+/// The kind of an rspc procedure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum ProcedureKind {
     Query,

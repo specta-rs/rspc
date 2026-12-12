@@ -7,14 +7,13 @@ use std::{
 
 use serde::Deserializer;
 
-use crate::{DynInput, ProcedureError, ProcedureStream};
+use crate::{DynInput, ProcedureError, ProcedureKind, ProcedureStream};
 
 // TODO: Discuss cancellation safety
 
-/// a single type-erased operation that the server can execute.
-///
-/// TODO: Show constructing and executing procedure.
+/// A single type-erased operation that the server can execute.
 pub struct Procedure<TCtx> {
+    kind: ProcedureKind,
     handler: Arc<dyn Fn(TCtx, DynInput) -> ProcedureStream + Send + Sync>,
 
     #[cfg(debug_assertions)]
@@ -23,13 +22,19 @@ pub struct Procedure<TCtx> {
 
 impl<TCtx> Procedure<TCtx> {
     pub fn new<F: Fn(TCtx, DynInput) -> ProcedureStream + Send + Sync + 'static>(
+        kind: ProcedureKind,
         handler: F,
     ) -> Self {
         Self {
+            kind,
             handler: Arc::new(handler),
             #[cfg(debug_assertions)]
             handler_name: type_name::<F>(),
         }
+    }
+
+    pub fn kind(&self) -> ProcedureKind {
+        self.kind
     }
 
     pub fn exec(&self, ctx: TCtx, input: DynInput) -> ProcedureStream {
@@ -55,6 +60,7 @@ impl<TCtx> Procedure<TCtx> {
 impl<TCtx> Clone for Procedure<TCtx> {
     fn clone(&self) -> Self {
         Self {
+            kind: self.kind,
             handler: self.handler.clone(),
             #[cfg(debug_assertions)]
             handler_name: self.handler_name,

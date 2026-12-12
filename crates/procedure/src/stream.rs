@@ -298,6 +298,16 @@ impl ProcedureStream {
         }
     }
 
+    /// If this stream was created from an immediate error (such as input deserialization
+    /// failure or a synchronous panic in the handler), take and return that error without
+    /// polling any underlying async future or stream.
+    pub fn take_immediate_error(&mut self) -> Option<ProcedureError> {
+        match &mut self.inner {
+            Inner::Value(err) => err.take(),
+            Inner::Dyn(_) => None,
+        }
+    }
+
     /// Will return `true` if the future has resolved.
     ///
     /// For a stream created via `Self::from_future*` this will be `true` once the future has resolved and for all other streams this will always be `true`.
