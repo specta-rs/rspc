@@ -445,3 +445,73 @@ fn sse_01_to_09_headers_and_framer_state_machine() {
     );
     assert!(f.on_next(None).is_none());
 }
+
+#[test]
+fn in_05_invalid_content_length_is_rejected_without_reading_body() {
+    let procs = sample_procedures();
+
+    // Non-numeric / non-UTF-8 / negative Content-Length -> 400 BadInput (IN-06).
+    for bad in ["abc", "-1", "1.5", "", "0x10"] {
+        let parts = req_parts(
+            Method::POST,
+            "/rspc/users.create",
+            &[
+                ("Content-Type", "application/json"),
+                ("Content-Length", bad),
+            ],
+        );
+        let HeadDecision::Respond(resp) = evaluate_head("/rspc", &parts, &procs, 1024) else {
+            panic!("expected 400 for Content-Length {bad:?}");
+        };
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "Content-Length {bad:?}"
+        );
+        assert_eq!(parse_json(&resp)["code"], "BadInput");
+    }
+
+    // A value that overflows `usize` is definitely larger than the limit -> 413 (IN-05).
+    let parts = req_parts(
+        Method::POST,
+        "/rspc/users.create",
+        &[
+            ("Content-Type", "application/json"),
+            ("Content-Length", "99999999999999999999999"),
+        ],
+    );
+    let HeadDecision::Respond(resp) = evaluate_head("/rspc", &parts, &procs, 1024) else {
+        panic!("expected 413 for overflowing Content-Length");
+    };
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(parse_json(&resp)["code"], "PayloadTooLarge");
+
+    // Overflow is rejected even for a maximal limit.
+    let parts = req_parts(
+        Method::POST,
+        "/rspc/users.create",
+        &[
+            ("Content-Type", "application/json"),
+            ("Content-Length", "99999999999999999999999"),
+        ],
+    );
+    let HeadDecision::Respond(resp) = evaluate_head("/rspc", &parts, &procs, usize::MAX) else {
+        panic!("expected 413 for overflowing Content-Length with usize::MAX limit");
+    };
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // A conflicting small value cannot mask a too-large one.
+    let parts = req_parts(
+        Method::POST,
+        "/rspc/users.create",
+        &[
+            ("Content-Type", "application/json"),
+            ("Content-Length", "4"),
+            ("Content-Length", "99999999999999999999999"),
+        ],
+    );
+    let HeadDecision::Respond(resp) = evaluate_head("/rspc", &parts, &procs, 1024) else {
+        panic!("expected 413 for duplicate Content-Length");
+    };
+    assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}

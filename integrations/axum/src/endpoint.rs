@@ -82,7 +82,16 @@ where
     }
 
     /// Configure the SSE keepalive comment interval (`PROTOCOL.md` SSE-09).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `interval` is zero. A zero interval makes an idle subscription emit keepalive
+    /// comments in a tight loop, so it is a configuration error rather than a busy stream.
     pub fn keep_alive(mut self, interval: Duration) -> Self {
+        assert!(
+            !interval.is_zero(),
+            "keep_alive interval must be greater than zero"
+        );
         self.keep_alive = interval;
         self
     }
@@ -224,6 +233,7 @@ where
         if let Some(msg) = log_err {
             tracing::error!("{msg}");
         }
+        drop_procedure_stream(stream);
         return resp.map(Body::from);
     }
 
@@ -244,13 +254,29 @@ async fn handle_unary(mut stream: ProcedureStream) -> Response<Body> {
                 response,
                 log_error,
             } => {
-                drop(stream);
+                // ORD-03 / CANCEL-01: drop the procedure promptly, but contain a panic from an
+                // application `Drop` impl so the decided response is still sent.
+                drop_procedure_stream(stream);
                 if let Some(msg) = log_error {
                     tracing::error!("{msg}");
                 }
                 return response.map(Body::from);
             }
         }
+    }
+}
+
+/// Drop the procedure stream, containing any panic from an application `Drop` impl (`ORD-03`).
+///
+/// A panicking destructor must not unwind through the handler or the response body and close the
+/// connection with no response; it is logged instead (`ENV-06`: the payload never reaches the
+/// client).
+fn drop_procedure_stream(stream: ProcedureStream) {
+    if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| drop(stream))) {
+        tracing::error!(
+            panic = %format_panic(payload.as_ref()),
+            "dropping procedure stream panicked"
+        );
     }
 }
 
@@ -287,7 +313,7 @@ impl Stream for SseEnvelopeStream {
         };
 
         let Some(frame) = this.framer.on_next(item) else {
-            this.stream = None;
+            this.take_stream();
             return Poll::Ready(None);
         };
 
@@ -295,9 +321,29 @@ impl Stream for SseEnvelopeStream {
             tracing::error!("{msg}");
         }
         if frame.is_terminal {
-            // SSE-05 / SSE-06 / SSE-07: drop procedure immediately on terminal frame.
-            this.stream = None;
+            // SSE-05 / SSE-06 / SSE-07: drop procedure immediately on terminal frame. The drop is
+            // contained (`ORD-03`) so a panicking application `Drop` impl cannot swallow the
+            // terminal frame.
+            this.take_stream();
         }
         Poll::Ready(Some(Ok(Event::default().data(frame.data))))
+    }
+}
+
+impl SseEnvelopeStream {
+    /// Drop the procedure stream, containing any panic from an application `Drop` impl so a
+    /// terminal frame is still delivered (`ORD-03`, `SSE-07`).
+    fn take_stream(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            drop_procedure_stream(stream);
+        }
+    }
+}
+
+impl Drop for SseEnvelopeStream {
+    fn drop(&mut self) {
+        // `CANCEL-01`: the client closed the connection, so the procedure is dropped. Contain
+        // application `Drop` panics so they cannot unwind through the connection task.
+        self.take_stream();
     }
 }

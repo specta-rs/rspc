@@ -131,6 +131,34 @@ impl Stream for GatedFirstItemStream {
     }
 }
 
+/// A stream holding a value whose `Drop` impl panics, so dropping the procedure stream after a
+/// terminal decision must be contained (ORD-03).
+struct PanicDropStream {
+    items: std::collections::VecDeque<Result<u32, AppError>>,
+}
+
+impl PanicDropStream {
+    fn new(items: impl IntoIterator<Item = Result<u32, AppError>>) -> Self {
+        Self {
+            items: items.into_iter().collect(),
+        }
+    }
+}
+
+impl Stream for PanicDropStream {
+    type Item = Result<u32, AppError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Poll::Ready(self.items.pop_front())
+    }
+}
+
+impl Drop for PanicDropStream {
+    fn drop(&mut self) {
+        panic!("TOP_SECRET_DROP_PANIC");
+    }
+}
+
 struct RawResponse {
     status: u16,
     headers: Vec<(String, String)>,
@@ -332,6 +360,39 @@ async fn spawn_test_server(body_limit: usize, keep_alive: Duration) -> TestServe
                     Ok::<_, AppError>(1u32),
                     Ok(2u32),
                 ])))
+            }),
+        )
+        .procedure(
+            "query.droppanic.err",
+            Procedure::builder::<AppError>().query(|_, _: ()| async move {
+                Ok(rspc::Stream(PanicDropStream::new([Err::<u32, _>(
+                    AppError::Boom {
+                        reason: "drop-err".into(),
+                    },
+                )])))
+            }),
+        )
+        .procedure(
+            "query.droppanic.two",
+            Procedure::builder::<AppError>().query(|_, _: ()| async move {
+                Ok(rspc::Stream(PanicDropStream::new([
+                    Ok::<u32, AppError>(1),
+                    Ok(2),
+                ])))
+            }),
+        )
+        .procedure(
+            "sub.droppanic.err",
+            Procedure::builder::<AppError>().subscription(|_, _: ()| async move {
+                Ok(PanicDropStream::new([Err::<u32, _>(AppError::Boom {
+                    reason: "drop-sub".into(),
+                })]))
+            }),
+        )
+        .procedure(
+            "sub.droppanic.done",
+            Procedure::builder::<AppError>().subscription(|_, _: ()| async move {
+                Ok(PanicDropStream::new([Ok::<u32, AppError>(7)]))
             }),
         )
         .procedure(
@@ -1141,4 +1202,71 @@ async fn audit_regressions_panicking_serialize_double_slash_utf8_chunked_and_roo
         assert_eq!(res.status, 404, "root path {bad}");
         assert_eq!(res.json()["code"], "NotFound");
     }
+}
+
+#[tokio::test]
+async fn ord_03_panicking_drop_does_not_close_connection_or_lose_terminal_frame() {
+    let srv = spawn_test_server(1024, Duration::from_secs(15)).await;
+
+    // RES-02 / ORD-03: a domain error decided while the procedure stream holds a value whose
+    // `Drop` panics must still send the 422 error envelope.
+    let res = send_raw(
+        srv.addr,
+        "GET /rspc/query.droppanic.err HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 422);
+    assert_eq!(
+        res.json(),
+        json!({ "type": "error", "error": { "code": "Boom", "detail": { "reason": "drop-err" } } })
+    );
+
+    // RES-02 / ORD-03: the second-item path is decided before the stream is dropped; the
+    // panicking `Drop` must not eat the 500 Internal response.
+    let res = send_raw(
+        srv.addr,
+        "GET /rspc/query.droppanic.two HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 500);
+    assert_eq!(
+        res.json(),
+        json!({ "type": "failure", "code": "Internal", "message": "internal server error" })
+    );
+
+    // SSE-05 / ORD-03: the terminal `error` frame must be delivered in full even when dropping
+    // the procedure stream panics.
+    let res = send_raw(
+        srv.addr,
+        "GET /rspc/sub.droppanic.err HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(
+        std::str::from_utf8(&res.body).unwrap(),
+        "data: {\"type\":\"error\",\"error\":{\"code\":\"Boom\",\"detail\":{\"reason\":\"drop-sub\"}}}\n\n"
+    );
+
+    // SSE-06 / ENV-06: when the panicking `Drop` runs while the procedure layer finishes the
+    // stream (EOF), that layer's own `catch_unwind` makes it a terminal `failure` frame. It must
+    // still be delivered in full and must not leak the panic payload.
+    let res = send_raw(
+        srv.addr,
+        "GET /rspc/sub.droppanic.done HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    let body = std::str::from_utf8(&res.body).unwrap();
+    assert_eq!(
+        body,
+        "data: {\"type\":\"ok\",\"data\":7}\n\ndata: {\"type\":\"failure\",\"code\":\"Internal\",\"message\":\"internal server error\"}\n\n"
+    );
+    assert!(!body.contains("TOP_SECRET"));
+}
+
+#[tokio::test]
+#[should_panic(expected = "keep_alive interval must be greater than zero")]
+async fn sse_09_zero_keepalive_interval_is_rejected() {
+    let (procedures, _) = Router::<()>::new().build().unwrap();
+    let _ = Endpoint::<(), _, _, ()>::new(procedures, || {}).keep_alive(Duration::ZERO);
 }
