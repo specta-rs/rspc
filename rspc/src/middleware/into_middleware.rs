@@ -44,12 +44,11 @@ where
     ) -> ProcedureBuilder<TError, TRootCtx, Self::TNextCtx, TBaseInput, Self::I, TBaseResult, Self::R>
     {
         ProcedureBuilder {
-            build: Box::new(|ty, mut setups, handler| {
-                if let Some(setup) = self.setup {
-                    setups.push(setup);
-                }
+            build: Box::new(|ty, setups, handler| {
+                let mut all_setups = self.setup;
+                all_setups.extend(setups);
 
-                (this.build)(ty, setups, (self.inner)(handler))
+                (this.build)(ty, all_setups, (self.inner)(handler))
             }),
             phantom: PhantomData,
         }
@@ -81,12 +80,11 @@ where
     ) -> ProcedureBuilder<TError, TRootCtx, Self::TNextCtx, TBaseInput, Self::I, TBaseResult, Self::R>
     {
         ProcedureBuilder {
-            build: Box::new(|ty, mut setups, handler| {
-                if let Some(setup) = self.setup {
-                    setups.push(setup);
-                }
+            build: Box::new(|ty, setups, handler| {
+                let mut all_setups = self.setup;
+                all_setups.extend(setups);
 
-                (this.build)(ty, setups, handler)
+                (this.build)(ty, all_setups, handler)
             }),
             phantom: PhantomData,
         }

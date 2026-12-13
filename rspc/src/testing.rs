@@ -12,7 +12,7 @@ use std::{
 use rspc_procedure::{ProcedureError, ProcedureKind, Procedures};
 use serde::{de::DeserializeOwned, Serialize};
 
-use crate::{router::DuplicateProcedureKeyError, Router};
+use crate::{Router, RouterBuildError};
 
 /// Error returned by [`TestCaller`] when invoking a procedure in tests.
 #[derive(Debug)]
@@ -70,7 +70,7 @@ impl<TCtx> Clone for TestCaller<TCtx> {
 
 impl<TCtx> TestCaller<TCtx> {
     /// Build a [`Router`] and wrap its [`Procedures`] in a [`TestCaller`].
-    pub fn new(router: Router<TCtx>) -> Result<Self, Vec<DuplicateProcedureKeyError>> {
+    pub fn new(router: Router<TCtx>) -> Result<Self, Vec<RouterBuildError>> {
         let (procedures, _) = router.build()?;
         Ok(Self { procedures })
     }

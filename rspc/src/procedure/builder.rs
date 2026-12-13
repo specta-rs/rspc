@@ -65,9 +65,12 @@ where
     /// populated by the router's setup hooks.
     pub fn setup(self, func: impl FnOnce(&mut State, ProcedureMeta) + 'static) -> Self {
         Self {
-            build: Box::new(|ty, mut setups, handler| {
-                setups.push(Box::new(func));
-                (self.build)(ty, setups, handler)
+            build: Box::new(|ty, setups, handler| {
+                let mut all_setups: Vec<Box<dyn FnOnce(&mut State, ProcedureMeta) + 'static>> =
+                    Vec::with_capacity(setups.len() + 1);
+                all_setups.push(Box::new(func));
+                all_setups.extend(setups);
+                (self.build)(ty, all_setups, handler)
             }),
             phantom: PhantomData,
         }

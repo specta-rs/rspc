@@ -4,10 +4,6 @@
 
 set -e
 
-cd crates/core/
-cargo publish
-cd ../../
-
 cd crates/procedure/
 cargo publish
 cd ../../
