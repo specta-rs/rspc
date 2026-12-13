@@ -178,6 +178,28 @@ impl RawResponse {
     }
 }
 
+async fn serve(app: axum::Router) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    addr
+}
+
+async fn request(addr: SocketAddr, line: &str) -> RawResponse {
+    let req = format!("{line} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    send_raw(addr, &req).await
+}
+
+async fn post_json(addr: SocketAddr, path: &str, body: &str) -> RawResponse {
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    send_raw(addr, &req).await
+}
+
 async fn send_raw(addr: SocketAddr, request: &str) -> RawResponse {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -512,11 +534,7 @@ async fn spawn_test_server(body_limit: usize, keep_alive: Duration) -> TestServe
         .mount("/rspc"),
     );
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let addr = serve(app).await;
 
     TestServer {
         addr,
@@ -534,20 +552,12 @@ async fn http_01_02_routing_case_sensitive_percent_decode_and_404s() {
     let srv = spawn_test_server(1024, Duration::from_secs(15)).await;
 
     // HTTP-01: percent-decoded key matches
-    let res = send_raw(
-        srv.addr,
-        "GET /rspc/space%20key HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "GET /rspc/space%20key").await;
     assert_eq!(res.status, 200);
     assert_eq!(res.json(), json!({ "type": "ok", "data": "spaced" }));
 
     // HTTP-01: case-sensitive
-    let res = send_raw(
-        srv.addr,
-        "GET /rspc/Users.get HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "GET /rspc/Users.get").await;
     assert_eq!(res.status, 404);
     assert_eq!(
         res.json(),
@@ -584,11 +594,7 @@ async fn http_03_04_05_06_methods_allow_header_head_and_ignore_accept() {
     let srv = spawn_test_server(1024, Duration::from_secs(15)).await;
 
     // HTTP-03/04: GET on mutation -> 405 Allow: POST
-    let res = send_raw(
-        srv.addr,
-        "GET /rspc/users.create HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "GET /rspc/users.create").await;
     assert_eq!(res.status, 405);
     assert_eq!(res.header("allow"), Some("POST"));
     assert_eq!(
@@ -598,32 +604,21 @@ async fn http_03_04_05_06_methods_allow_header_head_and_ignore_accept() {
 
     // HTTP-04: PUT/OPTIONS on query -> 405 Allow: GET, POST
     for method in ["PUT", "DELETE", "PATCH", "OPTIONS"] {
-        let req = format!(
-            "{method} /rspc/users.get HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-        );
-        let res = send_raw(srv.addr, &req).await;
+        let res = request(srv.addr, &format!("{method} /rspc/users.get")).await;
         assert_eq!(res.status, 405, "method {method}");
         assert_eq!(res.header("allow"), Some("GET, POST"));
         assert_eq!(res.json()["code"], "MethodNotAllowed");
     }
 
     // HTTP-05: HEAD on existing procedure -> 405, Allow header, empty body, procedure NOT called!
-    let res = send_raw(
-        srv.addr,
-        "HEAD /rspc/users.get HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "HEAD /rspc/users.get").await;
     assert_eq!(res.status, 405);
     assert_eq!(res.header("allow"), Some("GET, POST"));
     assert!(res.body.is_empty());
     assert_eq!(srv.app_calls.load(Ordering::SeqCst), 0);
 
     // HTTP-05: HEAD on missing procedure -> 404, empty body
-    let res = send_raw(
-        srv.addr,
-        "HEAD /rspc/missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "HEAD /rspc/missing").await;
     assert_eq!(res.status, 404);
     assert!(res.body.is_empty());
 
@@ -643,27 +638,19 @@ async fn in_01_to_07_and_ord_01_02_inputs_csrf_limit_and_order() {
     let srv = spawn_test_server(32, Duration::from_secs(15)).await;
 
     // IN-01 / IN-02: GET absent/empty input = null, extra query params ignored
-    let res = send_raw(
-        srv.addr,
-        "GET /rspc/users.get?foo=bar&input= HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "GET /rspc/users.get?foo=bar&input=").await;
     assert_eq!(res.status, 200);
     assert_eq!(res.json(), json!({ "type": "ok", "data": null }));
 
     // IN-02: duplicate input param -> 400 BadInput
-    let res = send_raw(
-        srv.addr,
-        "GET /rspc/users.get?input=null&input=null HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "GET /rspc/users.get?input=null&input=null").await;
     assert_eq!(res.status, 400);
     assert_eq!(res.json()["code"], "BadInput");
 
     // IN-02: valid percent-encoded JSON on GET
-    let res = send_raw(
+    let res = request(
         srv.addr,
-        "GET /rspc/users.get?input=%7B%22msg%22%3A%22hi%22%7D HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        "GET /rspc/users.get?input=%7B%22msg%22%3A%22hi%22%7D",
     )
     .await;
     assert_eq!(res.status, 200);
@@ -720,21 +707,13 @@ async fn in_01_to_07_and_ord_01_02_inputs_csrf_limit_and_order() {
 
     // IN-06: whitespace-only and trailing JSON -> 400 BadInput
     for bad_body in ["   ", "1 2", "{bad"] {
-        let req = format!(
-            "POST /rspc/users.get HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_body}",
-            bad_body.len()
-        );
-        let res = send_raw(srv.addr, &req).await;
+        let res = post_json(srv.addr, "/rspc/users.get", bad_body).await;
         assert_eq!(res.status, 400, "body: {bad_body:?}");
         assert_eq!(res.json()["code"], "BadInput");
     }
 
     // IN-07: typed deserialization mismatch on subscription is 400 application/json PRE-STREAM!
-    let res = send_raw(
-        srv.addr,
-        "GET /rspc/sub.ticks?input=%22not-a-u32%22 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "GET /rspc/sub.ticks?input=%22not-a-u32%22").await;
     assert_eq!(res.status, 400);
     assert_eq!(res.header("content-type"), Some("application/json"));
     assert_eq!(res.json()["code"], "BadInput");
@@ -755,11 +734,7 @@ async fn res_01_02_ord_03_env_06_domain_errors_panics_and_stream_violations() {
 
     // RES-01: typed domain error -> 422 with Cache-Control: no-store
     let body = r#"{"msg":""}"#;
-    let req = format!(
-        "POST /rspc/users.create HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let res = send_raw(srv.addr, &req).await;
+    let res = post_json(srv.addr, "/rspc/users.create", body).await;
     assert_eq!(res.status, 422);
     assert_eq!(res.header("cache-control"), Some("no-store"));
     assert_eq!(
@@ -768,11 +743,7 @@ async fn res_01_02_ord_03_env_06_domain_errors_panics_and_stream_violations() {
     );
 
     // RES-03: an immediate domain error for a query uses the RES-01/422 JSON envelope.
-    let res = send_raw(
-        srv.addr,
-        "GET /rspc/immediate.domain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "GET /rspc/immediate.domain").await;
     assert_eq!(res.status, 422);
     assert_eq!(res.header("content-type"), Some("application/json"));
     assert_eq!(res.header("cache-control"), Some("no-store"));
@@ -782,11 +753,7 @@ async fn res_01_02_ord_03_env_06_domain_errors_panics_and_stream_violations() {
     );
 
     // RES-03: the same applies to a subscription before its SSE stream starts.
-    let res = send_raw(
-        srv.addr,
-        "GET /rspc/immediate.sub.domain HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "GET /rspc/immediate.sub.domain").await;
     assert_eq!(res.status, 422);
     assert_eq!(res.header("content-type"), Some("application/json"));
     assert_eq!(
@@ -808,11 +775,7 @@ async fn res_01_02_ord_03_env_06_domain_errors_panics_and_stream_violations() {
     assert!(!String::from_utf8_lossy(&res.body).contains("TOP_SECRET"));
 
     // ORD-03 / ENV-06: panic in async resolver -> 500 Internal, secret NOT leaked
-    let res = send_raw(
-        srv.addr,
-        "GET /rspc/panic.async HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "GET /rspc/panic.async").await;
     assert_eq!(res.status, 500);
     assert_eq!(
         res.json(),
@@ -821,11 +784,7 @@ async fn res_01_02_ord_03_env_06_domain_errors_panics_and_stream_violations() {
     assert!(!String::from_utf8_lossy(&res.body).contains("TOP_SECRET"));
 
     // ENV-06: serialization error -> 500 Internal, secret NOT leaked
-    let res = send_raw(
-        srv.addr,
-        "GET /rspc/ser.fail HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "GET /rspc/ser.fail").await;
     assert_eq!(res.status, 500);
     assert_eq!(
         res.json(),
@@ -835,9 +794,7 @@ async fn res_01_02_ord_03_env_06_domain_errors_panics_and_stream_violations() {
 
     // RES-02: query yielding 0 items or 2 items -> 500 Internal
     for path in ["stream.empty", "stream.two"] {
-        let req =
-            format!("GET /rspc/{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-        let res = send_raw(srv.addr, &req).await;
+        let res = request(srv.addr, &format!("GET /rspc/{path}")).await;
         assert_eq!(res.status, 500, "path {path}");
         assert_eq!(res.json()["code"], "Internal");
     }
@@ -848,11 +805,7 @@ async fn sse_01_to_09_subscription_frames_headers_keepalive_and_terminal_errors(
     let srv = spawn_test_server(1024, Duration::from_millis(80)).await;
 
     // SSE-01..04, SSE-07: clean subscription over GET and POST
-    let res = send_raw(
-        srv.addr,
-        "GET /rspc/sub.ticks?input=2 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "GET /rspc/sub.ticks?input=2").await;
     assert_eq!(res.status, 200);
     assert_eq!(res.header("content-type"), Some("text/event-stream"));
     assert_eq!(res.header("cache-control"), Some("no-cache, no-transform"));
@@ -889,11 +842,7 @@ async fn sse_01_to_09_subscription_frames_headers_keepalive_and_terminal_errors(
     assert!(text.ends_with("data: {\"type\":\"done\"}\n\n"));
 
     // SSE-05: domain error is terminal (no item after, no done!)
-    let res = send_raw(
-        srv.addr,
-        "GET /rspc/sub.error HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "GET /rspc/sub.error").await;
     assert_eq!(res.status, 200);
     assert_eq!(
         std::str::from_utf8(&res.body).unwrap(),
@@ -901,11 +850,7 @@ async fn sse_01_to_09_subscription_frames_headers_keepalive_and_terminal_errors(
     );
 
     // SSE-06: mid-stream panic is terminal Internal failure (no secret leaked, no done!)
-    let res = send_raw(
-        srv.addr,
-        "GET /rspc/sub.panic HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "GET /rspc/sub.panic").await;
     assert_eq!(res.status, 200);
     let body_str = std::str::from_utf8(&res.body).unwrap();
     assert!(!body_str.contains("TOP_SECRET"));
@@ -915,11 +860,7 @@ async fn sse_01_to_09_subscription_frames_headers_keepalive_and_terminal_errors(
     );
 
     // SSE-06: serialization failure in stream -> terminal Internal failure
-    let res = send_raw(
-        srv.addr,
-        "GET /rspc/sub.serfail HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "GET /rspc/sub.serfail").await;
     assert_eq!(res.status, 200);
     assert_eq!(
         std::str::from_utf8(&res.body).unwrap(),
@@ -1026,9 +967,7 @@ async fn audit_regressions_panicking_serialize_double_slash_utf8_chunked_and_roo
 
     // B1: Serialize panic in unary ok/error -> 500 Internal, no panic payload leak
     for path in ["ser.panic", "ser.errpanic"] {
-        let req =
-            format!("GET /rspc/{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-        let res = send_raw(srv.addr, &req).await;
+        let res = request(srv.addr, &format!("GET /rspc/{path}")).await;
         assert_eq!(res.status, 500, "path {path}");
         assert_eq!(
             res.json(),
@@ -1039,9 +978,7 @@ async fn audit_regressions_panicking_serialize_double_slash_utf8_chunked_and_roo
 
     // B1: Serialize panic in SSE item or error -> terminal Internal failure, no done, no leak
     for path in ["sub.serpanic", "sub.errpanic"] {
-        let req =
-            format!("GET /rspc/{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-        let res = send_raw(srv.addr, &req).await;
+        let res = request(srv.addr, &format!("GET /rspc/{path}")).await;
         assert_eq!(res.status, 200, "path {path}");
         let body = std::str::from_utf8(&res.body).unwrap();
         assert!(!body.contains("TOP_SECRET"));
@@ -1075,20 +1012,13 @@ async fn audit_regressions_panicking_serialize_double_slash_utf8_chunked_and_roo
 
     // I3: duplicate JSON object keys rejected by typed serde Deserialize (no Value intermediate)
     let dup = r#"{"msg":"a","msg":"b"}"#;
-    let req = format!(
-        "POST /rspc/users.create HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{dup}",
-        dup.len()
-    );
-    let res = send_raw(srv.addr, &req).await;
+    let res = post_json(srv.addr, "/rspc/users.create", dup).await;
     assert_eq!(res.status, 400);
     assert_eq!(res.json()["code"], "BadInput");
 
     // I4: invalid UTF-8 percent-encoding in GET input -> 400 BadInput (not U+FFFD replacement)
     for query in ["input=%22%FF%22", "input=%22%GG%22", "input=%2"] {
-        let req = format!(
-            "GET /rspc/users.get?{query} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-        );
-        let res = send_raw(srv.addr, &req).await;
+        let res = request(srv.addr, &format!("GET /rspc/users.get?{query}")).await;
         assert_eq!(res.status, 400, "query {query}");
         assert_eq!(res.json()["code"], "BadInput");
     }
@@ -1110,11 +1040,7 @@ async fn audit_regressions_panicking_serialize_double_slash_utf8_chunked_and_roo
     );
 
     // I7: DeserializeError Display is clean (no "Deserialize(...)" Debug wrapper)
-    let res = send_raw(
-        srv.addr,
-        "GET /rspc/sub.ticks?input=%22not-a-u32%22 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "GET /rspc/sub.ticks?input=%22not-a-u32%22").await;
     assert_eq!(res.status, 400);
     let msg = res.json()["message"].as_str().unwrap().to_string();
     assert!(
@@ -1163,11 +1089,7 @@ async fn audit_regressions_panicking_serialize_double_slash_utf8_chunked_and_roo
     assert_eq!(res.json()["code"], "PayloadTooLarge");
 
     // SSE domain error before first item: 200 SSE with error frame and no done
-    let res = send_raw(
-        srv.addr,
-        "GET /rspc/sub.errfirst HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "GET /rspc/sub.errfirst").await;
     assert_eq!(res.status, 200);
     assert_eq!(res.header("content-type"), Some("text/event-stream"));
     assert_eq!(
@@ -1182,23 +1104,14 @@ async fn audit_regressions_panicking_serialize_double_slash_utf8_chunked_and_roo
     );
     let (root_procs, _) = root_router.build().unwrap();
     let root_app = rspc_axum::endpoint("/", root_procs, || {});
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let root_addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, root_app).await.unwrap();
-    });
+    let root_addr = serve(root_app).await;
 
-    let res = send_raw(
-        root_addr,
-        "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(root_addr, "GET /ping").await;
     assert_eq!(res.status, 200);
     assert_eq!(res.json(), json!({ "type": "ok", "data": "pong" }));
 
     for bad in ["/", "//ping", "/ping/extra"] {
-        let req = format!("GET {bad} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-        let res = send_raw(root_addr, &req).await;
+        let res = request(root_addr, &format!("GET {bad}")).await;
         assert_eq!(res.status, 404, "root path {bad}");
         assert_eq!(res.json()["code"], "NotFound");
     }
@@ -1210,11 +1123,7 @@ async fn ord_03_panicking_drop_does_not_close_connection_or_lose_terminal_frame(
 
     // RES-02 / ORD-03: a domain error decided while the procedure stream holds a value whose
     // `Drop` panics must still send the 422 error envelope.
-    let res = send_raw(
-        srv.addr,
-        "GET /rspc/query.droppanic.err HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "GET /rspc/query.droppanic.err").await;
     assert_eq!(res.status, 422);
     assert_eq!(
         res.json(),
@@ -1223,11 +1132,7 @@ async fn ord_03_panicking_drop_does_not_close_connection_or_lose_terminal_frame(
 
     // RES-02 / ORD-03: the second-item path is decided before the stream is dropped; the
     // panicking `Drop` must not eat the 500 Internal response.
-    let res = send_raw(
-        srv.addr,
-        "GET /rspc/query.droppanic.two HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "GET /rspc/query.droppanic.two").await;
     assert_eq!(res.status, 500);
     assert_eq!(
         res.json(),
@@ -1236,11 +1141,7 @@ async fn ord_03_panicking_drop_does_not_close_connection_or_lose_terminal_frame(
 
     // SSE-05 / ORD-03: the terminal `error` frame must be delivered in full even when dropping
     // the procedure stream panics.
-    let res = send_raw(
-        srv.addr,
-        "GET /rspc/sub.droppanic.err HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "GET /rspc/sub.droppanic.err").await;
     assert_eq!(res.status, 200);
     assert_eq!(
         std::str::from_utf8(&res.body).unwrap(),
@@ -1250,11 +1151,7 @@ async fn ord_03_panicking_drop_does_not_close_connection_or_lose_terminal_frame(
     // SSE-06 / ENV-06: when the panicking `Drop` runs while the procedure layer finishes the
     // stream (EOF), that layer's own `catch_unwind` makes it a terminal `failure` frame. It must
     // still be delivered in full and must not leak the panic payload.
-    let res = send_raw(
-        srv.addr,
-        "GET /rspc/sub.droppanic.done HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(srv.addr, "GET /rspc/sub.droppanic.done").await;
     assert_eq!(res.status, 200);
     let body = std::str::from_utf8(&res.body).unwrap();
     assert_eq!(
@@ -1401,18 +1298,10 @@ async fn lim_01_endpoint_and_per_procedure_timeouts_drop_procedure_and_send_504(
         .timeout(Some(Duration::from_millis(80)))
         .mount("/rspc");
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let addr = serve(app).await;
 
     // Endpoint default timeout fires -> 504 Timeout and drops procedure.
-    let res = send_raw(
-        addr,
-        "GET /rspc/query.slow_default HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(addr, "GET /rspc/query.slow_default").await;
     assert_eq!(res.status, 504);
     assert_eq!(res.header("content-type"), Some("application/json"));
     assert_eq!(res.header("cache-control"), Some("no-store"));
@@ -1423,11 +1312,7 @@ async fn lim_01_endpoint_and_per_procedure_timeouts_drop_procedure_and_send_504(
     assert!(default_dropped.load(Ordering::SeqCst));
 
     // Per-procedure longer timeout overrides endpoint default (120ms > 80ms default, < 500ms override).
-    let res = send_raw(
-        addr,
-        "GET /rspc/query.override_longer HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(addr, "GET /rspc/query.override_longer").await;
     assert_eq!(res.status, 200);
     assert_eq!(
         res.json(),
@@ -1435,31 +1320,19 @@ async fn lim_01_endpoint_and_per_procedure_timeouts_drop_procedure_and_send_504(
     );
 
     // Per-procedure shorter timeout via Procedure::timeout fires and drops procedure.
-    let res = send_raw(
-        addr,
-        "GET /rspc/query.override_shorter HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(addr, "GET /rspc/query.override_shorter").await;
     assert_eq!(res.status, 504);
     assert_eq!(res.json()["code"], "Timeout");
     assert!(override_short_dropped.load(Ordering::SeqCst));
 
     // Timeout during RES-02 second poll (after first item succeeded) still returns 504 and drops.
-    let res = send_raw(
-        addr,
-        "GET /rspc/query.hang_second_poll HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(addr, "GET /rspc/query.hang_second_poll").await;
     assert_eq!(res.status, 504);
     assert_eq!(res.json()["code"], "Timeout");
     assert!(second_poll_dropped.load(Ordering::SeqCst));
 
     // Subscriptions are NOT subject to unary timeouts (120ms > 80ms default still completes).
-    let res = send_raw(
-        addr,
-        "GET /rspc/sub.long HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(addr, "GET /rspc/sub.long").await;
     assert_eq!(res.status, 200);
     assert_eq!(
         std::str::from_utf8(&res.body).unwrap(),
@@ -1512,27 +1385,15 @@ async fn lim_02_response_and_sse_frame_limits_return_internal_without_leak() {
         .response_limit(Some(33))
         .mount("/rspc");
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let addr = serve(app).await;
 
     // Exactly 33 bytes succeeds.
-    let res = send_raw(
-        addr,
-        "GET /rspc/query.sized?input=10 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(addr, "GET /rspc/query.sized?input=10").await;
     assert_eq!(res.status, 200);
     assert_eq!(res.body.len(), 33);
 
     // 34 bytes exceeds limit -> 500 Internal without leaking payload.
-    let res = send_raw(
-        addr,
-        "GET /rspc/query.sized?input=11 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(addr, "GET /rspc/query.sized?input=11").await;
     assert_eq!(res.status, 500);
     assert_eq!(
         res.json(),
@@ -1542,20 +1403,14 @@ async fn lim_02_response_and_sse_frame_limits_return_internal_without_leak() {
 
     // Oversized domain error -> 500 Internal without leaking error payload.
     for path in ["query.big_err", "immediate.big_err"] {
-        let req =
-            format!("GET /rspc/{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-        let res = send_raw(addr, &req).await;
+        let res = request(addr, &format!("GET /rspc/{path}")).await;
         assert_eq!(res.status, 500, "path {path}");
         assert_eq!(res.json()["code"], "Internal");
         assert!(!String::from_utf8_lossy(&res.body).contains("TOP_SECRET"));
     }
 
     // SSE: small first frame passes, oversized second frame emits terminal Internal failure, no done.
-    let res = send_raw(
-        addr,
-        "GET /rspc/sub.oversized HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(addr, "GET /rspc/sub.oversized").await;
     assert_eq!(res.status, 200);
     let body = std::str::from_utf8(&res.body).unwrap();
     assert!(!body.contains("TOP_SECRET"));
@@ -1606,11 +1461,7 @@ async fn cancel_01_lim_03_supervised_mutations_finish_after_disconnect_and_enfor
     .max_concurrent_mutations(Some(1))
     .mount_with_shutdown("/rspc");
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let addr = serve(app).await;
 
     // Start mutation #1 and wait until it is executing, then abruptly disconnect the TCP client!
     {
@@ -1634,11 +1485,7 @@ async fn cancel_01_lim_03_supervised_mutations_finish_after_disconnect_and_enfor
     // LIM-03: while mutation #1 holds the sole concurrency slot, mutation #2 gets 503 Unavailable
     // WITHOUT running ctx_fn.
     let ctx_before = ctx_calls.load(Ordering::SeqCst);
-    let res = send_raw(
-        addr,
-        "POST /rspc/mutation.gated HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
-    )
-    .await;
+    let res = post_json(addr, "/rspc/mutation.gated", "null").await;
     assert_eq!(res.status, 503);
     assert_eq!(
         res.json(),
@@ -1647,11 +1494,7 @@ async fn cancel_01_lim_03_supervised_mutations_finish_after_disconnect_and_enfor
     assert_eq!(ctx_calls.load(Ordering::SeqCst), ctx_before);
 
     // Queries are NOT blocked by the mutation concurrency cap.
-    let res = send_raw(
-        addr,
-        "GET /rspc/query.ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(addr, "GET /rspc/query.ping").await;
     assert_eq!(res.status, 200);
     assert_eq!(res.json(), json!({ "type": "ok", "data": "pong" }));
 
@@ -1673,11 +1516,7 @@ async fn cancel_01_lim_03_supervised_mutations_finish_after_disconnect_and_enfor
         started_c.notified().await;
         release_c.notify_one();
     });
-    let res = send_raw(
-        addr,
-        "POST /rspc/mutation.gated HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
-    )
-    .await;
+    let res = post_json(addr, "/rspc/mutation.gated", "null").await;
     releaser.await.unwrap();
     assert_eq!(res.status, 200);
     assert_eq!(res.json(), json!({ "type": "ok", "data": "done" }));
@@ -1734,11 +1573,7 @@ async fn lim_04_graceful_shutdown_rejects_new_calls_ends_sse_and_drains_supervis
         .keep_alive(Duration::from_secs(30))
         .mount_with_shutdown("/rspc");
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let addr = serve(app).await;
 
     assert!(!handle.is_shutting_down());
 
@@ -1756,10 +1591,7 @@ async fn lim_04_graceful_shutdown_rejects_new_calls_ends_sse_and_drains_supervis
     sse_buf.truncate(head_n);
 
     // 2. Start an in-flight supervised mutation.
-    let mut_req = tokio::spawn(send_raw(
-        addr,
-        "POST /rspc/mutation.slow HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
-    ));
+    let mut_req = tokio::spawn(post_json(addr, "/rspc/mutation.slow", "null"));
     tokio::time::timeout(Duration::from_secs(2), mut_started.notified())
         .await
         .expect("mutation should start");
@@ -1785,22 +1617,14 @@ async fn lim_04_graceful_shutdown_rejects_new_calls_ends_sse_and_drains_supervis
     assert!(sub_dropped.load(Ordering::SeqCst));
 
     // 5. New requests (GET, POST, HEAD) are rejected with 503 Unavailable.
-    let res = send_raw(
-        addr,
-        "GET /rspc/query.ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(addr, "GET /rspc/query.ping").await;
     assert_eq!(res.status, 503);
     assert_eq!(
         res.json(),
         json!({ "type": "failure", "code": "Unavailable", "message": "service unavailable" })
     );
 
-    let head_res = send_raw(
-        addr,
-        "HEAD /rspc/query.ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let head_res = request(addr, "HEAD /rspc/query.ping").await;
     assert_eq!(head_res.status, 503);
     assert!(head_res.body.is_empty());
 
@@ -1936,11 +1760,7 @@ async fn multi_level_precedence_endpoint_root_nested_merged_and_procedure() {
         .timeout(Some(Duration::from_millis(50)))
         .mount_with_shutdown("/rspc");
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let addr = serve(app).await;
 
     // 1. Root `supervise_mutations(false)` overrides Endpoint `supervise_mutations(true)`:
     //    disconnecting mid-call drops `root_slow_mut` instead of supervising it.
@@ -1978,21 +1798,13 @@ async fn multi_level_precedence_endpoint_root_nested_merged_and_procedure() {
 
     // 3. Sibling `billing.refund` shares `billing`'s 1-slot cap -> 503 Unavailable while
     //    `billing.charge` is in flight!
-    let res = send_raw(
-        addr,
-        "POST /rspc/billing.refund HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
-    )
-    .await;
+    let res = post_json(addr, "/rspc/billing.refund", "null").await;
     assert_eq!(res.status, 503);
     assert_eq!(res.json()["code"], "Unavailable");
 
     // 4. `billing.uncapped_ping` explicitly opted out (`max_concurrent_mutations(None)`), so it
     //    STILL succeeds while `billing`'s shared cap is saturated!
-    let res = send_raw(
-        addr,
-        "POST /rspc/billing.uncapped_ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
-    )
-    .await;
+    let res = post_json(addr, "/rspc/billing.uncapped_ping", "null").await;
     assert_eq!(res.status, 200);
     assert_eq!(res.json(), json!({ "type": "ok", "data": "ok" }));
 
@@ -2022,11 +1834,7 @@ async fn multi_level_precedence_endpoint_root_nested_merged_and_procedure() {
     }
     assert_eq!(billing_completed.load(Ordering::SeqCst), 1);
 
-    let res = send_raw(
-        addr,
-        "POST /rspc/billing.refund HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
-    )
-    .await;
+    let res = post_json(addr, "/rspc/billing.refund", "null").await;
     assert_eq!(res.status, 200);
     assert_eq!(res.json(), json!({ "type": "ok", "data": "refunded" }));
 
@@ -2034,27 +1842,15 @@ async fn multi_level_precedence_endpoint_root_nested_merged_and_procedure() {
     //    - `root_too_big` (53 bytes > root 30 byte limit) -> 500 Internal.
     //    - `billing.slow_no_timeout` (100ms > 50ms root timeout, 53 bytes <= billing 64 byte limit) -> 200 OK!
     //    - `merged_large` (223 bytes, merged router set `response_limit(None)`) -> 200 OK!
-    let res = send_raw(
-        addr,
-        "GET /rspc/root_too_big HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(addr, "GET /rspc/root_too_big").await;
     assert_eq!(res.status, 500);
     assert_eq!(res.json()["code"], "Internal");
 
-    let res = send_raw(
-        addr,
-        "GET /rspc/billing.slow_no_timeout HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(addr, "GET /rspc/billing.slow_no_timeout").await;
     assert_eq!(res.status, 200);
     assert_eq!(res.json()["data"], "S".repeat(30));
 
-    let res = send_raw(
-        addr,
-        "GET /rspc/merged_large HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = request(addr, "GET /rspc/merged_large").await;
     assert_eq!(res.status, 200);
     assert_eq!(res.json()["data"], "X".repeat(200));
 }
@@ -2162,16 +1958,8 @@ async fn observer_and_trace_id_header_cover_all_outcomes_and_panicking_observer(
     let panic_app = Endpoint::new(&procs, || ())
         .observer(Arc::new(PanickingObserver))
         .mount("/rspc");
-    let listener_p = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr_p = listener_p.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener_p, panic_app).await.unwrap();
-    });
-    let res = send_raw(
-        addr_p,
-        "GET /rspc/ok?input=41 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let addr_p = serve(panic_app).await;
+    let res = request(addr_p, "GET /rspc/ok?input=41").await;
     assert_eq!(res.status, 200);
     assert_eq!(res.json(), json!({ "type": "ok", "data": 42 }));
     assert!(
@@ -2186,80 +1974,45 @@ async fn observer_and_trace_id_header_cover_all_outcomes_and_panicking_observer(
         .expose_trace_id_header(true)
         .keep_alive(Duration::from_millis(40))
         .mount("/rspc");
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let addr = serve(app).await;
 
     // Ok + trace_id header
-    let r_ok = send_raw(
-        addr,
-        "GET /rspc/ok?input=10 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let r_ok = request(addr, "GET /rspc/ok?input=10").await;
     assert_eq!(r_ok.status, 200);
     let tid1: u64 = r_ok.header("x-rspc-trace-id").unwrap().parse().unwrap();
 
     // BadInput
-    let r_bad = send_raw(
-        addr,
-        "GET /rspc/ok?input=%22nope%22 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let r_bad = request(addr, "GET /rspc/ok?input=%22nope%22").await;
     assert_eq!(r_bad.status, 400);
     let tid2: u64 = r_bad.header("x-rspc-trace-id").unwrap().parse().unwrap();
     assert!(tid2 > tid1);
 
     // DomainError
-    let r_dom = send_raw(
-        addr,
-        "GET /rspc/dom HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let r_dom = request(addr, "GET /rspc/dom").await;
     assert_eq!(r_dom.status, 422);
 
     // Timeout
-    let r_to = send_raw(
-        addr,
-        "GET /rspc/slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let r_to = request(addr, "GET /rspc/slow").await;
     assert_eq!(r_to.status, 504);
 
     // Internal (panic captured in internal_error!)
-    let r_panic = send_raw(
-        addr,
-        "GET /rspc/panic HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let r_panic = request(addr, "GET /rspc/panic").await;
     assert_eq!(r_panic.status, 500);
     assert!(!String::from_utf8_lossy(&r_panic.body).contains("OBSERVER_CAPTURED_PANIC"));
 
     // Unavailable (503 mutation cap)
-    let hold_task = tokio::spawn(send_raw(
-        addr,
-        "POST /rspc/cap_mut HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
-    ));
+    let hold_task = tokio::spawn(post_json(addr, "/rspc/cap_mut", "null"));
     tokio::time::timeout(Duration::from_secs(2), mut_started.notified())
         .await
         .unwrap();
-    let r_unavail = send_raw(
-        addr,
-        "POST /rspc/cap_mut HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
-    )
-    .await;
+    let r_unavail = post_json(addr, "/rspc/cap_mut", "null").await;
     assert_eq!(r_unavail.status, 503);
     assert!(r_unavail.header("x-rspc-trace-id").is_some());
     mut_release.notify_one();
     assert_eq!(hold_task.await.unwrap().status, 200);
 
     // SSE Ok (3 items)
-    let r_sub = send_raw(
-        addr,
-        "GET /rspc/sub_ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let r_sub = request(addr, "GET /rspc/sub_ok").await;
     assert_eq!(r_sub.status, 200);
     assert!(r_sub.header("x-rspc-trace-id").is_some());
 
@@ -2468,11 +2221,7 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
     .observer(Arc::clone(&observer) as Arc<dyn CallObserver>)
     .mount("/rspc");
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let addr = serve(app).await;
 
     // 1. CTX-02 & CTX-03: missing required header -> 401 ContextHeader BEFORE ctx_fn runs!
     // Query param, body, and cookie attempts must all be ignored.

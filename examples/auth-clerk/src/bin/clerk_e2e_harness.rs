@@ -9,57 +9,23 @@
 
 use std::{
     path::PathBuf,
-    sync::{Arc, RwLock},
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use axum::{
-    extract::State,
-    routing::{get, post},
-    Json,
-};
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use example_auth_clerk::{
     auth::ClerkVerifier,
     router::{build_router, export_bindings, AppCtx},
 };
-use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
-use rsa::{pkcs8::EncodePrivateKey, traits::PublicKeyParts, RsaPrivateKey};
 use rspc_axum::Endpoint;
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
 
+#[path = "../../../auth-test/jwks.rs"]
+mod jwks;
+
 const ISSUER: &str = "https://local.clerk.accounts.dev";
 const AUTHORIZED_ORIGIN: &str = "http://localhost:3000";
-
-struct KeyPair {
-    kid: String,
-    encoding_key: EncodingKey,
-    jwk: Value,
-}
-
-fn generate_rsa_key(kid: &str) -> KeyPair {
-    let mut rng = rand::thread_rng();
-    let private = RsaPrivateKey::new(&mut rng, 2048).expect("generate RSA-2048 key");
-    let pem = private
-        .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
-        .expect("encode PKCS8 PEM");
-    let n = URL_SAFE_NO_PAD.encode(private.n().to_bytes_be());
-    let e = URL_SAFE_NO_PAD.encode(private.e().to_bytes_be());
-    KeyPair {
-        kid: kid.to_string(),
-        encoding_key: EncodingKey::from_rsa_pem(pem.as_bytes()).expect("build EncodingKey"),
-        jwk: json!({
-            "kty": "RSA",
-            "use": "sig",
-            "alg": "RS256",
-            "kid": kid,
-            "n": n,
-            "e": e,
-        }),
-    }
-}
 
 #[derive(Serialize)]
 struct ClerkJwtClaims<'a> {
@@ -73,61 +39,11 @@ struct ClerkJwtClaims<'a> {
     o: Option<&'a Value>,
 }
 
-fn sign_clerk_jwt(key: &KeyPair, claims: &ClerkJwtClaims<'_>) -> String {
-    let mut header = Header::new(Algorithm::RS256);
-    header.kid = Some(key.kid.clone());
-    encode(&header, claims, &key.encoding_key).expect("sign Clerk RS256 JWT")
-}
-
-#[derive(Clone)]
-struct JwksState {
-    keys: Arc<RwLock<Vec<Value>>>,
-    rotated_jwk: Value,
-}
-
 #[tokio::main]
 async fn main() {
-    let (key1, key2, rogue_key) = std::thread::scope(|s| {
-        let h1 = s.spawn(|| generate_rsa_key("clerk-key-1"));
-        let h2 = s.spawn(|| generate_rsa_key("clerk-key-2"));
-        let h3 = s.spawn(|| generate_rsa_key("clerk-key-1"));
-        (
-            h1.join().expect("key1"),
-            h2.join().expect("key2"),
-            h3.join().expect("rogue_key"),
-        )
-    });
-
-    let jwks_state = JwksState {
-        keys: Arc::new(RwLock::new(vec![key1.jwk.clone()])),
-        rotated_jwk: key2.jwk.clone(),
-    };
-
-    let jwks_app = axum::Router::new()
-        .route(
-            "/.well-known/jwks.json",
-            get(|State(state): State<JwksState>| async move {
-                let keys = state.keys.read().expect("read jwks").clone();
-                Json(json!({ "keys": keys }))
-            }),
-        )
-        .route(
-            "/rotate",
-            post(|State(state): State<JwksState>| async move {
-                let mut keys = state.keys.write().expect("write jwks");
-                keys.push(state.rotated_jwk.clone());
-                Json(json!({ "rotated": true }))
-            }),
-        )
-        .with_state(jwks_state);
-
-    let jwks_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind jwks");
-    let jwks_addr = jwks_listener.local_addr().expect("jwks addr");
-    tokio::spawn(async move {
-        axum::serve(jwks_listener, jwks_app)
-            .await
-            .expect("serve jwks");
-    });
+    let jwks_path = "/.well-known/jwks.json";
+    let (jwks_addr, key1, key2, rogue_key) =
+        jwks::start(jwks_path, "clerk-key-1", "clerk-key-2").await;
 
     let (procedures, types) = build_router().build().expect("valid Clerk router");
     if std::env::var("RSPC_EXPORT_BINDINGS").as_deref() == Ok("1") {
@@ -136,7 +52,7 @@ async fn main() {
     }
 
     let verifier = ClerkVerifier::new(
-        format!("http://{jwks_addr}/.well-known/jwks.json"),
+        format!("http://{jwks_addr}{jwks_path}"),
         ISSUER,
         vec![AUTHORIZED_ORIGIN.to_string()],
     );
@@ -206,14 +122,14 @@ async fn main() {
             "url": format!("http://{rpc_addr}/rspc"),
             "rotateUrl": format!("http://{jwks_addr}/rotate"),
             "tokens": {
-                "alice": sign_clerk_jwt(&key1, &alice),
-                "aliceRefreshed": sign_clerk_jwt(&key1, &refreshed),
-                "aliceOrg": sign_clerk_jwt(&key1, &alice_org),
-                "aliceRotated": sign_clerk_jwt(&key2, &rotated),
-                "bob": sign_clerk_jwt(&key1, &bob),
-                "expired": sign_clerk_jwt(&key1, &expired),
-                "wrongAzp": sign_clerk_jwt(&key1, &wrong_azp),
-                "wrongSig": sign_clerk_jwt(&rogue_key, &rogue),
+                "alice": key1.sign(&alice),
+                "aliceRefreshed": key1.sign(&refreshed),
+                "aliceOrg": key1.sign(&alice_org),
+                "aliceRotated": key2.sign(&rotated),
+                "bob": key1.sign(&bob),
+                "expired": key1.sign(&expired),
+                "wrongAzp": key1.sign(&wrong_azp),
+                "wrongSig": rogue_key.sign(&rogue),
             }
         })
     );

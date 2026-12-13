@@ -14,7 +14,6 @@ mod sse;
 
 use std::time::Duration;
 
-use response::{domain_error_response, middleware_error_response};
 use rspc_procedure::ProcedureError;
 
 pub use http;
@@ -58,18 +57,5 @@ pub fn handle_immediate_error_with_limit(
     err: ProcedureError,
     max_response_bytes: Option<usize>,
 ) -> (http::Response<Vec<u8>>, Option<String>) {
-    match err {
-        ProcedureError::Deserialize(de_err) => (bad_input_response(&de_err.to_string()), None),
-        ProcedureError::Resolver(err) => domain_error_response(&err.value(), max_response_bytes),
-        ProcedureError::Middleware(err) => {
-            middleware_error_response(&err.value(), err.status(), max_response_bytes)
-        }
-        other => (
-            internal_error_response(),
-            Some(format!(
-                "procedure failed immediately: {}",
-                format_procedure_error(&other)
-            )),
-        ),
-    }
+    response::procedure_error_response(err, max_response_bytes, "procedure failed immediately")
 }

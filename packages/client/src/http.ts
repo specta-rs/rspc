@@ -69,22 +69,16 @@ function parseEnvelope(
 			return { type: "ok", data: record.data };
 
 		case "error":
-			if (!Object.hasOwn(record, "error")) {
-				return new RspcTransportError(
-					'rspc "error" envelope is missing "error" field',
-					{ status },
-				);
-			}
-			return new RspcDomainError(record.error, status);
-
 		case "middleware_error":
 			if (!Object.hasOwn(record, "error")) {
 				return new RspcTransportError(
-					'rspc "middleware_error" envelope is missing "error" field',
+					`rspc "${record.type}" envelope is missing "error" field`,
 					{ status },
 				);
 			}
-			return new RspcMiddlewareError(record.error, status);
+			return record.type === "error"
+				? new RspcDomainError(record.error, status)
+				: new RspcMiddlewareError(record.error, status);
 
 		case "failure":
 			if (
@@ -342,17 +336,15 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
  */
 async function resolveHeadersAndContextOrAbort(
 	transportHeaders: HeadersInput | undefined,
-	callHeaders: HeadersRecord | undefined,
-	context: Record<string, ContextHeaderValue<string> | null> | undefined,
-	contextHeaders: Readonly<Record<string, string>> | undefined,
+	opts: CallOptions | undefined,
 	method: "GET" | "POST",
 	signal: AbortSignal | undefined,
 ): Promise<Headers> {
 	const resolving = resolveHeadersAndContext(
 		transportHeaders,
-		callHeaders,
-		context,
-		contextHeaders,
+		opts?.headers,
+		opts?.context,
+		opts?.contextHeaders,
 		method,
 		signal,
 	);
@@ -432,9 +424,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 		try {
 			headers = await resolveHeadersAndContextOrAbort(
 				options.headers,
-				opts?.headers,
-				opts?.context,
-				opts?.contextHeaders,
+				opts,
 				method,
 				signal,
 			);
@@ -587,22 +577,14 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 					body = method === "POST" ? serializeInput(input) : undefined;
 					headers = await resolveHeadersAndContextOrAbort(
 						options.headers,
-						opts?.headers,
-						opts?.context,
-						opts?.contextHeaders,
+						opts,
 						method,
 						controller.signal,
 					);
 					fetchFn = getFetch();
 				} catch (cause) {
 					if (stopped) return;
-					if (cause instanceof HeaderResolutionError) {
-						fail(
-							new RspcTransportError("failed to prepare subscription request", {
-								cause: cause.cause,
-							}),
-						);
-					} else if (
+					if (
 						cause instanceof RspcFrameworkError ||
 						cause instanceof RspcTransportError
 					) {
@@ -610,7 +592,8 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 					} else {
 						fail(
 							new RspcTransportError("failed to prepare subscription request", {
-								cause,
+								cause:
+									cause instanceof HeaderResolutionError ? cause.cause : cause,
 							}),
 						);
 					}
@@ -778,63 +761,26 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 
 					if (stopped) return;
 
-					if (readResult.done) {
-						let tail: string;
-						try {
-							tail = decoder.decode();
-						} catch (cause) {
-							fail(
-								new RspcTransportError(
-									"rspc SSE stream contained invalid UTF-8",
-									{
-										cause,
-										status: response.status,
-									},
-								),
-							);
-							return;
-						}
-						if (tail.length > 0) {
-							try {
-								parser.feed(tail);
-							} catch (cause) {
-								fail(
-									parserError ??
-										new RspcTransportError("rspc SSE parser failed", {
-											cause,
-											status: response.status,
-										}),
-								);
-								return;
-							}
-						}
-						if (processBatch()) return;
-						// PROTOCOL.md SSE-08 / CLIENT-04: EOF without terminal frame is truncation.
+					// Flush a pending UTF-8 sequence at EOF before checking for truncation.
+					if (!readResult.done && !readResult.value) continue;
+					let decoded: string;
+					try {
+						decoded = readResult.done
+							? decoder.decode()
+							: decoder.decode(readResult.value, { stream: true });
+					} catch (cause) {
 						fail(
 							new RspcTransportError(
-								"rspc stream ended without a terminal frame",
-								{ status: response.status },
+								"rspc SSE stream contained invalid UTF-8",
+								{
+									cause,
+									status: response.status,
+								},
 							),
 						);
 						return;
 					}
-
-					if (readResult.value) {
-						let decoded: string;
-						try {
-							decoded = decoder.decode(readResult.value, { stream: true });
-						} catch (cause) {
-							fail(
-								new RspcTransportError(
-									"rspc SSE stream contained invalid UTF-8",
-									{
-										cause,
-										status: response.status,
-									},
-								),
-							);
-							return;
-						}
+					if (!readResult.done || decoded.length > 0) {
 						try {
 							parser.feed(decoded);
 						} catch (cause) {
@@ -847,7 +793,19 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 							);
 							return;
 						}
-						if (processBatch()) return;
+					}
+					if (processBatch()) return;
+					if (readResult.done) {
+						// PROTOCOL.md SSE-08 / CLIENT-04: EOF without terminal frame is truncation.
+						fail(
+							new RspcTransportError(
+								"rspc stream ended without a terminal frame",
+								{
+									status: response.status,
+								},
+							),
+						);
+						return;
 					}
 				}
 			} finally {

@@ -241,6 +241,25 @@ fn source_maps_handle_non_monotonic_lines_and_import_types() {
     let parsed: serde_json::Value = serde_json::from_str(&map).unwrap();
     assert_eq!(parsed["version"], 3);
     assert_eq!(parsed["names"], serde_json::json!(["a_second", "z_first"]));
+    // Each procedure starts one tab in (VLQ "C" for column 1). Imports and
+    // blank lines shift the generated lines but must not receive mappings.
+    let mappings = parsed["mappings"].as_str().unwrap();
+    let mapped_lines: Vec<_> = mappings
+        .split(';')
+        .enumerate()
+        .filter(|(_, segment)| !segment.is_empty())
+        .map(|(line, segment)| {
+            assert!(segment.starts_with('C'));
+            d_ts.lines()
+                .nth(line)
+                .unwrap()
+                .trim()
+                .split(':')
+                .next()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(mapped_lines, ["a_second", "z_first"]);
 
     let _ = std::fs::remove_file(&bindings_path);
     let _ = std::fs::remove_file(&d_ts_path);
@@ -321,8 +340,7 @@ impl Drop for SourceMapOutput {
     }
 }
 
-fn export_with_source_maps(layout: Layout, tag: &str) -> SourceMapOutput {
-    let types = build_module_layout_router();
+fn export_with_source_maps(types: &Types, layout: Layout, tag: &str) -> SourceMapOutput {
     let dir = std::env::temp_dir().join(format!(
         "rspc_sm_{tag}_{}_{}",
         std::process::id(),
@@ -337,7 +355,7 @@ fn export_with_source_maps(layout: Layout, tag: &str) -> SourceMapOutput {
     Typescript::default()
         .layout(layout)
         .enable_source_maps()
-        .export_to(&bindings_path, &types)
+        .export_to(&bindings_path, types)
         .expect("source map export should succeed");
 
     let bindings = std::fs::read_to_string(&bindings_path).expect("bindings file should exist");
@@ -438,7 +456,11 @@ fn assert_typechecks(output: &SourceMapOutput) {
 
 #[test]
 fn source_maps_module_prefixed_name_imports_prefixed_types() {
-    let output = export_with_source_maps(Layout::ModulePrefixedName, "module_prefixed");
+    let output = export_with_source_maps(
+        &build_module_layout_router(),
+        Layout::ModulePrefixedName,
+        "module_prefixed",
+    );
 
     let roots = referenced_type_roots(&output.d_ts);
     assert!(
@@ -478,7 +500,11 @@ fn source_maps_module_prefixed_name_imports_prefixed_types() {
 
 #[test]
 fn source_maps_namespaces_import_the_namespace_root() {
-    let output = export_with_source_maps(Layout::Namespaces, "namespaces");
+    let output = export_with_source_maps(
+        &build_module_layout_router(),
+        Layout::Namespaces,
+        "namespaces",
+    );
 
     let roots = referenced_type_roots(&output.d_ts);
     assert!(
@@ -889,29 +915,7 @@ fn directional_export_source_maps_typecheck_across_layouts() {
         (Layout::ModulePrefixedName, "dir_prefixed"),
         (Layout::Namespaces, "dir_ns"),
     ] {
-        let dir = std::env::temp_dir().join(format!(
-            "rspc_sm_{tag}_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or_default()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        let bindings_path = dir.join("bindings.ts");
-
-        Typescript::default()
-            .layout(layout)
-            .enable_source_maps()
-            .export_to(&bindings_path, &types)
-            .expect("directional source map export should succeed");
-
-        let output = SourceMapOutput {
-            bindings: std::fs::read_to_string(&bindings_path).unwrap(),
-            d_ts: std::fs::read_to_string(dir.join("bindings_t.d.ts")).unwrap(),
-            dir,
-        };
-
+        let output = export_with_source_maps(&types, layout, tag);
         assert!(output.d_ts.contains("BidirectionalProfile_Deserialize"));
         assert!(output.d_ts.contains("BidirectionalProfile_Serialize"));
         assert!(!output

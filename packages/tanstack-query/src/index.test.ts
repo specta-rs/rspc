@@ -32,72 +32,29 @@ type AppError =
 type User = { id: number; name: string };
 type PostPage = { items: string[]; nextCursor: string | null };
 
+type Route<Kind, Input, Output> = {
+	kind: Kind;
+	input: Input;
+	output: Output;
+	error: AppError;
+};
+
 type TestProcedures = {
-	version: {
-		kind: "query";
-		input: null;
-		output: string;
-		error: AppError;
-	};
-	anyInput: {
-		kind: "query";
-		input: any;
-		output: string;
-		error: AppError;
-	};
-	unknownInput: {
-		kind: "query";
-		input: unknown;
-		output: string;
-		error: AppError;
-	};
+	version: Route<"query", null, string>;
+	anyInput: Route<"query", any, string>;
+	unknownInput: Route<"query", unknown, string>;
 	users: {
-		get: {
-			kind: "query";
-			input: { id: number };
-			output: User;
-			error: AppError;
-		};
-		list: {
-			kind: "query";
-			input: { limit: number; cursor: string | null };
-			output: PostPage;
-			error: AppError;
-		};
-		create: {
-			kind: "mutation";
-			input: { name: string };
-			output: User;
-			error: AppError;
-		};
-		reset: {
-			kind: "mutation";
-			input: null;
-			output: boolean;
-			error: AppError;
-		};
-		maybeUpdate: {
-			kind: "mutation";
-			input: { note: string } | null;
-			output: boolean;
-			error: AppError;
-		};
+		get: Route<"query", { id: number }, User>;
+		list: Route<"query", { limit: number; cursor: string | null }, PostPage>;
+		create: Route<"mutation", { name: string }, User>;
+		reset: Route<"mutation", null, boolean>;
+		maybeUpdate: Route<"mutation", { note: string } | null, boolean>;
 	};
 	newsletter: {
-		subscribe: {
-			kind: "mutation";
-			input: { email: string };
-			output: boolean;
-			error: AppError;
-		};
+		subscribe: Route<"mutation", { email: string }, boolean>;
 	};
 	events: {
-		ticks: {
-			kind: "subscription";
-			input: number;
-			output: number;
-			error: AppError;
-		};
+		ticks: Route<"subscription", number, number>;
 	};
 };
 
@@ -717,18 +674,12 @@ type AuthProcedure<Kind, Input = null, Output = string> = {
 };
 
 type ContextTestProcedures = {
-	publicInfo: {
-		kind: "query";
-		input: null;
-		output: string;
-		error: AppError;
-	};
-	publicEchoEnvelope: {
-		kind: "mutation";
-		input: { input: string; context: { auth: null } };
-		output: { input: string; context: { auth: null } };
-		error: AppError;
-	};
+	publicInfo: Route<"query", null, string>;
+	publicEchoEnvelope: Route<
+		"mutation",
+		{ input: string; context: { auth: null } },
+		{ input: string; context: { auth: null } }
+	>;
 	ctx: {
 		profile: {
 			kind: "query";

@@ -51,16 +51,13 @@ type SecondaryProcedures = {
 
 function makeMockClient(label: string) {
 	const fetchMock: FetchLike = async (url) => {
-		if (url.endsWith("/me")) {
-			return new Response(
-				JSON.stringify({ type: "ok", data: { id: 1, name: label } }),
-				{ status: 200, headers: { "Content-Type": "application/json" } },
-			);
-		}
-		return new Response(
-			JSON.stringify({ type: "ok", data: `health:${label}` }),
-			{ status: 200, headers: { "Content-Type": "application/json" } },
-		);
+		const data = url.endsWith("/me")
+			? { id: 1, name: label }
+			: `health:${label}`;
+		return new Response(JSON.stringify({ type: "ok", data }), {
+			status: 200,
+			headers: { "Content-Type": "application/json" },
+		});
 	};
 	return createClient<PrimaryProcedures>({
 		transport: httpTransport({ url: "http://test/rspc", fetch: fetchMock }),

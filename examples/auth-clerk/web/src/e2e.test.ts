@@ -1,6 +1,3 @@
-/// <reference types="node" />
-import { type ChildProcess, execFileSync, spawn } from "node:child_process";
-import { resolve } from "node:path";
 import {
 	isRspcError,
 	RspcDomainError,
@@ -8,7 +5,8 @@ import {
 	RspcMiddlewareError,
 } from "@rspc/client";
 import { MutationObserver, QueryClient } from "@tanstack/react-query";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { describe, expect, it } from "vitest";
+import { setupRustServer } from "../../../../packages/client/test/rust-server";
 import type { AppError, ClerkAuthError } from "./bindings";
 import { clerkAuthContext } from "./clerk-auth";
 import { createClerkRspc } from "./rspc";
@@ -28,62 +26,16 @@ interface HarnessInfo {
 	};
 }
 
-const repoRoot = resolve(import.meta.dirname, "../../../..");
-let harnessProc: ChildProcess | undefined;
 let harness: HarnessInfo;
-
-function resolveTargetDir(): string {
-	if (process.env.CARGO_TARGET_DIR) {
-		return resolve(repoRoot, process.env.CARGO_TARGET_DIR);
-	}
-	const raw = execFileSync(
-		"cargo",
-		["metadata", "--format-version", "1", "--no-deps"],
-		{ cwd: repoRoot, encoding: "utf8" },
-	);
-	return (JSON.parse(raw) as { target_directory: string }).target_directory;
-}
-
-beforeAll(async () => {
-	execFileSync(
-		"cargo",
-		["build", "-p", "example-auth-clerk", "--bin", "clerk_e2e_harness"],
-		{ cwd: repoRoot, stdio: "inherit" },
-	);
-
-	const ext = process.platform === "win32" ? ".exe" : "";
-	const bin = resolve(resolveTargetDir(), `debug/clerk_e2e_harness${ext}`);
-	const proc = spawn(bin, [], {
-		cwd: repoRoot,
-		stdio: ["pipe", "pipe", "inherit"],
-	});
-
-	harnessProc = proc;
-	harness = await new Promise<HarnessInfo>((resolveInfo, rejectInfo) => {
-		let buf = "";
-		const timer = setTimeout(
-			() => rejectInfo(new Error("timed out waiting for Clerk e2e_harness")),
-			60_000,
-		);
-		proc.stdout.on("data", (chunk: Buffer) => {
-			buf += chunk.toString("utf8");
-			const nl = buf.indexOf("\n");
-			if (nl !== -1) {
-				clearTimeout(timer);
-				resolveInfo(JSON.parse(buf.slice(0, nl).trim()) as HarnessInfo);
-			}
-		});
-		proc.once("exit", (code) => {
-			clearTimeout(timer);
-			rejectInfo(new Error(`Clerk e2e_harness exited early with code ${code}`));
-		});
-	});
-}, 180_000);
-
-afterAll(() => {
-	harnessProc?.stdin?.end();
-	harnessProc?.kill("SIGTERM");
-	harnessProc = undefined;
+setupRustServer({
+	packageName: "example-auth-clerk",
+	target: "--bin",
+	binary: "clerk_e2e_harness",
+	label: "Clerk e2e_harness",
+	timeoutMs: 60_000,
+	onReady(line) {
+		harness = JSON.parse(line) as HarnessInfo;
+	},
 });
 
 async function rejection<T extends Error>(
