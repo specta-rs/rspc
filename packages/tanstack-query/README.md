@@ -38,7 +38,7 @@ override:
 Alternatively, run `pnpm dedupe` and check that
 `pnpm why @tanstack/query-core` lists a single version.
 
-## Usage
+## Basic usage
 
 ```ts
 import { createTanstackQueryUtils } from "@rspc/tanstack-query";
@@ -47,3 +47,75 @@ const utils = createTanstackQueryUtils(client);
 
 useQuery(utils.post.byId.queryOptions({ id: 1 }));
 ```
+
+## React Context (`@rspc/tanstack-query/react`)
+
+For React applications and SSR frameworks, `@rspc/tanstack-query/react` exports
+`createRspcContext` (marked `"use client"` so the core `@rspc/tanstack-query`
+entry stays Server Component safe).
+
+```tsx
+"use client";
+
+import { createRspcContext } from "@rspc/tanstack-query/react";
+import type { Procedures } from "./bindings";
+
+export const { RspcProvider, useRspc, useRspcClient } =
+	createRspcContext<Procedures>();
+```
+
+Wrap your app in `<QueryClientProvider>` and `<RspcProvider client={client}>`,
+then read the memoized query helpers or raw client anywhere in the tree:
+
+```tsx
+"use client";
+
+import { useQuery } from "@tanstack/react-query";
+import { useRspc } from "./rspc/client";
+
+export function UserProfile({ id }: { id: number }) {
+	const rspc = useRspc();
+	const { data } = useQuery(rspc.users.byId.queryOptions({ id }));
+	return <p>{data?.name}</p>;
+}
+```
+
+## Next.js App Router / RSC prefetch
+
+Keep your client factory and `makeQueryClient` in a shared isomorphic module,
+use `React.cache()` on the server so each request gets its own `QueryClient` and
+`Client`, and dehydrate into `<HydrationBoundary>`:
+
+```ts
+// src/rspc/server.ts (Server Component module — no "use client")
+import { createTanstackQueryUtils } from "@rspc/tanstack-query";
+import { cache } from "react";
+import { createRspcClient, makeQueryClient } from "./shared";
+
+export const getQueryClient = cache(makeQueryClient);
+export const getServerRspc = cache(() =>
+	createTanstackQueryUtils(createRspcClient()),
+);
+```
+
+```tsx
+// app/page.tsx (Server Component)
+import { dehydrate, HydrationBoundary } from "@tanstack/react-query";
+import { getQueryClient, getServerRspc } from "../src/rspc/server";
+import { UserProfile } from "./user-profile";
+
+export default async function Page() {
+	const queryClient = getQueryClient();
+	const rspc = getServerRspc();
+
+	await queryClient.prefetchQuery(rspc.users.byId.queryOptions({ id: 1 }));
+
+	return (
+		<HydrationBoundary state={dehydrate(queryClient)}>
+			<UserProfile id={1} />
+		</HydrationBoundary>
+	);
+}
+```
+
+See `examples/nextjs` for a complete App Router example.

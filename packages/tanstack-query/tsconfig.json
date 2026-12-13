@@ -3,7 +3,8 @@
 	"compilerOptions": {
 		"rootDir": "..",
 		"outDir": "dist",
-		"declarationMap": true
+		"declarationMap": true,
+		"jsx": "react-jsx"
 	},
 	"include": ["src/**/*"],
 	"exclude": ["dist/**/*"]
