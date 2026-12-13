@@ -1,30 +1,30 @@
-import { NextPage } from "next";
-import Head from "next/head";
-import { useMutation } from "@tanstack/react-query";
-import { client } from "../src/rspc";
-import styles from "../styles/Home.module.css";
+"use client";
 
-const UsingUseMutation: NextPage = () => {
-	// The example router only declares `sendMsg` as a query, so we call it directly here.
+import { useMutation } from "@tanstack/react-query";
+import type { FormEvent } from "react";
+import { useRspcClient } from "../../src/rspc/client";
+import styles from "../../styles/Home.module.css";
+
+export default function UsingUseMutationPage() {
+	const client = useRspcClient();
+
+	// The example router only declares `sendMsg` as a query, so we call it through `useRspcClient()`.
 	// For a mutation procedure you would write:
-	//   useMutation(utils.sendMsg.mutationOptions())
+	//   const rspc = useRspc();
+	//   useMutation(rspc.sendMsg.mutationOptions());
 	const { mutate, data, isPending, error } = useMutation({
 		mutationFn: (message: string) => client.sendMsg.query(message),
 	});
 
-	const handleSubmit = async (
-		event: React.FormEvent<HTMLFormElement>,
-	): Promise<void> => {
+	const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
 		event.preventDefault();
-		mutate(event.currentTarget.message.value);
+		const formData = new FormData(event.currentTarget);
+		const message = String(formData.get("message") ?? "");
+		mutate(message);
 	};
 
 	return (
 		<div className={styles.container}>
-			<Head>
-				<title>Using useMutation | RSPC Example with Next.js</title>
-			</Head>
-
 			<main className={styles.main}>
 				<h1 className={styles.title}>
 					<code>useMutation</code>
@@ -37,7 +37,7 @@ const UsingUseMutation: NextPage = () => {
 						placeholder="Your message"
 						defaultValue="Hello from the client!"
 					/>
-					<button>Submit</button>
+					<button type="submit">Submit</button>
 				</form>
 
 				<p className={styles.description}>
@@ -48,6 +48,4 @@ const UsingUseMutation: NextPage = () => {
 			</main>
 		</div>
 	);
-};
-
-export default UsingUseMutation;
+}

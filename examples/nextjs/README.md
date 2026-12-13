@@ -1,19 +1,23 @@
-<h1 align="center">rspc - Example with Next.js</h1>
+<h1 align="center">rspc - Example with Next.js App Router</h1>
 <div align="center">
  <strong>
-   This example shows basic usage with Next.js and `@tanstack/react-query`.
+   This example shows SSR-safe usage with Next.js App Router, React Server Components,
+   <code>@rspc/tanstack-query/react</code>, and <code>@tanstack/react-query</code>.
  </strong>
 </div>
 
 <br />
 
-- `pages/__app.tsx` - Adds global provider
-- `pages/using-ssp.tsx` - Shows how to execuse queries server side
-- `pages/using-use-mutation.tsx` - Shows how to use `useMutation` hook
-- `pages/using-use-query.tsx` - Shows how to use `useQuery` hook
-- `pages/using-use-subscription.tsx` - Shows how to use `useSubscription` hook
-- `src/rspc.ts` - Shows how to set up RSPC client and hooks
+- `src/rspc/shared.ts` - Isomorphic client and `QueryClient` factories
+- `src/rspc/client.ts` - Client-only `createRspcContext<Procedures>()` (`RspcProvider`, `useRspc`, `useRspcClient`)
+- `src/rspc/server.ts` - Per-request `React.cache()` helpers for Server Components (`getQueryClient`, `getServerRspc`)
+- `app/providers.tsx` - Client `<QueryClientProvider>` and `<RspcProvider>` wrapper
+- `app/rsc-prefetch/page.tsx` - Server Component prefetching queries into `<HydrationBoundary>`
+- `app/using-use-query/page.tsx` - Client Component using `useRspc()` with `useQuery`
+- `app/using-use-mutation/page.tsx` - Client Component using `useRspcClient()` with `useMutation`
+- `app/using-use-subscription/page.tsx` - Client Component subscribing over SSE
 
 ## Getting started
 1. Run `pnpm i` in the repository root folder
-2. Start example projects with `pnpm examples dev`
+2. Start the Axum server with `cargo run -p example-axum`
+3. Start the Next.js app with `pnpm --filter @rspc/examples-nextjs dev`
