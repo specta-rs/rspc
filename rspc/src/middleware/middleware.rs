@@ -88,7 +88,7 @@ pub struct Middleware<
     TNextInput = TThisInput,
     TNextResult = TThisResult,
 > {
-    pub(crate) setup: Option<Box<dyn FnOnce(&mut State, ProcedureMeta) + 'static>>,
+    pub(crate) setup: Vec<Box<dyn FnOnce(&mut State, ProcedureMeta) + 'static>>,
     pub(crate) inner: Box<
         dyn FnOnce(
             MiddlewareHandler<TError, TNextCtx, TNextInput, TNextResult>,
@@ -113,7 +113,7 @@ where
             + 'static,
     ) -> Self {
         Self {
-            setup: None,
+            setup: Vec::new(),
             inner: Box::new(move |next| {
                 Arc::new(move |ctx, input, meta| {
                     let f = func(
@@ -131,9 +131,10 @@ where
         }
     }
 
-    // TODO: Allow multiple or error if defined multiple times?
+    /// Register a setup hook that runs when the router is built. Multiple calls chain in
+    /// registration order.
     pub fn setup(mut self, func: impl FnOnce(&mut State, ProcedureMeta) + 'static) -> Self {
-        self.setup = Some(Box::new(func));
+        self.setup.push(Box::new(func));
         self
     }
 }

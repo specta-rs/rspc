@@ -48,6 +48,24 @@ const utils = createTanstackQueryUtils(client);
 useQuery(utils.post.byId.queryOptions({ id: 1 }));
 ```
 
+## Streamed Subscriptions (`streamedQueryOptions`)
+
+Subscriptions can stream Server-Sent Events straight into TanStack Query cache via `experimental_streamedQuery`:
+
+```ts
+// Default: accumulates streamed chunks into `TOutput[]`
+const { data } = useQuery(utils.events.ticks.streamedQueryOptions(5));
+
+// Custom reducer: fold chunks into any accumulated shape
+const { data: total } = useQuery(
+	utils.events.ticks.streamedQueryOptions(5, {
+		initialValue: 0,
+		reducer: (acc, chunk) => acc + chunk,
+		refetchMode: "reset",
+	}),
+);
+```
+
 ## React Context (`@rspc/tanstack-query/react`)
 
 For React applications and SSR frameworks, `@rspc/tanstack-query/react` exports

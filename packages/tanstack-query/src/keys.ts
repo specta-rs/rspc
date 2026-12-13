@@ -10,6 +10,8 @@ export type RspcMutationKey = readonly unknown[];
 
 export type RspcSubscriptionKey = readonly unknown[];
 
+export type RspcStreamedQueryKey = readonly unknown[];
+
 export type TaggedQueryKey<TOutput, TError> = DataTag<
 	RspcQueryKey,
 	TOutput,
@@ -19,6 +21,12 @@ export type TaggedQueryKey<TOutput, TError> = DataTag<
 export type TaggedInfiniteQueryKey<TOutput, TPageParam, TError> = DataTag<
 	RspcInfiniteQueryKey,
 	InfiniteData<TOutput, TPageParam>,
+	TError
+>;
+
+export type TaggedStreamedQueryKey<TData, TError> = DataTag<
+	RspcStreamedQueryKey,
+	TData,
 	TError
 >;
 
@@ -81,4 +89,21 @@ export function buildSubscriptionKey(
 			? ({ type: "subscription" } as const)
 			: ({ type: "subscription", input } as const);
 	return [...baseKey, ...path, meta];
+}
+
+export function buildStreamedQueryKey<TData, TError>(
+	baseKey: readonly unknown[],
+	path: readonly string[],
+	input?: unknown,
+	skipped?: boolean,
+): TaggedStreamedQueryKey<TData, TError> {
+	const meta = skipped
+		? ({ type: "streamed", skipped: true } as const)
+		: input === undefined || input === null
+			? ({ type: "streamed" } as const)
+			: ({ type: "streamed", input } as const);
+	return [...baseKey, ...path, meta] as unknown as TaggedStreamedQueryKey<
+		TData,
+		TError
+	>;
 }

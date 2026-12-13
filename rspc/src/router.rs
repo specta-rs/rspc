@@ -42,7 +42,7 @@ pub struct Router<TCtx = ()> {
     setup: Vec<Box<dyn FnOnce(&mut State) + 'static>>,
     types: SpectaTypes,
     procedures: BTreeMap<Vec<Cow<'static, str>>, ErasedProcedure<TCtx>>,
-    errors: Vec<DuplicateProcedureKeyError>,
+    errors: Vec<RouterBuildError>,
     policy: RouterPolicy,
 }
 
@@ -70,12 +70,22 @@ impl<TCtx> Router<TCtx> {
         procedure: impl Into<ErasedProcedure<TCtx>>,
     ) -> Self {
         let key = key.into();
+        let caller = Location::caller().clone();
+
+        if let Some(reason) = validate_key_segment(&key) {
+            self.errors.push(RouterBuildError::InvalidProcedureKey {
+                path: vec![key],
+                reason,
+                location: caller,
+            });
+            return self;
+        }
 
         if let Some((_, original)) = self.procedures.iter().find(|(k, _)| k[0] == key) {
-            self.errors.push(DuplicateProcedureKeyError {
+            self.errors.push(RouterBuildError::DuplicateProcedureKey {
                 path: vec![key],
                 original: original.location,
-                duplicate: Location::caller().clone(),
+                duplicate: caller,
             });
         } else {
             let procedure = procedure.into();
@@ -176,21 +186,38 @@ impl<TCtx> Router<TCtx> {
     #[track_caller]
     pub fn nest(mut self, prefix: impl Into<Cow<'static, str>>, mut other: Self) -> Self {
         let prefix = prefix.into();
+        let caller = Location::caller().clone();
         other.bake_policy();
 
+        if let Some(reason) = validate_key_segment(&prefix) {
+            self.errors.push(RouterBuildError::InvalidProcedureKey {
+                path: vec![prefix.clone()],
+                reason,
+                location: caller,
+            });
+            self.errors.extend(
+                other
+                    .errors
+                    .into_iter()
+                    .map(|e| e.with_prefix(prefix.clone())),
+            );
+            return self;
+        }
+
         if let Some((_, original)) = self.procedures.iter().find(|(k, _)| k[0] == prefix) {
-            self.errors.push(DuplicateProcedureKeyError {
+            self.errors.push(RouterBuildError::DuplicateProcedureKey {
                 path: vec![prefix],
                 original: original.location,
-                duplicate: Location::caller().clone(),
+                duplicate: caller,
             });
         } else {
             self.setup.append(&mut other.setup);
-            self.errors.extend(other.errors.into_iter().map(|e| {
-                let mut path = vec![prefix.clone()];
-                path.extend(e.path);
-                DuplicateProcedureKeyError { path, ..e }
-            }));
+            self.errors.extend(
+                other
+                    .errors
+                    .into_iter()
+                    .map(|e| e.with_prefix(prefix.clone())),
+            );
             self.types.extend(&other.types);
             self.procedures
                 .extend(other.procedures.into_iter().map(|(k, v)| {
@@ -209,10 +236,23 @@ impl<TCtx> Router<TCtx> {
 
         for (k, original) in other.procedures.iter() {
             if let Some(new) = self.procedures.get(k) {
-                self.errors.push(DuplicateProcedureKeyError {
+                self.errors.push(RouterBuildError::DuplicateProcedureKey {
                     path: k.clone(),
                     original: original.location,
                     duplicate: new.location,
+                });
+            } else if let Some((existing_key, existing)) =
+                self.procedures.iter().find(|(ek, _)| paths_overlap(ek, k))
+            {
+                let conflict_path = if existing_key.len() <= k.len() {
+                    existing_key.clone()
+                } else {
+                    k.clone()
+                };
+                self.errors.push(RouterBuildError::DuplicateProcedureKey {
+                    path: conflict_path,
+                    original: existing.location,
+                    duplicate: original.location,
                 });
             }
         }
@@ -225,22 +265,41 @@ impl<TCtx> Router<TCtx> {
         self
     }
 
-    pub fn build(self) -> Result<(Procedures<TCtx>, Types), Vec<DuplicateProcedureKeyError>> {
+    pub fn build(self) -> Result<(Procedures<TCtx>, Types), Vec<RouterBuildError>> {
         self.build_with_state_inner(State::default())
     }
 
     // pub fn build_with_state(
     //     self,
     //     state: State,
-    // ) -> Result<(Procedures<TCtx>, Types), Vec<DuplicateProcedureKeyError>> {
+    // ) -> Result<(Procedures<TCtx>, Types), Vec<RouterBuildError>> {
     //     self.build_with_state_inner(state)
     // }
 
     fn build_with_state_inner(
         mut self,
         mut state: State,
-    ) -> Result<(Procedures<TCtx>, Types), Vec<DuplicateProcedureKeyError>> {
-        if self.errors.len() > 0 {
+    ) -> Result<(Procedures<TCtx>, Types), Vec<RouterBuildError>> {
+        if !self.errors.is_empty() {
+            return Err(self.errors);
+        }
+
+        // Detect distinct key paths that flatten to the same wire key (for example
+        // `.procedure("users.get", ..)` and `.nest("users", ..procedure("get", ..))`).
+        let mut seen_flat: HashMap<Cow<'static, str>, Location<'static>> = HashMap::new();
+        for (key, proc) in &self.procedures {
+            let full_key = get_flattened_name(key);
+            if let Some(&original) = seen_flat.get(&full_key) {
+                self.errors.push(RouterBuildError::DuplicateProcedureKey {
+                    path: key.clone(),
+                    original,
+                    duplicate: proc.location,
+                });
+            } else {
+                seen_flat.insert(full_key, proc.location);
+            }
+        }
+        if !self.errors.is_empty() {
             return Err(self.errors);
         }
 
@@ -339,32 +398,132 @@ fn get_flattened_name(name: &Vec<Cow<'static, str>>) -> Cow<'static, str> {
     }
 }
 
-pub struct DuplicateProcedureKeyError {
-    path: Vec<Cow<'static, str>>,
-    original: Location<'static>,
-    duplicate: Location<'static>,
+const RESERVED_JS_SEGMENTS: &[&str] = &[
+    "then",
+    "toJSON",
+    "toString",
+    "valueOf",
+    "__proto__",
+    "constructor",
+    "prototype",
+];
+
+fn validate_key_segment(segment: &str) -> Option<&'static str> {
+    if segment.is_empty() {
+        return Some("procedure key segment must not be empty");
+    }
+    if segment.contains('/') {
+        return Some("procedure key must not contain '/' (PROTOCOL.md HTTP-01)");
+    }
+    if segment.split('.').any(str::is_empty) {
+        return Some("procedure key must not contain empty dot-separated segments");
+    }
+    if segment
+        .split('.')
+        .any(|sub| RESERVED_JS_SEGMENTS.contains(&sub))
+    {
+        return Some(
+            "procedure key segment conflicts with a reserved JavaScript proxy or Object property",
+        );
+    }
+    None
 }
 
-impl fmt::Debug for DuplicateProcedureKeyError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(
-            f,
-            "Duplicate procedure at path {:?}. Original: {}:{}:{} Duplicate: {}:{}:{}",
-            self.path,
-            self.original.file(),
-            self.original.line(),
-            self.original.column(),
-            self.duplicate.file(),
-            self.duplicate.line(),
-            self.duplicate.column()
-        )
+fn paths_overlap(a: &[Cow<'static, str>], b: &[Cow<'static, str>]) -> bool {
+    let min_len = a.len().min(b.len());
+    min_len > 0 && a[..min_len] == b[..min_len]
+}
+
+/// Error returned by [`Router::build`] when procedure keys are duplicated or invalid.
+#[derive(Clone, PartialEq, Eq)]
+pub enum RouterBuildError {
+    /// Two procedures or nested routers conflict at the same path or flattened key.
+    DuplicateProcedureKey {
+        path: Vec<Cow<'static, str>>,
+        original: Location<'static>,
+        duplicate: Location<'static>,
+    },
+    /// A procedure key or nest prefix is empty, contains `/`, has empty dot segments, or uses a
+    /// reserved JavaScript proxy / Object property name.
+    InvalidProcedureKey {
+        path: Vec<Cow<'static, str>>,
+        reason: &'static str,
+        location: Location<'static>,
+    },
+}
+
+impl RouterBuildError {
+    fn with_prefix(self, prefix: Cow<'static, str>) -> Self {
+        match self {
+            Self::DuplicateProcedureKey {
+                path,
+                original,
+                duplicate,
+            } => {
+                let mut full = vec![prefix];
+                full.extend(path);
+                Self::DuplicateProcedureKey {
+                    path: full,
+                    original,
+                    duplicate,
+                }
+            }
+            Self::InvalidProcedureKey {
+                path,
+                reason,
+                location,
+            } => {
+                let mut full = vec![prefix];
+                full.extend(path);
+                Self::InvalidProcedureKey {
+                    path: full,
+                    reason,
+                    location,
+                }
+            }
+        }
     }
 }
 
-impl fmt::Display for DuplicateProcedureKeyError {
+impl fmt::Debug for RouterBuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateProcedureKey {
+                path,
+                original,
+                duplicate,
+            } => writeln!(
+                f,
+                "Duplicate procedure at path {:?}. Original: {}:{}:{} Duplicate: {}:{}:{}",
+                path,
+                original.file(),
+                original.line(),
+                original.column(),
+                duplicate.file(),
+                duplicate.line(),
+                duplicate.column()
+            ),
+            Self::InvalidProcedureKey {
+                path,
+                reason,
+                location,
+            } => writeln!(
+                f,
+                "Invalid procedure key at path {:?}: {}. Location: {}:{}:{}",
+                path,
+                reason,
+                location.file(),
+                location.line(),
+                location.column()
+            ),
+        }
+    }
+}
+
+impl fmt::Display for RouterBuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{self:?}")
     }
 }
 
-impl std::error::Error for DuplicateProcedureKeyError {}
+impl std::error::Error for RouterBuildError {}

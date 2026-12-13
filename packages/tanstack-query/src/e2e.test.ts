@@ -152,5 +152,14 @@ describe("E2E: @rspc/tanstack-query + QueryClient against real rspc-axum server"
 			});
 		});
 		expect(ticks).toEqual([0, 1, 2]);
+
+		// Streamed subscription via TanStack Query `experimental_streamedQuery`
+		const streamed = await queryClient.fetchQuery(
+			rspc.events.ticks.streamedQueryOptions(4),
+		);
+		expect(streamed).toEqual([0, 1, 2, 3]);
+		expect(
+			queryClient.getQueryData(rspc.events.ticks.streamedQueryKey(4)),
+		).toEqual([0, 1, 2, 3]);
 	});
 });

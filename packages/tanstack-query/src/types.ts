@@ -25,6 +25,7 @@ import type {
 	RspcSubscriptionKey,
 	TaggedInfiniteQueryKey,
 	TaggedQueryKey,
+	TaggedStreamedQueryKey,
 } from "./keys";
 
 type IsAny<T> = 0 extends 1 & T ? true : false;
@@ -457,11 +458,55 @@ export interface MutationProcedureUtils<P extends Procedure> {
 	>;
 }
 
+/** How `streamedQueryOptions` behaves on subsequent refetches (TanStack Query `streamedQuery`). */
+export type StreamedQueryRefetchMode = "append" | "reset" | "replace";
+
+export type RspcStreamedDefaultQueryOptions<
+	TAccumulated,
+	TError,
+	TData,
+	TQueryKey extends QueryKey,
+> = RspcUndefinedInitialDataQueryOptions<
+	TAccumulated,
+	TError,
+	TData,
+	TQueryKey
+> & {
+	/** How refetches update existing streamed data (`"reset"` default, `"append"`, or `"replace"`). */
+	refetchMode?: StreamedQueryRefetchMode | undefined;
+	reducer?: never;
+	initialValue?: never;
+};
+
+export type RspcStreamedReducerQueryOptions<
+	TChunk,
+	TAccumulated,
+	TError,
+	TData,
+	TQueryKey extends QueryKey,
+> = RspcUndefinedInitialDataQueryOptions<
+	TAccumulated,
+	TError,
+	TData,
+	TQueryKey
+> & {
+	/** How refetches update existing streamed data (`"reset"` default, `"append"`, or `"replace"`). */
+	refetchMode?: StreamedQueryRefetchMode | undefined;
+	/** Custom reducer folding each streamed chunk into the accumulated query cache value. */
+	reducer: (acc: TAccumulated, chunk: TChunk) => TAccumulated;
+	/** Initial accumulated value before the first chunk arrives (and returned on empty streams). */
+	initialValue: TAccumulated;
+};
+
 export interface SubscriptionProcedureUtils<P extends Procedure> {
 	/** Path prefix key for this procedure. */
 	pathKey(): RspcPathKey;
 	/** Deterministic key for hashing subscription identity in effects (`hashKey`). */
 	subscriptionKey(...args: [input?: P["input"]]): RspcSubscriptionKey;
+	/** `DataTag`-typed query key for a `streamedQueryOptions` cache entry. */
+	streamedQueryKey<TAccumulated = P["output"][]>(
+		...args: [input?: P["input"]]
+	): TaggedStreamedQueryKey<TAccumulated, RspcError<P["error"]>>;
 	/** Subscribe over SSE; passing `skipToken` as input returns a no-op handle without connecting. */
 	subscribe(
 		...args: [
@@ -469,6 +514,100 @@ export interface SubscriptionProcedureUtils<P extends Procedure> {
 			opts?: SubscriptionOptions<P["output"], P["error"]>,
 		]
 	): Unsubscribable;
+
+	/** Build skipped streamed query options when `skipToken` is passed directly. */
+	streamedQueryOptions<TAccumulated = P["output"][], TData = TAccumulated>(
+		input: SkipToken,
+		opts?:
+			| RspcStreamedDefaultQueryOptions<
+					TAccumulated,
+					P["error"],
+					TData,
+					TaggedStreamedQueryKey<TAccumulated, RspcError<P["error"]>>
+			  >
+			| RspcStreamedReducerQueryOptions<
+					P["output"],
+					TAccumulated,
+					P["error"],
+					TData,
+					TaggedStreamedQueryKey<TAccumulated, RspcError<P["error"]>>
+			  >,
+	): RspcSkipTokenQueryOptionsResult<
+		TAccumulated,
+		P["error"],
+		TData,
+		TaggedStreamedQueryKey<TAccumulated, RspcError<P["error"]>>
+	>;
+	/** Build TanStack Query v5 `experimental_streamedQuery` options with a custom `reducer` and `initialValue`. */
+	streamedQueryOptions<TAccumulated, TData = TAccumulated>(
+		...args: [
+			...QueryInputArg<P["input"]>,
+			opts: RspcStreamedReducerQueryOptions<
+				P["output"],
+				TAccumulated,
+				P["error"],
+				TData,
+				TaggedStreamedQueryKey<TAccumulated, RspcError<P["error"]>>
+			>,
+		]
+	): RspcQueryOptionsResult<
+		TAccumulated,
+		P["error"],
+		TData,
+		TaggedStreamedQueryKey<TAccumulated, RspcError<P["error"]>>
+	>;
+	/** Build TanStack Query v5 `experimental_streamedQuery` options accumulating streamed items into `P["output"][]`. */
+	streamedQueryOptions<TData = P["output"][]>(
+		...args: [
+			...QueryInputArg<P["input"]>,
+			opts?: RspcStreamedDefaultQueryOptions<
+				P["output"][],
+				P["error"],
+				TData,
+				TaggedStreamedQueryKey<P["output"][], RspcError<P["error"]>>
+			>,
+		]
+	): RspcQueryOptionsResult<
+		P["output"][],
+		P["error"],
+		TData,
+		TaggedStreamedQueryKey<P["output"][], RspcError<P["error"]>>
+	>;
+	/** Build streamed query options supporting `skipToken` as input with a custom `reducer`. */
+	streamedQueryOptions<TAccumulated, TData = TAccumulated>(
+		...args: [
+			...QueryInputOrSkipArg<P["input"]>,
+			opts: RspcStreamedReducerQueryOptions<
+				P["output"],
+				TAccumulated,
+				P["error"],
+				TData,
+				TaggedStreamedQueryKey<TAccumulated, RspcError<P["error"]>>
+			>,
+		]
+	): RspcSkipTokenQueryOptionsResult<
+		TAccumulated,
+		P["error"],
+		TData,
+		TaggedStreamedQueryKey<TAccumulated, RspcError<P["error"]>>
+	>;
+	/** Build streamed query options supporting `skipToken` as input (default array accumulation). */
+	streamedQueryOptions<TData = P["output"][]>(
+		...args: [
+			...QueryInputOrSkipArg<P["input"]>,
+			opts?: RspcStreamedDefaultQueryOptions<
+				P["output"][],
+				P["error"],
+				TData,
+				TaggedStreamedQueryKey<P["output"][], RspcError<P["error"]>>
+			>,
+		]
+	): RspcSkipTokenQueryOptionsResult<
+		P["output"][],
+		P["error"],
+		TData,
+		TaggedStreamedQueryKey<P["output"][], RspcError<P["error"]>>
+	>;
 }
 
 export interface NamespaceUtils {

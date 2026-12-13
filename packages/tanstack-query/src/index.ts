@@ -1,5 +1,6 @@
 import { type Client, type Procedures, traverseClient } from "@rspc/client";
 import {
+	experimental_streamedQuery,
 	type QueryFilters,
 	type QueryFunctionContext,
 	type SkipToken,
@@ -10,11 +11,13 @@ import {
 	buildMutationKey,
 	buildPathKey,
 	buildQueryKey,
+	buildStreamedQueryKey,
 	buildSubscriptionKey,
 } from "./keys";
 import type {
 	CreateTanstackQueryUtilsOptions,
 	RspcCallOptions,
+	StreamedQueryRefetchMode,
 	TanstackQueryUtils,
 } from "./types";
 
@@ -34,6 +37,8 @@ type MethodName =
 	| "mutationKey"
 	| "mutationOptions"
 	| "subscriptionKey"
+	| "streamedQueryKey"
+	| "streamedQueryOptions"
 	| "subscribe";
 
 const UTIL_METHODS = new Set<string>([
@@ -47,8 +52,117 @@ const UTIL_METHODS = new Set<string>([
 	"mutationKey",
 	"mutationOptions",
 	"subscriptionKey",
+	"streamedQueryKey",
+	"streamedQueryOptions",
 	"subscribe",
 ]);
+
+function subscriptionToAsyncIterable<T>(
+	start: (handlers: {
+		onData: (value: T) => void;
+		onError: (err: unknown) => void;
+		onComplete: () => void;
+	}) => { unsubscribe: () => void },
+	signal: AbortSignal | undefined,
+): AsyncIterable<T> {
+	return {
+		[Symbol.asyncIterator](): AsyncIterator<T> {
+			const queue: T[] = [];
+			let waiter: {
+				resolve: (result: IteratorResult<T>) => void;
+				reject: (reason: unknown) => void;
+			} | null = null;
+			let completed = false;
+			let hasError = false;
+			let errorValue: unknown;
+			let closed = false;
+
+			const cleanup = () => {
+				if (closed) return;
+				closed = true;
+				completed = true;
+				signal?.removeEventListener("abort", onAbort);
+				sub.unsubscribe();
+				if (waiter) {
+					const pending = waiter;
+					waiter = null;
+					pending.resolve({ value: undefined as never, done: true });
+				}
+			};
+
+			const onAbort = () => {
+				cleanup();
+			};
+
+			const sub = start({
+				onData(value) {
+					if (closed || completed || hasError) return;
+					if (waiter) {
+						const pending = waiter;
+						waiter = null;
+						pending.resolve({ value, done: false });
+					} else {
+						queue.push(value);
+					}
+				},
+				onError(err) {
+					if (closed || completed || hasError) return;
+					hasError = true;
+					errorValue = err;
+					signal?.removeEventListener("abort", onAbort);
+					if (waiter) {
+						const pending = waiter;
+						waiter = null;
+						pending.reject(err);
+					}
+				},
+				onComplete() {
+					if (closed || completed || hasError) return;
+					completed = true;
+					signal?.removeEventListener("abort", onAbort);
+					if (waiter) {
+						const pending = waiter;
+						waiter = null;
+						pending.resolve({ value: undefined as never, done: true });
+					}
+				},
+			});
+
+			if (signal) {
+				if (signal.aborted) {
+					cleanup();
+				} else {
+					signal.addEventListener("abort", onAbort, { once: true });
+				}
+			}
+
+			return {
+				next(): Promise<IteratorResult<T>> {
+					if (queue.length > 0) {
+						const value = queue.shift() as T;
+						return Promise.resolve({ value, done: false });
+					}
+					if (hasError) {
+						const err = errorValue;
+						hasError = false;
+						completed = true;
+						return Promise.reject(err);
+					}
+					if (completed || closed) {
+						return Promise.resolve({ value: undefined as never, done: true });
+					}
+					return new Promise<IteratorResult<T>>((resolve, reject) => {
+						waiter = { resolve, reject };
+					});
+				},
+				return(): Promise<IteratorResult<T>> {
+					cleanup();
+					return Promise.resolve({ value: undefined as never, done: true });
+				},
+			};
+		},
+	};
+}
 
 function isSkipToken(value: unknown): value is SkipToken {
 	// Recognise both the local `skipToken` and a `skipToken` symbol imported from
@@ -249,6 +363,77 @@ export function createTanstackQueryUtils<P extends Procedures>(
 			case "subscriptionKey": {
 				const [input] = args;
 				return buildSubscriptionKey(baseKey, path, input);
+			}
+
+			case "streamedQueryKey": {
+				const [input] = args;
+				return buildStreamedQueryKey(baseKey, path, input);
+			}
+
+			case "streamedQueryOptions": {
+				const [input, opts] = args as [unknown, Record<string, any>?];
+				const isSkipped = isSkipToken(input);
+				const {
+					rspc: rspcOpts,
+					refetchMode,
+					reducer,
+					initialValue,
+					...rest
+				} = (opts ?? {}) as {
+					rspc?: RspcCallOptions | undefined;
+					refetchMode?: StreamedQueryRefetchMode | undefined;
+					reducer?: ((acc: unknown, chunk: unknown) => unknown) | undefined;
+					initialValue?: unknown;
+					[key: string]: unknown;
+				};
+				const queryKey = buildStreamedQueryKey(
+					baseKey,
+					path,
+					isSkipped ? undefined : input,
+					isSkipped,
+				);
+
+				if (isSkipped) {
+					return {
+						...rest,
+						queryKey,
+						queryFn: input,
+					};
+				}
+
+				const streamFn = (ctx: QueryFunctionContext) => {
+					const signal = ctx.signal;
+					const proc = traverseClient(client, path) as {
+						subscribe: (
+							input: unknown,
+							subOpts?: Record<string, unknown>,
+						) => { unsubscribe: () => void };
+					};
+					return subscriptionToAsyncIterable(
+						(handlers) =>
+							proc.subscribe(input, {
+								...rspcOpts,
+								...handlers,
+								signal,
+							}),
+						signal,
+					);
+				};
+
+				const streamedParams: Record<string, unknown> = { streamFn };
+				if (refetchMode !== undefined) {
+					streamedParams.refetchMode = refetchMode;
+				}
+				if (reducer !== undefined) {
+					streamedParams.reducer = reducer;
+					streamedParams.initialValue = initialValue;
+				}
+
+				return {
+					...rest,
+					queryKey,
+					queryFn: experimental_streamedQuery(streamedParams as any),
+				};
 			}
 
 			case "subscribe": {

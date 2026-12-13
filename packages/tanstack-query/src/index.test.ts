@@ -426,6 +426,150 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 		expect(await Promise.resolve(tenantA)).toBe(tenantA);
 		expect(JSON.stringify({ utils: tenantA })).toBe("{}");
 	});
+
+	it("streams SSE subscriptions via streamedQueryOptions with default array, custom reducer, refetchMode, skipToken, errors, and cancellation", async () => {
+		let abortCount = 0;
+		let callIndex = 0;
+
+		const fetchMock: FetchLike = async (url, init) => {
+			callIndex++;
+			const currentCall = callIndex;
+			const input = JSON.parse(
+				new URL(url, "http://test").searchParams.get("input")!,
+			) as number;
+
+			// Input -1 returns a mid-stream domain error.
+			if (input === -1) {
+				const body = new ReadableStream({
+					start(controller) {
+						const enc = new TextEncoder();
+						controller.enqueue(enc.encode('data: {"type":"ok","data":10}\n\n'));
+						controller.enqueue(
+							enc.encode(
+								'data: {"type":"error","error":{"code":"EmptyName"}}\n\n',
+							),
+						);
+						controller.close();
+					},
+				});
+				return new Response(body, {
+					status: 200,
+					headers: { "Content-Type": "text/event-stream" },
+				});
+			}
+
+			// Input 99 stays open until aborted to test cancellation cleanup.
+			if (input === 99) {
+				const body = new ReadableStream({
+					start(controller) {
+						const enc = new TextEncoder();
+						controller.enqueue(enc.encode('data: {"type":"ok","data":1}\n\n'));
+						init?.signal?.addEventListener("abort", () => {
+							abortCount++;
+							try {
+								controller.close();
+							} catch {}
+						});
+					},
+					cancel() {
+						abortCount++;
+					},
+				});
+				return new Response(body, {
+					status: 200,
+					headers: { "Content-Type": "text/event-stream" },
+				});
+			}
+
+			// Normal finite stream: emits `currentCall * 10 + i` for i in 0..input.
+			const body = new ReadableStream({
+				start(controller) {
+					const enc = new TextEncoder();
+					for (let i = 0; i < input; i++) {
+						controller.enqueue(
+							enc.encode(
+								`data: {"type":"ok","data":${currentCall * 10 + i}}\n\n`,
+							),
+						);
+					}
+					controller.enqueue(enc.encode('data: {"type":"done"}\n\n'));
+					controller.close();
+				},
+			});
+			return new Response(body, {
+				status: 200,
+				headers: { "Content-Type": "text/event-stream" },
+			});
+		};
+
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({ url: "http://test/rspc", fetch: fetchMock }),
+		});
+		const rspc = createTanstackQueryUtils(client);
+		const queryClient = new QueryClient({
+			defaultOptions: { queries: { retry: false } },
+		});
+
+		// 1. Default array accumulation + DataTag-typed getQueryData
+		const first = await queryClient.fetchQuery(
+			rspc.events.ticks.streamedQueryOptions(3),
+		);
+		expect(first).toEqual([10, 11, 12]);
+		const cached = queryClient.getQueryData(
+			rspc.events.ticks.streamedQueryKey(3),
+		);
+		expectTypeOf(cached).toEqualTypeOf<number[] | undefined>();
+		expect(cached).toEqual([10, 11, 12]);
+
+		// 2. refetchMode: "append" appends subsequent stream items onto existing cache data
+		const appended = await queryClient.fetchQuery(
+			rspc.events.ticks.streamedQueryOptions(3, { refetchMode: "append" }),
+		);
+		expect(appended).toEqual([10, 11, 12, 20, 21, 22]);
+
+		// 3. Custom reducer + initialValue folds streamed items into a scalar
+		const sum = await queryClient.fetchQuery(
+			rspc.events.ticks.streamedQueryOptions(2, {
+				initialValue: 100,
+				reducer: (acc: number, chunk: number) => acc + chunk,
+			}),
+		);
+		expectTypeOf(sum).toEqualTypeOf<number>();
+		expect(sum).toBe(100 + 30 + 31);
+
+		// 4. skipToken skips fetching completely
+		const callsBeforeSkip = callIndex;
+		const skippedOpts = rspc.events.ticks.streamedQueryOptions(skipToken);
+		expect(skippedOpts.queryFn).toBe(skipToken);
+		expect(skippedOpts.queryKey).toEqual([
+			"rspc",
+			"events",
+			"ticks",
+			{ type: "streamed", skipped: true },
+		]);
+		expect(callIndex).toBe(callsBeforeSkip);
+
+		// 5. Mid-stream domain error rejects with typed RspcError
+		await expect(
+			queryClient.fetchQuery(rspc.events.ticks.streamedQueryOptions(-1)),
+		).rejects.toSatisfy(
+			(err: unknown) =>
+				isRspcError<AppError>(err) &&
+				err.kind === "domain" &&
+				err.error.code === "EmptyName",
+		);
+
+		// 6. Cancelling a streaming query aborts the underlying SSE fetch
+		const pending = queryClient.fetchQuery(
+			rspc.events.ticks.streamedQueryOptions(99),
+		);
+		await new Promise((r) => setTimeout(r, 20));
+		await queryClient.cancelQueries({
+			queryKey: rspc.events.ticks.streamedQueryKey(99),
+		});
+		await pending.catch(() => {});
+		expect(abortCount).toBeGreaterThanOrEqual(1);
+	});
 });
 
 // Compile-time check only — never executes React hooks outside a component.
@@ -512,6 +656,32 @@ function useTypeChecks(
 	m3.mutate();
 	m3.mutate(null);
 	m3.mutate({ note: "hi" });
+
+	// Streamed subscription query options: default array, custom reducer, skipToken, Suspense
+	const st1 = useQuery(rspc.events.ticks.streamedQueryOptions(5));
+	expectTypeOf(st1.data).toEqualTypeOf<number[] | undefined>();
+	expectTypeOf(st1.error).toEqualTypeOf<RspcError<AppError> | null>();
+
+	const st2 = useQuery(
+		rspc.events.ticks.streamedQueryOptions(5, {
+			initialValue: 0,
+			reducer: (acc, chunk) => acc + chunk,
+		}),
+	);
+	expectTypeOf(st2.data).toEqualTypeOf<number | undefined>();
+
+	const stSkip = useQuery(
+		rspc.events.ticks.streamedQueryOptions(
+			maybeId !== undefined ? maybeId : skipToken,
+		),
+	);
+	expectTypeOf(stSkip.data).toEqualTypeOf<number[] | undefined>();
+
+	const stSusp = useSuspenseQuery(rspc.events.ticks.streamedQueryOptions(5));
+	expectTypeOf(stSusp.data).toEqualTypeOf<number[]>();
+
+	// @ts-expect-error skipToken is disallowed in useSuspenseQuery for streamed queries
+	useSuspenseQuery(rspc.events.ticks.streamedQueryOptions(skipToken));
 }
 
 describe("@rspc/tanstack-query type-level compatibility with @tanstack/react-query v5", () => {

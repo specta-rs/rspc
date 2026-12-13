@@ -15,7 +15,6 @@
 
 pub mod middleware;
 
-mod as_date;
 mod error;
 mod extension;
 mod languages;
@@ -25,7 +24,6 @@ mod stream;
 pub mod testing;
 mod types;
 
-pub use as_date::AsDate;
 pub use error::Error;
 pub use extension::Extension;
 #[allow(unused)]
@@ -33,7 +31,7 @@ pub use languages::*;
 pub use procedure::{
     ErasedProcedure, Procedure, ProcedureBuilder, ProcedureMeta, ResolverInput, ResolverOutput,
 };
-pub use router::Router;
+pub use router::{Router, RouterBuildError};
 pub use stream::Stream;
 pub use testing::{TestCaller, TestError};
 pub use types::{ProcedureInfo, Types};

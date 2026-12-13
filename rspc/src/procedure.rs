@@ -124,11 +124,10 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
         TCtx: 'static,
     {
         Procedure {
-            build: Box::new(move |mut setups| {
-                if let Some(setup) = mw.setup {
-                    setups.push(setup);
-                }
-                (self.build)(setups)
+            build: Box::new(move |setups| {
+                let mut all_setups = mw.setup;
+                all_setups.extend(setups);
+                (self.build)(all_setups)
             }),
             phantom: PhantomData,
         }

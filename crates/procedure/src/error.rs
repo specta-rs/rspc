@@ -125,6 +125,11 @@ impl ResolverError {
         Self(Box::new(ErrorInternal { value, err: source }))
     }
 
+    /// Construct a [`ResolverError`] from a serializable error value with no underlying source error.
+    pub fn from_value<T: Serialize + Send + 'static>(value: T) -> Self {
+        Self::new(value, None::<std::convert::Infallible>)
+    }
+
     /// TODO
     pub fn value(&self) -> impl Serialize + '_ {
         self.0.value()
