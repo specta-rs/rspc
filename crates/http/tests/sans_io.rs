@@ -9,10 +9,12 @@ use std::{collections::HashMap, sync::Arc};
 
 use rspc_http::{
     apply_sse_headers, evaluate_head, format_panic, handle_immediate_error,
+    handle_immediate_error_with_limit,
     http::{header, HeaderMap, HeaderValue, Method, Request, Response, StatusCode},
-    normalize_prefix, BodyReader, HeadDecision, SseFramer, UnaryCollector, UnaryStep,
-    JSON_CACHE_CONTROL, JSON_CONTENT_TYPE, SSE_CACHE_CONTROL, SSE_KEEPALIVE_COMMENT,
-    SSE_X_ACCEL_BUFFERING,
+    lookup_procedure, normalize_prefix, timeout_response, unavailable_response, BodyReader,
+    HeadDecision, SseFramer, UnaryCollector, UnaryStep, DEFAULT_BODY_LIMIT,
+    DEFAULT_MAX_CONCURRENT_MUTATIONS, DEFAULT_RESPONSE_LIMIT, JSON_CACHE_CONTROL,
+    JSON_CONTENT_TYPE, SSE_CACHE_CONTROL, SSE_KEEPALIVE_COMMENT, SSE_X_ACCEL_BUFFERING,
 };
 use rspc_procedure::{
     DynOutput, Procedure, ProcedureError, ProcedureKind, ProcedureStream, Procedures,
@@ -395,11 +397,13 @@ fn sse_01_to_09_headers_and_framer_state_machine() {
 
     // Clean stream: ok, done, then None forever (SSE-03, SSE-04, SSE-07)
     let mut f = SseFramer::new();
+    assert!(!f.is_finished());
     let mut v1 = 1u32;
     let f1 = f
         .on_next(Some(Ok(DynOutput::new_serialize(&mut v1))))
         .unwrap();
     assert!(!f1.is_terminal);
+    assert!(!f.is_finished());
     assert_eq!(
         String::from_utf8(f1.into_sse_bytes()).unwrap(),
         "data: {\"type\":\"ok\",\"data\":1}\n\n"
@@ -514,4 +518,285 @@ fn in_05_invalid_content_length_is_rejected_without_reading_body() {
         panic!("expected 413 for duplicate Content-Length");
     };
     assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[test]
+fn lim_01_03_04_timeout_and_unavailable_responses() {
+    assert_eq!(DEFAULT_BODY_LIMIT, 2 * 1024 * 1024);
+    assert_eq!(DEFAULT_RESPONSE_LIMIT, 8 * 1024 * 1024);
+    assert_eq!(DEFAULT_MAX_CONCURRENT_MUTATIONS, 256);
+
+    let timeout = timeout_response();
+    assert_eq!(timeout.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(timeout.headers()[header::CONTENT_TYPE], JSON_CONTENT_TYPE);
+    assert_eq!(timeout.headers()[header::CACHE_CONTROL], JSON_CACHE_CONTROL);
+    assert_eq!(
+        parse_json(&timeout),
+        json!({ "type": "failure", "code": "Timeout", "message": "procedure timed out" })
+    );
+
+    let unavailable = unavailable_response();
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        unavailable.headers()[header::CONTENT_TYPE],
+        JSON_CONTENT_TYPE
+    );
+    assert_eq!(
+        unavailable.headers()[header::CACHE_CONTROL],
+        JSON_CACHE_CONTROL
+    );
+    assert_eq!(
+        parse_json(&unavailable),
+        json!({ "type": "failure", "code": "Unavailable", "message": "service unavailable" })
+    );
+}
+
+#[test]
+fn lim_02_unary_and_immediate_response_limits() {
+    // Ok envelope exact boundary: `{"type":"ok","data":"abcd"}` is 27 bytes.
+    let mut val = "abcd".to_string();
+    let expected_ok_len = r#"{"type":"ok","data":"abcd"}"#.len();
+    assert_eq!(expected_ok_len, 27);
+
+    let mut exact = UnaryCollector::with_response_limit(Some(expected_ok_len));
+    assert!(matches!(
+        exact.on_next(Some(Ok(DynOutput::new_serialize(&mut val)))),
+        UnaryStep::PollEnd
+    ));
+    let UnaryStep::Respond {
+        response,
+        log_error,
+    } = exact.on_next(None)
+    else {
+        panic!("expected Respond");
+    };
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(log_error.is_none());
+    assert_eq!(
+        parse_json(&response),
+        json!({ "type": "ok", "data": "abcd" })
+    );
+
+    let mut too_small = UnaryCollector::with_response_limit(Some(expected_ok_len - 1));
+    let UnaryStep::Respond {
+        response,
+        log_error,
+    } = too_small.on_next(Some(Ok(DynOutput::new_serialize(&mut val))))
+    else {
+        panic!("expected immediate 500 Respond when limit is exceeded");
+    };
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(log_error
+        .expect("limit violation should be logged")
+        .contains("exceeded limit"));
+    assert_eq!(
+        parse_json(&response),
+        json!({ "type": "failure", "code": "Internal", "message": "internal server error" })
+    );
+    assert!(!String::from_utf8_lossy(response.body()).contains("abcd"));
+
+    // Domain error exact boundary: `{"type":"error","error":{"code":"E1"}}` is 38 bytes.
+    let expected_err_len = r#"{"type":"error","error":{"code":"E1"}}"#.len();
+    assert_eq!(expected_err_len, 38);
+
+    let mut exact_err = UnaryCollector::with_response_limit(Some(expected_err_len));
+    let err = ProcedureError::Resolver(ResolverError::new(
+        DomainErr { code: "E1" },
+        None::<std::io::Error>,
+    ));
+    let UnaryStep::Respond {
+        response,
+        log_error,
+    } = exact_err.on_next(Some(Err(err)))
+    else {
+        panic!("expected Respond");
+    };
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(log_error.is_none());
+
+    let mut over_err = UnaryCollector::with_response_limit(Some(expected_err_len - 1));
+    let err = ProcedureError::Resolver(ResolverError::new(
+        DomainErr { code: "E1" },
+        None::<std::io::Error>,
+    ));
+    let UnaryStep::Respond {
+        response,
+        log_error,
+    } = over_err.on_next(Some(Err(err)))
+    else {
+        panic!("expected Respond");
+    };
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(log_error
+        .expect("limit violation should be logged")
+        .contains("exceeded limit"));
+
+    // Immediate domain error with response limit
+    let (resp, log_msg) = handle_immediate_error_with_limit(
+        ProcedureError::Resolver(ResolverError::new(
+            DomainErr { code: "E1" },
+            None::<std::io::Error>,
+        )),
+        Some(expected_err_len),
+    );
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(log_msg.is_none());
+
+    let (resp, log_msg) = handle_immediate_error_with_limit(
+        ProcedureError::Resolver(ResolverError::new(
+            DomainErr { code: "E1" },
+            None::<std::io::Error>,
+        )),
+        Some(expected_err_len - 1),
+    );
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(log_msg
+        .expect("limit violation should be logged")
+        .contains("exceeded limit"));
+    assert!(!String::from_utf8_lossy(resp.body()).contains("E1"));
+}
+
+#[test]
+fn lim_02_and_lim_04_sse_framer_limits_and_shutdown() {
+    // Ok frame exact boundary: `{"type":"ok","data":"hi"}` is 25 bytes.
+    let expected_ok_len = r#"{"type":"ok","data":"hi"}"#.len();
+    assert_eq!(expected_ok_len, 25);
+
+    let mut f = SseFramer::with_frame_limit(Some(expected_ok_len));
+    let mut ok_val = "hi".to_string();
+    let frame = f
+        .on_next(Some(Ok(DynOutput::new_serialize(&mut ok_val))))
+        .unwrap();
+    assert!(!frame.is_terminal);
+    assert!(frame.log_error.is_none());
+    assert_eq!(frame.data, r#"{"type":"ok","data":"hi"}"#);
+
+    let mut over_val = "hij".to_string();
+    let frame = f
+        .on_next(Some(Ok(DynOutput::new_serialize(&mut over_val))))
+        .unwrap();
+    assert!(frame.is_terminal);
+    assert!(f.is_finished());
+    assert!(frame
+        .log_error
+        .expect("oversized SSE frame should be logged")
+        .contains("exceeded limit"));
+    assert_eq!(
+        frame.data,
+        r#"{"type":"failure","code":"Internal","message":"internal server error"}"#
+    );
+    assert!(!frame.data.contains("hij"));
+    // Once finished, neither on_next nor on_shutdown produces another frame (SSE-07).
+    assert!(f.on_next(None).is_none());
+    assert!(f.on_shutdown().is_none());
+
+    // Domain error frame exceeding limit -> terminal Internal failure
+    let expected_err_len = r#"{"type":"error","error":{"code":"E1"}}"#.len();
+    let mut f_err = SseFramer::with_frame_limit(Some(expected_err_len - 1));
+    let err = ProcedureError::Resolver(ResolverError::new(
+        DomainErr { code: "E1" },
+        None::<std::io::Error>,
+    ));
+    let frame = f_err.on_next(Some(Err(err))).unwrap();
+    assert!(frame.is_terminal);
+    assert!(frame
+        .log_error
+        .expect("oversized SSE error should be logged")
+        .contains("exceeded limit"));
+    assert_eq!(
+        frame.data,
+        r#"{"type":"failure","code":"Internal","message":"internal server error"}"#
+    );
+    assert!(f_err.on_next(None).is_none());
+
+    // Shutdown on active stream -> terminal Unavailable failure, no log error, no further frames
+    let mut f_shut = SseFramer::new();
+    let frame = f_shut.on_shutdown().expect("active stream emits shutdown");
+    assert!(frame.is_terminal);
+    assert!(frame.log_error.is_none());
+    assert!(f_shut.is_finished());
+    assert_eq!(
+        frame.data,
+        r#"{"type":"failure","code":"Unavailable","message":"service unavailable"}"#
+    );
+    assert!(f_shut.on_shutdown().is_none());
+    assert!(f_shut.on_next(None).is_none());
+}
+
+#[test]
+fn mutation_coverage_edge_cases_in_request_and_bounded_serializer() {
+    // HTTP-01 / HTTP-02: even if a router registers empty or slash-containing keys, lookup_procedure
+    // rejects empty segments and extra/encoded slashes.
+    let mut pathological = HashMap::new();
+    pathological.insert(
+        "".into(),
+        Procedure::new(ProcedureKind::Query, |_: (), _| noop_stream()),
+    );
+    pathological.insert(
+        "a/b".into(),
+        Procedure::new(ProcedureKind::Query, |_: (), _| noop_stream()),
+    );
+    let pathological = Procedures::new(pathological, Arc::new(State::default()));
+    assert!(lookup_procedure("/rspc", "/rspc/", &pathological).is_none());
+    assert!(lookup_procedure("/rspc", "/rspc/a/b", &pathological).is_none());
+    assert!(lookup_procedure("/rspc", "/rspc/a%2Fb", &pathological).is_none());
+
+    let procs = sample_procedures();
+
+    // IN-05: Content-Length exactly equal to limit is accepted into ReadBody (not rejected as 413).
+    let parts = req_parts(
+        Method::POST,
+        "/rspc/users.create",
+        &[
+            ("Content-Type", "application/json"),
+            ("Content-Length", "32"),
+        ],
+    );
+    match evaluate_head("/rspc", &parts, &procs, 32) {
+        HeadDecision::ReadBody { body, .. } => assert_eq!(body.limit(), 32),
+        _ => panic!("expected ReadBody for exact Content-Length == limit"),
+    }
+
+    // IN-02: empty `input=` parameter normalizes to `"null"` and ignores other params.
+    let parts = req_parts(Method::GET, "/rspc/users.get?foo=bar&input=&baz=1", &[]);
+    match evaluate_head("/rspc", &parts, &procs, 1024) {
+        HeadDecision::Ready { raw_json, .. } => assert_eq!(raw_json, "null"),
+        _ => panic!("expected Ready for empty input="),
+    }
+
+    // IN-02: valid percent-encoded GET input covering digits (`0`-`9`), lowercase hex (`a`-`f`),
+    // uppercase hex (`A`-`F`), multi-byte UTF-8, and `+` as space at offsets > 2.
+    let parts = req_parts(
+        Method::GET,
+        "/rspc/users.get?ignore=1&input=%7b%22msg%22%3A%22a+b%30%39%c3%a9%C3%A9%2B%22%7D",
+        &[],
+    );
+    match evaluate_head("/rspc", &parts, &procs, 1024) {
+        HeadDecision::Ready { raw_json, .. } => {
+            assert_eq!(raw_json, "{\"msg\":\"a b09éé+\"}");
+        }
+        _ => panic!("expected Ready for valid percent-encoded GET input"),
+    }
+
+    // Bounded serializer: a non-limit Serialize error under a response limit reports the real
+    // serializer error rather than falsely claiming the limit was exceeded.
+    let mut c = UnaryCollector::with_response_limit(Some(1024));
+    let mut fail_ser = FailingSerialize;
+    let UnaryStep::Respond {
+        response,
+        log_error,
+    } = c.on_next(Some(Ok(DynOutput::new_serialize(&mut fail_ser))))
+    else {
+        panic!("expected Respond");
+    };
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let msg = log_error.expect("serializer error should be logged");
+    assert!(
+        msg.contains("TOP_SECRET_SER_ERR"),
+        "expected serializer error detail, got: {msg}"
+    );
+    assert!(
+        !msg.contains("exceeded limit"),
+        "serializer error must not be misclassified as limit exceeded: {msg}"
+    );
 }

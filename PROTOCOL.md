@@ -120,6 +120,8 @@ These technical names and technical verbs have fixed meanings in this document:
   | `PayloadTooLarge`      | `413`       | `request body too large`                |
   | `BadInput`             | `400`       | changes, refer to ENV-05                |
   | `Internal`             | `500`       | `internal server error`                 |
+  | `Timeout`              | `504`       | `procedure timed out`                   |
+  | `Unavailable`          | `503`       | `service unavailable`                   |
 
 - **ENV-05** The `BadInput` message is text for humans. The server builds it
   only from the request input and the deserializer error. Its text is not
@@ -128,6 +130,7 @@ These technical names and technical verbs have fixed meanings in this document:
   - A context build failure.
   - A panic in application code.
   - A failure to serialize a value or a domain error.
+  - A serialized response or SSE frame larger than the configured response limit (LIM-02).
   - A failure to obey RES-02.
   - Any other error that is not a domain error and not `BadInput`.
 
@@ -173,10 +176,13 @@ These technical names and technical verbs have fixed meanings in this document:
 - **SSE-05** The first domain error is terminal. The server sends the `error`
   frame and drops the procedure. The server MUST NOT send `done` after it. This
   includes a domain error that occurs before the first value.
-- **SSE-06** A panic, a serialization failure, or any other non-domain error
-  after the stream starts is terminal. The server sends a `failure` frame with
-  code `Internal` and drops the procedure. The server MUST NOT send `done`
-  after it. `Internal` is the only failure code that can occur in a stream.
+- **SSE-06** A panic, a serialization failure, an oversized frame (LIM-02), or
+  any other non-domain error after the stream starts is terminal. The server
+  sends a `failure` frame with code `Internal` and drops the procedure. If the
+  server starts graceful shutdown (LIM-04), the server sends a terminal
+  `failure` frame with code `Unavailable` and drops the procedure. The server
+  MUST NOT send `done` after a `failure` frame. Only `Internal` and
+  `Unavailable` can occur in a stream.
 - **SSE-07** After the server sends the terminal frame, it closes the response
   body and sends no more bytes.
 - **SSE-08** If a response body ends with no terminal frame, the stream is
@@ -205,16 +211,33 @@ These technical names and technical verbs have fixed meanings in this document:
   response and MUST NOT stop the server. The server changes the panic into
   `Internal` (RES-01 or SSE-06).
 
-## 8. Cancellation
+## 8. Cancellation, limits, and shutdown
 
-- **CANCEL-01** When the client closes the connection before the response ends,
-  the server drops the procedure. This rule applies to every kind. A mutation
-  can stop before completion if the client disconnects.
+- **CANCEL-01** By default, when the client closes the connection before the
+  response ends, the server drops the procedure. A server MAY configure
+  mutations (at the endpoint, router, or procedure level) to run to completion
+  after the client disconnects (supervised mutations).
 - **CANCEL-02** The server detects a closed connection no later than its next
   write. As a result, the server drops an idle subscription within one
   keepalive interval.
 - **CANCEL-03** This protocol has no cancel message. To cancel a call, the
   client closes the connection.
+- **LIM-01** A server MAY enforce a unary execution timeout (at the endpoint,
+  router, or procedure level). More specific settings override outer defaults.
+  If a query or a mutation does not finish before the timeout, the server drops
+  the procedure and sends `504` with code `Timeout`.
+- **LIM-02** A server MAY enforce a maximum serialized byte size for unary
+  responses and SSE event payloads (default 8 MiB, configurable at the
+  endpoint, router, or procedure level). If a serialized envelope is larger
+  than the limit, the server drops the procedure and sends `500 Internal`
+  (RES-01) or a terminal `Internal` frame (SSE-06).
+- **LIM-03** A server MAY limit the count of concurrent mutations (at the
+  endpoint, router, or procedure level). If the count reaches the limit, the
+  server does not execute the mutation and sends `503` with code `Unavailable`.
+- **LIM-04** During graceful shutdown, the server rejects new calls with `503`
+  and code `Unavailable`. The server ends active SSE subscriptions with a
+  terminal `Unavailable` frame (SSE-06) and drops them. The server waits for
+  in-flight supervised mutations to finish before shutdown completes.
 
 ## 9. Client rules
 

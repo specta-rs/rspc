@@ -121,3 +121,176 @@ impl rspc::Error for Infallible {
         unreachable!()
     }
 }
+
+#[test]
+fn policy_precedence_root_nested_merged_and_procedure() {
+    use std::{sync::Arc, time::Duration};
+
+    use rspc_procedure::ConcurrencyLimit;
+
+    let make_mut = || Procedure::builder().mutation(|_, _: ()| async { Ok::<_, Infallible>(()) });
+
+    // Grandchild router sets its own timeout & supervise_mutations, inherits response_limit & cap.
+    let grandchild = <Router>::new()
+        .procedure("leaf", make_mut())
+        .timeout(Some(Duration::from_secs(3)))
+        .supervise_mutations(false);
+
+    // Nested child sets defaults (registered AFTER procedures to prove order independence),
+    // and includes one procedure that explicitly opts out of every outer setting.
+    let billing = <Router>::new()
+        .procedure("charge", make_mut())
+        .procedure("refund", make_mut())
+        .procedure(
+            "preview",
+            make_mut()
+                .timeout(None)
+                .response_limit(None)
+                .supervise_mutations(false)
+                .max_concurrent_mutations(None),
+        )
+        .procedure(
+            "reconcile",
+            Procedure::builder()
+                .timeout(Some(Duration::from_secs(120)))
+                .response_limit(Some(4096))
+                .supervise_mutations(true)
+                .max_concurrent_mutations(Some(1))
+                .mutation(|_, _: ()| async { Ok::<_, Infallible>(()) }),
+        )
+        .nest("stripe", grandchild)
+        .timeout(Some(Duration::from_secs(60)))
+        .response_limit(Some(2048))
+        .supervise_mutations(true)
+        .max_concurrent_mutations(Some(4));
+
+    // Merged child sets its own defaults and overrides root for its procedures.
+    let merged_override = <Router>::new()
+        .supervise_mutations(true)
+        .max_concurrent_mutations(Some(2))
+        .procedure("merged_a", make_mut())
+        .procedure("merged_b", make_mut());
+
+    // Merged child with NO settings inherits from root.
+    let merged_inherit = <Router>::new().procedure("merged_plain", make_mut());
+
+    // Root sets defaults AFTER nest/merge to prove order independence.
+    let root = <Router>::new()
+        .procedure("root_mut", make_mut())
+        .nest("billing", billing)
+        .merge(merged_override)
+        .merge(merged_inherit)
+        .timeout(Some(Duration::from_secs(10)))
+        .response_limit(Some(512))
+        .supervise_mutations(false)
+        .max_concurrent_mutations(Some(16));
+
+    let (procs, _) = root.build().unwrap();
+
+    // 1. Root procedure inherits root defaults.
+    let root_p = procs.get("root_mut").unwrap().policy();
+    assert_eq!(root_p.timeout, Some(Some(Duration::from_secs(10))));
+    assert_eq!(root_p.response_limit, Some(Some(512)));
+    assert_eq!(root_p.supervise_mutations, Some(false));
+    let root_lim = match &root_p.max_concurrent_mutations {
+        ConcurrencyLimit::Limited(l) => {
+            assert_eq!(l.limit(), 16);
+            Arc::clone(l)
+        }
+        other => panic!("expected root limiter, got {other:?}"),
+    };
+
+    // 2. Merged child without its own settings inherits root defaults AND shares root's limiter.
+    let plain_p = procs.get("merged_plain").unwrap().policy();
+    assert_eq!(plain_p.timeout, Some(Some(Duration::from_secs(10))));
+    assert_eq!(plain_p.supervise_mutations, Some(false));
+    match &plain_p.max_concurrent_mutations {
+        ConcurrencyLimit::Limited(l) => assert!(Arc::ptr_eq(l, &root_lim)),
+        other => panic!("expected shared root limiter, got {other:?}"),
+    }
+
+    // 3. Merged child with its own settings overrides root and shares its own limiter across siblings.
+    let ma = procs.get("merged_a").unwrap().policy();
+    let mb = procs.get("merged_b").unwrap().policy();
+    assert_eq!(ma.timeout, Some(Some(Duration::from_secs(10)))); // inherited from root
+    assert_eq!(ma.supervise_mutations, Some(true)); // overridden by merged child
+    match (&ma.max_concurrent_mutations, &mb.max_concurrent_mutations) {
+        (ConcurrencyLimit::Limited(la), ConcurrencyLimit::Limited(lb)) => {
+            assert_eq!(la.limit(), 2);
+            assert!(Arc::ptr_eq(la, lb));
+            assert!(!Arc::ptr_eq(la, &root_lim));
+        }
+        other => panic!("expected shared merged limiter, got {other:?}"),
+    }
+
+    // 4. Nested child overrides root, and sibling procedures share one limiter.
+    let charge = procs.get("billing.charge").unwrap().policy();
+    let refund = procs.get("billing.refund").unwrap().policy();
+    assert_eq!(charge.timeout, Some(Some(Duration::from_secs(60))));
+    assert_eq!(charge.response_limit, Some(Some(2048)));
+    assert_eq!(charge.supervise_mutations, Some(true));
+    let billing_lim = match (
+        &charge.max_concurrent_mutations,
+        &refund.max_concurrent_mutations,
+    ) {
+        (ConcurrencyLimit::Limited(lc), ConcurrencyLimit::Limited(lr)) => {
+            assert_eq!(lc.limit(), 4);
+            assert!(Arc::ptr_eq(lc, lr));
+            assert!(!Arc::ptr_eq(lc, &root_lim));
+            Arc::clone(lc)
+        }
+        other => panic!("expected shared billing limiter, got {other:?}"),
+    };
+
+    // 5. Grandchild overrides billing on timeout & supervise_mutations, inherits billing's
+    //    response_limit and shared billing limiter!
+    let leaf = procs.get("billing.stripe.leaf").unwrap().policy();
+    assert_eq!(leaf.timeout, Some(Some(Duration::from_secs(3))));
+    assert_eq!(leaf.supervise_mutations, Some(false));
+    assert_eq!(leaf.response_limit, Some(Some(2048)));
+    match &leaf.max_concurrent_mutations {
+        ConcurrencyLimit::Limited(l) => assert!(Arc::ptr_eq(l, &billing_lim)),
+        other => panic!("expected inherited billing limiter, got {other:?}"),
+    }
+
+    // 6. Procedure explicit opt-outs override nested router & root defaults.
+    let preview = procs.get("billing.preview").unwrap().policy();
+    assert_eq!(preview.timeout, Some(None));
+    assert_eq!(preview.response_limit, Some(None));
+    assert_eq!(preview.supervise_mutations, Some(false));
+    assert!(matches!(
+        preview.max_concurrent_mutations,
+        ConcurrencyLimit::Unlimited
+    ));
+
+    // 7. Procedure explicit settings override nested router & get their own dedicated limiter.
+    let reconcile = procs.get("billing.reconcile").unwrap().policy();
+    assert_eq!(reconcile.timeout, Some(Some(Duration::from_secs(120))));
+    assert_eq!(reconcile.response_limit, Some(Some(4096)));
+    assert_eq!(reconcile.supervise_mutations, Some(true));
+    match &reconcile.max_concurrent_mutations {
+        ConcurrencyLimit::Limited(l) => {
+            assert_eq!(l.limit(), 1);
+            assert!(!Arc::ptr_eq(l, &billing_lim));
+        }
+        other => panic!("expected dedicated procedure limiter, got {other:?}"),
+    }
+}
+
+#[test]
+#[should_panic(expected = "router timeout must be greater than zero")]
+fn router_zero_timeout_is_rejected() {
+    let _ = <Router>::new().timeout(Some(std::time::Duration::ZERO));
+}
+
+#[test]
+#[should_panic(expected = "response_limit must be greater than zero")]
+fn router_zero_response_limit_is_rejected() {
+    let _ = <Router>::new().response_limit(Some(0));
+}
+
+#[test]
+#[should_panic(expected = "max_concurrent_mutations must be greater than zero")]
+fn router_zero_max_concurrent_mutations_is_rejected() {
+    let _ = <Router>::new().max_concurrent_mutations(Some(0));
+}

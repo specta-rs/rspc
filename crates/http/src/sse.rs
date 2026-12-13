@@ -3,7 +3,7 @@ use rspc_procedure::{DynOutput, ProcedureError};
 
 use crate::response::{
     format_procedure_error, serialize_string_checked, ErrorEnvelope, OkEnvelope,
-    INTERNAL_FAILURE_JSON,
+    INTERNAL_FAILURE_JSON, UNAVAILABLE_FAILURE_JSON,
 };
 
 /// `Content-Type` header for SSE subscription responses (`SSE-01`).
@@ -58,20 +58,50 @@ impl SseFrame {
     }
 }
 
-/// Sans-I/O state machine enforcing `PROTOCOL.md` Section 6 (`SSE-02`–`SSE-07`) and `ENV-06`.
+/// Sans-I/O state machine enforcing `PROTOCOL.md` Section 6 (`SSE-02`–`SSE-07`), `LIM-02`,
+/// `LIM-04`, and `ENV-06`.
 #[derive(Debug, Default)]
 pub struct SseFramer {
     finished: bool,
+    max_frame_bytes: Option<usize>,
 }
 
 impl SseFramer {
     pub fn new() -> Self {
-        Self { finished: false }
+        Self {
+            finished: false,
+            max_frame_bytes: None,
+        }
+    }
+
+    /// Create an [`SseFramer`] enforcing an optional maximum serialized JSON payload size per
+    /// frame in bytes (`PROTOCOL.md` LIM-02).
+    pub fn with_frame_limit(max_frame_bytes: Option<usize>) -> Self {
+        Self {
+            finished: false,
+            max_frame_bytes,
+        }
     }
 
     /// Returns `true` after a terminal frame (`done`, `error`, or `failure`) has been emitted.
     pub fn is_finished(&self) -> bool {
         self.finished
+    }
+
+    /// Emit the terminal `Unavailable` failure frame during graceful server shutdown
+    /// (`PROTOCOL.md` SSE-06, LIM-04).
+    ///
+    /// Returns `None` once a terminal frame has already been emitted (`SSE-07`).
+    pub fn on_shutdown(&mut self) -> Option<SseFrame> {
+        if self.finished {
+            return None;
+        }
+        self.finished = true;
+        Some(SseFrame {
+            data: UNAVAILABLE_FAILURE_JSON.to_string(),
+            is_terminal: true,
+            log_error: None,
+        })
     }
 
     /// Translate the next item from a subscription `ProcedureStream` into an [`SseFrame`].
@@ -85,10 +115,13 @@ impl SseFramer {
         match item {
             Some(Ok(out)) => {
                 let serialized = match out.as_serialize() {
-                    Some(ser) => serialize_string_checked(&OkEnvelope {
-                        kind: "ok",
-                        data: ser,
-                    }),
+                    Some(ser) => serialize_string_checked(
+                        &OkEnvelope {
+                            kind: "ok",
+                            data: ser,
+                        },
+                        self.max_frame_bytes,
+                    ),
                     None => Err("procedure yielded non-serializable output".to_string()),
                 };
 
@@ -113,10 +146,13 @@ impl SseFramer {
             Some(Err(ProcedureError::Resolver(err))) => {
                 // SSE-05: first domain error is terminal; no `done` follows.
                 self.finished = true;
-                match serialize_string_checked(&ErrorEnvelope {
-                    kind: "error",
-                    error: err.value(),
-                }) {
+                match serialize_string_checked(
+                    &ErrorEnvelope {
+                        kind: "error",
+                        error: err.value(),
+                    },
+                    self.max_frame_bytes,
+                ) {
                     Ok(data) => Some(SseFrame {
                         data,
                         is_terminal: true,

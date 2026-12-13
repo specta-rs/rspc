@@ -1,10 +1,14 @@
 use std::{
     borrow::Borrow,
     convert::Infallible,
+    future::Future,
     marker::PhantomData,
     panic::AssertUnwindSafe,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -12,7 +16,7 @@ use std::{
 use axum::{
     body::Body,
     extract::{Request, State},
-    http::Response,
+    http::{Method, Response},
     response::{
         sse::{Event, KeepAlive},
         IntoResponse, Sse,
@@ -24,17 +28,25 @@ use futures_core::Stream;
 use futures_util::FutureExt;
 use http_body_util::BodyExt;
 use rspc_http::{
-    apply_sse_headers, evaluate_head, format_panic, handle_immediate_error,
-    internal_error_response, normalize_prefix, HeadDecision, SseFramer, UnaryCollector, UnaryStep,
+    apply_sse_headers, evaluate_head, format_panic, handle_immediate_error_with_limit,
+    internal_error_response, normalize_prefix, timeout_response, unavailable_response,
+    HeadDecision, SseFramer, UnaryCollector, UnaryStep,
 };
-use rspc_procedure::{ProcedureKind, ProcedureStream, Procedures};
+use rspc_procedure::{
+    ConcurrencyLimit, ConcurrencyLimiter, ProcedureKind, ProcedureStream, Procedures,
+};
+use tokio::sync::{oneshot, watch, Notify};
 
 use crate::extractors::TCtxFunc;
 
-pub use rspc_http::{DEFAULT_BODY_LIMIT, DEFAULT_KEEP_ALIVE};
+pub use rspc_http::{
+    DEFAULT_BODY_LIMIT, DEFAULT_KEEP_ALIVE, DEFAULT_MAX_CONCURRENT_MUTATIONS,
+    DEFAULT_RESPONSE_LIMIT,
+};
 
 /// Mount an rspc `Procedures` router at `prefix` (e.g. `"/rspc"` or `"/"`) with default settings
-/// (2 MiB body limit, 15s SSE keepalive), ready to pass to [`axum::Router::merge`].
+/// (2 MiB body limit, 8 MiB response limit, 15s SSE keepalive), ready to pass to
+/// [`axum::Router::merge`].
 pub fn endpoint<TCtx, TCtxFnMarker, TCtxFn, S>(
     prefix: &str,
     procedures: impl Borrow<Procedures<TCtx>>,
@@ -49,13 +61,170 @@ where
     Endpoint::new(procedures, ctx_fn).mount(prefix)
 }
 
+/// Handle for initiating and awaiting graceful shutdown of a mounted rspc Axum [`Endpoint`]
+/// (`PROTOCOL.md` LIM-04).
+#[derive(Clone, Debug)]
+pub struct ShutdownHandle {
+    state: Arc<ShutdownState>,
+}
+
+impl ShutdownHandle {
+    /// Begin graceful shutdown without waiting.
+    ///
+    /// New requests are rejected with `503 Unavailable`, and active SSE subscriptions receive a
+    /// terminal `Unavailable` frame and are dropped (`PROTOCOL.md` LIM-04, SSE-06).
+    pub fn begin_shutdown(&self) {
+        self.state.shutting_down.store(true, Ordering::SeqCst);
+        let _ = self.state.shutdown_tx.send(true);
+    }
+
+    /// Returns `true` once shutdown has been initiated.
+    pub fn is_shutting_down(&self) -> bool {
+        self.state.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Returns the number of currently running supervised mutations.
+    pub fn in_flight_mutations(&self) -> usize {
+        self.state.in_flight_mutations.load(Ordering::SeqCst)
+    }
+
+    /// Begin graceful shutdown and wait until all in-flight supervised mutations finish.
+    pub async fn shutdown(&self) {
+        self.begin_shutdown();
+        self.wait_in_flight().await;
+    }
+
+    /// Begin graceful shutdown and wait up to `timeout` for all in-flight supervised mutations to
+    /// finish.
+    ///
+    /// Returns `true` if all in-flight supervised mutations finished before `timeout` elapsed, or
+    /// `false` if the timeout expired while mutations were still running.
+    pub async fn shutdown_timeout(&self, timeout: Duration) -> bool {
+        self.begin_shutdown();
+        tokio::time::timeout(timeout, self.wait_in_flight())
+            .await
+            .is_ok()
+    }
+
+    async fn wait_in_flight(&self) {
+        loop {
+            let notified = self.state.notify.notified();
+            tokio::pin!(notified);
+            // Register the waiter before loading the atomic count so a concurrent decrement to
+            // zero cannot lose the wakeup.
+            notified.as_mut().enable();
+            if self.state.in_flight_mutations.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ShutdownState {
+    shutting_down: AtomicBool,
+    in_flight_mutations: AtomicUsize,
+    notify: Notify,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl ShutdownState {
+    fn new() -> Self {
+        let (shutdown_tx, _) = watch::channel(false);
+        Self {
+            shutting_down: AtomicBool::new(false),
+            in_flight_mutations: AtomicUsize::new(0),
+            notify: Notify::new(),
+            shutdown_tx,
+        }
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    /// Dekker-ordered registration of an in-flight supervised mutation: increment before checking
+    /// `shutting_down` so `shutdown()` either sees the increment or we observe `shutting_down`.
+    fn try_enter_supervised_mutation(self: &Arc<Self>) -> Option<InFlightMutationGuard> {
+        self.in_flight_mutations.fetch_add(1, Ordering::SeqCst);
+        let guard = InFlightMutationGuard {
+            state: Arc::clone(self),
+        };
+        if self.shutting_down.load(Ordering::SeqCst) {
+            drop(guard);
+            return None;
+        }
+        Some(guard)
+    }
+}
+
+struct InFlightMutationGuard {
+    state: Arc<ShutdownState>,
+}
+
+impl Drop for InFlightMutationGuard {
+    fn drop(&mut self) {
+        let prev = self
+            .state
+            .in_flight_mutations
+            .fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 {
+            self.state.notify.notify_waiters();
+        }
+    }
+}
+
+enum EndpointMutationLimiter {
+    /// Explicit `.max_concurrent_mutations(Some(n))` applies to all inheriting mutations.
+    Explicit(Arc<ConcurrencyLimiter>),
+    /// Explicit `.max_concurrent_mutations(None)` disables the endpoint-level cap.
+    ExplicitUnlimited,
+    /// No explicit endpoint setting: supervised mutations inherit the default 256 cap while
+    /// unsupervised mutations remain uncapped.
+    DefaultForSupervised(Arc<ConcurrencyLimiter>),
+}
+
 /// Configurable builder for an Axum router serving rspc procedures over HTTP + SSE.
 pub struct Endpoint<TCtx, TCtxFn, TCtxFnMarker, S> {
     procedures: Procedures<TCtx>,
     ctx_fn: TCtxFn,
     body_limit: usize,
+    response_limit: Option<usize>,
     keep_alive: Duration,
+    timeout: Option<Duration>,
+    supervise_mutations: bool,
+    max_concurrent_mutations: Option<Option<usize>>,
     phantom: PhantomData<fn() -> (TCtxFnMarker, S)>,
+}
+
+struct EndpointConfig<TCtx, TCtxFn> {
+    prefix: Arc<str>,
+    procedures: Procedures<TCtx>,
+    ctx_fn: TCtxFn,
+    body_limit: usize,
+    response_limit: Option<usize>,
+    keep_alive: Duration,
+    timeout: Option<Duration>,
+    supervise_mutations: bool,
+    mutation_limiter: EndpointMutationLimiter,
+    shutdown: Arc<ShutdownState>,
+}
+
+impl<TCtx, TCtxFn> EndpointConfig<TCtx, TCtxFn> {
+    fn mutation_limiter_for(&self, is_supervised: bool) -> Option<&Arc<ConcurrencyLimiter>> {
+        match &self.mutation_limiter {
+            EndpointMutationLimiter::Explicit(limiter) => Some(limiter),
+            EndpointMutationLimiter::ExplicitUnlimited => None,
+            EndpointMutationLimiter::DefaultForSupervised(limiter) => {
+                is_supervised.then_some(limiter)
+            }
+        }
+    }
 }
 
 impl<TCtx, TCtxFn, TCtxFnMarker, S> Endpoint<TCtx, TCtxFn, TCtxFnMarker, S>
@@ -70,7 +239,11 @@ where
             procedures: procedures.borrow().clone(),
             ctx_fn,
             body_limit: DEFAULT_BODY_LIMIT,
+            response_limit: Some(DEFAULT_RESPONSE_LIMIT),
             keep_alive: DEFAULT_KEEP_ALIVE,
+            timeout: None,
+            supervise_mutations: false,
+            max_concurrent_mutations: None,
             phantom: PhantomData,
         }
     }
@@ -78,6 +251,22 @@ where
     /// Configure the maximum accepted POST request body size in bytes (`PROTOCOL.md` IN-05).
     pub fn body_limit(mut self, bytes: usize) -> Self {
         self.body_limit = bytes;
+        self
+    }
+
+    /// Configure the default maximum serialized byte size for unary responses and SSE event
+    /// payloads (`PROTOCOL.md` LIM-02). Router-level and procedure-level settings override this
+    /// default. Defaults to `Some(DEFAULT_RESPONSE_LIMIT)` (8 MiB). Pass `None` to disable the
+    /// default limit.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bytes` is `Some(0)`.
+    pub fn response_limit(mut self, bytes: Option<usize>) -> Self {
+        if let Some(limit) = bytes {
+            assert!(limit > 0, "response_limit must be greater than zero");
+        }
+        self.response_limit = bytes;
         self
     }
 
@@ -96,6 +285,52 @@ where
         self
     }
 
+    /// Configure a default unary execution timeout for queries and mutations (`PROTOCOL.md`
+    /// LIM-01). Router-level and procedure-level timeouts override this default. Defaults to
+    /// `None` (no timeout).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `duration` is `Some(Duration::ZERO)`.
+    pub fn timeout(mut self, duration: Option<Duration>) -> Self {
+        if let Some(dur) = duration {
+            assert!(!dur.is_zero(), "timeout duration must be greater than zero");
+        }
+        self.timeout = duration;
+        self
+    }
+
+    /// Configure the default supervision mode for mutations (`PROTOCOL.md` CANCEL-01, LIM-04).
+    /// Router-level and procedure-level settings override this default.
+    ///
+    /// Defaults to `false`. When a mutation runs in supervised mode and inherits its concurrency
+    /// cap from this endpoint without an explicit [`Self::max_concurrent_mutations`] setting,
+    /// concurrent mutations are capped at [`DEFAULT_MAX_CONCURRENT_MUTATIONS`] (256).
+    pub fn supervise_mutations(mut self, enabled: bool) -> Self {
+        self.supervise_mutations = enabled;
+        self
+    }
+
+    /// Configure the default maximum number of concurrently executing mutations (`PROTOCOL.md`
+    /// LIM-03). Router-level and procedure-level settings override this default.
+    ///
+    /// Requests above the cap are rejected with `503 Unavailable` before context construction.
+    /// Pass `None` to explicitly disable the endpoint cap (including for supervised mutations).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `limit` is `Some(0)`.
+    pub fn max_concurrent_mutations(mut self, limit: Option<usize>) -> Self {
+        if let Some(cap) = limit {
+            assert!(
+                cap > 0,
+                "max_concurrent_mutations must be greater than zero"
+            );
+        }
+        self.max_concurrent_mutations = Some(limit);
+        self
+    }
+
     /// Build an Axum [`Router`] mounted at a literal `prefix` (e.g. `"/rspc"` or `"/"`), ready
     /// to be merged into an application router via [`axum::Router::merge`].
     ///
@@ -107,37 +342,56 @@ where
     /// request URI path — preventing double-slash aliasing (`/rspc//key`) and ensuring `/rspc`
     /// and `/rspc/` both return the JSON `NotFound` envelope per `PROTOCOL.md` HTTP-01/02.
     pub fn mount(self, prefix: &str) -> Router<S> {
+        self.mount_with_shutdown(prefix).0
+    }
+
+    fn build_config(
+        self,
+        normalized_prefix: &str,
+    ) -> (Arc<EndpointConfig<TCtx, TCtxFn>>, ShutdownHandle) {
+        let mutation_limiter = match self.max_concurrent_mutations {
+            Some(Some(cap)) => {
+                EndpointMutationLimiter::Explicit(Arc::new(ConcurrencyLimiter::new(cap)))
+            }
+            Some(None) => EndpointMutationLimiter::ExplicitUnlimited,
+            None => EndpointMutationLimiter::DefaultForSupervised(Arc::new(
+                ConcurrencyLimiter::new(DEFAULT_MAX_CONCURRENT_MUTATIONS),
+            )),
+        };
+        let shutdown = Arc::new(ShutdownState::new());
+        let handle = ShutdownHandle {
+            state: Arc::clone(&shutdown),
+        };
+        let config = Arc::new(EndpointConfig {
+            prefix: Arc::from(normalized_prefix),
+            procedures: self.procedures,
+            ctx_fn: self.ctx_fn,
+            body_limit: self.body_limit,
+            response_limit: self.response_limit,
+            keep_alive: self.keep_alive,
+            timeout: self.timeout,
+            supervise_mutations: self.supervise_mutations,
+            mutation_limiter,
+            shutdown,
+        });
+        (config, handle)
+    }
+
+    /// Like [`Self::mount`], returning a [`ShutdownHandle`] for graceful draining of SSE streams
+    /// and in-flight supervised mutations (`PROTOCOL.md` LIM-04).
+    pub fn mount_with_shutdown(self, prefix: &str) -> (Router<S>, ShutdownHandle) {
         let normalized = normalize_prefix(prefix);
-        let prefix_arc: Arc<str> = Arc::from(normalized.as_str());
-        let procedures = Arc::new(self.procedures);
-        let ctx_fn = self.ctx_fn;
-        let body_limit = self.body_limit;
-        let keep_alive = self.keep_alive;
+        let (config, handle) = self.build_config(&normalized);
 
         let make_handler = || {
-            let procedures = Arc::clone(&procedures);
-            let ctx_fn = ctx_fn.clone();
-            let prefix_arc = Arc::clone(&prefix_arc);
+            let config = Arc::clone(&config);
             move |State(state): State<S>, req: Request| {
-                let procedures = Arc::clone(&procedures);
-                let ctx_fn = ctx_fn.clone();
-                let prefix_arc = Arc::clone(&prefix_arc);
-                async move {
-                    handle_request(
-                        req,
-                        state,
-                        &prefix_arc,
-                        &procedures,
-                        ctx_fn,
-                        body_limit,
-                        keep_alive,
-                    )
-                    .await
-                }
+                let config = Arc::clone(&config);
+                async move { handle_request(req, state, config).await }
             }
         };
 
-        if normalized.is_empty() {
+        let router = if normalized.is_empty() {
             Router::<S>::new()
                 .route("/", any(make_handler()))
                 .fallback(make_handler())
@@ -149,28 +403,45 @@ where
                 .route(&exact, any(make_handler()))
                 .route(&trailing, any(make_handler()))
                 .route(&wildcard, any(make_handler()))
-        }
+        };
+
+        (router, handle)
     }
+}
+
+fn unavailable_for_method(method: &Method) -> Response<Body> {
+    let mut resp = unavailable_response();
+    if method == Method::HEAD {
+        resp.body_mut().clear();
+    }
+    resp.map(Body::from)
 }
 
 async fn handle_request<TCtx, TCtxFn, TCtxFnMarker, TState>(
     req: Request,
     state: TState,
-    prefix: &str,
-    procedures: &Procedures<TCtx>,
-    ctx_fn: TCtxFn,
-    body_limit: usize,
-    keep_alive: Duration,
+    config: Arc<EndpointConfig<TCtx, TCtxFn>>,
 ) -> Response<Body>
 where
     TCtx: Send + Sync + 'static,
     TCtxFn: TCtxFunc<TCtx, TState, TCtxFnMarker>,
     TState: Send + Sync + 'static,
 {
+    // LIM-04: reject new calls immediately during graceful shutdown without reading body or
+    // running application code.
+    if config.shutdown.is_shutting_down() {
+        return unavailable_for_method(req.method());
+    }
+
     let (parts, mut body) = req.into_parts();
 
     // ORD-01 steps 1 to 5 (pure sans-I/O check via rspc-http; runs no application code).
-    let (procedure, raw_json) = match evaluate_head(prefix, &parts, procedures, body_limit) {
+    let (procedure, raw_json) = match evaluate_head(
+        &config.prefix,
+        &parts,
+        &config.procedures,
+        config.body_limit,
+    ) {
         HeadDecision::Respond(resp) => return resp.map(Body::from),
         HeadDecision::Ready {
             procedure,
@@ -203,9 +474,49 @@ where
     };
 
     let kind = procedure.kind();
+    let policy = procedure.policy();
+    let effective_timeout = policy.timeout.unwrap_or(config.timeout);
+    let effective_response_limit = policy.response_limit.unwrap_or(config.response_limit);
+    let is_supervised = kind == ProcedureKind::Mutation
+        && policy
+            .supervise_mutations
+            .unwrap_or(config.supervise_mutations);
+
+    // LIM-03: enforce concurrent mutation limit before running context construction.
+    let mutation_permit = if kind == ProcedureKind::Mutation {
+        let limiter = match &policy.max_concurrent_mutations {
+            ConcurrencyLimit::Limited(limiter) => Some(limiter),
+            ConcurrencyLimit::Unlimited => None,
+            ConcurrencyLimit::Inherit => config.mutation_limiter_for(is_supervised),
+        };
+        if let Some(limiter) = limiter {
+            match limiter.try_acquire() {
+                Some(permit) => Some(permit),
+                None => return unavailable_response().map(Body::from),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    // LIM-04: register in-flight supervised mutations with Dekker ordering against shutdown, and
+    // re-check shutdown for other requests in case shutdown began while reading a request body.
+    let in_flight_guard = if is_supervised {
+        let Some(guard) = config.shutdown.try_enter_supervised_mutation() else {
+            return unavailable_response().map(Body::from);
+        };
+        Some(guard)
+    } else {
+        if config.shutdown.is_shutting_down() {
+            return unavailable_response().map(Body::from);
+        }
+        None
+    };
 
     // ORD-01 step 6 / ORD-03: context build, catching both sync and async panics.
-    let ctx = match AssertUnwindSafe(async { ctx_fn.exec(parts, &state).await })
+    let ctx = match AssertUnwindSafe(async { config.ctx_fn.exec(parts, &state).await })
         .catch_unwind()
         .await
     {
@@ -229,7 +540,7 @@ where
     drop(raw_json);
 
     if let Some(err) = stream.take_immediate_error() {
-        let (resp, log_err) = handle_immediate_error(err);
+        let (resp, log_err) = handle_immediate_error_with_limit(err, effective_response_limit);
         if let Some(msg) = log_err {
             tracing::error!("{msg}");
         }
@@ -239,15 +550,69 @@ where
 
     // ORD-01 step 8: dispatch by kind.
     match kind {
-        ProcedureKind::Query | ProcedureKind::Mutation => handle_unary(stream).await,
-        ProcedureKind::Subscription => handle_subscription(stream, keep_alive),
+        ProcedureKind::Query => {
+            if config.shutdown.is_shutting_down() {
+                drop_procedure_stream(stream);
+                return unavailable_response().map(Body::from);
+            }
+            run_unary(stream, effective_response_limit, effective_timeout).await
+        }
+        ProcedureKind::Mutation => {
+            if let Some(guard) = in_flight_guard {
+                let (tx, rx) = oneshot::channel();
+                tokio::spawn(async move {
+                    let resp = run_unary(stream, effective_response_limit, effective_timeout).await;
+                    drop(mutation_permit);
+                    drop(guard);
+                    let _ = tx.send(resp);
+                });
+                match rx.await {
+                    Ok(resp) => resp,
+                    Err(_) => internal_error_response().map(Body::from),
+                }
+            } else {
+                if config.shutdown.is_shutting_down() {
+                    drop_procedure_stream(stream);
+                    return unavailable_response().map(Body::from);
+                }
+                let resp = run_unary(stream, effective_response_limit, effective_timeout).await;
+                drop(mutation_permit);
+                resp
+            }
+        }
+        ProcedureKind::Subscription => {
+            if config.shutdown.is_shutting_down() {
+                drop_procedure_stream(stream);
+                return unavailable_response().map(Body::from);
+            }
+            handle_subscription(
+                stream,
+                config.keep_alive,
+                effective_response_limit,
+                config.shutdown.subscribe(),
+            )
+        }
     }
 }
 
-async fn handle_unary(mut stream: ProcedureStream) -> Response<Body> {
-    let mut collector = UnaryCollector::new();
+async fn run_unary(
+    mut stream: ProcedureStream,
+    response_limit: Option<usize>,
+    timeout: Option<Duration>,
+) -> Response<Body> {
+    let mut collector = UnaryCollector::with_response_limit(response_limit);
+    let deadline = timeout.map(|dur| tokio::time::Instant::now() + dur);
     loop {
-        let item = stream.next().await;
+        let item = match deadline {
+            Some(at) => match tokio::time::timeout_at(at, stream.next()).await {
+                Ok(item) => item,
+                Err(_) => {
+                    drop_procedure_stream(stream);
+                    return timeout_response().map(Body::from);
+                }
+            },
+            None => stream.next().await,
+        };
         match collector.on_next(item) {
             UnaryStep::PollEnd => continue,
             UnaryStep::Respond {
@@ -280,10 +645,22 @@ fn drop_procedure_stream(stream: ProcedureStream) {
     }
 }
 
-fn handle_subscription(stream: ProcedureStream, keep_alive: Duration) -> Response<Body> {
+fn handle_subscription(
+    stream: ProcedureStream,
+    keep_alive: Duration,
+    response_limit: Option<usize>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Response<Body> {
+    let shutdown_wait: Pin<Box<dyn Future<Output = bool> + Send>> = Box::pin(async move {
+        shutdown_rx
+            .wait_for(|&shutting_down| shutting_down)
+            .await
+            .is_ok()
+    });
     let sse = Sse::new(SseEnvelopeStream {
         stream: Some(stream),
-        framer: SseFramer::new(),
+        framer: SseFramer::with_frame_limit(response_limit),
+        shutdown_wait: Some(shutdown_wait),
     })
     .keep_alive(KeepAlive::new().interval(keep_alive).text("keepalive"));
 
@@ -296,6 +673,7 @@ fn handle_subscription(stream: ProcedureStream, keep_alive: Duration) -> Respons
 struct SseEnvelopeStream {
     stream: Option<ProcedureStream>,
     framer: SseFramer,
+    shutdown_wait: Option<Pin<Box<dyn Future<Output = bool> + Send>>>,
 }
 
 impl Stream for SseEnvelopeStream {
@@ -303,6 +681,25 @@ impl Stream for SseEnvelopeStream {
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        if this.stream.is_none() {
+            return Poll::Ready(None);
+        }
+
+        if let Some(shutdown_wait) = this.shutdown_wait.as_mut() {
+            if let Poll::Ready(triggered) = shutdown_wait.as_mut().poll(cx) {
+                this.shutdown_wait = None;
+                if triggered {
+                    // LIM-04 / SSE-06: graceful shutdown emits terminal Unavailable and drops
+                    // the procedure stream (containing any application Drop panic).
+                    this.take_stream();
+                    if let Some(frame) = this.framer.on_shutdown() {
+                        return Poll::Ready(Some(Ok(Event::default().data(frame.data))));
+                    }
+                    return Poll::Ready(None);
+                }
+            }
+        }
+
         let Some(stream) = this.stream.as_mut() else {
             return Poll::Ready(None);
         };
@@ -345,5 +742,79 @@ impl Drop for SseEnvelopeStream {
         // `CANCEL-01`: the client closed the connection, so the procedure is dropped. Contain
         // application `Drop` panics so they cannot unwind through the connection task.
         self.take_stream();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    struct PendingPanicOnDrop;
+
+    impl Stream for PendingPanicOnDrop {
+        type Item = Result<u32, rspc_procedure::ProcedureError>;
+
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Pending
+        }
+    }
+
+    impl Drop for PendingPanicOnDrop {
+        fn drop(&mut self) {
+            panic!("TOP_SECRET_DISCONNECT_DROP_PANIC");
+        }
+    }
+
+    #[test]
+    fn mutation_cap_defaults_depend_on_supervise_mutations() {
+        let (procedures, _) = rspc::Router::<()>::new().build().unwrap();
+
+        let (cfg_default, _) = Endpoint::<(), _, _, ()>::new(&procedures, || {}).build_config("");
+        assert!(cfg_default.mutation_limiter_for(false).is_none());
+        assert_eq!(
+            cfg_default
+                .mutation_limiter_for(true)
+                .expect("supervised mutations should default to a concurrency cap")
+                .limit(),
+            DEFAULT_MAX_CONCURRENT_MUTATIONS
+        );
+
+        let (cfg_opt_out, _) = Endpoint::<(), _, _, ()>::new(&procedures, || {})
+            .supervise_mutations(true)
+            .max_concurrent_mutations(None)
+            .build_config("");
+        assert!(cfg_opt_out.mutation_limiter_for(true).is_none());
+        assert!(cfg_opt_out.mutation_limiter_for(false).is_none());
+
+        let (cfg_explicit, _) = Endpoint::<(), _, _, ()>::new(&procedures, || {})
+            .max_concurrent_mutations(Some(4))
+            .build_config("");
+        assert_eq!(
+            cfg_explicit
+                .mutation_limiter_for(false)
+                .expect("explicit cap applies to unsupervised mutations too")
+                .limit(),
+            4
+        );
+        assert_eq!(
+            cfg_explicit
+                .mutation_limiter_for(true)
+                .expect("explicit cap applies to supervised mutations")
+                .limit(),
+            4
+        );
+    }
+
+    #[test]
+    fn sse_envelope_stream_drop_contains_application_drop_panic() {
+        let stream = ProcedureStream::from_stream(PendingPanicOnDrop);
+        let envelope_stream = SseEnvelopeStream {
+            stream: Some(stream),
+            framer: SseFramer::new(),
+            shutdown_wait: None,
+        };
+        // Dropping without reaching a terminal frame (client disconnect) must NOT unwind.
+        drop(envelope_stream);
     }
 }

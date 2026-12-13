@@ -1270,3 +1270,791 @@ async fn sse_09_zero_keepalive_interval_is_rejected() {
     let (procedures, _) = Router::<()>::new().build().unwrap();
     let _ = Endpoint::<(), _, _, ()>::new(procedures, || {}).keep_alive(Duration::ZERO);
 }
+
+#[tokio::test]
+#[should_panic(expected = "timeout duration must be greater than zero")]
+async fn lim_01_zero_endpoint_timeout_is_rejected() {
+    let (procedures, _) = Router::<()>::new().build().unwrap();
+    let _ = Endpoint::<(), _, _, ()>::new(procedures, || {}).timeout(Some(Duration::ZERO));
+}
+
+#[tokio::test]
+#[should_panic(expected = "response_limit must be greater than zero")]
+async fn lim_02_zero_response_limit_is_rejected() {
+    let (procedures, _) = Router::<()>::new().build().unwrap();
+    let _ = Endpoint::<(), _, _, ()>::new(procedures, || {}).response_limit(Some(0));
+}
+
+#[tokio::test]
+#[should_panic(expected = "max_concurrent_mutations must be greater than zero")]
+async fn lim_03_zero_max_concurrent_mutations_is_rejected() {
+    let (procedures, _) = Router::<()>::new().build().unwrap();
+    let _ = Endpoint::<(), _, _, ()>::new(procedures, || {}).max_concurrent_mutations(Some(0));
+}
+
+#[test]
+#[should_panic(expected = "procedure timeout must be greater than zero")]
+fn lim_01_zero_procedure_builder_timeout_is_rejected() {
+    let _ = Procedure::<(), (), ()>::builder::<AppError>().timeout(Some(Duration::ZERO));
+}
+
+#[test]
+#[should_panic(expected = "procedure timeout must be greater than zero")]
+fn lim_01_zero_procedure_timeout_is_rejected() {
+    let _ = Procedure::builder::<AppError>()
+        .query(|_: (), _: ()| async move { Ok(()) })
+        .timeout(Some(Duration::ZERO));
+}
+
+/// Stream that yields one `Ok` item immediately and then hangs on the second poll (`RES-02`
+/// end-of-stream confirmation), so a unary timeout must still fire during the second poll.
+struct HangAfterFirstStream {
+    sent: bool,
+    _guard: DropGuard,
+}
+
+impl Stream for HangAfterFirstStream {
+    type Item = Result<u32, AppError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if !self.sent {
+            self.sent = true;
+            Poll::Ready(Some(Ok(1)))
+        } else {
+            Poll::Pending
+        }
+    }
+}
+
+#[tokio::test]
+async fn lim_01_endpoint_and_per_procedure_timeouts_drop_procedure_and_send_504() {
+    let default_dropped = Arc::new(AtomicBool::new(false));
+    let override_short_dropped = Arc::new(AtomicBool::new(false));
+    let second_poll_dropped = Arc::new(AtomicBool::new(false));
+
+    let d1 = default_dropped.clone();
+    let d2 = override_short_dropped.clone();
+    let d3 = second_poll_dropped.clone();
+
+    let router = Router::<()>::new()
+        .procedure(
+            "query.slow_default",
+            Procedure::builder::<AppError>().query(move |_, _: ()| {
+                let flag = d1.clone();
+                async move {
+                    let _guard = DropGuard(flag);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok("late")
+                }
+            }),
+        )
+        .procedure(
+            "query.override_longer",
+            Procedure::builder::<AppError>()
+                .timeout(Some(Duration::from_millis(500)))
+                .query(|_, _: ()| async move {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    Ok("finished-within-override")
+                }),
+        )
+        .procedure(
+            "query.override_shorter",
+            Procedure::builder::<AppError>()
+                .query(move |_, _: ()| {
+                    let flag = d2.clone();
+                    async move {
+                        let _guard = DropGuard(flag);
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        Ok("late")
+                    }
+                })
+                .timeout(Some(Duration::from_millis(30))),
+        )
+        .procedure(
+            "query.hang_second_poll",
+            Procedure::builder::<AppError>().query(move |_, _: ()| {
+                let flag = d3.clone();
+                async move {
+                    Ok(rspc::Stream(HangAfterFirstStream {
+                        sent: false,
+                        _guard: DropGuard(flag),
+                    }))
+                }
+            }),
+        )
+        .procedure(
+            "sub.long",
+            Procedure::builder::<AppError>().subscription(|_, _: ()| async move {
+                Ok(stream::unfold(0u32, |i| async move {
+                    if i == 0 {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        Some((Ok::<_, AppError>(42u32), 1))
+                    } else {
+                        None
+                    }
+                }))
+            }),
+        );
+
+    let (procedures, _) = router.build().unwrap();
+    let app = Endpoint::new(procedures, || {})
+        .timeout(Some(Duration::from_millis(80)))
+        .mount("/rspc");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Endpoint default timeout fires -> 504 Timeout and drops procedure.
+    let res = send_raw(
+        addr,
+        "GET /rspc/query.slow_default HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 504);
+    assert_eq!(res.header("content-type"), Some("application/json"));
+    assert_eq!(res.header("cache-control"), Some("no-store"));
+    assert_eq!(
+        res.json(),
+        json!({ "type": "failure", "code": "Timeout", "message": "procedure timed out" })
+    );
+    assert!(default_dropped.load(Ordering::SeqCst));
+
+    // Per-procedure longer timeout overrides endpoint default (120ms > 80ms default, < 500ms override).
+    let res = send_raw(
+        addr,
+        "GET /rspc/query.override_longer HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(
+        res.json(),
+        json!({ "type": "ok", "data": "finished-within-override" })
+    );
+
+    // Per-procedure shorter timeout via Procedure::timeout fires and drops procedure.
+    let res = send_raw(
+        addr,
+        "GET /rspc/query.override_shorter HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 504);
+    assert_eq!(res.json()["code"], "Timeout");
+    assert!(override_short_dropped.load(Ordering::SeqCst));
+
+    // Timeout during RES-02 second poll (after first item succeeded) still returns 504 and drops.
+    let res = send_raw(
+        addr,
+        "GET /rspc/query.hang_second_poll HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 504);
+    assert_eq!(res.json()["code"], "Timeout");
+    assert!(second_poll_dropped.load(Ordering::SeqCst));
+
+    // Subscriptions are NOT subject to unary timeouts (120ms > 80ms default still completes).
+    let res = send_raw(
+        addr,
+        "GET /rspc/sub.long HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(
+        std::str::from_utf8(&res.body).unwrap(),
+        "data: {\"type\":\"ok\",\"data\":42}\n\ndata: {\"type\":\"done\"}\n\n"
+    );
+}
+
+#[tokio::test]
+async fn lim_02_response_and_sse_frame_limits_return_internal_without_leak() {
+    let router = Router::<()>::new()
+        .procedure(
+            "query.sized",
+            Procedure::builder::<AppError>()
+                .query(|_, len: usize| async move { Ok("S".repeat(len)) }),
+        )
+        .procedure(
+            "query.big_err",
+            Procedure::builder::<AppError>().query(|_, _: ()| async move {
+                Err::<(), _>(AppError::Boom {
+                    reason: "TOP_SECRET_LONG_ERROR_PAYLOAD_1234567890".into(),
+                })
+            }),
+        )
+        .procedure(
+            "sub.oversized",
+            Procedure::builder::<AppError>().subscription(|_, _: ()| async move {
+                Ok(stream::iter(vec![
+                    Ok::<_, AppError>("ok".to_string()),
+                    Ok("TOP_SECRET_OVERSIZED_FRAME_PAYLOAD_1234567890".to_string()),
+                    Ok("never-sent".to_string()),
+                ]))
+            }),
+        );
+
+    let (mut procedures, _) = router.build().unwrap();
+    procedures.insert(
+        "immediate.big_err".into(),
+        LowLevelProcedure::new(ProcedureKind::Query, |_, _| {
+            ProcedureStream::from(ProcedureError::Resolver(ResolverError::new(
+                AppError::Boom {
+                    reason: "TOP_SECRET_IMMEDIATE_OVERSIZED_ERROR_1234567890".into(),
+                },
+                None::<std::io::Error>,
+            )))
+        }),
+    );
+
+    // `{"type":"ok","data":"SSSSSSSSSS"}` is 33 bytes; limit = 33 passes, 34 fails.
+    let app = Endpoint::new(procedures, || {})
+        .response_limit(Some(33))
+        .mount("/rspc");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Exactly 33 bytes succeeds.
+    let res = send_raw(
+        addr,
+        "GET /rspc/query.sized?input=10 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.body.len(), 33);
+
+    // 34 bytes exceeds limit -> 500 Internal without leaking payload.
+    let res = send_raw(
+        addr,
+        "GET /rspc/query.sized?input=11 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 500);
+    assert_eq!(
+        res.json(),
+        json!({ "type": "failure", "code": "Internal", "message": "internal server error" })
+    );
+    assert!(!String::from_utf8_lossy(&res.body).contains("SSS"));
+
+    // Oversized domain error -> 500 Internal without leaking error payload.
+    for path in ["query.big_err", "immediate.big_err"] {
+        let req =
+            format!("GET /rspc/{path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+        let res = send_raw(addr, &req).await;
+        assert_eq!(res.status, 500, "path {path}");
+        assert_eq!(res.json()["code"], "Internal");
+        assert!(!String::from_utf8_lossy(&res.body).contains("TOP_SECRET"));
+    }
+
+    // SSE: small first frame passes, oversized second frame emits terminal Internal failure, no done.
+    let res = send_raw(
+        addr,
+        "GET /rspc/sub.oversized HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    let body = std::str::from_utf8(&res.body).unwrap();
+    assert!(!body.contains("TOP_SECRET"));
+    assert!(!body.contains("never-sent"));
+    assert_eq!(
+        body,
+        "data: {\"type\":\"ok\",\"data\":\"ok\"}\n\ndata: {\"type\":\"failure\",\"code\":\"Internal\",\"message\":\"internal server error\"}\n\n"
+    );
+}
+
+#[tokio::test]
+async fn cancel_01_lim_03_supervised_mutations_finish_after_disconnect_and_enforce_cap() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let completed = Arc::new(AtomicUsize::new(0));
+    let ctx_calls = Arc::new(AtomicUsize::new(0));
+
+    let started_c = started.clone();
+    let release_c = release.clone();
+    let completed_c = completed.clone();
+
+    let router = Router::<()>::new()
+        .procedure(
+            "mutation.gated",
+            Procedure::builder::<AppError>().mutation(move |_, _: ()| {
+                let started = started_c.clone();
+                let release = release_c.clone();
+                let completed = completed_c.clone();
+                async move {
+                    started.notify_one();
+                    release.notified().await;
+                    completed.fetch_add(1, Ordering::SeqCst);
+                    Ok("done")
+                }
+            }),
+        )
+        .procedure(
+            "query.ping",
+            Procedure::builder::<AppError>().query(|_, _: ()| async move { Ok("pong") }),
+        );
+
+    let (procedures, _) = router.build().unwrap();
+    let ctx_calls_c = ctx_calls.clone();
+    let (app, handle) = Endpoint::new(procedures, move || {
+        ctx_calls_c.fetch_add(1, Ordering::SeqCst);
+    })
+    .supervise_mutations(true)
+    .max_concurrent_mutations(Some(1))
+    .mount_with_shutdown("/rspc");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Start mutation #1 and wait until it is executing, then abruptly disconnect the TCP client!
+    {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(
+            b"POST /rspc/mutation.gated HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("mutation should start");
+        // Drop TCP connection while mutation is blocked on `release`.
+    }
+
+    // Give the server a moment to observe EOF on the first socket.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(handle.in_flight_mutations(), 1);
+    assert_eq!(completed.load(Ordering::SeqCst), 0);
+
+    // LIM-03: while mutation #1 holds the sole concurrency slot, mutation #2 gets 503 Unavailable
+    // WITHOUT running ctx_fn.
+    let ctx_before = ctx_calls.load(Ordering::SeqCst);
+    let res = send_raw(
+        addr,
+        "POST /rspc/mutation.gated HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+    )
+    .await;
+    assert_eq!(res.status, 503);
+    assert_eq!(
+        res.json(),
+        json!({ "type": "failure", "code": "Unavailable", "message": "service unavailable" })
+    );
+    assert_eq!(ctx_calls.load(Ordering::SeqCst), ctx_before);
+
+    // Queries are NOT blocked by the mutation concurrency cap.
+    let res = send_raw(
+        addr,
+        "GET /rspc/query.ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.json(), json!({ "type": "ok", "data": "pong" }));
+
+    // Release mutation #1: it completes despite the disconnected client and frees its permit!
+    release.notify_one();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while (completed.load(Ordering::SeqCst) < 1 || handle.in_flight_mutations() != 0)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(completed.load(Ordering::SeqCst), 1);
+    assert_eq!(handle.in_flight_mutations(), 0);
+
+    // Now the concurrency slot is free and a new mutation succeeds end-to-end!
+    let release_c = release.clone();
+    let started_c = started.clone();
+    let releaser = tokio::spawn(async move {
+        started_c.notified().await;
+        release_c.notify_one();
+    });
+    let res = send_raw(
+        addr,
+        "POST /rspc/mutation.gated HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+    )
+    .await;
+    releaser.await.unwrap();
+    assert_eq!(res.status, 200);
+    assert_eq!(res.json(), json!({ "type": "ok", "data": "done" }));
+    assert_eq!(completed.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn lim_04_graceful_shutdown_rejects_new_calls_ends_sse_and_drains_supervised_mutations() {
+    let mut_started = Arc::new(Notify::new());
+    let mut_release = Arc::new(Notify::new());
+    let mut_done = Arc::new(AtomicBool::new(false));
+    let sub_dropped = Arc::new(AtomicBool::new(false));
+
+    let ms = mut_started.clone();
+    let mr = mut_release.clone();
+    let md = mut_done.clone();
+    let sd = sub_dropped.clone();
+
+    let router = Router::<()>::new()
+        .procedure(
+            "mutation.slow",
+            Procedure::builder::<AppError>().mutation(move |_, _: ()| {
+                let started = ms.clone();
+                let release = mr.clone();
+                let done = md.clone();
+                async move {
+                    started.notify_one();
+                    release.notified().await;
+                    done.store(true, Ordering::SeqCst);
+                    Ok("saved")
+                }
+            }),
+        )
+        .procedure(
+            "query.ping",
+            Procedure::builder::<AppError>().query(|_, _: ()| async move { Ok("pong") }),
+        )
+        .procedure(
+            "sub.idle",
+            Procedure::builder::<AppError>().subscription(move |_, _: ()| {
+                let flag = sd.clone();
+                async move {
+                    Ok(WaitThenDropStream {
+                        _guard: DropGuard(flag),
+                        gate: Arc::new(Notify::new()),
+                    })
+                }
+            }),
+        );
+
+    let (procedures, _) = router.build().unwrap();
+    let (app, handle) = Endpoint::new(procedures, || {})
+        .supervise_mutations(true)
+        .keep_alive(Duration::from_secs(30))
+        .mount_with_shutdown("/rspc");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    assert!(!handle.is_shutting_down());
+
+    // 1. Open an idle SSE subscription (30s keepalive -> proves shutdown wakes it immediately).
+    let mut sse_tcp = TcpStream::connect(addr).await.unwrap();
+    sse_tcp
+        .write_all(b"GET /rspc/sub.idle HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    let mut sse_buf = vec![0u8; 512];
+    let head_n = tokio::time::timeout(Duration::from_secs(2), sse_tcp.read(&mut sse_buf))
+        .await
+        .expect("SSE headers should arrive")
+        .unwrap();
+    sse_buf.truncate(head_n);
+
+    // 2. Start an in-flight supervised mutation.
+    let mut_req = tokio::spawn(send_raw(
+        addr,
+        "POST /rspc/mutation.slow HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+    ));
+    tokio::time::timeout(Duration::from_secs(2), mut_started.notified())
+        .await
+        .expect("mutation should start");
+    assert_eq!(handle.in_flight_mutations(), 1);
+
+    // 3. shutdown_timeout with a short budget returns false while mutation is still running,
+    //    AND already initiates shutdown.
+    let finished_early = handle.shutdown_timeout(Duration::from_millis(30)).await;
+    assert!(!finished_early);
+    assert!(handle.is_shutting_down());
+
+    // 4. Active idle SSE stream receives terminal `Unavailable` frame immediately and is dropped!
+    tokio::time::timeout(Duration::from_secs(2), sse_tcp.read_to_end(&mut sse_buf))
+        .await
+        .expect("SSE stream should close immediately on shutdown")
+        .unwrap();
+    let parsed_sse = parse_raw_http(&sse_buf);
+    assert_eq!(parsed_sse.status, 200);
+    assert_eq!(
+        std::str::from_utf8(&parsed_sse.body).unwrap(),
+        "data: {\"type\":\"failure\",\"code\":\"Unavailable\",\"message\":\"service unavailable\"}\n\n"
+    );
+    assert!(sub_dropped.load(Ordering::SeqCst));
+
+    // 5. New requests (GET, POST, HEAD) are rejected with 503 Unavailable.
+    let res = send_raw(
+        addr,
+        "GET /rspc/query.ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 503);
+    assert_eq!(
+        res.json(),
+        json!({ "type": "failure", "code": "Unavailable", "message": "service unavailable" })
+    );
+
+    let head_res = send_raw(
+        addr,
+        "HEAD /rspc/query.ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(head_res.status, 503);
+    assert!(head_res.body.is_empty());
+
+    // 6. Start `shutdown().await`, then release the in-flight mutation and confirm `shutdown()`
+    //    waits until the mutation finishes!
+    let handle_c = handle.clone();
+    let drain_task = tokio::spawn(async move {
+        handle_c.shutdown().await;
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!drain_task.is_finished());
+
+    mut_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(2), drain_task)
+        .await
+        .expect("shutdown should finish once mutation finishes")
+        .unwrap();
+    assert!(mut_done.load(Ordering::SeqCst));
+    assert_eq!(handle.in_flight_mutations(), 0);
+
+    let mut_res = mut_req.await.unwrap();
+    assert_eq!(mut_res.status, 200);
+    assert_eq!(mut_res.json(), json!({ "type": "ok", "data": "saved" }));
+}
+
+#[tokio::test]
+async fn multi_level_precedence_endpoint_root_nested_merged_and_procedure() {
+    let billing_started = Arc::new(Notify::new());
+    let billing_release = Arc::new(Notify::new());
+    let billing_completed = Arc::new(AtomicUsize::new(0));
+    let preview_dropped = Arc::new(AtomicBool::new(false));
+    let root_dropped = Arc::new(AtomicBool::new(false));
+
+    let bs = billing_started.clone();
+    let br = billing_release.clone();
+    let bc = billing_completed.clone();
+    let pd = preview_dropped.clone();
+    let rd = root_dropped.clone();
+
+    // Nested `billing` router overrides root (`supervise_mutations: true`, shared cap of 1,
+    // larger response_limit of 64 bytes).
+    let billing = Router::<()>::new()
+        .supervise_mutations(true)
+        .max_concurrent_mutations(Some(1))
+        .response_limit(Some(64))
+        .procedure(
+            "charge",
+            Procedure::builder::<AppError>()
+                .timeout(Some(Duration::from_secs(5)))
+                .mutation(move |_, _: ()| {
+                    let started = bs.clone();
+                    let release = br.clone();
+                    let completed = bc.clone();
+                    async move {
+                        started.notify_one();
+                        release.notified().await;
+                        completed.fetch_add(1, Ordering::SeqCst);
+                        Ok("charged")
+                    }
+                }),
+        )
+        .procedure(
+            "refund",
+            Procedure::builder::<AppError>().mutation(|_, _: ()| async move { Ok("refunded") }),
+        )
+        // Procedure explicitly opts OUT of billing's supervision AND billing's shared cap!
+        .procedure(
+            "preview",
+            Procedure::builder::<AppError>()
+                .supervise_mutations(false)
+                .max_concurrent_mutations(None)
+                .mutation(move |_, _: ()| {
+                    let flag = pd.clone();
+                    async move {
+                        let _guard = DropGuard(flag);
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                        Ok("preview")
+                    }
+                }),
+        )
+        .procedure(
+            "uncapped_ping",
+            Procedure::builder::<AppError>()
+                .max_concurrent_mutations(None)
+                .mutation(|_, _: ()| async move { Ok("ok") }),
+        )
+        // Procedure explicitly opts OUT of router/endpoint timeout with `.timeout(None)`.
+        .procedure(
+            "slow_no_timeout",
+            Procedure::builder::<AppError>()
+                .timeout(None)
+                .query(|_, _: ()| async move {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok("S".repeat(30))
+                }),
+        );
+
+    // Merged router explicitly disables response_limit (`None`) for its procedure.
+    let merged = Router::<()>::new().response_limit(None).procedure(
+        "merged_large",
+        Procedure::builder::<AppError>().query(|_, _: ()| async move { Ok("X".repeat(200)) }),
+    );
+
+    // Root router sets tight defaults (`timeout: 50ms`, `response_limit: 30 bytes`,
+    // `supervise_mutations: false`).
+    let root = Router::<()>::new()
+        .timeout(Some(Duration::from_millis(50)))
+        .response_limit(Some(30))
+        .supervise_mutations(false)
+        .procedure(
+            "root_slow_mut",
+            Procedure::builder::<AppError>().mutation(move |_, _: ()| {
+                let flag = rd.clone();
+                async move {
+                    let _guard = DropGuard(flag);
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok("late")
+                }
+            }),
+        )
+        .procedure(
+            "root_too_big",
+            Procedure::builder::<AppError>().query(|_, _: ()| async move { Ok("Z".repeat(30)) }),
+        )
+        .nest("billing", billing)
+        .merge(merged);
+
+    let (procedures, _) = root.build().unwrap();
+    // Endpoint sets supervise_mutations(true), which root's `false` overrides, and billing's
+    // `true` overrides back!
+    let (app, handle) = Endpoint::new(procedures, || {})
+        .supervise_mutations(true)
+        .timeout(Some(Duration::from_millis(50)))
+        .mount_with_shutdown("/rspc");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // 1. Root `supervise_mutations(false)` overrides Endpoint `supervise_mutations(true)`:
+    //    disconnecting mid-call drops `root_slow_mut` instead of supervising it.
+    {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(
+            b"POST /rspc/root_slow_mut HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !root_dropped.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(root_dropped.load(Ordering::SeqCst));
+    assert_eq!(handle.in_flight_mutations(), 0);
+
+    // 2. Nested `billing` router overrides root with `supervise_mutations(true)` and a shared
+    //    concurrency cap of 1: start `billing.charge`, disconnect, confirm it stays alive!
+    {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(
+            b"POST /rspc/billing.charge HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), billing_started.notified())
+            .await
+            .expect("billing.charge should start");
+    }
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(handle.in_flight_mutations(), 1);
+
+    // 3. Sibling `billing.refund` shares `billing`'s 1-slot cap -> 503 Unavailable while
+    //    `billing.charge` is in flight!
+    let res = send_raw(
+        addr,
+        "POST /rspc/billing.refund HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+    )
+    .await;
+    assert_eq!(res.status, 503);
+    assert_eq!(res.json()["code"], "Unavailable");
+
+    // 4. `billing.uncapped_ping` explicitly opted out (`max_concurrent_mutations(None)`), so it
+    //    STILL succeeds while `billing`'s shared cap is saturated!
+    let res = send_raw(
+        addr,
+        "POST /rspc/billing.uncapped_ping HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.json(), json!({ "type": "ok", "data": "ok" }));
+
+    // 5. `billing.preview` opted out of BOTH billing's cap and supervision: disconnecting drops it!
+    {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(
+            b"POST /rspc/billing.preview HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !preview_dropped.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(preview_dropped.load(Ordering::SeqCst));
+
+    // 6. Release `billing.charge` -> completes despite disconnect and frees billing's cap!
+    billing_release.notify_one();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while (billing_completed.load(Ordering::SeqCst) < 1 || handle.in_flight_mutations() != 0)
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(billing_completed.load(Ordering::SeqCst), 1);
+
+    let res = send_raw(
+        addr,
+        "POST /rspc/billing.refund HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.json(), json!({ "type": "ok", "data": "refunded" }));
+
+    // 7. Response limit & timeout opt-out across levels:
+    //    - `root_too_big` (53 bytes > root 30 byte limit) -> 500 Internal.
+    //    - `billing.slow_no_timeout` (100ms > 50ms root timeout, 53 bytes <= billing 64 byte limit) -> 200 OK!
+    //    - `merged_large` (223 bytes, merged router set `response_limit(None)`) -> 200 OK!
+    let res = send_raw(
+        addr,
+        "GET /rspc/root_too_big HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 500);
+    assert_eq!(res.json()["code"], "Internal");
+
+    let res = send_raw(
+        addr,
+        "GET /rspc/billing.slow_no_timeout HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.json()["data"], "S".repeat(30));
+
+    let res = send_raw(
+        addr,
+        "GET /rspc/merged_large HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.json()["data"], "X".repeat(200));
+}
