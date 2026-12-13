@@ -9,7 +9,10 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
 };
 
-use rspc_procedure::{ProcedureError, ProcedureKind, Procedures};
+use rspc_procedure::{
+    ContextHeaderFailure, HeaderLookup, HeaderLookupResult, ProcedureError, ProcedureKind,
+    Procedures,
+};
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::{Router, RouterBuildError};
@@ -19,6 +22,13 @@ use crate::{Router, RouterBuildError};
 pub enum TestError<E> {
     /// Procedure returned a typed domain error, deserialized into `E`.
     Domain(E),
+    /// A middleware [`crate::middleware::Layer`] returned a typed middleware error.
+    Middleware {
+        status: u16,
+        error: serde_json::Value,
+    },
+    /// Declared context header was missing, duplicate, or rejected (`401`/`400`).
+    ContextHeader { status: u16, message: String },
     /// No procedure exists at the given key.
     NotFound(String),
     /// Procedure exists, but its [`ProcedureKind`] did not match the called method.
@@ -38,6 +48,12 @@ impl<E: fmt::Debug> fmt::Display for TestError<E> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Domain(err) => write!(f, "domain error: {err:?}"),
+            Self::Middleware { status, error } => {
+                write!(f, "middleware error ({status}): {error}")
+            }
+            Self::ContextHeader { status, message } => {
+                write!(f, "context header error ({status}): {message}")
+            }
             Self::NotFound(key) => write!(f, "procedure not found: {key}"),
             Self::WrongKind {
                 key,
@@ -49,6 +65,26 @@ impl<E: fmt::Debug> fmt::Display for TestError<E> {
             ),
             Self::BadInput(msg) => write!(f, "bad input: {msg}"),
             Self::Internal(msg) => write!(f, "internal error: {msg}"),
+        }
+    }
+}
+
+struct SliceHeaderLookup<'a>(&'a [(&'a str, &'a str)]);
+
+impl HeaderLookup for SliceHeaderLookup<'_> {
+    fn lookup_header(&self, name: &str) -> HeaderLookupResult<'_> {
+        let mut found: Option<&str> = None;
+        for &(k, v) in self.0 {
+            if k.eq_ignore_ascii_case(name) {
+                if found.is_some() {
+                    return HeaderLookupResult::Duplicate;
+                }
+                found = Some(v);
+            }
+        }
+        match found {
+            Some(v) => HeaderLookupResult::Single(v),
+            None => HeaderLookupResult::Missing,
         }
     }
 }
@@ -97,7 +133,25 @@ impl<TCtx> TestCaller<TCtx> {
         TOutput: DeserializeOwned,
         TError: DeserializeOwned,
     {
-        self.call_unary(ctx, ProcedureKind::Query, key, input).await
+        self.call_unary(ctx, ProcedureKind::Query, key, input, &[])
+            .await
+    }
+
+    /// Execute a `query` procedure with explicit HTTP headers (for testing [`crate::ContextHeader`]).
+    pub async fn query_with_headers<TInput, TOutput, TError>(
+        &self,
+        ctx: TCtx,
+        key: &str,
+        input: &TInput,
+        headers: &[(&str, &str)],
+    ) -> Result<TOutput, TestError<TError>>
+    where
+        TInput: Serialize,
+        TOutput: DeserializeOwned,
+        TError: DeserializeOwned,
+    {
+        self.call_unary(ctx, ProcedureKind::Query, key, input, headers)
+            .await
     }
 
     /// Execute a `mutation` procedure with typed JSON-roundtripped input, output, and domain error.
@@ -112,7 +166,24 @@ impl<TCtx> TestCaller<TCtx> {
         TOutput: DeserializeOwned,
         TError: DeserializeOwned,
     {
-        self.call_unary(ctx, ProcedureKind::Mutation, key, input)
+        self.call_unary(ctx, ProcedureKind::Mutation, key, input, &[])
+            .await
+    }
+
+    /// Execute a `mutation` procedure with explicit HTTP headers (for testing [`crate::ContextHeader`]).
+    pub async fn mutation_with_headers<TInput, TOutput, TError>(
+        &self,
+        ctx: TCtx,
+        key: &str,
+        input: &TInput,
+        headers: &[(&str, &str)],
+    ) -> Result<TOutput, TestError<TError>>
+    where
+        TInput: Serialize,
+        TOutput: DeserializeOwned,
+        TError: DeserializeOwned,
+    {
+        self.call_unary(ctx, ProcedureKind::Mutation, key, input, headers)
             .await
     }
 
@@ -129,30 +200,23 @@ impl<TCtx> TestCaller<TCtx> {
         TOutput: DeserializeOwned,
         TError: DeserializeOwned,
     {
-        let procedure = self
-            .procedures
-            .get(key)
-            .ok_or_else(|| TestError::NotFound(key.to_string()))?;
-        if procedure.kind() != ProcedureKind::Subscription {
-            return Err(TestError::WrongKind {
-                key: key.to_string(),
-                expected: ProcedureKind::Subscription,
-                actual: procedure.kind(),
-            });
-        }
+        self.subscription_with_headers(ctx, key, input, &[]).await
+    }
 
-        let input_json = serde_json::to_string(input)
-            .map_err(|err| TestError::BadInput(format!("failed to serialize test input: {err}")))?;
-
-        let mut stream = {
-            let mut de = serde_json::Deserializer::from_str(&input_json);
-            procedure.exec_with_deserializer(ctx, &mut de)
-        };
-
-        if let Some(err) = stream.take_immediate_error() {
-            return Err(map_procedure_error(err));
-        }
-
+    /// Execute a `subscription` procedure with explicit HTTP headers.
+    pub async fn subscription_with_headers<TInput, TOutput, TError>(
+        &self,
+        ctx: TCtx,
+        key: &str,
+        input: &TInput,
+        headers: &[(&str, &str)],
+    ) -> Result<Vec<TOutput>, TestError<TError>>
+    where
+        TInput: Serialize,
+        TOutput: DeserializeOwned,
+        TError: DeserializeOwned,
+    {
+        let mut stream = self.start_call(ctx, ProcedureKind::Subscription, key, input, headers)?;
         let mut items = Vec::new();
         while let Some(item) = stream.next().await {
             match item {
@@ -177,36 +241,14 @@ impl<TCtx> TestCaller<TCtx> {
         expected_kind: ProcedureKind,
         key: &str,
         input: &TInput,
+        headers: &[(&str, &str)],
     ) -> Result<TOutput, TestError<TError>>
     where
         TInput: Serialize,
         TOutput: DeserializeOwned,
         TError: DeserializeOwned,
     {
-        let procedure = self
-            .procedures
-            .get(key)
-            .ok_or_else(|| TestError::NotFound(key.to_string()))?;
-        if procedure.kind() != expected_kind {
-            return Err(TestError::WrongKind {
-                key: key.to_string(),
-                expected: expected_kind,
-                actual: procedure.kind(),
-            });
-        }
-
-        let input_json = serde_json::to_string(input)
-            .map_err(|err| TestError::BadInput(format!("failed to serialize test input: {err}")))?;
-
-        let mut stream = {
-            let mut de = serde_json::Deserializer::from_str(&input_json);
-            procedure.exec_with_deserializer(ctx, &mut de)
-        };
-
-        if let Some(err) = stream.take_immediate_error() {
-            return Err(map_procedure_error(err));
-        }
-
+        let mut stream = self.start_call(ctx, expected_kind, key, input, headers)?;
         let first = match stream.next().await {
             None => {
                 return Err(TestError::Internal(
@@ -230,6 +272,45 @@ impl<TCtx> TestCaller<TCtx> {
             ))
         })
     }
+
+    fn start_call<TInput: Serialize, TError: DeserializeOwned>(
+        &self,
+        ctx: TCtx,
+        expected_kind: ProcedureKind,
+        key: &str,
+        input: &TInput,
+        headers: &[(&str, &str)],
+    ) -> Result<rspc_procedure::ProcedureStream, TestError<TError>> {
+        let procedure = self
+            .procedures
+            .get(key)
+            .ok_or_else(|| TestError::NotFound(key.to_string()))?;
+        if procedure.kind() != expected_kind {
+            return Err(TestError::WrongKind {
+                key: key.to_string(),
+                expected: expected_kind,
+                actual: procedure.kind(),
+            });
+        }
+
+        let parsed_ctx = procedure
+            .parse_context_header(&SliceHeaderLookup(headers))
+            .map_err(map_context_header_failure)?;
+
+        let input_json = serde_json::to_string(input)
+            .map_err(|err| TestError::BadInput(format!("failed to serialize test input: {err}")))?;
+
+        let mut stream = {
+            let mut de = serde_json::Deserializer::from_str(&input_json);
+            procedure.exec_with_deserializer_and_context(ctx, &mut de, parsed_ctx)
+        };
+
+        if let Some(err) = stream.take_immediate_error() {
+            return Err(map_procedure_error(err));
+        }
+
+        Ok(stream)
+    }
 }
 
 fn serialize_output_checked<E>(
@@ -252,9 +333,55 @@ fn serialize_output_checked<E>(
     }
 }
 
+fn map_context_header_failure<E>(failure: ContextHeaderFailure) -> TestError<E> {
+    match failure {
+        ContextHeaderFailure::Rejected(err) => {
+            if err.status() >= 500 {
+                TestError::Internal(format!(
+                    "context header parser returned {}: {}",
+                    err.status(),
+                    err.message()
+                ))
+            } else {
+                TestError::ContextHeader {
+                    status: err.status().max(400),
+                    message: err.message().to_string(),
+                }
+            }
+        }
+        ContextHeaderFailure::Panicked(payload) => TestError::Internal(format!(
+            "context header parser panicked: {}",
+            format_panic(payload.as_ref())
+        )),
+    }
+}
+
 fn map_procedure_error<E: DeserializeOwned>(err: ProcedureError) -> TestError<E> {
     match err {
         ProcedureError::Deserialize(de_err) => TestError::BadInput(de_err.to_string()),
+        ProcedureError::Middleware(mw_err) => {
+            if mw_err.status() >= 500 {
+                return TestError::Internal(format!(
+                    "middleware returned internal status {}",
+                    mw_err.status()
+                ));
+            }
+            let status = if (400..=499).contains(&mw_err.status()) {
+                mw_err.status()
+            } else {
+                422
+            };
+            match catch_unwind(AssertUnwindSafe(|| serde_json::to_value(mw_err.value()))) {
+                Ok(Ok(error)) => TestError::Middleware { status, error },
+                Ok(Err(e)) => {
+                    TestError::Internal(format!("failed to serialize middleware error: {e}"))
+                }
+                Err(payload) => TestError::Internal(format!(
+                    "middleware error Serialize impl panicked: {}",
+                    format_panic(payload.as_ref())
+                )),
+            }
+        }
         ProcedureError::Resolver(res_err) => {
             let bytes = match catch_unwind(AssertUnwindSafe(|| {
                 serde_json::to_vec(&res_err.value())

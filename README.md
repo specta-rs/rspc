@@ -128,11 +128,11 @@ const user = await client.users.get.query(1);
 
 // Framework-agnostic TanStack Query v5 options
 const rspc = createTanstackQueryUtils(client);
-const userQuery = useQuery(rspc.users.get.queryOptions(1));
+const userQuery = useQuery(rspc.users.get.queryOptions({ input: 1 }));
 const createUser = useMutation(rspc.users.create.mutationOptions());
 
 // Stream an SSE subscription directly into TanStack Query cache (`experimental_streamedQuery`):
-// const ticks = useQuery(rspc.events.ticks.streamedQueryOptions(5));
+// const ticks = useQuery(rspc.events.ticks.streamedQueryOptions({ input: 5 }));
 ```
 
 For React and Next.js App Router SSR / RSC usage, see [`packages/tanstack-query/README.md`](packages/tanstack-query/README.md) and [`examples/nextjs`](examples/nextjs).

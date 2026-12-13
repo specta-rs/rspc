@@ -1,8 +1,27 @@
 use std::borrow::Cow;
 
 use http::{header, request::Parts, HeaderMap, Method, Response};
-use rspc_procedure::{Procedure, ProcedureKind, Procedures};
+use rspc_procedure::{HeaderLookup, HeaderLookupResult, Procedure, ProcedureKind, Procedures};
 use serde::de::IgnoredAny;
+
+/// Sans-I/O [`HeaderLookup`] adapter over an [`http::HeaderMap`] (`PROTOCOL.md` CTX-03).
+pub struct HeaderMapLookup<'a>(pub &'a HeaderMap);
+
+impl HeaderLookup for HeaderMapLookup<'_> {
+    fn lookup_header(&self, name: &str) -> HeaderLookupResult<'_> {
+        let mut iter = self.0.get_all(name).iter();
+        let Some(first) = iter.next() else {
+            return HeaderLookupResult::Missing;
+        };
+        if iter.next().is_some() {
+            return HeaderLookupResult::Duplicate;
+        }
+        match first.to_str() {
+            Ok(s) => HeaderLookupResult::Single(s),
+            Err(_) => HeaderLookupResult::InvalidBytes,
+        }
+    }
+}
 
 use crate::response::{
     bad_input_response, method_not_allowed_response, not_found_response,

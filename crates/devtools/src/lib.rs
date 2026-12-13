@@ -32,8 +32,8 @@ use rspc_procedure::{
 pub use schema::{build_schema, procedure_schema_bundle};
 pub use store::{DevtoolsConfig, DevtoolsStore, DEFAULT_TRACE_CAPACITY};
 pub use types::{
-    DevtoolsSchema, PolicyMetadata, ProcedureSchema, ProcedureStats, SourceLocation, TraceEntry,
-    TraceFilter,
+    ContextHeaderMetadata, DevtoolsSchema, PolicyMetadata, ProcedureSchema, ProcedureStats,
+    SourceLocation, TraceEntry, TraceFilter,
 };
 
 /// Built-in procedure key serving the full [`DevtoolsSchema`] JSON catalog.

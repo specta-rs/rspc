@@ -1,5 +1,8 @@
 import type {
 	CallOptions,
+	HasProcedureContext,
+	inferProcedureContext,
+	inferProcedureMiddlewareError,
 	Procedure,
 	Procedures,
 	RspcError,
@@ -30,42 +33,71 @@ import type {
 
 type IsAny<T> = 0 extends 1 & T ? true : false;
 
-/** Per-call rspc options forwarded to `@rspc/client` (signal is supplied by TanStack Query). */
-export type RspcCallOptions = Omit<CallOptions, "signal">;
+/** Per-call rspc options forwarded to `@rspc/client` (signal and context are supplied directly). */
+export type RspcCallOptions = Omit<
+	CallOptions,
+	"signal" | "context" | "contextHeaders"
+>;
 
 export interface RspcOptionExtension {
 	/** Optional rspc transport overrides (`headers`, `method`) for this call. */
 	rspc?: RspcCallOptions | undefined;
 }
 
-type QueryInputArg<I> =
+type InputOptionField<I> =
 	IsAny<I> extends true
-		? [input?: any]
+		? { input?: any }
 		: [I] extends [null]
-			? [input?: null]
+			? { input?: null | undefined }
 			: null extends I
-				? [input?: I]
-				: [input: I];
+				? { input?: I | undefined }
+				: { input: I };
 
-type QueryInputOrSkipArg<I> =
-	IsAny<I> extends true
-		? [input?: any | SkipToken]
-		: [I] extends [null]
-			? [input?: null | SkipToken]
-			: null extends I
-				? [input?: I | SkipToken]
-				: [input: I | SkipToken];
+type IsOptionalInput<I> = [I] extends [null]
+	? true
+	: null extends I
+		? true
+		: false;
 
-type MutationVariables<I> =
-	IsAny<I> extends true
-		? any
-		: [I] extends [null]
-			? // biome-ignore lint/suspicious/noConfusingVoidType: TanStack Query requires `void` TVariables to allow zero-argument `mutate()`.
-				void
-			: null extends I
-				? // biome-ignore lint/suspicious/noConfusingVoidType: TanStack Query requires `void` in TVariables to allow zero-argument `mutate()` for nullable inputs.
-					I | void
-				: I;
+type ContextField<P extends Procedure> =
+	HasProcedureContext<P> extends true
+		? { context: inferProcedureContext<P> }
+		: { context?: never };
+
+type CallFields<P extends Procedure> = InputOptionField<P["input"]> &
+	ContextField<P>;
+
+type CallArgs<P extends Procedure, Options> =
+	HasProcedureContext<P> extends true
+		? [opts: Options]
+		: IsOptionalInput<P["input"]> extends true
+			? [opts?: Options]
+			: [opts: Options];
+
+// Without context, key helpers also accept partial filters for required inputs.
+type KeyArgs<P extends Procedure, Filters = unknown> =
+	HasProcedureContext<P> extends true
+		? [opts: CallFields<P> & Filters]
+		: [opts?: { input?: P["input"] | undefined; context?: never } & Filters];
+
+type MutationFields<P extends Procedure> = {
+	[K in keyof CallFields<P>]: CallFields<P>[K];
+};
+
+type MutationVariables<P extends Procedure> =
+	HasProcedureContext<P> extends true
+		? MutationFields<P>
+		: IsOptionalInput<P["input"]> extends true
+			? // biome-ignore lint/suspicious/noConfusingVoidType: TanStack Query requires void for zero-argument mutate().
+				MutationFields<P> | void
+			: MutationFields<P>;
+
+type ProcMiddlewareError<P extends Procedure> =
+	inferProcedureMiddlewareError<P>;
+type ProcError<P extends Procedure> = RspcError<
+	P["error"],
+	ProcMiddlewareError<P>
+>;
 
 /** Base query options accepted by `queryOptions` (framework-agnostic, excludes `suspense`/`queryKey`/`queryFn`). */
 export type RspcQueryObserverOptions<
@@ -73,8 +105,15 @@ export type RspcQueryObserverOptions<
 	TError,
 	TData,
 	TQueryKey extends QueryKey,
+	TMiddlewareError = never,
 > = OmitKeyof<
-	QueryObserverOptions<TOutput, RspcError<TError>, TData, TOutput, TQueryKey>,
+	QueryObserverOptions<
+		TOutput,
+		RspcError<TError, TMiddlewareError>,
+		TData,
+		TOutput,
+		TQueryKey
+	>,
 	"queryKey" | "queryFn" | "suspense"
 > &
 	RspcOptionExtension;
@@ -84,8 +123,9 @@ export type RspcDefinedInitialDataQueryOptions<
 	TError,
 	TData,
 	TQueryKey extends QueryKey,
+	TMiddlewareError = never,
 > = OmitKeyof<
-	RspcQueryObserverOptions<TOutput, TError, TData, TQueryKey>,
+	RspcQueryObserverOptions<TOutput, TError, TData, TQueryKey, TMiddlewareError>,
 	"initialData"
 > & {
 	initialData: NonUndefinedGuard<TOutput> | (() => NonUndefinedGuard<TOutput>);
@@ -96,8 +136,9 @@ export type RspcUndefinedInitialDataQueryOptions<
 	TError,
 	TData,
 	TQueryKey extends QueryKey,
+	TMiddlewareError = never,
 > = OmitKeyof<
-	RspcQueryObserverOptions<TOutput, TError, TData, TQueryKey>,
+	RspcQueryObserverOptions<TOutput, TError, TData, TQueryKey, TMiddlewareError>,
 	"initialData"
 > & {
 	initialData?:
@@ -111,8 +152,15 @@ export type RspcQueryOptionsResult<
 	TError,
 	TData,
 	TQueryKey extends QueryKey,
+	TMiddlewareError = never,
 > = OmitKeyof<
-	QueryObserverOptions<TOutput, RspcError<TError>, TData, TOutput, TQueryKey>,
+	QueryObserverOptions<
+		TOutput,
+		RspcError<TError, TMiddlewareError>,
+		TData,
+		TOutput,
+		TQueryKey
+	>,
 	"queryKey" | "queryFn" | "suspense"
 > & {
 	queryKey: TQueryKey;
@@ -124,8 +172,9 @@ export type RspcDefinedQueryOptionsResult<
 	TError,
 	TData,
 	TQueryKey extends QueryKey,
+	TMiddlewareError = never,
 > = OmitKeyof<
-	RspcQueryOptionsResult<TOutput, TError, TData, TQueryKey>,
+	RspcQueryOptionsResult<TOutput, TError, TData, TQueryKey, TMiddlewareError>,
 	"initialData"
 > & {
 	initialData: NonUndefinedGuard<TOutput> | (() => NonUndefinedGuard<TOutput>);
@@ -136,15 +185,22 @@ export type RspcSkipTokenQueryOptionsResult<
 	TError,
 	TData,
 	TQueryKey extends QueryKey,
+	TMiddlewareError = never,
 > = OmitKeyof<
-	QueryObserverOptions<TOutput, RspcError<TError>, TData, TOutput, TQueryKey>,
+	QueryObserverOptions<
+		TOutput,
+		RspcError<TError, TMiddlewareError>,
+		TData,
+		TOutput,
+		TQueryKey
+	>,
 	"queryKey" | "queryFn" | "suspense"
 > & {
 	queryKey: TQueryKey;
 	queryFn: QueryFunction<TOutput, TQueryKey> | SkipToken;
 };
 
-/** Options passed to `infiniteQueryOptions` (oRPC-style `input: (pageParam) => TInput`). */
+/** Options passed to `infiniteQueryOptions` (`input: (pageParam) => TInput`). */
 export type RspcInfiniteQueryInputOptions<
 	TInput,
 	TOutput,
@@ -152,32 +208,11 @@ export type RspcInfiniteQueryInputOptions<
 	TData,
 	TPageParam,
 	TQueryKey extends QueryKey,
+	TMiddlewareError = never,
 > = OmitKeyof<
 	InfiniteQueryObserverOptions<
 		TOutput,
-		RspcError<TError>,
-		TData,
-		TQueryKey,
-		TPageParam
-	>,
-	"queryKey" | "queryFn" | "suspense"
-> &
-	RspcOptionExtension & {
-		/** Build the procedure input from the current `pageParam`, or pass `skipToken` to disable. */
-		input: ((pageParam: TPageParam) => TInput) | SkipToken;
-	};
-
-export type RspcActiveInfiniteQueryInputOptions<
-	TInput,
-	TOutput,
-	TError,
-	TData,
-	TPageParam,
-	TQueryKey extends QueryKey,
-> = OmitKeyof<
-	InfiniteQueryObserverOptions<
-		TOutput,
-		RspcError<TError>,
+		RspcError<TError, TMiddlewareError>,
 		TData,
 		TQueryKey,
 		TPageParam
@@ -196,14 +231,16 @@ export type RspcDefinedInfiniteQueryInputOptions<
 	TData,
 	TPageParam,
 	TQueryKey extends QueryKey,
+	TMiddlewareError = never,
 > = OmitKeyof<
-	RspcActiveInfiniteQueryInputOptions<
+	RspcInfiniteQueryInputOptions<
 		TInput,
 		TOutput,
 		TError,
 		TData,
 		TPageParam,
-		TQueryKey
+		TQueryKey,
+		TMiddlewareError
 	>,
 	"initialData"
 > & {
@@ -218,10 +255,11 @@ export type RspcInfiniteQueryOptionsResult<
 	TData,
 	TPageParam,
 	TQueryKey extends QueryKey,
+	TMiddlewareError = never,
 > = OmitKeyof<
 	InfiniteQueryObserverOptions<
 		TOutput,
-		RspcError<TError>,
+		RspcError<TError, TMiddlewareError>,
 		TData,
 		TQueryKey,
 		TPageParam
@@ -238,8 +276,16 @@ export type RspcDefinedInfiniteQueryOptionsResult<
 	TData,
 	TPageParam,
 	TQueryKey extends QueryKey,
+	TMiddlewareError = never,
 > = OmitKeyof<
-	RspcInfiniteQueryOptionsResult<TOutput, TError, TData, TPageParam, TQueryKey>,
+	RspcInfiniteQueryOptionsResult<
+		TOutput,
+		TError,
+		TData,
+		TPageParam,
+		TQueryKey,
+		TMiddlewareError
+	>,
 	"initialData"
 > & {
 	initialData:
@@ -253,10 +299,11 @@ export type RspcSkipTokenInfiniteQueryOptionsResult<
 	TData,
 	TPageParam,
 	TQueryKey extends QueryKey,
+	TMiddlewareError = never,
 > = OmitKeyof<
 	InfiniteQueryObserverOptions<
 		TOutput,
-		RspcError<TError>,
+		RspcError<TError, TMiddlewareError>,
 		TData,
 		TQueryKey,
 		TPageParam
@@ -267,114 +314,156 @@ export type RspcSkipTokenInfiniteQueryOptionsResult<
 	queryFn: QueryFunction<TOutput, TQueryKey, TPageParam> | SkipToken;
 };
 
-export type RspcMutationInputOptions<TOutput, TError, TVariables, TContext> =
-	OmitKeyof<
-		MutationObserverOptions<TOutput, RspcError<TError>, TVariables, TContext>,
-		"mutationKey" | "mutationFn"
-	> &
-		RspcOptionExtension;
+export type RspcMutationInputOptions<
+	TOutput,
+	TError,
+	TVariables,
+	TContext,
+	TMiddlewareError = never,
+> = OmitKeyof<
+	MutationObserverOptions<
+		TOutput,
+		RspcError<TError, TMiddlewareError>,
+		TVariables,
+		TContext
+	>,
+	"mutationKey" | "mutationFn"
+> &
+	RspcOptionExtension;
 
-export type RspcMutationOptionsResult<TOutput, TError, TVariables, TContext> =
-	OmitKeyof<
-		MutationObserverOptions<TOutput, RspcError<TError>, TVariables, TContext>,
-		"mutationKey" | "mutationFn"
-	> & {
-		mutationKey: RspcMutationKey;
-		mutationFn: (variables: TVariables) => Promise<TOutput>;
-	};
+export type RspcMutationOptionsResult<
+	TOutput,
+	TError,
+	TVariables,
+	TContext,
+	TMiddlewareError = never,
+> = OmitKeyof<
+	MutationObserverOptions<
+		TOutput,
+		RspcError<TError, TMiddlewareError>,
+		TVariables,
+		TContext
+	>,
+	"mutationKey" | "mutationFn"
+> & {
+	mutationKey: RspcMutationKey;
+	mutationFn: (variables: TVariables) => Promise<TOutput>;
+};
 
-export interface QueryProcedureUtils<P extends Procedure> {
-	/** Path prefix key matching all queries (regular and infinite) for this procedure. */
-	pathKey(): RspcPathKey;
-	/** Filter object matching all queries for this procedure (for `invalidateQueries`, `cancelQueries`, etc.). */
-	pathFilter(filters?: OmitKeyof<QueryFilters, "queryKey">): QueryFilters;
-	/**
-	 * `DataTag`-typed query key for `getQueryData`, `setQueryData`, `invalidateQueries`, etc.
-	 * Note: TanStack Query matches keys by prefix unless `{ exact: true }` is passed in filters.
-	 */
-	queryKey(
-		...args: [input?: P["input"]]
-	): TaggedQueryKey<P["output"], RspcError<P["error"]>>;
-	/**
-	 * Filter object for this query key. Pass `{ exact: true }` in `filters` to avoid
-	 * TanStack Query's default partial/prefix matching on nested object fields.
-	 */
+type ProcedureKey<P extends Procedure> = TaggedQueryKey<
+	P["output"],
+	ProcError<P>
+>;
+type InfiniteKey<P extends Procedure, Page> = TaggedInfiniteQueryKey<
+	P["output"],
+	Page,
+	ProcError<P>
+>;
+type StreamKey<P extends Procedure, Acc> = TaggedStreamedQueryKey<
+	Acc,
+	ProcError<P>
+>;
+
+type QueryOpts<
+	P extends Procedure,
+	Data,
+> = RspcUndefinedInitialDataQueryOptions<
+	P["output"],
+	P["error"],
+	Data,
+	ProcedureKey<P>,
+	ProcMiddlewareError<P>
+> &
+	CallFields<P>;
+
+type InfiniteOpts<
+	P extends Procedure,
+	Page,
+	Data,
+> = RspcInfiniteQueryInputOptions<
+	P["input"],
+	P["output"],
+	P["error"],
+	Data,
+	Page,
+	InfiniteKey<P, Page>,
+	ProcMiddlewareError<P>
+> &
+	ContextField<P>;
+
+interface QueryUtils<P extends Procedure> extends NamespaceUtils {
+	/** Tagged keys use only context IDs, never the wire value. */
+	queryKey(...args: KeyArgs<P>): ProcedureKey<P>;
+	/** Pass `exact: true` to avoid partial matching on nested object fields. */
 	queryFilter(
-		input?: P["input"],
-		filters?: OmitKeyof<QueryFilters, "queryKey">,
-	): QueryFilters<TaggedQueryKey<P["output"], RspcError<P["error"]>>>;
-	/** `DataTag`-typed query key for an infinite query. */
+		...args: KeyArgs<P, OmitKeyof<QueryFilters, "queryKey">>
+	): QueryFilters<ProcedureKey<P>>;
 	infiniteQueryKey<TPageParam = unknown>(
-		...args: [input?: P["input"]]
-	): TaggedInfiniteQueryKey<P["output"], TPageParam, RspcError<P["error"]>>;
+		...args: KeyArgs<P>
+	): InfiniteKey<P, TPageParam>;
 
 	/** Build skipped TanStack Query v5 options when `skipToken` is passed directly. */
 	queryOptions<TData = P["output"]>(
-		input: SkipToken,
-		opts?: RspcUndefinedInitialDataQueryOptions<
-			P["output"],
-			P["error"],
-			TData,
-			TaggedQueryKey<P["output"], RspcError<P["error"]>>
-		>,
+		opts: SkipToken,
 	): RspcSkipTokenQueryOptionsResult<
 		P["output"],
 		P["error"],
 		TData,
-		TaggedQueryKey<P["output"], RspcError<P["error"]>>
+		ProcedureKey<P>,
+		ProcMiddlewareError<P>
 	>;
 	/** Build TanStack Query v5 options with defined `initialData` (`data` is never `undefined`). */
 	queryOptions<TData = P["output"]>(
-		...args: [
-			...QueryInputArg<P["input"]>,
-			opts: RspcDefinedInitialDataQueryOptions<
-				P["output"],
-				P["error"],
-				TData,
-				TaggedQueryKey<P["output"], RspcError<P["error"]>>
-			>,
-		]
+		opts: RspcDefinedInitialDataQueryOptions<
+			P["output"],
+			P["error"],
+			TData,
+			ProcedureKey<P>,
+			ProcMiddlewareError<P>
+		> &
+			CallFields<P>,
 	): RspcDefinedQueryOptionsResult<
 		P["output"],
 		P["error"],
 		TData,
-		TaggedQueryKey<P["output"], RspcError<P["error"]>>
+		ProcedureKey<P>,
+		ProcMiddlewareError<P>
 	>;
 	/** Build TanStack Query v5 options without `skipToken` (compatible with `useQuery`, `useSuspenseQuery`, and `queryClient.fetchQuery`). */
 	queryOptions<TData = P["output"]>(
-		...args: [
-			...QueryInputArg<P["input"]>,
-			opts?: RspcUndefinedInitialDataQueryOptions<
-				P["output"],
-				P["error"],
-				TData,
-				TaggedQueryKey<P["output"], RspcError<P["error"]>>
-			>,
-		]
+		...args: CallArgs<P, QueryOpts<P, TData>>
 	): RspcQueryOptionsResult<
 		P["output"],
 		P["error"],
 		TData,
-		TaggedQueryKey<P["output"], RspcError<P["error"]>>
+		ProcedureKey<P>,
+		ProcMiddlewareError<P>
 	>;
-	/** Build TanStack Query v5 options supporting `skipToken` as the input. */
+	/** Build TanStack Query v5 options supporting `opts | skipToken` (rejected by `useSuspenseQuery`). */
 	queryOptions<TData = P["output"]>(
-		...args: [
-			...QueryInputOrSkipArg<P["input"]>,
-			opts?: RspcUndefinedInitialDataQueryOptions<
-				P["output"],
-				P["error"],
-				TData,
-				TaggedQueryKey<P["output"], RspcError<P["error"]>>
-			>,
-		]
+		opts: QueryOpts<P, TData> | SkipToken,
 	): RspcSkipTokenQueryOptionsResult<
 		P["output"],
 		P["error"],
 		TData,
-		TaggedQueryKey<P["output"], RspcError<P["error"]>>
+		ProcedureKey<P>,
+		ProcMiddlewareError<P>
 	>;
 
+	/** Build skipped TanStack Query v5 infinite query options when `skipToken` is passed directly. */
+	infiniteQueryOptions<
+		TPageParam = unknown,
+		TData = InfiniteData<P["output"], TPageParam>,
+	>(
+		opts: SkipToken,
+	): RspcSkipTokenInfiniteQueryOptionsResult<
+		P["output"],
+		P["error"],
+		TData,
+		TPageParam,
+		InfiniteKey<P, TPageParam>,
+		ProcMiddlewareError<P>
+	>;
 	/** Build TanStack Query v5 infinite query options with defined `initialData`. */
 	infiniteQueryOptions<
 		TPageParam,
@@ -386,77 +475,77 @@ export interface QueryProcedureUtils<P extends Procedure> {
 			P["error"],
 			TData,
 			TPageParam,
-			TaggedInfiniteQueryKey<P["output"], TPageParam, RspcError<P["error"]>>
-		>,
+			InfiniteKey<P, TPageParam>,
+			ProcMiddlewareError<P>
+		> &
+			ContextField<P>,
 	): RspcDefinedInfiniteQueryOptionsResult<
 		P["output"],
 		P["error"],
 		TData,
 		TPageParam,
-		TaggedInfiniteQueryKey<P["output"], TPageParam, RspcError<P["error"]>>
+		InfiniteKey<P, TPageParam>,
+		ProcMiddlewareError<P>
 	>;
 	/** Build TanStack Query v5 infinite query options without `skipToken` (compatible with `useInfiniteQuery` and `useSuspenseInfiniteQuery`). */
 	infiniteQueryOptions<
 		TPageParam,
 		TData = InfiniteData<P["output"], TPageParam>,
 	>(
-		opts: RspcActiveInfiniteQueryInputOptions<
-			P["input"],
-			P["output"],
-			P["error"],
-			TData,
-			TPageParam,
-			TaggedInfiniteQueryKey<P["output"], TPageParam, RspcError<P["error"]>>
-		>,
+		opts: InfiniteOpts<P, TPageParam, TData>,
 	): RspcInfiniteQueryOptionsResult<
 		P["output"],
 		P["error"],
 		TData,
 		TPageParam,
-		TaggedInfiniteQueryKey<P["output"], TPageParam, RspcError<P["error"]>>
+		InfiniteKey<P, TPageParam>,
+		ProcMiddlewareError<P>
 	>;
-	/** Build TanStack Query v5 infinite query options supporting `input: skipToken`. */
+	/** Build TanStack Query v5 infinite query options supporting `opts | skipToken`. */
 	infiniteQueryOptions<
 		TPageParam,
 		TData = InfiniteData<P["output"], TPageParam>,
 	>(
-		opts: RspcInfiniteQueryInputOptions<
-			P["input"],
-			P["output"],
-			P["error"],
-			TData,
-			TPageParam,
-			TaggedInfiniteQueryKey<P["output"], TPageParam, RspcError<P["error"]>>
-		>,
+		opts: InfiniteOpts<P, TPageParam, TData> | SkipToken,
 	): RspcSkipTokenInfiniteQueryOptionsResult<
 		P["output"],
 		P["error"],
 		TData,
 		TPageParam,
-		TaggedInfiniteQueryKey<P["output"], TPageParam, RspcError<P["error"]>>
+		InfiniteKey<P, TPageParam>,
+		ProcMiddlewareError<P>
 	>;
 }
 
-export interface MutationProcedureUtils<P extends Procedure> {
+export type QueryProcedureUtils<P extends Procedure> = QueryUtils<P>;
+
+interface MutationUtils<P extends Procedure> {
 	/** Path prefix key for this procedure. */
 	pathKey(): RspcPathKey;
 	/** Mutation key for `useMutationState` and mutation filters. */
 	mutationKey(): RspcMutationKey;
-	/** Build TanStack Query v5 options for `useMutation`. */
+	/**
+	 * Build TanStack Query v5 options for `useMutation`.
+	 * Pass `context` per invocation via `mutate({ input, context })` to avoid stale auth closures.
+	 */
 	mutationOptions<TContext = unknown>(
 		opts?: RspcMutationInputOptions<
 			P["output"],
 			P["error"],
-			MutationVariables<P["input"]>,
-			TContext
-		>,
+			MutationVariables<P>,
+			TContext,
+			ProcMiddlewareError<P>
+		> & { context?: never },
 	): RspcMutationOptionsResult<
 		P["output"],
 		P["error"],
-		MutationVariables<P["input"]>,
-		TContext
+		MutationVariables<P>,
+		TContext,
+		ProcMiddlewareError<P>
 	>;
 }
+
+export type MutationProcedureUtils<P extends Procedure> = MutationUtils<P>;
 
 /** How `streamedQueryOptions` behaves on subsequent refetches (TanStack Query `streamedQuery`). */
 export type StreamedQueryRefetchMode = "append" | "reset" | "replace";
@@ -466,11 +555,13 @@ export type RspcStreamedDefaultQueryOptions<
 	TError,
 	TData,
 	TQueryKey extends QueryKey,
+	TMiddlewareError = never,
 > = RspcUndefinedInitialDataQueryOptions<
 	TAccumulated,
 	TError,
 	TData,
-	TQueryKey
+	TQueryKey,
+	TMiddlewareError
 > & {
 	/** How refetches update existing streamed data (`"reset"` default, `"append"`, or `"replace"`). */
 	refetchMode?: StreamedQueryRefetchMode | undefined;
@@ -484,11 +575,13 @@ export type RspcStreamedReducerQueryOptions<
 	TError,
 	TData,
 	TQueryKey extends QueryKey,
+	TMiddlewareError = never,
 > = RspcUndefinedInitialDataQueryOptions<
 	TAccumulated,
 	TError,
 	TData,
-	TQueryKey
+	TQueryKey,
+	TMiddlewareError
 > & {
 	/** How refetches update existing streamed data (`"reset"` default, `"append"`, or `"replace"`). */
 	refetchMode?: StreamedQueryRefetchMode | undefined;
@@ -498,117 +591,105 @@ export type RspcStreamedReducerQueryOptions<
 	initialValue: TAccumulated;
 };
 
-export interface SubscriptionProcedureUtils<P extends Procedure> {
+type StreamOpts<P extends Procedure, Data> = RspcStreamedDefaultQueryOptions<
+	P["output"][],
+	P["error"],
+	Data,
+	StreamKey<P, P["output"][]>,
+	ProcMiddlewareError<P>
+> &
+	CallFields<P>;
+
+type ReducerOpts<
+	P extends Procedure,
+	Acc,
+	Data,
+> = RspcStreamedReducerQueryOptions<
+	P["output"],
+	Acc,
+	P["error"],
+	Data,
+	StreamKey<P, Acc>,
+	ProcMiddlewareError<P>
+> &
+	CallFields<P>;
+
+interface SubscriptionUtils<P extends Procedure> {
 	/** Path prefix key for this procedure. */
 	pathKey(): RspcPathKey;
-	/** Deterministic key for hashing subscription identity in effects (`hashKey`). */
-	subscriptionKey(...args: [input?: P["input"]]): RspcSubscriptionKey;
-	/** `DataTag`-typed query key for a `streamedQueryOptions` cache entry. */
+	/** Deterministic identity for hashing in effects, including context IDs. */
+	subscriptionKey(...args: KeyArgs<P>): RspcSubscriptionKey;
 	streamedQueryKey<TAccumulated = P["output"][]>(
-		...args: [input?: P["input"]]
-	): TaggedStreamedQueryKey<TAccumulated, RspcError<P["error"]>>;
-	/** Subscribe over SSE; passing `skipToken` as input returns a no-op handle without connecting. */
+		...args: KeyArgs<P>
+	): StreamKey<P, TAccumulated>;
+
+	/** Subscribe over SSE; passing `skipToken` returns a no-op handle without connecting. */
 	subscribe(
-		...args: [
-			...QueryInputOrSkipArg<P["input"]>,
-			opts?: SubscriptionOptions<P["output"], P["error"]>,
-		]
+		...args: CallArgs<
+			P,
+			| (Omit<
+					SubscriptionOptions<P["output"], P["error"], ProcMiddlewareError<P>>,
+					"context" | "contextHeaders"
+			  > &
+					CallFields<P>)
+			| SkipToken
+		>
 	): Unsubscribable;
 
 	/** Build skipped streamed query options when `skipToken` is passed directly. */
-	streamedQueryOptions<TAccumulated = P["output"][], TData = TAccumulated>(
-		input: SkipToken,
-		opts?:
-			| RspcStreamedDefaultQueryOptions<
-					TAccumulated,
-					P["error"],
-					TData,
-					TaggedStreamedQueryKey<TAccumulated, RspcError<P["error"]>>
-			  >
-			| RspcStreamedReducerQueryOptions<
-					P["output"],
-					TAccumulated,
-					P["error"],
-					TData,
-					TaggedStreamedQueryKey<TAccumulated, RspcError<P["error"]>>
-			  >,
+	streamedQueryOptions<TData = P["output"][]>(
+		opts: SkipToken,
 	): RspcSkipTokenQueryOptionsResult<
-		TAccumulated,
+		P["output"][],
 		P["error"],
 		TData,
-		TaggedStreamedQueryKey<TAccumulated, RspcError<P["error"]>>
+		StreamKey<P, P["output"][]>,
+		ProcMiddlewareError<P>
 	>;
 	/** Build TanStack Query v5 `experimental_streamedQuery` options with a custom `reducer` and `initialValue`. */
 	streamedQueryOptions<TAccumulated, TData = TAccumulated>(
-		...args: [
-			...QueryInputArg<P["input"]>,
-			opts: RspcStreamedReducerQueryOptions<
-				P["output"],
-				TAccumulated,
-				P["error"],
-				TData,
-				TaggedStreamedQueryKey<TAccumulated, RspcError<P["error"]>>
-			>,
-		]
+		opts: ReducerOpts<P, TAccumulated, TData>,
 	): RspcQueryOptionsResult<
 		TAccumulated,
 		P["error"],
 		TData,
-		TaggedStreamedQueryKey<TAccumulated, RspcError<P["error"]>>
+		StreamKey<P, TAccumulated>,
+		ProcMiddlewareError<P>
 	>;
 	/** Build TanStack Query v5 `experimental_streamedQuery` options accumulating streamed items into `P["output"][]`. */
 	streamedQueryOptions<TData = P["output"][]>(
-		...args: [
-			...QueryInputArg<P["input"]>,
-			opts?: RspcStreamedDefaultQueryOptions<
-				P["output"][],
-				P["error"],
-				TData,
-				TaggedStreamedQueryKey<P["output"][], RspcError<P["error"]>>
-			>,
-		]
+		...args: CallArgs<P, StreamOpts<P, TData>>
 	): RspcQueryOptionsResult<
 		P["output"][],
 		P["error"],
 		TData,
-		TaggedStreamedQueryKey<P["output"][], RspcError<P["error"]>>
+		StreamKey<P, P["output"][]>,
+		ProcMiddlewareError<P>
 	>;
-	/** Build streamed query options supporting `skipToken` as input with a custom `reducer`. */
+	/** Build streamed query options supporting `opts | skipToken` with a custom `reducer`. */
 	streamedQueryOptions<TAccumulated, TData = TAccumulated>(
-		...args: [
-			...QueryInputOrSkipArg<P["input"]>,
-			opts: RspcStreamedReducerQueryOptions<
-				P["output"],
-				TAccumulated,
-				P["error"],
-				TData,
-				TaggedStreamedQueryKey<TAccumulated, RspcError<P["error"]>>
-			>,
-		]
+		opts: ReducerOpts<P, TAccumulated, TData> | SkipToken,
 	): RspcSkipTokenQueryOptionsResult<
 		TAccumulated,
 		P["error"],
 		TData,
-		TaggedStreamedQueryKey<TAccumulated, RspcError<P["error"]>>
+		StreamKey<P, TAccumulated>,
+		ProcMiddlewareError<P>
 	>;
-	/** Build streamed query options supporting `skipToken` as input (default array accumulation). */
+	/** Build streamed query options supporting `opts | skipToken` (default array accumulation). */
 	streamedQueryOptions<TData = P["output"][]>(
-		...args: [
-			...QueryInputOrSkipArg<P["input"]>,
-			opts?: RspcStreamedDefaultQueryOptions<
-				P["output"][],
-				P["error"],
-				TData,
-				TaggedStreamedQueryKey<P["output"][], RspcError<P["error"]>>
-			>,
-		]
+		opts: StreamOpts<P, TData> | SkipToken,
 	): RspcSkipTokenQueryOptionsResult<
 		P["output"][],
 		P["error"],
 		TData,
-		TaggedStreamedQueryKey<P["output"][], RspcError<P["error"]>>
+		StreamKey<P, P["output"][]>,
+		ProcMiddlewareError<P>
 	>;
 }
+
+export type SubscriptionProcedureUtils<P extends Procedure> =
+	SubscriptionUtils<P>;
 
 export interface NamespaceUtils {
 	/** Path prefix key matching all rspc queries under this router namespace. */

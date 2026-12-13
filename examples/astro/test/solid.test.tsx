@@ -31,7 +31,7 @@ assert<string | undefined>(data);
 assert<RspcError<AppError> | null>(error);
 
 const { data: data2, error: error2 } = createQuery(() =>
-	utils.sendMsg.queryOptions("Hello!"),
+	utils.sendMsg.queryOptions({ input: "Hello!" }),
 );
 assert<string | undefined>(data2);
 assert<RspcError<AppError> | null>(error2);

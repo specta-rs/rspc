@@ -32,7 +32,7 @@ use futures_util::{FutureExt, TryStreamExt};
 
 use specta::{datatype::DataType, Type};
 
-use rspc_procedure::{ConcurrencyLimit, ConcurrencyLimiter, ProcedurePolicy};
+use rspc_procedure::{ConcurrencyLimit, ConcurrencyLimiter, ContextHeaderSpec, ProcedurePolicy};
 
 use crate::{Error, Extension, ProcedureKind, State};
 
@@ -42,6 +42,8 @@ pub(crate) struct ProcedureType {
     pub(crate) input: DataType,
     pub(crate) output: DataType,
     pub(crate) error: DataType,
+    pub(crate) context_headers: Vec<ContextHeaderSpec>,
+    pub(crate) middleware_errors: Vec<DataType>,
     pub(crate) location: Location<'static>,
 }
 
@@ -71,49 +73,63 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
     {
         let location = *Location::caller();
         ProcedureBuilder {
-            build: Box::new(move |kind, setup, handler| ErasedProcedure {
-                kind,
-                setup: setup
-                    .into_iter()
-                    .map(|setup| {
-                        let v: erased::ProcedureSetupFn =
-                            Box::new(move |state: &mut State, key: Cow<'static, str>| {
-                                let meta =
-                                    ProcedureMeta::new(key, kind, Arc::new(State::default()));
-                                setup(state, meta);
-                            });
-                        v
-                    })
-                    .collect::<Vec<_>>(),
-                location,
-                policy: ProcedurePolicy::default(),
-                inner: Box::new(move |key, state, types| {
-                    let meta = ProcedureMeta::new(key, kind, state);
+            build: Box::new(move |kind, setup, context_headers, mw_error_fns, handler| {
+                let specs: Vec<ContextHeaderSpec> =
+                    context_headers.iter().map(|c| c.spec.clone()).collect();
+                let specs_for_type = specs.clone();
+                ErasedProcedure {
+                    kind,
+                    setup: setup
+                        .into_iter()
+                        .map(|setup| {
+                            let v: erased::ProcedureSetupFn =
+                                Box::new(move |state: &mut State, key: Cow<'static, str>| {
+                                    let meta =
+                                        ProcedureMeta::new(key, kind, Arc::new(State::default()));
+                                    setup(state, meta);
+                                });
+                            v
+                        })
+                        .collect::<Vec<_>>(),
+                    location,
+                    policy: ProcedurePolicy::default(),
+                    context_headers: specs,
+                    inner: Box::new(move |key, state, types| {
+                        let meta = ProcedureMeta::new(key, kind, state);
+                        let middleware_errors: Vec<DataType> =
+                            mw_error_fns.into_iter().filter_map(|f| f(types)).collect();
 
-                    (
-                        rspc_procedure::Procedure::new(kind, move |ctx, input| {
-                            let input = match TInput::from_input(input) {
-                                Ok(input) => input,
-                                Err(err) => return err.into(),
-                            };
-                            TOutput::into_procedure_stream(
-                                handler(ctx, input, meta.clone())
-                                    .into_stream()
-                                    .map_ok(|v| v.into_stream())
-                                    .map_err(|err| err.into_procedure_error())
-                                    .try_flatten()
-                                    .into_stream(),
-                            )
-                        }),
-                        ProcedureType {
-                            kind,
-                            location,
-                            input: TInput::data_type(types),
-                            output: TOutput::data_type(types),
-                            error: <TError as Type>::definition(types),
-                        },
-                    )
-                }),
+                        (
+                            rspc_procedure::Procedure::new_with_context_headers(
+                                kind,
+                                context_headers,
+                                move |ctx, input, parsed_context_headers| {
+                                    let input = match TInput::from_input(input) {
+                                        Ok(input) => input,
+                                        Err(err) => return err.into(),
+                                    };
+                                    TOutput::into_procedure_stream(
+                                        handler(ctx, input, meta.clone(), parsed_context_headers)
+                                            .into_stream()
+                                            .map_ok(|v| v.into_stream())
+                                            .map_err(|err| err.into_procedure_error())
+                                            .try_flatten()
+                                            .into_stream(),
+                                    )
+                                },
+                            ),
+                            ProcedureType {
+                                kind,
+                                location,
+                                input: TInput::data_type(types),
+                                output: TOutput::data_type(types),
+                                error: <TError as Type>::definition(types),
+                                context_headers: specs_for_type,
+                                middleware_errors,
+                            },
+                        )
+                    }),
+                }
             }),
             phantom: PhantomData,
         }
@@ -151,14 +167,7 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                 "procedure timeout must be greater than zero"
             );
         }
-        Procedure {
-            build: Box::new(move |setups| {
-                let mut erased = (self.build)(setups);
-                erased.policy.timeout = Some(duration);
-                erased
-            }),
-            phantom: PhantomData,
-        }
+        self.with_policy(move |policy| policy.timeout = Some(duration))
     }
 
     /// Configure a per-procedure maximum serialized response or SSE frame payload size in bytes
@@ -177,14 +186,7 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
         if let Some(limit) = bytes {
             assert!(limit > 0, "response_limit must be greater than zero");
         }
-        Procedure {
-            build: Box::new(move |setups| {
-                let mut erased = (self.build)(setups);
-                erased.policy.response_limit = Some(bytes);
-                erased
-            }),
-            phantom: PhantomData,
-        }
+        self.with_policy(move |policy| policy.response_limit = Some(bytes))
     }
 
     /// Configure whether this mutation continues running to completion in a supervised task if the
@@ -195,14 +197,7 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
     where
         TCtx: 'static,
     {
-        Procedure {
-            build: Box::new(move |setups| {
-                let mut erased = (self.build)(setups);
-                erased.policy.supervise_mutations = Some(enabled);
-                erased
-            }),
-            phantom: PhantomData,
-        }
+        self.with_policy(move |policy| policy.supervise_mutations = Some(enabled))
     }
 
     /// Configure a per-procedure maximum number of concurrent executions for this mutation
@@ -228,10 +223,17 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
             }
             None => ConcurrencyLimit::Unlimited,
         };
+        self.with_policy(move |policy| policy.max_concurrent_mutations = concurrency_limit)
+    }
+
+    fn with_policy(self, update: impl FnOnce(&mut ProcedurePolicy) + 'static) -> Self
+    where
+        TCtx: 'static,
+    {
         Procedure {
             build: Box::new(move |setups| {
                 let mut erased = (self.build)(setups);
-                erased.policy.max_concurrent_mutations = concurrency_limit;
+                update(&mut erased.policy);
                 erased
             }),
             phantom: PhantomData,

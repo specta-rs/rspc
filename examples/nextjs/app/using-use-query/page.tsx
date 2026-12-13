@@ -9,7 +9,7 @@ export default function UsingUseQueryPage() {
 
 	// `queryOptions` builds the query key and query function for the `sendMsg` procedure.
 	const { data, isLoading, error } = useQuery(
-		rspc.sendMsg.queryOptions("Hello!"),
+		rspc.sendMsg.queryOptions({ input: "Hello!" }),
 	);
 
 	return (

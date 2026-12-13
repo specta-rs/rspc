@@ -23,6 +23,8 @@ These technical names and technical verbs have fixed meanings in this document:
 - **Envelope**: one of the JSON objects in Section 4.
 - **Application code**: the context function, middleware, resolvers, and their
   `Serialize` and `Deserialize` implementations.
+- **Context header**: typed per-call request metadata sent in an HTTP header
+  declared by a procedure's middleware chain.
 - **Drop** (verb): stop a procedure, stop all polls of its future or stream,
   and run its destructors.
 
@@ -98,17 +100,19 @@ These technical names and technical verbs have fixed meanings in this document:
 - **ENV-01** Each JSON response body and each SSE `data` payload is one
   envelope:
 
-  | `type`    | Shape                                         | Meaning                                    |
-  | --------- | --------------------------------------------- | ------------------------------------------ |
-  | `ok`      | `{"type":"ok","data":<T>}`                    | One output value from the procedure.       |
-  | `error`   | `{"type":"error","error":<E>}`                | One typed error from the procedure.        |
-  | `failure` | `{"type":"failure","code":<C>,"message":<S>}` | The framework could not complete the call. |
-  | `done`    | `{"type":"done"}`                             | SSE only: the stream ended normally.       |
+  | `type`             | Shape                                         | Meaning                                    |
+  | ------------------ | --------------------------------------------- | ------------------------------------------ |
+  | `ok`               | `{"type":"ok","data":<T>}`                    | One output value from the procedure.       |
+  | `error`            | `{"type":"error","error":<E>}`                | One typed error from the procedure.        |
+  | `middleware_error` | `{"type":"middleware_error","error":<M>}`     | One typed error from a middleware layer.   |
+  | `failure`          | `{"type":"failure","code":<C>,"message":<S>}` | The framework could not complete the call. |
+  | `done`             | `{"type":"done"}`                             | SSE only: the stream ended normally.       |
 
 - **ENV-02** The server sends only the keys shown in ENV-01. The `data` and
   `error` keys MUST be present even when their value is `null`.
-- **ENV-03** `<E>` is the serialized error value of the procedure. The server
-  MUST NOT create an `error` envelope by itself.
+- **ENV-03** `<E>` is the serialized domain error value of the procedure. `<M>`
+  is the serialized error value of a middleware layer. The server MUST NOT
+  create an `error` or `middleware_error` envelope by itself.
 - **ENV-04** The `code` value is one of the codes in this table. Version 1 has
   no other failure codes.
 
@@ -119,6 +123,7 @@ These technical names and technical verbs have fixed meanings in this document:
   | `UnsupportedMediaType` | `415`       | `content-type must be application/json` |
   | `PayloadTooLarge`      | `413`       | `request body too large`                |
   | `BadInput`             | `400`       | changes, refer to ENV-05                |
+  | `ContextHeader`        | `400`–`499` | changes, refer to CTX-04                |
   | `Internal`             | `500`       | `internal server error`                 |
   | `Timeout`              | `504`       | `procedure timed out`                   |
   | `Unavailable`          | `503`       | `service unavailable`                   |
@@ -128,11 +133,12 @@ These technical names and technical verbs have fixed meanings in this document:
   stable across versions.
 - **ENV-06** `Internal` applies to these failures:
   - A context build failure.
-  - A panic in application code.
-  - A failure to serialize a value or a domain error.
+  - A panic in application code or a context header parser.
+  - A context header parser error or middleware error with status `>= 500`.
+  - A failure to serialize a value, a domain error, or a middleware error.
   - A serialized response or SSE frame larger than the configured response limit (LIM-02).
   - A failure to obey RES-02.
-  - Any other error that is not a domain error and not `BadInput`.
+  - Any other error that is not a domain error, not a middleware error, not `ContextHeader`, and not `BadInput`.
 
   Its `message` is always the constant in ENV-04. Panic payloads, error
   sources, type names, and backtraces MUST NOT be in any response. The server
@@ -143,26 +149,28 @@ These technical names and technical verbs have fixed meanings in this document:
 ## 5. Query and mutation responses
 
 - **RES-01** For a query or a mutation, the server sends one JSON response. The
-  response includes `Content-Type: application/json`, `Cache-Control: no-store`,
-  and one envelope in the body. The HTTP status is `200` for `ok`, `422` for
-  `error`, and the ENV-04 status for `failure`. The server completes
-  serialization of the full body before it sends the status.
+  response includes `Content-Type: application/json`, `Cache-Control: no-store`
+  (or `Cache-Control: private, no-store` per CTX-05), and one envelope in the
+  body. The HTTP status is `200` for `ok`, `422` for `error`, `400`–`499`
+  (default `422`) for `middleware_error`, and the ENV-04 status for `failure`.
+  The server completes serialization of the full body before it sends the
+  status.
 - **RES-02** A query or a mutation MUST produce one item. A query or a mutation
   does not support `rspc::Stream` in version 1.
-  - If the first item is an error, the server sends `422` immediately and drops
-    the procedure.
+  - If the first item is a domain error or middleware error, the server sends
+    the error response immediately and drops the procedure.
   - If the first item is a value, the server polls the stream one more time. If
     the stream ends, the server sends `200`. If the stream produces a second
     item of any type, the server drops the procedure and sends `500 Internal`.
   - If the stream produces no items, the server sends `500 Internal`.
-- **RES-03** Every failure found before execution (ORD-01 steps 1 to 7) uses
+- **RES-03** Every failure found before execution (ORD-01 steps 1 to 8) uses
   the RES-01 format. This applies to every kind, which includes subscriptions.
-  A domain error produced before execution starts uses the RES-01 format with
-  status `422`.
+  A domain error or middleware error produced before execution starts uses the
+  RES-01 format.
 
 ## 6. Subscription responses (SSE)
 
-- **SSE-01** When ORD-01 steps 1 to 7 pass for a subscription, the server sends
+- **SSE-01** When ORD-01 steps 1 to 8 pass for a subscription, the server sends
   status `200`. The response headers include `Content-Type: text/event-stream`,
   `Cache-Control: no-cache, no-transform`, and `X-Accel-Buffering: no`. The
   server sends the response headers before it gets the first item. The HTTP
@@ -171,18 +179,20 @@ These technical names and technical verbs have fixed meanings in this document:
   one line. The server MUST NOT send `event:`, `id:`, or `retry:` fields. The
   envelope `type` field is the only field that identifies the frame type.
 - **SSE-03** A stream contains zero or more `ok` frames, then one terminal
-  frame. The terminal frame is `done`, `error`, or `failure`.
+  frame. The terminal frame is `done`, `error`, `middleware_error`, or
+  `failure`.
 - **SSE-04** The server sends `done` when the procedure stream ends normally.
-- **SSE-05** The first domain error is terminal. The server sends the `error`
-  frame and drops the procedure. The server MUST NOT send `done` after it. This
-  includes a domain error that occurs before the first value.
-- **SSE-06** A panic, a serialization failure, an oversized frame (LIM-02), or
-  any other non-domain error after the stream starts is terminal. The server
-  sends a `failure` frame with code `Internal` and drops the procedure. If the
-  server starts graceful shutdown (LIM-04), the server sends a terminal
-  `failure` frame with code `Unavailable` and drops the procedure. The server
-  MUST NOT send `done` after a `failure` frame. Only `Internal` and
-  `Unavailable` can occur in a stream.
+- **SSE-05** The first domain error or middleware error is terminal. The server
+  sends the `error` or `middleware_error` frame and drops the procedure. The
+  server MUST NOT send `done` after it. This includes an error that occurs
+  before the first value.
+- **SSE-06** A panic, a serialization failure, a middleware error with status
+  `>= 500`, an oversized frame (LIM-02), or any other non-domain error after
+  the stream starts is terminal. The server sends a `failure` frame with code
+  `Internal` and drops the procedure. If the server starts graceful shutdown
+  (LIM-04), the server sends a terminal `failure` frame with code `Unavailable`
+  and drops the procedure. The server MUST NOT send `done` after a `failure`
+  frame. Only `Internal` and `Unavailable` can occur in a stream.
 - **SSE-07** After the server sends the terminal frame, it closes the response
   body and sends no more bytes.
 - **SSE-08** If a response body ends with no terminal frame, the stream is
@@ -195,23 +205,67 @@ These technical names and technical verbs have fixed meanings in this document:
 
 - **ORD-01** The server runs these checks in order and sends the first failure:
 
-  | Step | Check                                  | Failure                    |
-  | ---- | -------------------------------------- | -------------------------- |
-  | 1    | Path matches a key (HTTP-01)           | `404 NotFound`             |
-  | 2    | Method permitted for the kind          | `405 MethodNotAllowed`     |
-  | 3    | `POST` content type (IN-03)            | `415 UnsupportedMediaType` |
-  | 4    | `POST` body size (IN-05)               | `413 PayloadTooLarge`      |
-  | 5    | Input is one JSON value (IN-02, IN-06) | `400 BadInput`             |
-  | 6    | Context build succeeds                 | `500 Internal`             |
-  | 7    | Input deserializes (IN-07)             | `400 BadInput`             |
-  | 8    | Execute procedure                      | RES-01, RES-02, or Sec. 6  |
+  | Step | Check                                  | Failure                                     |
+  | ---- | -------------------------------------- | ------------------------------------------- |
+  | 1    | Path matches a key (HTTP-01)           | `404 NotFound`                              |
+  | 2    | Method permitted for the kind          | `405 MethodNotAllowed`                      |
+  | 3    | `POST` content type (IN-03)            | `415 UnsupportedMediaType`                  |
+  | 4    | `POST` body size (IN-05)               | `413 PayloadTooLarge`                       |
+  | 5    | Input is one JSON value (IN-02, IN-06) | `400 BadInput`                              |
+  | 6    | Context headers valid (CTX-03)  | `400`–`499 ContextHeader` or `500 Internal` |
+  | 7    | Context build succeeds                 | `500 Internal`                              |
+  | 8    | Input deserializes (IN-07)             | `400 BadInput`                              |
+  | 9    | Execute procedure                      | RES-01, RES-02, or Sec. 6                   |
 
-- **ORD-02** Steps 1 to 5 MUST NOT run any application code.
-- **ORD-03** A panic in application code MUST NOT close the connection with no
-  response and MUST NOT stop the server. The server changes the panic into
-  `Internal` (RES-01 or SSE-06).
+- **ORD-02** Steps 1 to 5 MUST NOT run any application code. Step 6 runs only
+  pure context header parsers and runs before mutation concurrency limits and
+  the context function.
+- **ORD-03** A panic in application code or a context header parser MUST NOT
+  close the connection with no response and MUST NOT stop the server. The
+  server changes the panic into `Internal` (RES-01 or SSE-06).
 
-## 8. Cancellation, limits, and shutdown
+## 8. Context header
+
+- **CTX-01** A procedure MAY declare zero or more context headers. Each context
+  header has a unique key within the procedure, a lowercase RFC 9110 header
+  name, and a required flag. Across a router, keys and header names map 1:1.
+  The router build MUST reject invalid keys, invalid or uppercase header names,
+  and reserved header names (`cookie`, `set-cookie`, `content-type`, `accept`,
+  Fetch forbidden headers, `proxy-*`, `sec-*`).
+- **CTX-02** Context header travels only in HTTP request headers. The server
+  MUST NOT read context header from query parameters, JSON bodies, or cookies.
+- **CTX-03** At ORD-01 step 6, the server inspects each declared context
+  header:
+  - If the header appears more than once or contains bytes outside RFC 9110
+    section 5.5 field-value syntax, the server sends `400 ContextHeader`.
+  - If a required header is absent, the server sends `401 ContextHeader`.
+  - If an optional header is absent, the procedure receives `None`.
+  - If an optional header is present, the server parses it. A parse failure
+    sends `ContextHeader` and MUST NOT degrade to `None`.
+- **CTX-04** A context header parser error with status `400`–`499` sends a
+  `failure` envelope with code `ContextHeader` and that HTTP status. Status
+  values below `400` become `400`. Status values `>= 500` and caught panics
+  become `500 Internal` (ENV-06). Error messages MUST NOT echo the raw header
+  value.
+- **CTX-05** For every non-SSE response of a procedure that declares context
+  headers, the server MUST set `Cache-Control: private, no-store` and, on
+  `GET`, include every declared context header name in `Vary`. Active
+  SSE responses keep `Cache-Control: no-cache, no-transform` (SSE-01).
+- **CTX-06** A client MUST resolve transport headers and all non-null context
+  header values concurrently (`Promise.all`) on every call, passing the call's
+  `AbortSignal` to each `value({ signal })` callback. The client MUST strip
+  every header name declared in `contextHeaders` from static and per-call
+  `headers` before applying per-call context headers.
+- **CTX-07** If a context header `value()` callback throws or rejects on a
+  unary call, the client rethrows that error unchanged (or the abort reason if
+  aborted). If `value()` resolves to a non-string or empty string, the client
+  rejects locally with `ContextHeader` (status `0`) without sending an HTTP
+  request and without including the value in the error message. Note that on an
+  already-open SSE stream, a `middleware_error` frame carries HTTP status `200`
+  (SSE-01); clients SHOULD branch on `kind === "middleware"` and the typed error
+  payload rather than assuming `status === 401`.
+
+## 9. Cancellation, limits, and shutdown
 
 - **CANCEL-01** By default, when the client closes the connection before the
   response ends, the server drops the procedure. A server MAY configure
@@ -239,7 +293,7 @@ These technical names and technical verbs have fixed meanings in this document:
   terminal `Unavailable` frame (SSE-06) and drops them. The server waits for
   in-flight supervised mutations to finish before shutdown completes.
 
-## 9. Client rules
+## 10. Client rules
 
 - **CLIENT-01** Queries use `GET` by default and MAY use `POST`. Mutations use
   `POST`. Subscriptions use `GET` or `POST`. On `GET`, if the input is `null`
@@ -258,11 +312,12 @@ These technical names and technical verbs have fixed meanings in this document:
 - **CLIENT-04** An `ok` envelope is a successful result. Every other result is
   an `RspcError` with a `kind` field:
 
-  | `kind`      | Case                                                                                                                        | Fields                       |
-  | ----------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
-  | `domain`    | `error` envelope                                                                                                            | `error`, `status`            |
-  | `framework` | `failure` envelope                                                                                                          | `code`, `message`, `status`  |
-  | `transport` | `fetch` rejects; body or frame is not a correct envelope; unknown `type`; `done` outside a stream; incomplete stream (SSE-08) | `cause`, `status` (if known) |
+  | `kind`       | Case                                                                                                                        | Fields                       |
+  | ------------ | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
+  | `domain`     | `error` envelope                                                                                                            | `error`, `status`            |
+  | `middleware` | `middleware_error` envelope                                                                                                 | `error`, `status`            |
+  | `framework`  | `failure` envelope (or client-side `ContextHeader` validation failure per CTX-07)                                           | `code`, `message`, `status`  |
+  | `transport`  | `fetch` rejects; body or frame is not a correct envelope; unknown `type`; `done` outside a stream; incomplete stream (SSE-08) | `cause`, `status` (if known) |
 
 - **CLIENT-05** The envelope determines the error kind. The client records the
   HTTP status in `status`. The client does not use `status` to determine the
@@ -288,7 +343,7 @@ These technical names and technical verbs have fixed meanings in this document:
   custom `fetch` function. By default, the client reads `globalThis.fetch` on
   each call.
 
-## 10. Non-goals in version 1
+## 11. Non-goals in version 1
 
 Version 1 does not include these features:
 
@@ -304,7 +359,7 @@ Version 1 does not include these features:
 - **NG-09** CORS. Applications put a CORS layer before the transport. That
   layer sends responses to preflight `OPTIONS` requests before HTTP-04 applies.
 
-## 11. Examples
+## 12. Examples
 
 ```text
 GET /rspc/users.get?input=%7B%22id%22%3A1%7D

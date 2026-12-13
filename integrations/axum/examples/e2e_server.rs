@@ -13,11 +13,68 @@ use std::{
 use axum::http::request::Parts;
 use futures_core::Stream;
 use futures_util::stream;
-use rspc::{Error, Procedure, ProcedureError, ResolverError, Router};
+use rspc::{
+    middleware::Layer, ContextHeader, ContextHeaderError, Error, Procedure, ProcedureError,
+    ResolverError, Router,
+};
 use rspc_axum::Endpoint;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tokio::net::TcpListener;
+
+struct AuthContext(String);
+
+impl ContextHeader for AuthContext {
+    const KEY: &'static str = "auth";
+    const HEADER: &'static str = "authorization";
+
+    fn parse(raw: &str) -> Result<Self, ContextHeaderError> {
+        let Some(token) = raw.strip_prefix("Bearer ") else {
+            return Err(ContextHeaderError::unauthorized("expected Bearer token"));
+        };
+        if token.is_empty() {
+            return Err(ContextHeaderError::unauthorized("empty Bearer token"));
+        }
+        Ok(Self(token.to_string()))
+    }
+}
+
+struct TenantContext(String);
+
+impl ContextHeader for TenantContext {
+    const KEY: &'static str = "tenant";
+    const HEADER: &'static str = "x-tenant-id";
+
+    fn parse(raw: &str) -> Result<Self, ContextHeaderError> {
+        if raw.starts_with("org_") {
+            Ok(Self(raw.to_string()))
+        } else {
+            Err(ContextHeaderError::bad_request(
+                "tenant id must start with org_",
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Type)]
+#[serde(tag = "code")]
+enum AuthError {
+    Expired,
+    Forbidden,
+}
+
+impl Error for AuthError {
+    fn into_procedure_error(self) -> ProcedureError {
+        ResolverError::from_value(self).into()
+    }
+
+    fn http_status(&self) -> u16 {
+        match self {
+            Self::Expired => 401,
+            Self::Forbidden => 403,
+        }
+    }
+}
 
 #[derive(Debug, Serialize, Type)]
 #[serde(tag = "code", content = "detail")]
@@ -140,6 +197,58 @@ async fn main() {
             }),
         );
 
+    let auth_layer = || {
+        Layer::<Ctx, String, AuthContext, AuthError>::map(
+            |_ctx: Ctx, auth: AuthContext| async move {
+                match auth.0.as_str() {
+                    "expired" => Err(AuthError::Expired),
+                    "forbidden" => Err(AuthError::Forbidden),
+                    user => Ok(user.to_string()),
+                }
+            },
+        )
+    };
+
+    let tenant_layer = || {
+        Layer::<String, (String, Option<String>), Option<TenantContext>, std::convert::Infallible>::map(
+            |user: String, tenant: Option<TenantContext>| async move {
+                Ok((user, tenant.map(|t| t.0)))
+            },
+        )
+    };
+
+    let ctx_routes = Router::<Ctx>::new()
+        .procedure(
+            "profile",
+            Procedure::builder::<AppError>()
+                .with(auth_layer())
+                .with(tenant_layer())
+                .query(|(user, tenant), _: ()| async move {
+                    Ok(format!("{user}@{}", tenant.as_deref().unwrap_or("default")))
+                }),
+        )
+        .procedure(
+            "update",
+            Procedure::builder::<AppError>()
+                .with(auth_layer())
+                .mutation(|user: String, input: CreateInput| async move {
+                    if input.name.is_empty() {
+                        return Err(AppError::EmptyName);
+                    }
+                    Ok(format!("{user}:{}", input.name))
+                }),
+        )
+        .procedure(
+            "stream",
+            Procedure::builder::<AppError>()
+                .with(auth_layer())
+                .subscription(|user: String, count: u32| async move {
+                    Ok(stream::iter(
+                        (0..count).map(move |i| Ok::<_, AppError>(format!("{user}-{i}"))),
+                    ))
+                }),
+        );
+
     let router = Router::<Ctx>::new()
         .procedure(
             "whoami",
@@ -158,7 +267,8 @@ async fn main() {
             }),
         )
         .nest("users", users)
-        .nest("events", events);
+        .nest("events", events)
+        .nest("ctx", ctx_routes);
 
     let (procedures, _) = router.build().unwrap();
     let app = Endpoint::new(procedures, |parts: Parts| Ctx {

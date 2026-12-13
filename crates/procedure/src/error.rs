@@ -17,6 +17,8 @@ pub enum ProcedureError {
     Downcast(DowncastError),
     /// An error occurred while running the procedure.
     Resolver(ResolverError),
+    /// A typed error returned by a procedure middleware (`PROTOCOL.md` `middleware_error`).
+    Middleware(ResolverError),
     /// The procedure unexpectedly unwinded.
     /// This happens when you panic inside a procedure.
     Unwind(Box<dyn Any + Send>),
@@ -32,6 +34,7 @@ impl ProcedureError {
             ProcedureError::Deserialize(_) => "Deserialize",
             ProcedureError::Downcast(_) => "Downcast",
             ProcedureError::Resolver(_) => "Resolver",
+            ProcedureError::Middleware(_) => "Middleware",
             ProcedureError::Unwind(_) => "ResolverPanic",
             // ProcedureError::Serializer(_) => "Serializer",
         }
@@ -47,6 +50,10 @@ impl ProcedureError {
                 .error()
                 .map(|err| err.to_string().into())
                 .unwrap_or("resolver error".into()),
+            ProcedureError::Middleware(err) => err
+                .error()
+                .map(|err| err.to_string().into())
+                .unwrap_or("middleware error".into()),
             ProcedureError::Unwind(_) => "resolver panic".into(),
             // ProcedureError::Serializer(err) => err
             //     .clone()
@@ -82,6 +89,7 @@ impl fmt::Debug for ProcedureError {
             Self::Deserialize(err) => write!(f, "Deserialize({err:?})"),
             Self::Downcast(err) => write!(f, "Downcast({err:?})"),
             Self::Resolver(err) => write!(f, "Resolver({err:?})"),
+            Self::Middleware(err) => write!(f, "Middleware({err:?})"),
             Self::Unwind(err) => write!(f, "ResolverPanic({err:?})"),
             // Self::Serializer(err) => write!(f, "Serializer({err:?})"),
         }
@@ -101,7 +109,7 @@ impl Serialize for ProcedureError {
     where
         S: Serializer,
     {
-        if let ProcedureError::Resolver(err) = self {
+        if let ProcedureError::Resolver(err) | ProcedureError::Middleware(err) = self {
             return err.value().serialize(serializer);
         }
 
@@ -113,16 +121,22 @@ impl Serialize for ProcedureError {
     }
 }
 
-/// TODO
-pub struct ResolverError(Box<dyn ErrorInternalExt>);
+/// Type-erased serializable domain or middleware error with an optional HTTP status (default 422).
+pub struct ResolverError {
+    inner: Box<dyn ErrorInternalExt>,
+    status: u16,
+}
 
 impl ResolverError {
-    // Warning: Returning > 400 will fallback to `500`. As redirects would be invalid and `200` would break matching.
+    /// Construct a [`ResolverError`] with the default status (`422`) and an optional source error.
     pub fn new<T: Serialize + Send + 'static, E: error::Error + Send + 'static>(
         value: T,
         source: Option<E>,
     ) -> Self {
-        Self(Box::new(ErrorInternal { value, err: source }))
+        Self {
+            inner: Box::new(ErrorInternal { value, err: source }),
+            status: 422,
+        }
     }
 
     /// Construct a [`ResolverError`] from a serializable error value with no underlying source error.
@@ -130,20 +144,34 @@ impl ResolverError {
         Self::new(value, None::<std::convert::Infallible>)
     }
 
-    /// TODO
-    pub fn value(&self) -> impl Serialize + '_ {
-        self.0.value()
+    /// Override the HTTP status code associated with this error (default `422`).
+    ///
+    /// Transports map `400..=499` directly, clamp `< 400` to `422`, and treat `>= 500` as
+    /// `500 Internal` with no details leaked (`PROTOCOL.md` ENV-06).
+    pub fn with_status(mut self, status: u16) -> Self {
+        self.status = status;
+        self
     }
 
-    /// TODO
+    /// HTTP status code associated with this error (default `422`).
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// Borrow the serializable error payload.
+    pub fn value(&self) -> impl Serialize + '_ {
+        self.inner.value()
+    }
+
+    /// Borrow the optional underlying Rust source error.
     pub fn error(&self) -> Option<&(dyn error::Error + Send + 'static)> {
-        self.0.error()
+        self.inner.error()
     }
 }
 
 impl fmt::Debug for ResolverError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ResolverError({:?})", self.0.debug())
+        write!(f, "ResolverError({:?})", self.inner.debug())
     }
 }
 

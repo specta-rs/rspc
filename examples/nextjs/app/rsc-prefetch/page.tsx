@@ -12,7 +12,9 @@ export default async function RscPrefetchPage() {
 
 	// Prefetch on the server into a request-scoped QueryClient, then dehydrate to the client.
 	await Promise.all([
-		queryClient.prefetchQuery(rspc.sendMsg.queryOptions("Hello from RSC!")),
+		queryClient.prefetchQuery(
+			rspc.sendMsg.queryOptions({ input: "Hello from RSC!" }),
+		),
 		queryClient.prefetchQuery(rspc.newstuff.queryOptions()),
 	]);
 

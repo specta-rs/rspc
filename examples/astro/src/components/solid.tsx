@@ -22,7 +22,7 @@ const utils = createTanstackQueryUtils(client);
 
 function Example() {
 	const echo = createQuery(() =>
-		utils.sendMsg.queryOptions("Hello From SolidJS!"),
+		utils.sendMsg.queryOptions({ input: "Hello From SolidJS!" }),
 	);
 	// The example router doesn't declare any mutation procedures, so call the query directly.
 	// For a mutation procedure you would write:

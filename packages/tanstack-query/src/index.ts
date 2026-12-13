@@ -1,4 +1,10 @@
-import { type Client, type Procedures, traverseClient } from "@rspc/client";
+import {
+	type Client,
+	type ContextHeaderValue,
+	extractContextIds,
+	type Procedures,
+	traverseClient,
+} from "@rspc/client";
 import {
 	experimental_streamedQuery,
 	type QueryFilters,
@@ -26,22 +32,7 @@ export * from "./types";
 
 const DEFAULT_BASE_KEY: readonly unknown[] = ["rspc"];
 
-type MethodName =
-	| "pathKey"
-	| "pathFilter"
-	| "queryKey"
-	| "queryFilter"
-	| "infiniteQueryKey"
-	| "queryOptions"
-	| "infiniteQueryOptions"
-	| "mutationKey"
-	| "mutationOptions"
-	| "subscriptionKey"
-	| "streamedQueryKey"
-	| "streamedQueryOptions"
-	| "subscribe";
-
-const UTIL_METHODS = new Set<string>([
+const METHOD_NAMES = [
 	"pathKey",
 	"pathFilter",
 	"queryKey",
@@ -55,7 +46,29 @@ const UTIL_METHODS = new Set<string>([
 	"streamedQueryKey",
 	"streamedQueryOptions",
 	"subscribe",
-]);
+] as const;
+type MethodName = (typeof METHOD_NAMES)[number];
+const UTIL_METHODS = new Set<string>(METHOD_NAMES);
+
+type CallFields = {
+	input?: unknown;
+	context?: Record<string, ContextHeaderValue<string> | null> | undefined;
+};
+
+type BuilderOptions = CallFields & {
+	rspc?: RspcCallOptions | undefined;
+	refetchMode?: StreamedQueryRefetchMode | undefined;
+	reducer?: ((acc: unknown, chunk: unknown) => unknown) | undefined;
+	initialValue?: unknown;
+	[key: string]: unknown;
+};
+
+type QueryMethod = {
+	query: (input: unknown, callOpts?: unknown) => Promise<unknown>;
+};
+type SubscriptionMethod = {
+	subscribe: (input: unknown, opts?: unknown) => { unsubscribe: () => void };
+};
 
 function subscriptionToAsyncIterable<T>(
 	start: (handlers: {
@@ -81,17 +94,13 @@ function subscriptionToAsyncIterable<T>(
 				if (closed) return;
 				closed = true;
 				completed = true;
-				signal?.removeEventListener("abort", onAbort);
+				signal?.removeEventListener("abort", cleanup);
 				sub.unsubscribe();
 				if (waiter) {
 					const pending = waiter;
 					waiter = null;
 					pending.resolve({ value: undefined as never, done: true });
 				}
-			};
-
-			const onAbort = () => {
-				cleanup();
 			};
 
 			const sub = start({
@@ -109,7 +118,7 @@ function subscriptionToAsyncIterable<T>(
 					if (closed || completed || hasError) return;
 					hasError = true;
 					errorValue = err;
-					signal?.removeEventListener("abort", onAbort);
+					signal?.removeEventListener("abort", cleanup);
 					if (waiter) {
 						const pending = waiter;
 						waiter = null;
@@ -119,7 +128,7 @@ function subscriptionToAsyncIterable<T>(
 				onComplete() {
 					if (closed || completed || hasError) return;
 					completed = true;
-					signal?.removeEventListener("abort", onAbort);
+					signal?.removeEventListener("abort", cleanup);
 					if (waiter) {
 						const pending = waiter;
 						waiter = null;
@@ -132,7 +141,7 @@ function subscriptionToAsyncIterable<T>(
 				if (signal.aborted) {
 					cleanup();
 				} else {
-					signal.addEventListener("abort", onAbort, { once: true });
+					signal.addEventListener("abort", cleanup, { once: true });
 				}
 			}
 
@@ -170,20 +179,10 @@ function isSkipToken(value: unknown): value is SkipToken {
 	return value === skipToken || typeof value === "symbol";
 }
 
-function stripRspcOption<T extends { rspc?: RspcCallOptions | undefined }>(
-	opts: T | undefined,
-): { rspcOpts: RspcCallOptions | undefined; rest: Omit<T, "rspc"> } {
-	if (!opts) {
-		return { rspcOpts: undefined, rest: {} as Omit<T, "rspc"> };
-	}
-	const { rspc, ...rest } = opts;
-	return { rspcOpts: rspc, rest: rest as Omit<T, "rspc"> };
-}
-
 /**
  * Create framework-agnostic TanStack Query v5 option builders (`queryOptions`,
- * `infiniteQueryOptions`, `mutationOptions`, `queryKey`, `pathKey`, `subscribe`)
- * wrapping an `@rspc/client` client.
+ * `infiniteQueryOptions`, `mutationOptions`, `streamedQueryOptions`, `queryKey`,
+ * `pathKey`, `subscribe`) wrapping an `@rspc/client` client.
  *
  * Works with `@tanstack/react-query`, `@tanstack/solid-query`, `@tanstack/vue-query`,
  * `@tanstack/svelte-query`, and standalone `QueryClient` during SSR / RSC.
@@ -245,99 +244,107 @@ export function createTanstackQueryUtils<P extends Procedures>(
 				};
 			}
 
-			case "queryKey": {
-				const [input] = args;
-				return buildQueryKey(baseKey, path, input);
-			}
-
 			case "queryFilter": {
-				const [input, filters] = args as [
-					unknown,
-					Omit<QueryFilters, "queryKey">?,
-				];
+				const rawOpts = args[0] as
+					| (CallFields & Omit<QueryFilters, "queryKey">)
+					| undefined;
+				const { input, context, ...filters } = rawOpts ?? {};
+				const contextIds = extractContextIds(context);
 				return {
 					...filters,
-					queryKey: buildQueryKey(baseKey, path, input),
+					queryKey: buildQueryKey(baseKey, path, input, false, contextIds),
 				};
 			}
 
+			case "queryKey": {
+				const opts = args[0] as CallFields | undefined;
+				const ids = extractContextIds(opts?.context);
+				return buildQueryKey(baseKey, path, opts?.input, false, ids);
+			}
+
 			case "infiniteQueryKey": {
-				const [input] = args;
-				return buildInfiniteQueryKey(baseKey, path, input);
+				const opts = args[0] as CallFields | undefined;
+				const ids = extractContextIds(opts?.context);
+				return buildInfiniteQueryKey(baseKey, path, opts?.input, false, ids);
+			}
+
+			case "streamedQueryKey": {
+				const opts = args[0] as CallFields | undefined;
+				const ids = extractContextIds(opts?.context);
+				return buildStreamedQueryKey(baseKey, path, opts?.input, false, ids);
+			}
+
+			case "subscriptionKey": {
+				const opts = args[0] as CallFields | undefined;
+				const ids = extractContextIds(opts?.context);
+				return buildSubscriptionKey(baseKey, path, opts?.input, ids);
 			}
 
 			case "queryOptions": {
-				const [input, opts] = args as [unknown, Record<string, any>?];
-				const isSkipped = isSkipToken(input);
-				const { rspcOpts, rest } = stripRspcOption(opts);
-				const queryKey = buildQueryKey(
-					baseKey,
-					path,
-					isSkipped ? undefined : input,
-					isSkipped,
-				);
-
-				if (isSkipped) {
+				const opts = args[0] as BuilderOptions | SkipToken | undefined;
+				if (isSkipToken(opts)) {
 					return {
-						...rest,
-						queryKey,
-						queryFn: input,
+						queryKey: buildQueryKey(baseKey, path, undefined, true),
+						queryFn: opts,
 					};
 				}
+				const { input, rspc: rspcOpts, context, ...rest } = opts ?? {};
+				const contextIds = extractContextIds(context);
+				const queryKey = buildQueryKey(baseKey, path, input, false, contextIds);
 
 				return {
 					...rest,
 					queryKey,
 					queryFn: ({ signal }: QueryFunctionContext) => {
-						const proc = traverseClient(client, path) as {
-							query: (input: unknown, callOpts?: unknown) => Promise<unknown>;
-						};
-						return proc.query(input, { ...rspcOpts, signal });
+						const proc = traverseClient(client, path) as QueryMethod;
+						return proc.query(
+							input,
+							context !== undefined
+								? { ...rspcOpts, context, signal }
+								: { ...rspcOpts, signal },
+						);
 					},
 				};
 			}
 
 			case "infiniteQueryOptions": {
-				const [opts] = args as [Record<string, any>?];
+				const opts = args[0] as BuilderOptions | SkipToken | undefined;
+				if (isSkipToken(opts)) {
+					return {
+						queryKey: buildInfiniteQueryKey(baseKey, path, undefined, true),
+						queryFn: opts,
+						initialPageParam: undefined as never,
+						getNextPageParam: () => undefined,
+					};
+				}
 				if (!opts || typeof opts !== "object") {
 					throw new Error(
 						`infiniteQueryOptions at "${path.join(".")}" requires an options object`,
 					);
 				}
-				const { input: inputOption, rspc: rspcOpts, ...rest } = opts;
-				const isSkipped = isSkipToken(inputOption);
-				const initialInput = isSkipped
-					? undefined
-					: (inputOption as (pageParam: unknown) => unknown)(
-							rest.initialPageParam,
-						);
+				const { input: inputOption, rspc: rspcOpts, context, ...rest } = opts;
+				const buildInput = inputOption as (pageParam: unknown) => unknown;
+				const initialInput = buildInput(rest.initialPageParam);
+				const contextIds = extractContextIds(context);
 				const queryKey = buildInfiniteQueryKey(
 					baseKey,
 					path,
 					initialInput,
-					isSkipped,
+					false,
+					contextIds,
 				);
 
-				if (isSkipped) {
-					return {
-						...rest,
-						queryKey,
-						queryFn: inputOption,
-					};
-				}
-
-				const buildInput = inputOption as (pageParam: unknown) => unknown;
 				return {
 					...rest,
 					queryKey,
 					queryFn: ({ signal, pageParam }: QueryFunctionContext) => {
-						const proc = traverseClient(client, path) as {
-							query: (input: unknown, callOpts?: unknown) => Promise<unknown>;
-						};
-						return proc.query(buildInput(pageParam), {
-							...rspcOpts,
-							signal,
-						});
+						const proc = traverseClient(client, path) as QueryMethod;
+						return proc.query(
+							buildInput(pageParam),
+							context !== undefined
+								? { ...rspcOpts, context, signal }
+								: { ...rspcOpts, signal },
+						);
 					},
 				};
 			}
@@ -346,76 +353,66 @@ export function createTanstackQueryUtils<P extends Procedures>(
 				return buildMutationKey(baseKey, path);
 
 			case "mutationOptions": {
-				const [opts] = args as [Record<string, any>?];
-				const { rspcOpts, rest } = stripRspcOption(opts);
+				const opts = args[0] as BuilderOptions | undefined;
+				const {
+					rspc: rspcOpts,
+					context: _ignoredContext,
+					...rest
+				} = opts ?? {};
 				return {
 					...rest,
 					mutationKey: buildMutationKey(baseKey, path),
-					mutationFn: (variables: unknown) => {
+					mutationFn: (variables?: CallFields) => {
 						const proc = traverseClient(client, path) as {
 							mutate: (input: unknown, callOpts?: unknown) => Promise<unknown>;
 						};
-						return proc.mutate(variables, rspcOpts);
+						const input = variables?.input;
+						const context = variables?.context;
+						return proc.mutate(
+							input,
+							context !== undefined ? { ...rspcOpts, context } : rspcOpts,
+						);
 					},
 				};
 			}
 
-			case "subscriptionKey": {
-				const [input] = args;
-				return buildSubscriptionKey(baseKey, path, input);
-			}
-
-			case "streamedQueryKey": {
-				const [input] = args;
-				return buildStreamedQueryKey(baseKey, path, input);
-			}
-
 			case "streamedQueryOptions": {
-				const [input, opts] = args as [unknown, Record<string, any>?];
-				const isSkipped = isSkipToken(input);
+				const opts = args[0] as BuilderOptions | SkipToken | undefined;
+				if (isSkipToken(opts)) {
+					return {
+						queryKey: buildStreamedQueryKey(baseKey, path, undefined, true),
+						queryFn: opts,
+					};
+				}
 				const {
+					input,
 					rspc: rspcOpts,
+					context,
 					refetchMode,
 					reducer,
 					initialValue,
 					...rest
-				} = (opts ?? {}) as {
-					rspc?: RspcCallOptions | undefined;
-					refetchMode?: StreamedQueryRefetchMode | undefined;
-					reducer?: ((acc: unknown, chunk: unknown) => unknown) | undefined;
-					initialValue?: unknown;
-					[key: string]: unknown;
-				};
+				} = opts ?? {};
+				const contextIds = extractContextIds(context);
 				const queryKey = buildStreamedQueryKey(
 					baseKey,
 					path,
-					isSkipped ? undefined : input,
-					isSkipped,
+					input,
+					false,
+					contextIds,
 				);
-
-				if (isSkipped) {
-					return {
-						...rest,
-						queryKey,
-						queryFn: input,
-					};
-				}
 
 				const streamFn = (ctx: QueryFunctionContext) => {
 					const signal = ctx.signal;
-					const proc = traverseClient(client, path) as {
-						subscribe: (
-							input: unknown,
-							subOpts?: Record<string, unknown>,
-						) => { unsubscribe: () => void };
-					};
+					const proc = traverseClient(client, path) as SubscriptionMethod;
 					return subscriptionToAsyncIterable(
 						(handlers) =>
-							proc.subscribe(input, {
-								...rspcOpts,
-								...handlers,
-								signal,
-							}),
+							proc.subscribe(
+								input,
+								context !== undefined
+									? { ...rspcOpts, context, ...handlers, signal }
+									: { ...rspcOpts, ...handlers, signal },
+							),
 						signal,
 					);
 				};
@@ -437,17 +434,13 @@ export function createTanstackQueryUtils<P extends Procedures>(
 			}
 
 			case "subscribe": {
-				const [input, opts] = args as [unknown, Record<string, any>?];
-				if (isSkipToken(input)) {
+				const opts = args[0] as BuilderOptions | SkipToken | undefined;
+				if (isSkipToken(opts)) {
 					return { unsubscribe() {} };
 				}
-				const proc = traverseClient(client, path) as {
-					subscribe: (
-						input: unknown,
-						subOpts?: unknown,
-					) => { unsubscribe: () => void };
-				};
-				return proc.subscribe(input, opts);
+				const { input, ...subOpts } = opts ?? {};
+				const proc = traverseClient(client, path) as SubscriptionMethod;
+				return proc.subscribe(input, subOpts);
 			}
 		}
 	}

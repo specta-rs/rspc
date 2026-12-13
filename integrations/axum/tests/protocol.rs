@@ -2343,3 +2343,270 @@ async fn observer_and_trace_id_header_cover_all_outcomes_and_panicking_observer(
     let sub_cancel = find("sub_cancel", CallOutcome::Cancelled).unwrap();
     assert_eq!(sub_cancel.items_emitted, 1);
 }
+
+#[tokio::test]
+async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
+    use rspc::{middleware::Layer, ContextHeader, ContextHeaderError};
+    use rspc_procedure::{CallEvent, CallObserver, CallOutcome};
+    use std::{convert::Infallible, sync::Mutex};
+
+    struct AuthHeader(String);
+    impl ContextHeader for AuthHeader {
+        const KEY: &'static str = "auth";
+        const HEADER: &'static str = "authorization";
+
+        fn parse(raw: &str) -> Result<Self, ContextHeaderError> {
+            if raw == "Bearer panic" {
+                panic!("TOP_SECRET_CTX_PANIC");
+            }
+            if raw == "Bearer internal500" {
+                return Err(ContextHeaderError::new(500, "TOP_SECRET_CTX_500"));
+            }
+            let Some(token) = raw.strip_prefix("Bearer ") else {
+                return Err(ContextHeaderError::unauthorized("expected Bearer token"));
+            };
+            if token.is_empty() {
+                return Err(ContextHeaderError::unauthorized("empty Bearer token"));
+            }
+            Ok(Self(token.to_string()))
+        }
+    }
+
+    struct TenantHeader(String);
+    impl ContextHeader for TenantHeader {
+        const KEY: &'static str = "tenant";
+        const HEADER: &'static str = "x-tenant-id";
+
+        fn parse(raw: &str) -> Result<Self, ContextHeaderError> {
+            if raw.starts_with("t_") {
+                Ok(Self(raw.to_string()))
+            } else {
+                Err(ContextHeaderError::bad_request("invalid tenant prefix"))
+            }
+        }
+    }
+
+    #[derive(Debug, Serialize, Type)]
+    #[serde(tag = "code")]
+    enum AuthMwError {
+        Expired,
+        Forbidden,
+        ServerBug,
+    }
+
+    impl Error for AuthMwError {
+        fn into_procedure_error(self) -> ProcedureError {
+            ResolverError::from_value(self).into()
+        }
+
+        fn http_status(&self) -> u16 {
+            match self {
+                Self::Expired => 401,
+                Self::Forbidden => 403,
+                Self::ServerBug => 500,
+            }
+        }
+    }
+
+    struct RecordingObserver(Mutex<Vec<CallEvent>>);
+    impl CallObserver for RecordingObserver {
+        fn on_call(&self, event: CallEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    let ctx_fn_calls = Arc::new(AtomicUsize::new(0));
+    let ctx_fn_calls_c = Arc::clone(&ctx_fn_calls);
+
+    let auth_layer = || {
+        Layer::<(), String, AuthHeader, AuthMwError>::map(|(), auth: AuthHeader| async move {
+            match auth.0.as_str() {
+                "expired" => Err(AuthMwError::Expired),
+                "forbidden" => Err(AuthMwError::Forbidden),
+                "bug" => Err(AuthMwError::ServerBug),
+                user => Ok(user.to_string()),
+            }
+        })
+    };
+
+    let tenant_layer = || {
+        Layer::<String, (String, Option<String>), Option<TenantHeader>, Infallible>::map(
+            |user: String, tenant: Option<TenantHeader>| async move { Ok((user, tenant.map(|t| t.0))) },
+        )
+    };
+
+    let router = Router::<()>::new()
+        .procedure(
+            "ctx.profile",
+            Procedure::builder::<AppError>()
+                .with(auth_layer())
+                .with(tenant_layer())
+                .query(|(user, tenant), _: ()| async move {
+                    Ok(format!("{user}:{}", tenant.as_deref().unwrap_or("none")))
+                }),
+        )
+        .procedure(
+            "ctx.update",
+            Procedure::builder::<AppError>()
+                .with(auth_layer())
+                .mutation(|user: String, val: String| async move { Ok(format!("{user}:{val}")) }),
+        )
+        .procedure(
+            "ctx.stream",
+            Procedure::builder::<AppError>()
+                .with(auth_layer())
+                .subscription(|user: String, _: ()| async move {
+                    Ok(stream::iter([Ok::<_, AppError>(format!("hi:{user}"))]))
+                }),
+        );
+
+    let (procs, _) = router.build().unwrap();
+    let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+    let app = Endpoint::new(procs, move || {
+        ctx_fn_calls_c.fetch_add(1, Ordering::SeqCst);
+    })
+    .observer(Arc::clone(&observer) as Arc<dyn CallObserver>)
+    .mount("/rspc");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // 1. CTX-02 & CTX-03: missing required header -> 401 ContextHeader BEFORE ctx_fn runs!
+    // Query param, body, and cookie attempts must all be ignored.
+    let res = send_raw(
+        addr,
+        "GET /rspc/ctx.profile?authorization=Bearer%20alice HTTP/1.1\r\nHost: localhost\r\nCookie: authorization=Bearer alice\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 401);
+    assert_eq!(res.header("cache-control"), Some("private, no-store"));
+    assert_eq!(res.header("vary"), Some("authorization, x-tenant-id"));
+    assert_eq!(res.json()["type"], "failure");
+    assert_eq!(res.json()["code"], "ContextHeader");
+    assert_eq!(ctx_fn_calls.load(Ordering::SeqCst), 0);
+
+    // POST body smuggling ignored too; POST gets `private, no-store` and no `Vary`.
+    let body = r#"{"authorization":"Bearer alice"}"#;
+    let req = format!(
+        "POST /rspc/ctx.update HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let res = send_raw(addr, &req).await;
+    assert_eq!(res.status, 401);
+    assert_eq!(res.header("cache-control"), Some("private, no-store"));
+    assert_eq!(res.header("vary"), None);
+    assert_eq!(res.json()["code"], "ContextHeader");
+    assert_eq!(ctx_fn_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Duplicate header -> 400 ContextHeader before ctx_fn!
+    let res = send_raw(
+        addr,
+        "GET /rspc/ctx.profile HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 400);
+    assert_eq!(res.json()["code"], "ContextHeader");
+    assert_eq!(ctx_fn_calls.load(Ordering::SeqCst), 0);
+
+    // 3. Optional header invalid -> 400 ContextHeader (never degrades to None, no raw echo!)
+    let res = send_raw(
+        addr,
+        "GET /rspc/ctx.profile HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer alice\r\nX-Tenant-Id: SECRET_BAD_TENANT\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 400);
+    assert_eq!(res.json()["code"], "ContextHeader");
+    assert!(!String::from_utf8_lossy(&res.body).contains("SECRET_BAD_TENANT"));
+    assert_eq!(ctx_fn_calls.load(Ordering::SeqCst), 0);
+
+    // 4. Parser returning 500 or panicking -> 500 Internal with NO secret leak!
+    for hdr in ["Bearer internal500", "Bearer panic"] {
+        let req = format!(
+            "GET /rspc/ctx.profile HTTP/1.1\r\nHost: localhost\r\nAuthorization: {hdr}\r\nConnection: close\r\n\r\n"
+        );
+        let res = send_raw(addr, &req).await;
+        assert_eq!(res.status, 500);
+        assert_eq!(res.header("cache-control"), Some("private, no-store"));
+        assert_eq!(
+            res.json(),
+            json!({ "type": "failure", "code": "Internal", "message": "internal server error" })
+        );
+        assert!(!String::from_utf8_lossy(&res.body).contains("TOP_SECRET"));
+    }
+    assert_eq!(ctx_fn_calls.load(Ordering::SeqCst), 0);
+
+    // 5. Valid headers -> 200 OK with private, no-store + Vary
+    let res = send_raw(
+        addr,
+        "GET /rspc/ctx.profile HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer alice\r\nX-Tenant-Id: t_acme\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.header("cache-control"), Some("private, no-store"));
+    assert_eq!(res.header("vary"), Some("authorization, x-tenant-id"));
+    assert_eq!(res.json(), json!({ "type": "ok", "data": "alice:t_acme" }));
+    assert_eq!(ctx_fn_calls.load(Ordering::SeqCst), 1);
+
+    // 6. Middleware errors with custom status (401, 403) and >=500 -> 500 Internal
+    let res = send_raw(
+        addr,
+        "GET /rspc/ctx.profile HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer forbidden\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 403);
+    assert_eq!(res.header("cache-control"), Some("private, no-store"));
+    assert_eq!(
+        res.json(),
+        json!({ "type": "middleware_error", "error": { "code": "Forbidden" } })
+    );
+
+    let res = send_raw(
+        addr,
+        "GET /rspc/ctx.profile HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer bug\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 500);
+    assert_eq!(res.json()["code"], "Internal");
+
+    // 7. Subscription: valid SSE keeps `no-cache, no-transform`; middleware error sends terminal frame
+    let res = send_raw(
+        addr,
+        "GET /rspc/ctx.stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer alice\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.header("content-type"), Some("text/event-stream"));
+    assert_eq!(res.header("cache-control"), Some("no-cache, no-transform"));
+    assert_eq!(
+        std::str::from_utf8(&res.body).unwrap(),
+        "data: {\"type\":\"ok\",\"data\":\"hi:alice\"}\n\ndata: {\"type\":\"done\"}\n\n"
+    );
+
+    let res = send_raw(
+        addr,
+        "GET /rspc/ctx.stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer expired\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.header("content-type"), Some("text/event-stream"));
+    assert_eq!(
+        std::str::from_utf8(&res.body).unwrap(),
+        "data: {\"type\":\"middleware_error\",\"error\":{\"code\":\"Expired\"}}\n\n"
+    );
+
+    // 8. CallObserver observed ContextHeader and MiddlewareError with exact statuses!
+    let events = observer.0.lock().unwrap().clone();
+    assert!(events.iter().any(|e| e.key == "ctx.profile"
+        && e.outcome == CallOutcome::ContextHeader
+        && e.http_status == Some(401)));
+    assert!(events.iter().any(|e| e.key == "ctx.profile"
+        && e.outcome == CallOutcome::MiddlewareError
+        && e.http_status == Some(403)));
+    assert!(events.iter().any(|e| e.key == "ctx.stream"
+        && e.outcome == CallOutcome::MiddlewareError
+        && e.http_status == Some(200)));
+}

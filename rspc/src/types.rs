@@ -1,5 +1,6 @@
 use std::{borrow::Cow, collections::BTreeMap, fmt, panic::Location};
 
+use rspc_procedure::ContextHeaderSpec;
 use specta::{datatype::DataType, Types as SpectaTypes};
 
 use crate::{procedure::ProcedureType, ProcedureKind};
@@ -23,6 +24,10 @@ pub struct ProcedureInfo {
     pub output: DataType,
     /// Specta [`DataType`] describing the procedure domain error.
     pub error: DataType,
+    /// Context headers required or accepted by this procedure's middleware chain.
+    pub context_headers: Vec<ContextHeaderSpec>,
+    /// Specta [`DataType`]s for every typed middleware error that this procedure's layers can return.
+    pub middleware_errors: Vec<DataType>,
     /// Rust source location where the procedure builder was constructed (`#[track_caller]`).
     pub location: Location<'static>,
 }
@@ -71,6 +76,8 @@ fn collect_procedure_info(
                 input: ty.input.clone(),
                 output: ty.output.clone(),
                 error: ty.error.clone(),
+                context_headers: ty.context_headers.clone(),
+                middleware_errors: ty.middleware_errors.clone(),
                 location: ty.location,
             }),
             TypesOrType::Types(children) => {

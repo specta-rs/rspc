@@ -7,7 +7,9 @@ import styles from "../../styles/Home.module.css";
 export function PrefetchedView() {
 	const rspc = useRspc();
 
-	const messageQuery = useQuery(rspc.sendMsg.queryOptions("Hello from RSC!"));
+	const messageQuery = useQuery(
+		rspc.sendMsg.queryOptions({ input: "Hello from RSC!" }),
+	);
 	const versionQuery = useQuery(rspc.newstuff.queryOptions());
 
 	return (

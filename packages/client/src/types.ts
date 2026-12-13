@@ -1,3 +1,4 @@
+import type { ContextHeaderValue } from "./context";
 import type { RspcError } from "./error";
 
 export type ProcedureKind = "query" | "mutation" | "subscription";
@@ -7,6 +8,8 @@ export type Procedure = {
 	input: unknown;
 	output: unknown;
 	error: unknown;
+	context?: Record<string, ContextHeaderValue<string> | null>;
+	middlewareError?: unknown;
 };
 
 export type Procedures = {
@@ -50,17 +53,28 @@ export interface CallOptions {
 	headers?: HeadersRecord | undefined;
 	/** Override the HTTP method for queries or subscriptions (mutations always use POST). */
 	method?: "GET" | "POST" | undefined;
+	/** Typed per-call context header values (PROTOCOL.md Section 8). */
+	context?: Record<string, ContextHeaderValue<string> | null> | undefined;
+	/**
+	 * Mapping from context header key to HTTP header name, normally supplied once
+	 * to `createClient({ transport, contextHeaders })`.
+	 */
+	contextHeaders?: Readonly<Record<string, string>> | undefined;
 }
 
-export interface SubscriptionObserver<TValue, TError> {
+export interface SubscriptionObserver<
+	TValue,
+	TError,
+	TMiddlewareError = never,
+> {
 	onStarted: () => void;
 	onData: (value: TValue) => void;
-	onError: (err: RspcError<TError>) => void;
+	onError: (err: RspcError<TError, TMiddlewareError>) => void;
 	onComplete: () => void;
 }
 
-export interface SubscriptionOptions<TValue, TError>
-	extends Partial<SubscriptionObserver<TValue, TError>>,
+export interface SubscriptionOptions<TValue, TError, TMiddlewareError = never>
+	extends Partial<SubscriptionObserver<TValue, TError, TMiddlewareError>>,
 		CallOptions {}
 
 export interface Transport {
@@ -69,7 +83,7 @@ export interface Transport {
 	subscription(
 		path: string,
 		input: unknown,
-		opts?: SubscriptionOptions<unknown, unknown>,
+		opts?: SubscriptionOptions<unknown, unknown, unknown>,
 	): Unsubscribable;
 }
 
@@ -93,3 +107,27 @@ export interface HttpTransportOptions {
 export type inferProcedureInput<P extends Procedure> = P["input"];
 export type inferProcedureOutput<P extends Procedure> = P["output"];
 export type inferProcedureError<P extends Procedure> = P["error"];
+export type inferProcedureMiddlewareError<P extends Procedure> =
+	"middlewareError" extends keyof P
+		? Exclude<P["middlewareError"], undefined>
+		: never;
+export type inferProcedureContext<P extends Procedure> =
+	"context" extends keyof P ? Exclude<P["context"], undefined> : never;
+
+export type HasProcedureContext<P extends Procedure> = [
+	inferProcedureContext<P>,
+] extends [never]
+	? false
+	: keyof inferProcedureContext<P> extends never
+		? false
+		: true;
+
+export type RouterContextKeys<P extends Procedures> = {
+	[K in keyof P]: P[K] extends Procedure
+		? [inferProcedureContext<P[K]>] extends [never]
+			? never
+			: keyof inferProcedureContext<P[K]> & string
+		: P[K] extends Procedures
+			? RouterContextKeys<P[K]>
+			: never;
+}[keyof P];
