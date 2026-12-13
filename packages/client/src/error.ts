@@ -5,7 +5,9 @@ export type KnownFailureCode =
 	| "UnsupportedMediaType"
 	| "PayloadTooLarge"
 	| "BadInput"
-	| "Internal";
+	| "Internal"
+	| "Timeout"
+	| "Unavailable";
 
 /**
  * Failure code returned in a `failure` envelope.

@@ -21,9 +21,9 @@ pub use http;
 pub use request::{evaluate_head, lookup_procedure, normalize_prefix, BodyReader, HeadDecision};
 pub use response::{
     bad_input_response, format_panic, format_procedure_error, internal_error_response,
-    method_not_allowed_response, not_found_response, payload_too_large_response,
-    unsupported_media_type_response, UnaryCollector, UnaryStep, JSON_CACHE_CONTROL,
-    JSON_CONTENT_TYPE,
+    method_not_allowed_response, not_found_response, payload_too_large_response, timeout_response,
+    unavailable_response, unsupported_media_type_response, UnaryCollector, UnaryStep,
+    JSON_CACHE_CONTROL, JSON_CONTENT_TYPE,
 };
 pub use sse::{
     apply_sse_headers, SseFrame, SseFramer, SSE_CACHE_CONTROL, SSE_CONTENT_TYPE,
@@ -33,15 +33,30 @@ pub use sse::{
 /// Default maximum POST request body size: 2 MiB (`PROTOCOL.md` IN-05).
 pub const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
+/// Default maximum serialized unary response or SSE frame payload size: 8 MiB (`PROTOCOL.md` LIM-02).
+pub const DEFAULT_RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
+
+/// Default maximum number of concurrent supervised mutations (`PROTOCOL.md` LIM-03).
+pub const DEFAULT_MAX_CONCURRENT_MUTATIONS: usize = 256;
+
 /// Default SSE keepalive interval: 15 seconds (`PROTOCOL.md` SSE-09).
 pub const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(15);
 
 /// Map an immediate error from `ProcedureStream::take_immediate_error()` (`ORD-01` step 7 / `IN-07`
 /// / `ORD-03`) to its pre-execution [`http::Response`] and optional internal log detail (`ENV-06`).
 pub fn handle_immediate_error(err: ProcedureError) -> (http::Response<Vec<u8>>, Option<String>) {
+    handle_immediate_error_with_limit(err, None)
+}
+
+/// Like [`handle_immediate_error`], enforcing an optional maximum serialized response byte limit on
+/// immediate domain errors (`PROTOCOL.md` LIM-02).
+pub fn handle_immediate_error_with_limit(
+    err: ProcedureError,
+    max_response_bytes: Option<usize>,
+) -> (http::Response<Vec<u8>>, Option<String>) {
     match err {
         ProcedureError::Deserialize(de_err) => (bad_input_response(&de_err.to_string()), None),
-        ProcedureError::Resolver(err) => domain_error_response(&err.value()),
+        ProcedureError::Resolver(err) => domain_error_response(&err.value(), max_response_bytes),
         other => (
             internal_error_response(),
             Some(format!(

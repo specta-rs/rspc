@@ -10,6 +10,7 @@ pub struct ErasedProcedure<TCtx> {
     pub(crate) setup: Vec<ProcedureSetupFn>,
     pub(crate) location: Location<'static>,
     pub(crate) kind: ProcedureKind,
+    pub(crate) policy: rspc_procedure::ProcedurePolicy,
     pub(crate) inner: Box<
         dyn FnOnce(
             Cow<'static, str>,

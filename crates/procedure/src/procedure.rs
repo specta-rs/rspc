@@ -2,18 +2,140 @@ use std::{
     any::type_name,
     fmt,
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
 };
 
 use serde::Deserializer;
 
 use crate::{DynInput, ProcedureError, ProcedureKind, ProcedureStream};
 
+/// Lock-free, runtime-agnostic concurrency limiter (`PROTOCOL.md` LIM-03).
+///
+/// Shared via [`Arc`] across all mutations inheriting from the same router or endpoint scope.
+#[derive(Debug)]
+pub struct ConcurrencyLimiter {
+    active: AtomicUsize,
+    limit: usize,
+}
+
+impl ConcurrencyLimiter {
+    /// Create a new limiter allowing at most `limit` concurrent permits.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `limit` is zero.
+    pub fn new(limit: usize) -> Self {
+        assert!(limit > 0, "concurrency limit must be greater than zero");
+        Self {
+            active: AtomicUsize::new(0),
+            limit,
+        }
+    }
+
+    /// Maximum number of concurrent permits allowed by this limiter.
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+
+    /// Number of currently active permits.
+    pub fn active(&self) -> usize {
+        self.active.load(Ordering::Acquire)
+    }
+
+    /// Attempt to acquire a concurrency permit without waiting.
+    ///
+    /// Returns `None` if `active >= limit`.
+    pub fn try_acquire(self: &Arc<Self>) -> Option<ConcurrencyPermit> {
+        let mut current = self.active.load(Ordering::Acquire);
+        loop {
+            if current >= self.limit {
+                return None;
+            }
+            match self.active.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(ConcurrencyPermit {
+                        limiter: Arc::clone(self),
+                    });
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+}
+
+/// RAII permit acquired from a [`ConcurrencyLimiter`]. Dropping it releases the concurrency slot.
+#[derive(Debug)]
+pub struct ConcurrencyPermit {
+    limiter: Arc<ConcurrencyLimiter>,
+}
+
+impl Drop for ConcurrencyPermit {
+    fn drop(&mut self) {
+        self.limiter.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Scoped concurrency limit setting for mutations (`PROTOCOL.md` LIM-03).
+#[derive(Clone, Debug, Default)]
+pub enum ConcurrencyLimit {
+    /// Inherit from outer router or transport endpoint.
+    #[default]
+    Inherit,
+    /// Explicitly disable any concurrency cap for this scope.
+    Unlimited,
+    /// Enforce a concurrency cap shared across all procedures referencing this limiter.
+    Limited(Arc<ConcurrencyLimiter>),
+}
+
+/// Per-procedure execution policy resolved from router defaults and procedure overrides.
+///
+/// Each field distinguishes "unset (inherit from outer scope)" from an explicit setting,
+/// including explicit opt-outs such as `Some(None)` or `Some(false)`.
+#[derive(Clone, Debug, Default)]
+pub struct ProcedurePolicy {
+    /// Unary execution timeout (`PROTOCOL.md` LIM-01):
+    /// `None` = inherit, `Some(Some(d))` = explicit timeout, `Some(None)` = explicitly no timeout.
+    pub timeout: Option<Option<Duration>>,
+    /// Maximum serialized unary response or SSE frame payload size (`PROTOCOL.md` LIM-02):
+    /// `None` = inherit, `Some(Some(n))` = explicit limit, `Some(None)` = explicitly unlimited.
+    pub response_limit: Option<Option<usize>>,
+    /// Supervised mutation mode (`PROTOCOL.md` CANCEL-01):
+    /// `None` = inherit, `Some(true)` = supervised, `Some(false)` = cancel on disconnect.
+    pub supervise_mutations: Option<bool>,
+    /// Concurrent mutation cap (`PROTOCOL.md` LIM-03).
+    pub max_concurrent_mutations: ConcurrencyLimit,
+}
+
+impl ProcedurePolicy {
+    /// Fill any unset fields in `self` from `fallback`, preserving all explicit settings in `self`.
+    pub fn or_else_from(&self, fallback: &Self) -> Self {
+        Self {
+            timeout: self.timeout.or(fallback.timeout),
+            response_limit: self.response_limit.or(fallback.response_limit),
+            supervise_mutations: self.supervise_mutations.or(fallback.supervise_mutations),
+            max_concurrent_mutations: match &self.max_concurrent_mutations {
+                ConcurrencyLimit::Inherit => fallback.max_concurrent_mutations.clone(),
+                explicit => explicit.clone(),
+            },
+        }
+    }
+}
+
 // TODO: Discuss cancellation safety
 
 /// A single type-erased operation that the server can execute.
 pub struct Procedure<TCtx> {
     kind: ProcedureKind,
+    policy: ProcedurePolicy,
     handler: Arc<dyn Fn(TCtx, DynInput) -> ProcedureStream + Send + Sync>,
 
     #[cfg(debug_assertions)]
@@ -27,6 +149,7 @@ impl<TCtx> Procedure<TCtx> {
     ) -> Self {
         Self {
             kind,
+            policy: ProcedurePolicy::default(),
             handler: Arc::new(handler),
             #[cfg(debug_assertions)]
             handler_name: type_name::<F>(),
@@ -35,6 +158,61 @@ impl<TCtx> Procedure<TCtx> {
 
     pub fn kind(&self) -> ProcedureKind {
         self.kind
+    }
+
+    /// Replace the resolved [`ProcedurePolicy`] on this procedure.
+    pub fn with_policy(mut self, policy: ProcedurePolicy) -> Self {
+        self.policy = policy;
+        self
+    }
+
+    /// Resolved execution policy configured on this procedure (from router defaults and procedure
+    /// overrides).
+    pub fn policy(&self) -> &ProcedurePolicy {
+        &self.policy
+    }
+
+    /// Attach an explicit unary execution timeout (`Some(dur)`) or opt out of outer timeouts
+    /// (`None`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `timeout` is `Some(Duration::ZERO)`.
+    pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+        if let Some(dur) = timeout {
+            assert!(
+                !dur.is_zero(),
+                "procedure timeout must be greater than zero"
+            );
+        }
+        self.policy.timeout = Some(timeout);
+        self
+    }
+
+    /// Attach an explicit serialized response / SSE frame byte limit (`Some(bytes)`) or opt out of
+    /// outer limits (`None`).
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bytes` is `Some(0)`.
+    pub fn with_response_limit(mut self, bytes: Option<usize>) -> Self {
+        if let Some(limit) = bytes {
+            assert!(limit > 0, "response_limit must be greater than zero");
+        }
+        self.policy.response_limit = Some(bytes);
+        self
+    }
+
+    /// Configure whether this mutation runs to completion after a client disconnects.
+    pub fn with_supervise_mutations(mut self, enabled: bool) -> Self {
+        self.policy.supervise_mutations = Some(enabled);
+        self
+    }
+
+    /// Configure the mutation concurrency limit on this procedure.
+    pub fn with_max_concurrent_mutations(mut self, limit: ConcurrencyLimit) -> Self {
+        self.policy.max_concurrent_mutations = limit;
+        self
     }
 
     pub fn exec(&self, ctx: TCtx, input: DynInput) -> ProcedureStream {
@@ -61,6 +239,7 @@ impl<TCtx> Clone for Procedure<TCtx> {
     fn clone(&self) -> Self {
         Self {
             kind: self.kind,
+            policy: self.policy.clone(),
             handler: self.handler.clone(),
             #[cfg(debug_assertions)]
             handler_name: self.handler_name,
@@ -74,5 +253,75 @@ impl<TCtx> fmt::Debug for Procedure<TCtx> {
         #[cfg(debug_assertions)]
         let t = t.field(&self.handler_name);
         t.finish()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrency_limiter_enforces_cap_and_releases_on_drop() {
+        let limiter = Arc::new(ConcurrencyLimiter::new(2));
+        assert_eq!(limiter.limit(), 2);
+        assert_eq!(limiter.active(), 0);
+
+        let p1 = limiter.try_acquire().expect("first permit");
+        assert_eq!(limiter.active(), 1);
+        let p2 = limiter.try_acquire().expect("second permit");
+        assert_eq!(limiter.active(), 2);
+        assert!(limiter.try_acquire().is_none());
+
+        drop(p1);
+        assert_eq!(limiter.active(), 1);
+        let p3 = limiter.try_acquire().expect("third permit after release");
+        assert_eq!(limiter.active(), 2);
+        assert!(limiter.try_acquire().is_none());
+
+        drop(p2);
+        drop(p3);
+        assert_eq!(limiter.active(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "concurrency limit must be greater than zero")]
+    fn concurrency_limiter_rejects_zero() {
+        let _ = ConcurrencyLimiter::new(0);
+    }
+
+    #[test]
+    fn procedure_policy_or_else_from_preserves_explicit_opt_outs() {
+        let outer_limiter = Arc::new(ConcurrencyLimiter::new(10));
+        let outer = ProcedurePolicy {
+            timeout: Some(Some(Duration::from_secs(30))),
+            response_limit: Some(Some(1024)),
+            supervise_mutations: Some(true),
+            max_concurrent_mutations: ConcurrencyLimit::Limited(Arc::clone(&outer_limiter)),
+        };
+
+        let opt_out = ProcedurePolicy {
+            timeout: Some(None),
+            response_limit: Some(None),
+            supervise_mutations: Some(false),
+            max_concurrent_mutations: ConcurrencyLimit::Unlimited,
+        };
+        let resolved = opt_out.or_else_from(&outer);
+        assert_eq!(resolved.timeout, Some(None));
+        assert_eq!(resolved.response_limit, Some(None));
+        assert_eq!(resolved.supervise_mutations, Some(false));
+        assert!(matches!(
+            resolved.max_concurrent_mutations,
+            ConcurrencyLimit::Unlimited
+        ));
+
+        let inherited = ProcedurePolicy::default().or_else_from(&outer);
+        assert_eq!(inherited.timeout, Some(Some(Duration::from_secs(30))));
+        assert_eq!(inherited.response_limit, Some(Some(1024)));
+        assert_eq!(inherited.supervise_mutations, Some(true));
+        match inherited.max_concurrent_mutations {
+            ConcurrencyLimit::Limited(lim) => assert!(Arc::ptr_eq(&lim, &outer_limiter)),
+            other => panic!("expected Limited, got {other:?}"),
+        }
     }
 }

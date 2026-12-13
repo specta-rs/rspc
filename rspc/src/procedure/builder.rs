@@ -1,4 +1,4 @@
-use std::{fmt, future::Future, marker::PhantomData, sync::Arc};
+use std::{fmt, future::Future, marker::PhantomData, sync::Arc, time::Duration};
 
 use crate::{
     middleware::{IntoMiddleware, MiddlewareHandler},
@@ -8,7 +8,7 @@ use crate::{
 use super::{ErasedProcedure, ProcedureKind, ProcedureMeta};
 
 use futures_util::{FutureExt, Stream};
-use rspc_procedure::State;
+use rspc_procedure::{ConcurrencyLimit, ConcurrencyLimiter, State};
 
 // TODO: Document the generics like `Middleware`. What order should they be in?
 pub struct ProcedureBuilder<TError, TBaseCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult> {
@@ -68,6 +68,99 @@ where
             build: Box::new(|ty, mut setups, handler| {
                 setups.push(Box::new(func));
                 (self.build)(ty, setups, handler)
+            }),
+            phantom: PhantomData,
+        }
+    }
+
+    /// Configure a per-procedure execution timeout for unary calls (`query` and `mutation`).
+    ///
+    /// Overrides router-level and endpoint-level timeouts. Pass `None` to explicitly disable
+    /// timeouts for this procedure even when an outer router or endpoint sets one.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `duration` is `Some(Duration::ZERO)`.
+    pub fn timeout(self, duration: Option<Duration>) -> Self {
+        if let Some(dur) = duration {
+            assert!(
+                !dur.is_zero(),
+                "procedure timeout must be greater than zero"
+            );
+        }
+        Self {
+            build: Box::new(move |ty, setups, handler| {
+                let mut erased = (self.build)(ty, setups, handler);
+                erased.policy.timeout = Some(duration);
+                erased
+            }),
+            phantom: PhantomData,
+        }
+    }
+
+    /// Configure a per-procedure maximum serialized response or SSE frame payload size in bytes
+    /// (`PROTOCOL.md` LIM-02).
+    ///
+    /// Overrides router-level and endpoint-level limits. Pass `None` to explicitly disable the
+    /// limit for this procedure.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `bytes` is `Some(0)`.
+    pub fn response_limit(self, bytes: Option<usize>) -> Self {
+        if let Some(limit) = bytes {
+            assert!(limit > 0, "response_limit must be greater than zero");
+        }
+        Self {
+            build: Box::new(move |ty, setups, handler| {
+                let mut erased = (self.build)(ty, setups, handler);
+                erased.policy.response_limit = Some(bytes);
+                erased
+            }),
+            phantom: PhantomData,
+        }
+    }
+
+    /// Configure whether this mutation continues running to completion in a supervised task if the
+    /// client disconnects before the response is sent (`PROTOCOL.md` CANCEL-01, LIM-04).
+    ///
+    /// Overrides router-level and endpoint-level settings.
+    pub fn supervise_mutations(self, enabled: bool) -> Self {
+        Self {
+            build: Box::new(move |ty, setups, handler| {
+                let mut erased = (self.build)(ty, setups, handler);
+                erased.policy.supervise_mutations = Some(enabled);
+                erased
+            }),
+            phantom: PhantomData,
+        }
+    }
+
+    /// Configure a per-procedure maximum number of concurrent executions for this mutation
+    /// (`PROTOCOL.md` LIM-03).
+    ///
+    /// Overrides router-level and endpoint-level limits. Pass `None` to explicitly disable the
+    /// concurrency cap for this procedure.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `limit` is `Some(0)`.
+    pub fn max_concurrent_mutations(self, limit: Option<usize>) -> Self {
+        let concurrency_limit = match limit {
+            Some(cap) => {
+                assert!(
+                    cap > 0,
+                    "max_concurrent_mutations must be greater than zero"
+                );
+                ConcurrencyLimit::Limited(Arc::new(ConcurrencyLimiter::new(cap)))
+            }
+            None => ConcurrencyLimit::Unlimited,
+        };
+        Self {
+            build: Box::new(move |ty, setups, handler| {
+                let mut erased = (self.build)(ty, setups, handler);
+                erased.policy.max_concurrent_mutations = concurrency_limit;
+                erased
             }),
             phantom: PhantomData,
         }

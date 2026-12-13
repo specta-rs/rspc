@@ -1,4 +1,7 @@
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::{
+    io::Write,
+    panic::{catch_unwind, AssertUnwindSafe},
+};
 
 use http::{header, HeaderValue, Response, StatusCode};
 use rspc_procedure::{DynOutput, ProcedureError, ProcedureKind};
@@ -12,6 +15,10 @@ pub const JSON_CACHE_CONTROL: &str = "no-store";
 
 pub(crate) const INTERNAL_FAILURE_JSON: &str =
     r#"{"type":"failure","code":"Internal","message":"internal server error"}"#;
+const TIMEOUT_FAILURE_JSON: &str =
+    r#"{"type":"failure","code":"Timeout","message":"procedure timed out"}"#;
+pub(crate) const UNAVAILABLE_FAILURE_JSON: &str =
+    r#"{"type":"failure","code":"Unavailable","message":"service unavailable"}"#;
 const NOT_FOUND_JSON: &str =
     r#"{"type":"failure","code":"NotFound","message":"procedure not found"}"#;
 const METHOD_NOT_ALLOWED_JSON: &str =
@@ -137,16 +144,40 @@ pub fn internal_error_response() -> Response<Vec<u8>> {
     )
 }
 
+/// Build a constant `504 Timeout` JSON response (`ENV-04`, `LIM-01`).
+pub fn timeout_response() -> Response<Vec<u8>> {
+    json_response(
+        false,
+        StatusCode::GATEWAY_TIMEOUT,
+        None,
+        TIMEOUT_FAILURE_JSON.as_bytes().to_vec(),
+    )
+}
+
+/// Build a constant `503 Unavailable` JSON response (`ENV-04`, `LIM-03`, `LIM-04`).
+pub fn unavailable_response() -> Response<Vec<u8>> {
+    json_response(
+        false,
+        StatusCode::SERVICE_UNAVAILABLE,
+        None,
+        UNAVAILABLE_FAILURE_JSON.as_bytes().to_vec(),
+    )
+}
+
 /// Serialize a domain error into a `422 Unprocessable Entity` `error` envelope (`RES-01`,
 /// `RES-02`, `RES-03`). Falls back to `500 Internal` plus log detail when serialization fails
-/// (`ENV-06`).
+/// or exceeds `max_response_bytes` (`ENV-06`, `LIM-02`).
 pub(crate) fn domain_error_response<E: Serialize>(
     error: &E,
+    max_response_bytes: Option<usize>,
 ) -> (Response<Vec<u8>>, Option<String>) {
-    match serialize_vec_checked(&ErrorEnvelope {
-        kind: "error",
-        error,
-    }) {
+    match serialize_vec_checked(
+        &ErrorEnvelope {
+            kind: "error",
+            error,
+        },
+        max_response_bytes,
+    ) {
         Ok(bytes) => (
             json_response(false, StatusCode::UNPROCESSABLE_ENTITY, None, bytes),
             None,
@@ -175,15 +206,29 @@ pub enum UnaryStep {
 }
 
 /// Sans-I/O state machine enforcing `RES-01`, `RES-02` (exactly one item for queries and
-/// mutations), and `ENV-06` (`catch_unwind` serialization containment).
+/// mutations), `LIM-02` (optional serialized response byte limit), and `ENV-06` (`catch_unwind`
+/// serialization containment).
 #[derive(Debug, Default)]
 pub struct UnaryCollector {
     first_ok: Option<Vec<u8>>,
+    max_response_bytes: Option<usize>,
 }
 
 impl UnaryCollector {
     pub fn new() -> Self {
-        Self { first_ok: None }
+        Self {
+            first_ok: None,
+            max_response_bytes: None,
+        }
+    }
+
+    /// Create a [`UnaryCollector`] enforcing an optional maximum serialized response envelope size
+    /// in bytes (`PROTOCOL.md` LIM-02).
+    pub fn with_response_limit(max_response_bytes: Option<usize>) -> Self {
+        Self {
+            first_ok: None,
+            max_response_bytes,
+        }
     }
 
     /// Advance the `RES-02` state machine with the next output from `ProcedureStream::next()`.
@@ -207,7 +252,8 @@ impl UnaryCollector {
                 log_error: Some("query or mutation yielded zero items".to_string()),
             },
             Some(Err(ProcedureError::Resolver(err))) => {
-                let (response, log_error) = domain_error_response(&err.value());
+                let (response, log_error) =
+                    domain_error_response(&err.value(), self.max_response_bytes);
                 UnaryStep::Respond {
                     response,
                     log_error,
@@ -231,10 +277,13 @@ impl UnaryCollector {
                         log_error: Some("procedure yielded non-serializable output".to_string()),
                     };
                 };
-                match serialize_vec_checked(&OkEnvelope {
-                    kind: "ok",
-                    data: ser,
-                }) {
+                match serialize_vec_checked(
+                    &OkEnvelope {
+                        kind: "ok",
+                        data: ser,
+                    },
+                    self.max_response_bytes,
+                ) {
                     Ok(bytes) => {
                         self.first_ok = Some(bytes);
                         UnaryStep::PollEnd
@@ -249,7 +298,62 @@ impl UnaryCollector {
     }
 }
 
-pub(crate) fn serialize_vec_checked<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
+struct BoundedWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl BoundedWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(limit.min(128)),
+            limit,
+            exceeded: false,
+        }
+    }
+}
+
+impl Write for BoundedWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let Some(next_len) = self.buf.len().checked_add(data.len()) else {
+            self.exceeded = true;
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+        };
+        if next_len > self.limit {
+            self.exceeded = true;
+            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(crate) fn serialize_vec_checked<T: Serialize>(
+    value: &T,
+    max_bytes: Option<usize>,
+) -> Result<Vec<u8>, String> {
+    if let Some(limit) = max_bytes {
+        let mut writer = BoundedWriter::new(limit);
+        return match catch_unwind(AssertUnwindSafe(|| {
+            serde_json::to_writer(&mut writer, value)
+        })) {
+            Ok(Ok(())) => Ok(writer.buf),
+            Ok(Err(_)) if writer.exceeded => Err(format!(
+                "serialized payload exceeded limit of {limit} bytes"
+            )),
+            Ok(Err(err)) => Err(err.to_string()),
+            Err(payload) => Err(format!(
+                "Serialize impl panicked: {}",
+                format_panic(payload.as_ref())
+            )),
+        };
+    }
+
     match catch_unwind(AssertUnwindSafe(|| serde_json::to_vec(value))) {
         Ok(Ok(bytes)) => Ok(bytes),
         Ok(Err(err)) => Err(err.to_string()),
@@ -260,15 +364,12 @@ pub(crate) fn serialize_vec_checked<T: Serialize>(value: &T) -> Result<Vec<u8>, 
     }
 }
 
-pub(crate) fn serialize_string_checked<T: Serialize>(value: &T) -> Result<String, String> {
-    match catch_unwind(AssertUnwindSafe(|| serde_json::to_string(value))) {
-        Ok(Ok(text)) => Ok(text),
-        Ok(Err(err)) => Err(err.to_string()),
-        Err(payload) => Err(format!(
-            "Serialize impl panicked: {}",
-            format_panic(payload.as_ref())
-        )),
-    }
+pub(crate) fn serialize_string_checked<T: Serialize>(
+    value: &T,
+    max_bytes: Option<usize>,
+) -> Result<String, String> {
+    let bytes = serialize_vec_checked(value, max_bytes)?;
+    String::from_utf8(bytes).map_err(|err| format!("serialized JSON was not UTF-8: {err}"))
 }
 
 /// Extract a human-readable message from a caught panic payload for server-side logging only
