@@ -13,6 +13,7 @@
 <div align="center">
   <a href="https://discord.gg/JgqH8b4ycw"><img src="https://img.shields.io/discord/1011665225809924136?style=flat-square" alt="Discord"></a>
   <a href="https://crates.io/crates/rspc"><img src="https://img.shields.io/crates/v/rspc.svg?style=flat-square" alt="crates.io" /></a>
+  <a href="https://crates.io/crates/rspc"><img src="https://img.shields.io/crates/d/rspc.svg?style=flat-square" alt="download count badge" /></a>
   <a href="https://docs.rs/rspc"><img src="https://img.shields.io/badge/docs-latest-blue.svg?style=flat-square" alt="docs.rs" /></a>
   <a href="https://www.npmjs.com/package/@rspc/client"><img alt="npm (scoped)" src="https://img.shields.io/npm/v/@rspc/client?style=flat-square"></a>
 </div>
@@ -166,4 +167,4 @@ let user: User = caller.query::<_, User, AppError>(Ctx::default(), "users.get", 
 
 ## Inspiration
 
-This project was inspired by [tRPC](https://trpc.io) and the bridge system [Jamie Pine](https://github.com/jamiepine) designed for [Spacedrive](https://www.spacedrive.com).
+This project is based off [tRPC](https://trpc.io) and was inspired by the bridge system [Jamie Pine](https://github.com/jamiepine) designed for [Spacedrive](https://www.spacedrive.com). A huge thanks to everyone who helped inspire this project!
