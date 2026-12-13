@@ -10,6 +10,12 @@ tracing = { workspace = true }
 futures = { workspace = true }
 tracing-futures = "0.2.5"
 
+[dev-dependencies]
+futures-executor = "0.3"
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
+specta = { workspace = true, features = ["derive"] }
+
 # /bin/sh RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --all-features
 [package.metadata."docs.rs"]
 all-features = true

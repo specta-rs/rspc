@@ -1,15 +1,27 @@
 [package]
 name = "rspc-devtools"
-version = "0.0.0"
+description = "Schema introspection, redacted trace ring buffer, and runtime stats for rspc"
+version = "0.5.0-alpha.0"
+authors = ["Oscar Beaumont <oscar@otbeaumont.me>"]
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/specta-rs/rspc"
 publish = false
 
 [dependencies]
-futures = { workspace = true }
-rspc-procedure = { path = "../../crates/procedure" }
-serde = { workspace = true, features = ["derive"] }
-specta = { workspace = true, features = ["derive"] }
-tracing = { workspace = true }
+rspc = { version = "0.5.0-alpha.0", path = "../../rspc" }
+rspc-procedure = { version = "0.5.0-alpha.0", path = "../../crates/procedure" }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
+specta = { workspace = true, features = ["derive", "std"] }
+specta-serde = { workspace = true }
+
+[dev-dependencies]
+axum = { version = "0.8.1", default-features = false, features = ["http1", "tokio"] }
+futures-executor = "0.3"
+futures-util = { workspace = true, features = ["std"] }
+rspc-axum = { version = "0.5.0-alpha.0", path = "../../integrations/axum" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
 
 # /bin/sh RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --all-features
 [package.metadata."docs.rs"]

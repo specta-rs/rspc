@@ -18,7 +18,10 @@ use response::domain_error_response;
 use rspc_procedure::ProcedureError;
 
 pub use http;
-pub use request::{evaluate_head, lookup_procedure, normalize_prefix, BodyReader, HeadDecision};
+pub use request::{
+    evaluate_head, lookup_procedure, lookup_procedure_with_key, normalize_prefix, BodyReader,
+    HeadDecision,
+};
 pub use response::{
     bad_input_response, format_panic, format_procedure_error, internal_error_response,
     method_not_allowed_response, not_found_response, payload_too_large_response, timeout_response,

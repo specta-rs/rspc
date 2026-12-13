@@ -30,6 +30,7 @@ pub use dyn_input::DynInput;
 pub use dyn_output::DynOutput;
 pub use error::{DeserializeError, DowncastError, ProcedureError, ResolverError};
 pub use kind::ProcedureKind;
+pub use logger::{CallEvent, CallObserver, CallOutcome};
 pub use procedure::{
     ConcurrencyLimit, ConcurrencyLimiter, ConcurrencyPermit, Procedure, ProcedurePolicy,
 };

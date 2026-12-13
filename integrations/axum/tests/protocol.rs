@@ -2058,3 +2058,288 @@ async fn multi_level_precedence_endpoint_root_nested_merged_and_procedure() {
     assert_eq!(res.status, 200);
     assert_eq!(res.json()["data"], "X".repeat(200));
 }
+
+#[tokio::test]
+async fn observer_and_trace_id_header_cover_all_outcomes_and_panicking_observer() {
+    use rspc_procedure::{CallEvent, CallObserver, CallOutcome};
+    use std::sync::Mutex;
+
+    struct RecordingObserver(Mutex<Vec<CallEvent>>);
+
+    impl CallObserver for RecordingObserver {
+        fn on_call(&self, event: CallEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    struct PanickingObserver;
+
+    impl CallObserver for PanickingObserver {
+        fn on_call(&self, _event: CallEvent) {
+            panic!("OBSERVER_PANIC_MUST_NOT_BREAK_HTTP");
+        }
+    }
+
+    let sub_item_sent = Arc::new(Notify::new());
+    let sub_item_sent_c = Arc::clone(&sub_item_sent);
+    let mut_started = Arc::new(Notify::new());
+    let mut_started_c = Arc::clone(&mut_started);
+    let mut_release = Arc::new(Notify::new());
+    let mut_release_c = Arc::clone(&mut_release);
+
+    let router = Router::<()>::new()
+        .procedure(
+            "ok",
+            Procedure::builder::<AppError>().query(|_, x: u32| async move { Ok(x + 1) }),
+        )
+        .procedure(
+            "dom",
+            Procedure::builder::<AppError>()
+                .query(|_, _: ()| async move { Err::<(), _>(AppError::NameEmpty) }),
+        )
+        .procedure(
+            "slow",
+            Procedure::builder::<AppError>()
+                .timeout(Some(Duration::from_millis(40)))
+                .query(|_, _: ()| async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    Ok(())
+                }),
+        )
+        .procedure(
+            "cancel_me",
+            Procedure::builder::<AppError>().query(|_, _: ()| async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(())
+            }),
+        )
+        .procedure(
+            "panic",
+            Procedure::builder::<AppError>().query(|_, _: ()| async move {
+                panic!("OBSERVER_CAPTURED_PANIC");
+                #[allow(unreachable_code)]
+                Ok::<String, AppError>(String::new())
+            }),
+        )
+        .procedure(
+            "cap_mut",
+            Procedure::builder::<AppError>()
+                .max_concurrent_mutations(Some(1))
+                .mutation(move |_, _: ()| {
+                    let started = Arc::clone(&mut_started_c);
+                    let release = Arc::clone(&mut_release_c);
+                    async move {
+                        started.notify_one();
+                        release.notified().await;
+                        Ok("done")
+                    }
+                }),
+        )
+        .procedure(
+            "sub_ok",
+            Procedure::builder::<AppError>().subscription(|_, _: ()| async move {
+                Ok(stream::iter([Ok::<_, AppError>(1u32), Ok(2), Ok(3)]))
+            }),
+        )
+        .procedure(
+            "sub_cancel",
+            Procedure::builder::<AppError>().subscription(move |_, _: ()| {
+                let sent = Arc::clone(&sub_item_sent_c);
+                async move {
+                    let first = stream::once(async move {
+                        sent.notify_one();
+                        Ok::<_, AppError>(10u32)
+                    });
+                    let hang = stream::pending();
+                    Ok(futures_util::StreamExt::chain(first, hang))
+                }
+            }),
+        );
+
+    let (procs, _) = router.build().unwrap();
+
+    // 1. Default Endpoint omits `X-Rspc-Trace-Id`, and a panicking observer never breaks HTTP!
+    let panic_app = Endpoint::new(&procs, || ())
+        .observer(Arc::new(PanickingObserver))
+        .mount("/rspc");
+    let listener_p = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_p = listener_p.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener_p, panic_app).await.unwrap();
+    });
+    let res = send_raw(
+        addr_p,
+        "GET /rspc/ok?input=41 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(res.json(), json!({ "type": "ok", "data": 42 }));
+    assert!(
+        res.header("x-rspc-trace-id").is_none(),
+        "x-rspc-trace-id must be opt-in"
+    );
+
+    // 2. Full observer + `expose_trace_id_header(true)` covers all CallOutcome variants.
+    let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+    let app = Endpoint::new(&procs, || ())
+        .observer(Arc::clone(&observer) as Arc<dyn CallObserver>)
+        .expose_trace_id_header(true)
+        .keep_alive(Duration::from_millis(40))
+        .mount("/rspc");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // Ok + trace_id header
+    let r_ok = send_raw(
+        addr,
+        "GET /rspc/ok?input=10 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(r_ok.status, 200);
+    let tid1: u64 = r_ok.header("x-rspc-trace-id").unwrap().parse().unwrap();
+
+    // BadInput
+    let r_bad = send_raw(
+        addr,
+        "GET /rspc/ok?input=%22nope%22 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(r_bad.status, 400);
+    let tid2: u64 = r_bad.header("x-rspc-trace-id").unwrap().parse().unwrap();
+    assert!(tid2 > tid1);
+
+    // DomainError
+    let r_dom = send_raw(
+        addr,
+        "GET /rspc/dom HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(r_dom.status, 422);
+
+    // Timeout
+    let r_to = send_raw(
+        addr,
+        "GET /rspc/slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(r_to.status, 504);
+
+    // Internal (panic captured in internal_error!)
+    let r_panic = send_raw(
+        addr,
+        "GET /rspc/panic HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(r_panic.status, 500);
+    assert!(!String::from_utf8_lossy(&r_panic.body).contains("OBSERVER_CAPTURED_PANIC"));
+
+    // Unavailable (503 mutation cap)
+    let hold_task = tokio::spawn(send_raw(
+        addr,
+        "POST /rspc/cap_mut HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+    ));
+    tokio::time::timeout(Duration::from_secs(2), mut_started.notified())
+        .await
+        .unwrap();
+    let r_unavail = send_raw(
+        addr,
+        "POST /rspc/cap_mut HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+    )
+    .await;
+    assert_eq!(r_unavail.status, 503);
+    assert!(r_unavail.header("x-rspc-trace-id").is_some());
+    mut_release.notify_one();
+    assert_eq!(hold_task.await.unwrap().status, 200);
+
+    // SSE Ok (3 items)
+    let r_sub = send_raw(
+        addr,
+        "GET /rspc/sub_ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(r_sub.status, 200);
+    assert!(r_sub.header("x-rspc-trace-id").is_some());
+
+    // Cancelled query
+    {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(
+            b"GET /rspc/cancel_me HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+
+    // Cancelled SSE after 1 item emitted
+    {
+        let mut tcp = TcpStream::connect(addr).await.unwrap();
+        tcp.write_all(
+            b"GET /rspc/sub_cancel HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), sub_item_sent.notified())
+            .await
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let _ = tcp.read(&mut buf).await.unwrap();
+    }
+
+    // Wait for both cancellation drop guards to fire.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let count = observer
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.outcome == CallOutcome::Cancelled)
+            .count();
+        if count >= 2 || tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let events = observer.0.lock().unwrap().clone();
+    let find = |key: &str, outcome: CallOutcome| {
+        events
+            .iter()
+            .find(|e| e.key == key && e.outcome == outcome)
+            .cloned()
+    };
+
+    assert_eq!(find("ok", CallOutcome::Ok).unwrap().items_emitted, 1);
+    assert_eq!(
+        find("ok", CallOutcome::BadInput).unwrap().http_status,
+        Some(400)
+    );
+    assert_eq!(
+        find("dom", CallOutcome::DomainError).unwrap().http_status,
+        Some(422)
+    );
+    assert_eq!(
+        find("slow", CallOutcome::Timeout).unwrap().http_status,
+        Some(504)
+    );
+    let panic_ev = find("panic", CallOutcome::Internal).unwrap();
+    assert!(panic_ev
+        .internal_error
+        .as_deref()
+        .unwrap()
+        .contains("OBSERVER_CAPTURED_PANIC"));
+    assert_eq!(
+        find("cap_mut", CallOutcome::Unavailable)
+            .unwrap()
+            .http_status,
+        Some(503)
+    );
+    assert_eq!(find("sub_ok", CallOutcome::Ok).unwrap().items_emitted, 3);
+    assert!(find("cancel_me", CallOutcome::Cancelled).is_some());
+    let sub_cancel = find("sub_cancel", CallOutcome::Cancelled).unwrap();
+    assert_eq!(sub_cancel.items_emitted, 1);
+}

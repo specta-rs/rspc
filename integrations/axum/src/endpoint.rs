@@ -1,22 +1,22 @@
 use std::{
-    borrow::Borrow,
+    borrow::{Borrow, Cow},
     convert::Infallible,
     future::Future,
     marker::PhantomData,
     panic::AssertUnwindSafe,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
     body::Body,
     extract::{Request, State},
-    http::{Method, Response},
+    http::{HeaderName, HeaderValue, Method, Response, StatusCode},
     response::{
         sse::{Event, KeepAlive},
         IntoResponse, Sse,
@@ -29,11 +29,12 @@ use futures_util::FutureExt;
 use http_body_util::BodyExt;
 use rspc_http::{
     apply_sse_headers, evaluate_head, format_panic, handle_immediate_error_with_limit,
-    internal_error_response, normalize_prefix, timeout_response, unavailable_response,
-    HeadDecision, SseFramer, UnaryCollector, UnaryStep,
+    internal_error_response, lookup_procedure_with_key, normalize_prefix, timeout_response,
+    unavailable_response, HeadDecision, SseFramer, UnaryCollector, UnaryStep,
 };
 use rspc_procedure::{
-    ConcurrencyLimit, ConcurrencyLimiter, ProcedureKind, ProcedureStream, Procedures,
+    CallEvent, CallObserver, CallOutcome, ConcurrencyLimit, ConcurrencyLimiter, ProcedureKind,
+    ProcedureStream, Procedures,
 };
 use tokio::sync::{oneshot, watch, Notify};
 
@@ -43,6 +44,9 @@ pub use rspc_http::{
     DEFAULT_BODY_LIMIT, DEFAULT_KEEP_ALIVE, DEFAULT_MAX_CONCURRENT_MUTATIONS,
     DEFAULT_RESPONSE_LIMIT,
 };
+
+const TRACE_ID_HEADER: HeaderName = HeaderName::from_static("x-rspc-trace-id");
+const MAX_OBSERVED_PAYLOAD_BYTES: usize = 4096;
 
 /// Mount an rspc `Procedures` router at `prefix` (e.g. `"/rspc"` or `"/"`) with default settings
 /// (2 MiB body limit, 8 MiB response limit, 15s SSE keepalive), ready to pass to
@@ -179,6 +183,106 @@ impl Drop for InFlightMutationGuard {
     }
 }
 
+struct CallRecorder {
+    observer: Arc<dyn CallObserver>,
+    trace_id: u64,
+    key: Cow<'static, str>,
+    kind: ProcedureKind,
+    started_at: Instant,
+    input_json: Option<String>,
+    items_emitted: u64,
+    finished: bool,
+}
+
+impl CallRecorder {
+    fn finish(
+        mut self,
+        http_status: Option<u16>,
+        outcome: CallOutcome,
+        output_json: Option<String>,
+        internal_error: Option<String>,
+    ) {
+        self.finished = true;
+        let event = CallEvent {
+            trace_id: self.trace_id,
+            key: self.key.clone(),
+            kind: self.kind,
+            http_status,
+            duration: self.started_at.elapsed(),
+            items_emitted: self.items_emitted,
+            outcome,
+            input_json: self.input_json.take(),
+            output_json,
+            internal_error,
+        };
+        if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            self.observer.on_call(event);
+        })) {
+            tracing::error!(
+                panic = %format_panic(payload.as_ref()),
+                "CallObserver::on_call panicked"
+            );
+        }
+    }
+}
+
+impl Drop for CallRecorder {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            let event = CallEvent {
+                trace_id: self.trace_id,
+                key: self.key.clone(),
+                kind: self.kind,
+                http_status: None,
+                duration: self.started_at.elapsed(),
+                items_emitted: self.items_emitted,
+                outcome: CallOutcome::Cancelled,
+                input_json: self.input_json.take(),
+                output_json: None,
+                internal_error: None,
+            };
+            if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                self.observer.on_call(event);
+            })) {
+                tracing::error!(
+                    panic = %format_panic(payload.as_ref()),
+                    "CallObserver::on_call panicked on drop"
+                );
+            }
+        }
+    }
+}
+
+fn truncate_utf8_preview(text: &str) -> String {
+    if text.len() <= MAX_OBSERVED_PAYLOAD_BYTES {
+        return text.to_string();
+    }
+    let mut end = MAX_OBSERVED_PAYLOAD_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...(truncated)", &text[..end])
+}
+
+fn body_utf8_preview(bytes: &[u8]) -> Option<String> {
+    std::str::from_utf8(bytes).ok().map(truncate_utf8_preview)
+}
+
+fn attach_trace_id(
+    mut resp: Response<Body>,
+    trace_id: Option<u64>,
+    expose: bool,
+) -> Response<Body> {
+    if expose {
+        if let Some(id) = trace_id {
+            resp.headers_mut()
+                .insert(TRACE_ID_HEADER, HeaderValue::from(id));
+        }
+    }
+    resp
+}
+
 enum EndpointMutationLimiter {
     /// Explicit `.max_concurrent_mutations(Some(n))` applies to all inheriting mutations.
     Explicit(Arc<ConcurrencyLimiter>),
@@ -199,6 +303,8 @@ pub struct Endpoint<TCtx, TCtxFn, TCtxFnMarker, S> {
     timeout: Option<Duration>,
     supervise_mutations: bool,
     max_concurrent_mutations: Option<Option<usize>>,
+    observer: Option<Arc<dyn CallObserver>>,
+    expose_trace_id_header: bool,
     phantom: PhantomData<fn() -> (TCtxFnMarker, S)>,
 }
 
@@ -213,6 +319,9 @@ struct EndpointConfig<TCtx, TCtxFn> {
     supervise_mutations: bool,
     mutation_limiter: EndpointMutationLimiter,
     shutdown: Arc<ShutdownState>,
+    observer: Option<Arc<dyn CallObserver>>,
+    expose_trace_id_header: bool,
+    next_trace_id: AtomicU64,
 }
 
 impl<TCtx, TCtxFn> EndpointConfig<TCtx, TCtxFn> {
@@ -223,6 +332,14 @@ impl<TCtx, TCtxFn> EndpointConfig<TCtx, TCtxFn> {
             EndpointMutationLimiter::DefaultForSupervised(limiter) => {
                 is_supervised.then_some(limiter)
             }
+        }
+    }
+
+    fn alloc_trace_id(&self) -> Option<u64> {
+        if self.observer.is_some() || self.expose_trace_id_header {
+            Some(self.next_trace_id.fetch_add(1, Ordering::Relaxed))
+        } else {
+            None
         }
     }
 }
@@ -244,6 +361,8 @@ where
             timeout: None,
             supervise_mutations: false,
             max_concurrent_mutations: None,
+            observer: None,
+            expose_trace_id_header: false,
             phantom: PhantomData,
         }
     }
@@ -331,6 +450,22 @@ where
         self
     }
 
+    /// Attach a transport-level [`CallObserver`] (such as `rspc-tracing::TracingObserver` or
+    /// `rspc-devtools::DevtoolsHandle::observer`) to receive structured telemetry for every
+    /// matched procedure call, including timeouts, saturation rejections, cancellations, and
+    /// internal/serialization failures.
+    pub fn observer(mut self, observer: Arc<dyn CallObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// Include an `X-Rspc-Trace-Id` response header on matched procedure calls so dev tools and
+    /// agents can correlate HTTP responses with server-side traces. Defaults to `false`.
+    pub fn expose_trace_id_header(mut self, enabled: bool) -> Self {
+        self.expose_trace_id_header = enabled;
+        self
+    }
+
     /// Build an Axum [`Router`] mounted at a literal `prefix` (e.g. `"/rspc"` or `"/"`), ready
     /// to be merged into an application router via [`axum::Router::merge`].
     ///
@@ -373,6 +508,9 @@ where
             supervise_mutations: self.supervise_mutations,
             mutation_limiter,
             shutdown,
+            observer: self.observer,
+            expose_trace_id_header: self.expose_trace_id_header,
+            next_trace_id: AtomicU64::new(1),
         });
         (config, handle)
     }
@@ -427,6 +565,8 @@ where
     TCtxFn: TCtxFunc<TCtx, TState, TCtxFnMarker>,
     TState: Send + Sync + 'static,
 {
+    let started_at = Instant::now();
+
     // LIM-04: reject new calls immediately during graceful shutdown without reading body or
     // running application code.
     if config.shutdown.is_shutting_down() {
@@ -474,6 +614,23 @@ where
     };
 
     let kind = procedure.kind();
+    let trace_id = config.alloc_trace_id();
+    let expose_trace_id = config.expose_trace_id_header;
+    let recorder = config.observer.as_ref().and_then(|observer| {
+        let (key, _) =
+            lookup_procedure_with_key(&config.prefix, parts.uri.path(), &config.procedures)?;
+        Some(CallRecorder {
+            observer: Arc::clone(observer),
+            trace_id: trace_id.unwrap_or(0),
+            key: key.clone(),
+            kind,
+            started_at,
+            input_json: Some(truncate_utf8_preview(&raw_json)),
+            items_emitted: 0,
+            finished: false,
+        })
+    });
+
     let policy = procedure.policy();
     let effective_timeout = policy.timeout.unwrap_or(config.timeout);
     let effective_response_limit = policy.response_limit.unwrap_or(config.response_limit);
@@ -492,7 +649,16 @@ where
         if let Some(limiter) = limiter {
             match limiter.try_acquire() {
                 Some(permit) => Some(permit),
-                None => return unavailable_response().map(Body::from),
+                None => {
+                    if let Some(rec) = recorder {
+                        rec.finish(Some(503), CallOutcome::Unavailable, None, None);
+                    }
+                    return attach_trace_id(
+                        unavailable_response().map(Body::from),
+                        trace_id,
+                        expose_trace_id,
+                    );
+                }
             }
         } else {
             None
@@ -505,12 +671,26 @@ where
     // re-check shutdown for other requests in case shutdown began while reading a request body.
     let in_flight_guard = if is_supervised {
         let Some(guard) = config.shutdown.try_enter_supervised_mutation() else {
-            return unavailable_response().map(Body::from);
+            if let Some(rec) = recorder {
+                rec.finish(Some(503), CallOutcome::Unavailable, None, None);
+            }
+            return attach_trace_id(
+                unavailable_response().map(Body::from),
+                trace_id,
+                expose_trace_id,
+            );
         };
         Some(guard)
     } else {
         if config.shutdown.is_shutting_down() {
-            return unavailable_response().map(Body::from);
+            if let Some(rec) = recorder {
+                rec.finish(Some(503), CallOutcome::Unavailable, None, None);
+            }
+            return attach_trace_id(
+                unavailable_response().map(Body::from),
+                trace_id,
+                expose_trace_id,
+            );
         }
         None
     };
@@ -523,11 +703,34 @@ where
         Ok(Ok(ctx)) => ctx,
         Ok(Err(())) => {
             tracing::error!("context construction failed");
-            return internal_error_response().map(Body::from);
+            if let Some(rec) = recorder {
+                rec.finish(
+                    Some(500),
+                    CallOutcome::Internal,
+                    None,
+                    Some("context construction failed".to_string()),
+                );
+            }
+            return attach_trace_id(
+                internal_error_response().map(Body::from),
+                trace_id,
+                expose_trace_id,
+            );
         }
         Err(payload) => {
+            let msg = format!(
+                "context construction panicked: {}",
+                format_panic(payload.as_ref())
+            );
             tracing::error!(panic = %format_panic(payload.as_ref()), "context construction panicked");
-            return internal_error_response().map(Body::from);
+            if let Some(rec) = recorder {
+                rec.finish(Some(500), CallOutcome::Internal, None, Some(msg));
+            }
+            return attach_trace_id(
+                internal_error_response().map(Body::from),
+                trace_id,
+                expose_trace_id,
+            );
         }
     };
 
@@ -541,27 +744,54 @@ where
 
     if let Some(err) = stream.take_immediate_error() {
         let (resp, log_err) = handle_immediate_error_with_limit(err, effective_response_limit);
-        if let Some(msg) = log_err {
+        if let Some(msg) = &log_err {
             tracing::error!("{msg}");
         }
+        if let Some(rec) = recorder {
+            let status = resp.status();
+            let (outcome, out_preview) = match status {
+                StatusCode::BAD_REQUEST => (CallOutcome::BadInput, body_utf8_preview(resp.body())),
+                StatusCode::UNPROCESSABLE_ENTITY => {
+                    (CallOutcome::DomainError, body_utf8_preview(resp.body()))
+                }
+                _ => (CallOutcome::Internal, None),
+            };
+            rec.finish(Some(status.as_u16()), outcome, out_preview, log_err);
+        }
         drop_procedure_stream(stream);
-        return resp.map(Body::from);
+        return attach_trace_id(resp.map(Body::from), trace_id, expose_trace_id);
     }
 
     // ORD-01 step 8: dispatch by kind.
-    match kind {
+    let resp = match kind {
         ProcedureKind::Query => {
             if config.shutdown.is_shutting_down() {
                 drop_procedure_stream(stream);
-                return unavailable_response().map(Body::from);
+                if let Some(rec) = recorder {
+                    rec.finish(Some(503), CallOutcome::Unavailable, None, None);
+                }
+                unavailable_response().map(Body::from)
+            } else {
+                run_unary(
+                    stream,
+                    effective_response_limit,
+                    effective_timeout,
+                    recorder,
+                )
+                .await
             }
-            run_unary(stream, effective_response_limit, effective_timeout).await
         }
         ProcedureKind::Mutation => {
             if let Some(guard) = in_flight_guard {
                 let (tx, rx) = oneshot::channel();
                 tokio::spawn(async move {
-                    let resp = run_unary(stream, effective_response_limit, effective_timeout).await;
+                    let resp = run_unary(
+                        stream,
+                        effective_response_limit,
+                        effective_timeout,
+                        recorder,
+                    )
+                    .await;
                     drop(mutation_permit);
                     drop(guard);
                     let _ = tx.send(resp);
@@ -570,12 +800,20 @@ where
                     Ok(resp) => resp,
                     Err(_) => internal_error_response().map(Body::from),
                 }
-            } else {
-                if config.shutdown.is_shutting_down() {
-                    drop_procedure_stream(stream);
-                    return unavailable_response().map(Body::from);
+            } else if config.shutdown.is_shutting_down() {
+                drop_procedure_stream(stream);
+                if let Some(rec) = recorder {
+                    rec.finish(Some(503), CallOutcome::Unavailable, None, None);
                 }
-                let resp = run_unary(stream, effective_response_limit, effective_timeout).await;
+                unavailable_response().map(Body::from)
+            } else {
+                let resp = run_unary(
+                    stream,
+                    effective_response_limit,
+                    effective_timeout,
+                    recorder,
+                )
+                .await;
                 drop(mutation_permit);
                 resp
             }
@@ -583,22 +821,30 @@ where
         ProcedureKind::Subscription => {
             if config.shutdown.is_shutting_down() {
                 drop_procedure_stream(stream);
-                return unavailable_response().map(Body::from);
+                if let Some(rec) = recorder {
+                    rec.finish(Some(503), CallOutcome::Unavailable, None, None);
+                }
+                unavailable_response().map(Body::from)
+            } else {
+                handle_subscription(
+                    stream,
+                    config.keep_alive,
+                    effective_response_limit,
+                    config.shutdown.subscribe(),
+                    recorder,
+                )
             }
-            handle_subscription(
-                stream,
-                config.keep_alive,
-                effective_response_limit,
-                config.shutdown.subscribe(),
-            )
         }
-    }
+    };
+
+    attach_trace_id(resp, trace_id, expose_trace_id)
 }
 
 async fn run_unary(
     mut stream: ProcedureStream,
     response_limit: Option<usize>,
     timeout: Option<Duration>,
+    mut recorder: Option<CallRecorder>,
 ) -> Response<Body> {
     let mut collector = UnaryCollector::with_response_limit(response_limit);
     let deadline = timeout.map(|dur| tokio::time::Instant::now() + dur);
@@ -608,6 +854,9 @@ async fn run_unary(
                 Ok(item) => item,
                 Err(_) => {
                     drop_procedure_stream(stream);
+                    if let Some(rec) = recorder.take() {
+                        rec.finish(Some(504), CallOutcome::Timeout, None, None);
+                    }
                     return timeout_response().map(Body::from);
                 }
             },
@@ -622,8 +871,25 @@ async fn run_unary(
                 // ORD-03 / CANCEL-01: drop the procedure promptly, but contain a panic from an
                 // application `Drop` impl so the decided response is still sent.
                 drop_procedure_stream(stream);
-                if let Some(msg) = log_error {
+                if let Some(msg) = &log_error {
                     tracing::error!("{msg}");
+                }
+                if let Some(mut rec) = recorder.take() {
+                    let status = response.status();
+                    let (outcome, out_preview) = match status {
+                        StatusCode::OK => {
+                            rec.items_emitted = 1;
+                            (CallOutcome::Ok, body_utf8_preview(response.body()))
+                        }
+                        StatusCode::UNPROCESSABLE_ENTITY => {
+                            (CallOutcome::DomainError, body_utf8_preview(response.body()))
+                        }
+                        StatusCode::BAD_REQUEST => {
+                            (CallOutcome::BadInput, body_utf8_preview(response.body()))
+                        }
+                        _ => (CallOutcome::Internal, None),
+                    };
+                    rec.finish(Some(status.as_u16()), outcome, out_preview, log_error);
                 }
                 return response.map(Body::from);
             }
@@ -650,6 +916,7 @@ fn handle_subscription(
     keep_alive: Duration,
     response_limit: Option<usize>,
     mut shutdown_rx: watch::Receiver<bool>,
+    recorder: Option<CallRecorder>,
 ) -> Response<Body> {
     let shutdown_wait: Pin<Box<dyn Future<Output = bool> + Send>> = Box::pin(async move {
         shutdown_rx
@@ -661,6 +928,7 @@ fn handle_subscription(
         stream: Some(stream),
         framer: SseFramer::with_frame_limit(response_limit),
         shutdown_wait: Some(shutdown_wait),
+        recorder,
     })
     .keep_alive(KeepAlive::new().interval(keep_alive).text("keepalive"));
 
@@ -674,6 +942,7 @@ struct SseEnvelopeStream {
     stream: Option<ProcedureStream>,
     framer: SseFramer,
     shutdown_wait: Option<Pin<Box<dyn Future<Output = bool> + Send>>>,
+    recorder: Option<CallRecorder>,
 }
 
 impl Stream for SseEnvelopeStream {
@@ -692,6 +961,9 @@ impl Stream for SseEnvelopeStream {
                     // LIM-04 / SSE-06: graceful shutdown emits terminal Unavailable and drops
                     // the procedure stream (containing any application Drop panic).
                     this.take_stream();
+                    if let Some(rec) = this.recorder.take() {
+                        rec.finish(Some(200), CallOutcome::Unavailable, None, None);
+                    }
                     if let Some(frame) = this.framer.on_shutdown() {
                         return Poll::Ready(Some(Ok(Event::default().data(frame.data))));
                     }
@@ -714,7 +986,7 @@ impl Stream for SseEnvelopeStream {
             return Poll::Ready(None);
         };
 
-        if let Some(msg) = frame.log_error {
+        if let Some(msg) = &frame.log_error {
             tracing::error!("{msg}");
         }
         if frame.is_terminal {
@@ -722,6 +994,23 @@ impl Stream for SseEnvelopeStream {
             // contained (`ORD-03`) so a panicking application `Drop` impl cannot swallow the
             // terminal frame.
             this.take_stream();
+            if let Some(rec) = this.recorder.take() {
+                let (outcome, out_preview) = if frame.log_error.is_some()
+                    || frame.data.starts_with(r#"{"type":"failure""#)
+                {
+                    (CallOutcome::Internal, None)
+                } else if frame.data.starts_with(r#"{"type":"error""#) {
+                    (
+                        CallOutcome::DomainError,
+                        Some(truncate_utf8_preview(&frame.data)),
+                    )
+                } else {
+                    (CallOutcome::Ok, None)
+                };
+                rec.finish(Some(200), outcome, out_preview, frame.log_error);
+            }
+        } else if let Some(rec) = this.recorder.as_mut() {
+            rec.items_emitted = rec.items_emitted.saturating_add(1);
         }
         Poll::Ready(Some(Ok(Event::default().data(frame.data))))
     }
@@ -813,6 +1102,7 @@ mod tests {
             stream: Some(stream),
             framer: SseFramer::new(),
             shutdown_wait: None,
+            recorder: None,
         };
         // Dropping without reaching a terminal frame (client disconnect) must NOT unwind.
         drop(envelope_stream);

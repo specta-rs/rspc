@@ -22,6 +22,7 @@ mod languages;
 mod procedure;
 mod router;
 mod stream;
+pub mod testing;
 mod types;
 
 pub use as_date::AsDate;
@@ -34,11 +35,13 @@ pub use procedure::{
 };
 pub use router::Router;
 pub use stream::Stream;
-pub use types::Types;
+pub use testing::{TestCaller, TestError};
+pub use types::{ProcedureInfo, Types};
 
 // We only re-export types that are useful for a general user.
 pub use rspc_procedure::{
-    DynInput, ProcedureError, ProcedureKind, ProcedureStream, Procedures, ResolverError, State,
+    CallEvent, CallObserver, CallOutcome, DynInput, ProcedureError, ProcedureKind, ProcedureStream,
+    Procedures, ResolverError, State,
 };
 
 // TODO: Potentially remove these once Axum stuff is sorted.
