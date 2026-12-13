@@ -95,6 +95,7 @@ impl DevtoolsConfig {
     }
 }
 
+#[derive(Default)]
 struct StatsBucket {
     kind: String,
     count: u64,
@@ -112,15 +113,9 @@ impl StatsBucket {
     fn new(kind: String, sample_cap: usize) -> Self {
         Self {
             kind,
-            count: 0,
-            ok_count: 0,
-            domain_error_count: 0,
-            failure_count: 0,
             min_ms: f64::INFINITY,
-            max_ms: 0.0,
-            sum_ms: 0.0,
             samples: VecDeque::with_capacity(sample_cap.min(256)),
-            last_error: None,
+            ..Self::default()
         }
     }
 
@@ -233,30 +228,20 @@ impl DevtoolsStore {
             .iter()
             .rev()
             .filter(|entry| {
-                if let Some(id) = filter.trace_id {
-                    if entry.trace_id != id {
-                        return false;
-                    }
-                }
-                if let Some(prefix) = &filter.key_prefix {
-                    if !entry.key.starts_with(prefix.as_str()) {
-                        return false;
-                    }
-                }
-                if let Some(outcome) = &filter.outcome {
-                    if entry.outcome != *outcome {
-                        return false;
-                    }
-                }
-                if filter.errors_only == Some(true) && entry.outcome == CallOutcome::Ok.as_str() {
-                    return false;
-                }
-                if let Some(min_ms) = filter.min_duration_ms {
-                    if entry.duration_ms < min_ms {
-                        return false;
-                    }
-                }
-                true
+                filter.trace_id.is_none_or(|id| entry.trace_id == id)
+                    && filter
+                        .key_prefix
+                        .as_ref()
+                        .is_none_or(|prefix| entry.key.starts_with(prefix))
+                    && filter
+                        .outcome
+                        .as_ref()
+                        .is_none_or(|outcome| entry.outcome == *outcome)
+                    && (filter.errors_only != Some(true)
+                        || entry.outcome != CallOutcome::Ok.as_str())
+                    && !filter
+                        .min_duration_ms
+                        .is_some_and(|min| entry.duration_ms < min)
             })
             .take(limit)
             .cloned()

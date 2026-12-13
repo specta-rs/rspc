@@ -68,10 +68,7 @@ pub struct SseFramer {
 
 impl SseFramer {
     pub fn new() -> Self {
-        Self {
-            finished: false,
-            max_frame_bytes: None,
-        }
+        Self::default()
     }
 
     /// Create an [`SseFramer`] enforcing an optional maximum serialized JSON payload size per
@@ -112,115 +109,61 @@ impl SseFramer {
             return None;
         }
 
-        match item {
-            Some(Ok(out)) => {
-                let serialized = match out.as_serialize() {
-                    Some(ser) => serialize_string_checked(
-                        &OkEnvelope {
-                            kind: "ok",
-                            data: ser,
-                        },
-                        self.max_frame_bytes,
-                    ),
-                    None => Err("procedure yielded non-serializable output".to_string()),
-                };
+        // A successful item is the only non-terminal frame (SSE-03 through SSE-07).
+        self.finished = !matches!(item, Some(Ok(_)));
+        let result = match item {
+            Some(Ok(out)) => out
+                .as_serialize()
+                .ok_or_else(|| "procedure yielded non-serializable output".to_string())
+                .and_then(|data| {
+                    serialize_string_checked(&OkEnvelope { kind: "ok", data }, self.max_frame_bytes)
+                })
+                .map_err(|reason| format!("failed to serialize subscription item: {reason}")),
+            Some(Err(err)) => self.serialize_error(&err),
+            None => Ok(DONE_JSON.to_string()),
+        };
 
-                match serialized {
-                    Ok(data) => Some(SseFrame {
-                        data,
-                        is_terminal: false,
-                        log_error: None,
-                    }),
-                    Err(reason) => {
-                        self.finished = true;
-                        Some(SseFrame {
-                            data: INTERNAL_FAILURE_JSON.to_string(),
-                            is_terminal: true,
-                            log_error: Some(format!(
-                                "failed to serialize subscription item: {reason}"
-                            )),
-                        })
-                    }
-                }
-            }
-            Some(Err(ProcedureError::Resolver(err))) => {
-                // SSE-05: first domain error is terminal; no `done` follows.
+        Some(match result {
+            Ok(data) => SseFrame {
+                data,
+                is_terminal: self.finished,
+                log_error: None,
+            },
+            Err(reason) => {
                 self.finished = true;
-                match serialize_string_checked(
-                    &ErrorEnvelope {
-                        kind: "error",
-                        error: err.value(),
-                    },
-                    self.max_frame_bytes,
-                ) {
-                    Ok(data) => Some(SseFrame {
-                        data,
-                        is_terminal: true,
-                        log_error: None,
-                    }),
-                    Err(reason) => Some(SseFrame {
-                        data: INTERNAL_FAILURE_JSON.to_string(),
-                        is_terminal: true,
-                        log_error: Some(format!(
-                            "failed to serialize subscription error: {reason}"
-                        )),
-                    }),
-                }
-            }
-            Some(Err(ProcedureError::Middleware(err))) => {
-                self.finished = true;
-                if err.status() >= 500 {
-                    return Some(SseFrame {
-                        data: INTERNAL_FAILURE_JSON.to_string(),
-                        is_terminal: true,
-                        log_error: Some(format!(
-                            "subscription middleware returned internal status {}",
-                            err.status()
-                        )),
-                    });
-                }
-                match serialize_string_checked(
-                    &ErrorEnvelope {
-                        kind: "middleware_error",
-                        error: err.value(),
-                    },
-                    self.max_frame_bytes,
-                ) {
-                    Ok(data) => Some(SseFrame {
-                        data,
-                        is_terminal: true,
-                        log_error: None,
-                    }),
-                    Err(reason) => Some(SseFrame {
-                        data: INTERNAL_FAILURE_JSON.to_string(),
-                        is_terminal: true,
-                        log_error: Some(format!(
-                            "failed to serialize subscription middleware error: {reason}"
-                        )),
-                    }),
-                }
-            }
-            Some(Err(other)) => {
-                // SSE-06: panic or non-domain error is terminal.
-                self.finished = true;
-                Some(SseFrame {
+                SseFrame {
                     data: INTERNAL_FAILURE_JSON.to_string(),
                     is_terminal: true,
-                    log_error: Some(format!(
-                        "subscription stream failed: {}",
-                        format_procedure_error(&other)
-                    )),
-                })
+                    log_error: Some(reason),
+                }
             }
-            None => {
-                // SSE-04 / SSE-07: clean end emits `done` and terminates.
-                self.finished = true;
-                Some(SseFrame {
-                    data: DONE_JSON.to_string(),
-                    is_terminal: true,
-                    log_error: None,
-                })
+        })
+    }
+
+    fn serialize_error(&self, err: &ProcedureError) -> Result<String, String> {
+        let (error, kind, label) = match err {
+            ProcedureError::Resolver(err) => (err, "error", "error"),
+            ProcedureError::Middleware(err) if err.status() < 500 => {
+                (err, "middleware_error", "middleware error")
             }
-        }
+            ProcedureError::Middleware(err) => {
+                return Err(format!(
+                    "subscription middleware returned internal status {}",
+                    err.status()
+                ))
+            }
+            other => {
+                return Err(format!(
+                    "subscription stream failed: {}",
+                    format_procedure_error(other)
+                ))
+            }
+        };
+        let envelope = ErrorEnvelope {
+            kind,
+            error: error.value(),
+        };
+        serialize_string_checked(&envelope, self.max_frame_bytes)
+            .map_err(|reason| format!("failed to serialize subscription {label}: {reason}"))
     }
 }

@@ -8,8 +8,8 @@ use std::{
 use serde_json::json;
 use specta::{
     datatype::{
-        Attributes, DataType, Fields, NamedDataType, NamedReference, NamedReferenceType, Primitive,
-        Reference,
+        Attributes, DataType, Field, Fields, NamedDataType, NamedReference, NamedReferenceType,
+        Primitive, Reference,
     },
     Format, FormatError, Type, Types as SpectaTypes,
 };
@@ -126,14 +126,18 @@ impl Typescript {
         self
     }
 
-    pub fn export_to(&self, path: impl AsRef<Path>, types: &Types) -> Result<(), ExportError> {
-        let selected = Arc::new(OnceLock::new());
-        let format = DirectionalSerdeFormat {
-            procedures: types.procedures.clone(),
+    fn directional_format<'a>(&self, types: &'a Types) -> DirectionalSerdeFormat<'a> {
+        DirectionalSerdeFormat {
+            procedures: &types.procedures,
             bigint: self.bigint,
-            selected: Arc::clone(&selected),
-        };
-        self.export_to_inner(path.as_ref(), types, format, Some(selected))
+            selected: SelectedProcedures::default(),
+        }
+    }
+
+    pub fn export_to(&self, path: impl AsRef<Path>, types: &Types) -> Result<(), ExportError> {
+        let format = self.directional_format(types);
+        let selected = Some(format.selected.clone());
+        self.export_to_inner(path.as_ref(), types, format, selected)
     }
 
     pub fn export_to_with_format(
@@ -150,13 +154,8 @@ impl Typescript {
     }
 
     pub fn export(&self, types: &Types) -> Result<String, ExportError> {
-        let selected = Arc::new(OnceLock::new());
-        let format = DirectionalSerdeFormat {
-            procedures: types.procedures.clone(),
-            bigint: self.bigint,
-            selected: Arc::clone(&selected),
-        };
-        let exporter = self.build_exporter(types.procedures.clone(), Some(selected));
+        let format = self.directional_format(types);
+        let exporter = self.build_exporter(types.procedures.clone(), Some(format.selected.clone()));
         exporter.export(&types.types, format)
     }
 
@@ -216,19 +215,15 @@ impl Typescript {
         let fallback_procedures = types.procedures.clone();
         let bigint = self.bigint;
         let header = self.inner.header.clone();
-        let d_ts_name_for_map = d_ts_file_name.clone();
-        let d_ts_map_name_for_comment = d_ts_map_file_name.clone();
         let d_ts_out = Arc::new(Mutex::new(None::<(String, String)>));
         let d_ts_out_clone = d_ts_out.clone();
-        let stem_for_reexport = stem.clone();
-        let stem_for_imports = stem;
 
         let exporter = self.inner.clone().framework_runtime(move |mut fw| {
             let procedures = resolve_procedures(&selected, &fallback_procedures, bigint);
             let mut context_headers = BTreeMap::new();
             collect_context_headers(&procedures, &mut context_headers);
             let mut out = render_types_block(&mut fw)?;
-            out += &format!("export type {{ Procedures }} from './{stem_for_reexport}_t';");
+            out += &format!("export type {{ Procedures }} from './{stem}_t';");
             render_context_headers(&mut out, &context_headers);
 
             let mut source_map = SourceMap::default();
@@ -250,7 +245,7 @@ impl Typescript {
                     }
                 })?;
             }
-            let imports = render_imports(&fw, &referenced, &stem_for_imports);
+            let imports = render_imports(&fw, &referenced, &stem);
             if !context_headers.is_empty() {
                 d_ts_file += "import type { ContextHeaderValue } from \"@rspc/client\";\n";
                 if imports.is_empty() {
@@ -260,18 +255,10 @@ impl Typescript {
             d_ts_file += &imports;
 
             generate_bindings(&mut d_ts_file, &fw, &procedures, |rendered| {
-                source_map.insert(
-                    rendered.key.to_string(),
-                    rendered.source_pos,
-                    (
-                        rendered.procedure_type.location.line() as usize,
-                        rendered.procedure_type.location.column() as usize,
-                    ),
-                    rendered.procedure_type.location.file().to_string(),
-                );
+                source_map.insert(rendered);
             })?;
-            d_ts_file += &format!("\n//# sourceMappingURL={d_ts_map_name_for_comment}\n");
-            let map_json = source_map.generate(d_ts_name_for_map.clone().into(), "".into());
+            d_ts_file += &format!("\n//# sourceMappingURL={d_ts_map_file_name}\n");
+            let map_json = source_map.generate(&d_ts_file_name);
             *d_ts_out_clone.lock().unwrap_or_else(|e| e.into_inner()) = Some((d_ts_file, map_json));
 
             Ok(Cow::Owned(out))
@@ -378,39 +365,38 @@ impl<F: Format> Format for CustomFormatWithBigInt<F> {
 ///   `Name_Serialize` / `Name_Deserialize` (or per-phase renames) when both directions are
 ///   reachable and diverge.
 /// - Prunes synthetic wrappers, temporary probes, and unreachable types.
-struct DirectionalSerdeFormat {
-    procedures: BTreeMap<Cow<'static, str>, TypesOrType>,
+struct DirectionalSerdeFormat<'a> {
+    procedures: &'a ProcedureTree,
     bigint: BigIntExportBehavior,
-    selected: Arc<OnceLock<BTreeMap<Cow<'static, str>, TypesOrType>>>,
+    selected: SelectedProcedures,
 }
 
-#[derive(Clone)]
-struct ProbeHandles {
-    input: NamedReference,
-    output: NamedReference,
-    error: NamedReference,
-    middleware_errors: Vec<NamedReference>,
-}
-
-impl Format for DirectionalSerdeFormat {
+impl Format for DirectionalSerdeFormat<'_> {
     fn map_types(&'_ self, types: &SpectaTypes) -> Result<Cow<'_, SpectaTypes>, FormatError> {
         let mut working = types.clone();
-        let mut probes = Vec::new();
-        declare_procedure_probes(&self.procedures, &mut working, &mut probes);
+        let mut selected_tree = self.procedures.clone();
+        declare_procedure_probes(&mut selected_tree, &mut working);
         // Work around `specta-serde`'s `has_local_phase_difference` not descending into
         // `NamedReferenceType::Inline { dt }`, which would otherwise rewrite inlined directional
         // structs in `Unified` mode and drop `skip_serializing`/`skip_deserializing` fields.
-        unwrap_inline_references_in_types(&mut working);
+        visit_declarations(&mut working, unwrap_inline_references);
 
         let mut resolved = PhasesFormat.map_types(&working)?.into_owned();
 
         // Extract every procedure's phase-formatted input (Deserialize), output (Serialize), and
         // error (Serialize) from the synthetic probes.
-        let mut probe_idx = 0;
-        let mut selected_tree = self.procedures.clone();
-        extract_procedure_probes(&mut selected_tree, &resolved, &probes, &mut probe_idx);
+        visit_signature_types(&mut selected_tree, |ty, phase| {
+            let selected = select_phase_datatype(ty, &resolved, phase);
+            *ty = match &selected {
+                DataType::Reference(Reference::Named(target)) => resolved
+                    .get(target)
+                    .and_then(|ndt| ndt.ty.clone())
+                    .unwrap_or(selected),
+                _ => selected,
+            };
+        });
 
-        // Apply configured BigInt policy after `PhasesFormat` has resolved `Phased<S, D>` nodes.
+        // Apply the BigInt policy after resolving `Phased<S, D>` nodes.
         if self.bigint != BigIntExportBehavior::Fail {
             rewrite_types_bigint(&mut resolved, self.bigint);
             rewrite_procedure_tree_bigint(&mut selected_tree, self.bigint);
@@ -418,22 +404,23 @@ impl Format for DirectionalSerdeFormat {
 
         // Collapse any split pair whose Serialize and Deserialize halves ended up identical.
         let merged = merge_identical_halves(&mut resolved);
-        if !merged.is_empty() {
-            redirect_procedure_tree(&mut selected_tree, &resolved, &merged);
-        }
 
-        // Collect all user named types reachable from the formatted procedure tree.
+        // Collect the roots of the reachable declarations, including all middleware errors.
         let mut queue = Vec::new();
-        collect_procedure_references(&mut selected_tree, &mut queue);
+        visit_signature_types(&mut selected_tree, |ty, _| {
+            if !merged.is_empty() {
+                redirect_datatype(ty, &merged);
+            }
+            collect_named_references(ty, &mut queue);
+        });
         let mut reached = HashSet::new();
         while let Some(r) = queue.pop() {
             let key = bare_ref(&r);
             if !reached.insert(key.clone()) {
                 continue;
             }
-            if let Some(ty) = resolved.get(&key).and_then(|ndt| ndt.ty.clone()) {
-                let mut ty = ty;
-                collect_named_references(&mut ty, &mut queue);
+            if let Some(ty) = resolved.get_mut(&key).and_then(|ndt| ndt.ty.as_mut()) {
+                collect_named_references(ty, &mut queue);
             }
         }
 
@@ -447,34 +434,19 @@ impl Format for DirectionalSerdeFormat {
             let Some((ser_ref, de_ref)) = split_wrapper_halves(ndt) else {
                 continue;
             };
-            let ser_key = bare_ref(&ser_ref);
-            let de_key = bare_ref(&de_ref);
-            let ser_reached = reached.contains(&ser_key);
-            let de_reached = reached.contains(&de_key);
-
-            if ser_key == de_key {
-                if ser_reached {
-                    if let Some(ser_ndt) = resolved.get(&ser_key) {
-                        if ser_ndt.name == format!("{}_Serialize", ndt.name) {
-                            renames.insert(ser_key, ndt.name.to_string());
-                        }
-                    }
-                }
-                continue;
-            }
-
-            if ser_reached && !de_reached {
-                if let Some(ser_ndt) = resolved.get(&ser_key) {
-                    if ser_ndt.name == format!("{}_Serialize", ndt.name) {
-                        renames.insert(ser_key, ndt.name.to_string());
-                    }
-                }
-            } else if de_reached && !ser_reached {
-                if let Some(de_ndt) = resolved.get(&de_key) {
-                    if de_ndt.name == format!("{}_Deserialize", ndt.name) {
-                        renames.insert(de_key, ndt.name.to_string());
-                    }
-                }
+            let ser = bare_ref(&ser_ref);
+            let de = bare_ref(&de_ref);
+            let (key, suffix) = match (reached.contains(&ser), reached.contains(&de)) {
+                (true, false) => (ser, "Serialize"),
+                (true, true) if ser == de => (ser, "Serialize"),
+                (false, true) => (de, "Deserialize"),
+                _ => continue,
+            };
+            if resolved
+                .get(&key)
+                .is_some_and(|half| half.name == format!("{}_{suffix}", ndt.name))
+            {
+                renames.insert(key, ndt.name.to_string());
             }
         }
 
@@ -515,13 +487,12 @@ fn bare_ref(r: &NamedReference) -> NamedReference {
     r.with_generics(Vec::new())
 }
 
-fn unwrap_inline_references_in_types(types: &mut SpectaTypes) {
-    let keys: Vec<NamedReference> = types.iter_references().map(|(r, _)| r).collect();
-    for key in keys {
-        if let Some(ty) = types.get_mut(&key).and_then(|ndt| ndt.ty.as_mut()) {
-            unwrap_inline_references(ty);
+fn visit_declarations(types: &mut SpectaTypes, mut f: impl FnMut(&mut DataType)) {
+    types.for_each_named_mut(|ndt| {
+        if let Some(ty) = &mut ndt.ty {
+            f(ty);
         }
-    }
+    });
 }
 
 fn unwrap_inline_references(dt: &mut DataType) {
@@ -539,96 +510,45 @@ fn unwrap_inline_references(dt: &mut DataType) {
     });
 }
 
-fn make_probe_ndt(name: String, ty: DataType) -> NamedDataType {
-    let mut ndt = NamedDataType::new(name);
-    ndt.module_path = Cow::Borrowed(PHASE_PROBE_MODULE);
-    ndt.ty = Some(ty);
-    ndt
-}
-
-fn declare_procedure_probes(
-    tree: &BTreeMap<Cow<'static, str>, TypesOrType>,
-    types: &mut SpectaTypes,
-    probes: &mut Vec<ProbeHandles>,
-) {
-    for item in tree.values() {
-        match item {
-            TypesOrType::Types(children) => declare_procedure_probes(children, types, probes),
-            TypesOrType::Type(proc_ty) => {
-                let idx = probes.len();
-                let input = types.declare(make_probe_ndt(
-                    format!("__rspc_probe_{idx}_in"),
-                    proc_ty.input.clone(),
-                ));
-                let output = types.declare(make_probe_ndt(
-                    format!("__rspc_probe_{idx}_out"),
-                    proc_ty.output.clone(),
-                ));
-                let error = types.declare(make_probe_ndt(
-                    format!("__rspc_probe_{idx}_err"),
-                    proc_ty.error.clone(),
-                ));
-                let middleware_errors = proc_ty
-                    .middleware_errors
-                    .iter()
-                    .enumerate()
-                    .map(|(mw_idx, dt)| {
-                        types.declare(make_probe_ndt(
-                            format!("__rspc_probe_{idx}_mw_err_{mw_idx}"),
-                            dt.clone(),
-                        ))
-                    })
-                    .collect();
-                probes.push(ProbeHandles {
-                    input,
-                    output,
-                    error,
-                    middleware_errors,
-                });
-            }
+fn visit_procedures(tree: &mut ProcedureTree, f: &mut impl FnMut(&mut ProcedureType)) {
+    for node in tree.values_mut() {
+        match node {
+            TypesOrType::Types(children) => visit_procedures(children, f),
+            TypesOrType::Type(p) => f(p),
         }
     }
 }
 
-fn extract_probe_body(probe: &NamedReference, resolved: &SpectaTypes, phase: Phase) -> DataType {
-    let selected = select_phase_datatype(
-        &DataType::Reference(Reference::Named(probe.clone())),
-        resolved,
-        phase,
-    );
-    if let DataType::Reference(Reference::Named(target)) = &selected {
-        if let Some(ty) = resolved.get(target).and_then(|ndt| ndt.ty.clone()) {
-            return ty;
+fn visit_signature_types(tree: &mut ProcedureTree, mut f: impl FnMut(&mut DataType, Phase)) {
+    visit_procedures(tree, &mut |p| {
+        f(&mut p.input, Phase::Deserialize);
+        f(&mut p.output, Phase::Serialize);
+        f(&mut p.error, Phase::Serialize);
+        for ty in &mut p.middleware_errors {
+            f(ty, Phase::Serialize);
         }
-    }
-    selected
+    });
 }
 
-fn extract_procedure_probes(
-    tree: &mut BTreeMap<Cow<'static, str>, TypesOrType>,
-    resolved: &SpectaTypes,
-    probes: &[ProbeHandles],
-    idx: &mut usize,
-) {
-    for item in tree.values_mut() {
-        match item {
-            TypesOrType::Types(children) => {
-                extract_procedure_probes(children, resolved, probes, idx);
-            }
-            TypesOrType::Type(proc_ty) => {
-                let handles = &probes[*idx];
-                *idx += 1;
-                proc_ty.input = extract_probe_body(&handles.input, resolved, Phase::Deserialize);
-                proc_ty.output = extract_probe_body(&handles.output, resolved, Phase::Serialize);
-                proc_ty.error = extract_probe_body(&handles.error, resolved, Phase::Serialize);
-                proc_ty.middleware_errors = handles
-                    .middleware_errors
-                    .iter()
-                    .map(|handle| extract_probe_body(handle, resolved, Phase::Serialize))
-                    .collect();
-            }
+// Keep each probe reference in its own signature slot until PhasesFormat has run.
+// This avoids a parallel tree of handles and a second pass in exactly the same order.
+fn declare_procedure_probes(tree: &mut ProcedureTree, types: &mut SpectaTypes) {
+    let mut idx = 0;
+    visit_procedures(tree, &mut |p| {
+        let mut declare = |name: String, ty: &mut DataType| {
+            let mut probe = NamedDataType::new(name);
+            probe.module_path = Cow::Borrowed(PHASE_PROBE_MODULE);
+            probe.ty = Some(std::mem::replace(ty, DataType::Primitive(Primitive::bool)));
+            *ty = DataType::Reference(Reference::Named(types.declare(probe)));
+        };
+        declare(format!("__rspc_probe_{idx}_in"), &mut p.input);
+        declare(format!("__rspc_probe_{idx}_out"), &mut p.output);
+        declare(format!("__rspc_probe_{idx}_err"), &mut p.error);
+        for (i, ty) in p.middleware_errors.iter_mut().enumerate() {
+            declare(format!("__rspc_probe_{idx}_mw_err_{i}"), ty);
         }
-    }
+        idx += 1;
+    });
 }
 
 fn split_wrapper_halves(ndt: &NamedDataType) -> Option<(NamedReference, NamedReference)> {
@@ -705,8 +625,8 @@ fn merge_identical_halves(types: &mut SpectaTypes) -> HashMap<NamedReference, Na
             ) else {
                 continue;
             };
-            redirect_datatype(&mut s_ty, types, &identical);
-            redirect_datatype(&mut d_ty, types, &identical);
+            redirect_datatype(&mut s_ty, &identical);
+            redirect_datatype(&mut d_ty, &identical);
             strip_non_wire_metadata(&mut s_ty);
             strip_non_wire_metadata(&mut d_ty);
             if s_ty != d_ty {
@@ -722,30 +642,19 @@ fn merge_identical_halves(types: &mut SpectaTypes) -> HashMap<NamedReference, Na
     }
 
     if !identical.is_empty() {
-        let lookup = types.clone();
-        let keys: Vec<NamedReference> = types.iter_references().map(|(r, _)| r).collect();
-        for key in keys {
-            if let Some(ty) = types.get_mut(&key).and_then(|ndt| ndt.ty.as_mut()) {
-                redirect_datatype(ty, &lookup, &identical);
-            }
-        }
+        visit_declarations(types, |ty| redirect_datatype(ty, &identical));
     }
 
     identical
 }
 
-fn redirect_datatype(
-    dt: &mut DataType,
-    types: &SpectaTypes,
-    merged: &HashMap<NamedReference, NamedReference>,
-) {
+// All targets were resolved in merge_identical_halves and are still registered.
+fn redirect_datatype(dt: &mut DataType, merged: &HashMap<NamedReference, NamedReference>) {
     visit_datatype(dt, &mut |node| {
         if let DataType::Reference(Reference::Named(r)) = node {
             if let NamedReferenceType::Reference { generics, .. } = &r.inner {
                 if let Some(target) = merged.get(&bare_ref(r)) {
-                    if types.get(target).is_some() {
-                        *r = target.with_generics(generics.clone());
-                    }
+                    *r = target.with_generics(generics.clone());
                 }
             }
         }
@@ -753,45 +662,21 @@ fn redirect_datatype(
     });
 }
 
-fn redirect_procedure_tree(
-    tree: &mut BTreeMap<Cow<'static, str>, TypesOrType>,
-    types: &SpectaTypes,
-    merged: &HashMap<NamedReference, NamedReference>,
-) {
-    for item in tree.values_mut() {
-        match item {
-            TypesOrType::Types(children) => redirect_procedure_tree(children, types, merged),
-            TypesOrType::Type(p) => {
-                redirect_datatype(&mut p.input, types, merged);
-                redirect_datatype(&mut p.output, types, merged);
-                redirect_datatype(&mut p.error, types, merged);
-                for mw_err in &mut p.middleware_errors {
-                    redirect_datatype(mw_err, types, merged);
-                }
-            }
-        }
+fn for_each_field(fields: &mut Fields, mut f: impl FnMut(&mut Field)) {
+    match fields {
+        Fields::Unit => {}
+        Fields::Unnamed(u) => u.fields.iter_mut().for_each(f),
+        Fields::Named(n) => n.fields.iter_mut().for_each(|(_, field)| f(field)),
     }
 }
 
 fn strip_non_wire_metadata(dt: &mut DataType) {
     fn clean_fields(fields: &mut Fields) {
-        match fields {
-            Fields::Unit => {}
-            Fields::Unnamed(u) => {
-                for field in &mut u.fields {
-                    field.attributes = Attributes::default();
-                    field.docs = Cow::Borrowed("");
-                    field.deprecated = None;
-                }
-            }
-            Fields::Named(n) => {
-                for (_, field) in &mut n.fields {
-                    field.attributes = Attributes::default();
-                    field.docs = Cow::Borrowed("");
-                    field.deprecated = None;
-                }
-            }
-        }
+        for_each_field(fields, |field| {
+            field.attributes = Attributes::default();
+            field.docs = Cow::Borrowed("");
+            field.deprecated = None;
+        });
     }
 
     visit_datatype(dt, &mut |node| {
@@ -813,25 +698,6 @@ fn strip_non_wire_metadata(dt: &mut DataType) {
         }
         true
     });
-}
-
-fn collect_procedure_references(
-    tree: &mut BTreeMap<Cow<'static, str>, TypesOrType>,
-    out: &mut Vec<NamedReference>,
-) {
-    for item in tree.values_mut() {
-        match item {
-            TypesOrType::Types(children) => collect_procedure_references(children, out),
-            TypesOrType::Type(p) => {
-                collect_named_references(&mut p.input, out);
-                collect_named_references(&mut p.output, out);
-                collect_named_references(&mut p.error, out);
-                for mw_err in &mut p.middleware_errors {
-                    collect_named_references(mw_err, out);
-                }
-            }
-        }
-    }
 }
 
 fn collect_named_references(dt: &mut DataType, out: &mut Vec<NamedReference>) {
@@ -885,37 +751,11 @@ fn rewrite_datatype_bigint(dt: &mut DataType, behavior: BigIntExportBehavior) {
 }
 
 fn rewrite_types_bigint(types: &mut SpectaTypes, behavior: BigIntExportBehavior) {
-    if behavior == BigIntExportBehavior::Fail {
-        return;
-    }
-    let keys: Vec<NamedReference> = types.iter_references().map(|(r, _)| r).collect();
-    for key in keys {
-        if let Some(ty) = types.get_mut(&key).and_then(|ndt| ndt.ty.as_mut()) {
-            rewrite_datatype_bigint(ty, behavior);
-        }
-    }
+    visit_declarations(types, |ty| rewrite_datatype_bigint(ty, behavior));
 }
 
-fn rewrite_procedure_tree_bigint(
-    tree: &mut BTreeMap<Cow<'static, str>, TypesOrType>,
-    behavior: BigIntExportBehavior,
-) {
-    if behavior == BigIntExportBehavior::Fail {
-        return;
-    }
-    for item in tree.values_mut() {
-        match item {
-            TypesOrType::Types(children) => rewrite_procedure_tree_bigint(children, behavior),
-            TypesOrType::Type(p) => {
-                rewrite_datatype_bigint(&mut p.input, behavior);
-                rewrite_datatype_bigint(&mut p.output, behavior);
-                rewrite_datatype_bigint(&mut p.error, behavior);
-                for mw_err in &mut p.middleware_errors {
-                    rewrite_datatype_bigint(mw_err, behavior);
-                }
-            }
-        }
-    }
+fn rewrite_procedure_tree_bigint(tree: &mut ProcedureTree, behavior: BigIntExportBehavior) {
+    visit_signature_types(tree, |ty, _| rewrite_datatype_bigint(ty, behavior));
 }
 
 fn visit_datatype(dt: &mut DataType, f: &mut impl FnMut(&mut DataType) -> bool) {
@@ -959,23 +799,11 @@ fn visit_datatype(dt: &mut DataType, f: &mut impl FnMut(&mut DataType) -> bool) 
 }
 
 fn visit_fields(fields: &mut Fields, f: &mut impl FnMut(&mut DataType) -> bool) {
-    match fields {
-        Fields::Unit => {}
-        Fields::Unnamed(u) => {
-            for field in &mut u.fields {
-                if let Some(ty) = field.ty.as_mut() {
-                    visit_datatype(ty, f);
-                }
-            }
+    for_each_field(fields, |field| {
+        if let Some(ty) = &mut field.ty {
+            visit_datatype(ty, f);
         }
-        Fields::Named(n) => {
-            for (_, field) in &mut n.fields {
-                if let Some(ty) = field.ty.as_mut() {
-                    visit_datatype(ty, f);
-                }
-            }
-        }
-    }
+    });
 }
 
 fn render_types_block(fw: &mut FrameworkExporter<'_>) -> Result<String, ExportError> {
@@ -993,7 +821,7 @@ fn render_types_block(fw: &mut FrameworkExporter<'_>) -> Result<String, ExportEr
 /// produced for its input, output, error, and middleware error types.
 struct RenderedProcedure<'a> {
     key: &'a str,
-    source_pos: (usize, usize),
+    prefix: &'a str,
     procedure_type: &'a ProcedureType,
     input: &'a str,
     output: &'a str,
@@ -1001,10 +829,7 @@ struct RenderedProcedure<'a> {
     middleware_errors: &'a [String],
 }
 
-fn collect_context_headers(
-    tree: &BTreeMap<Cow<'static, str>, TypesOrType>,
-    out: &mut BTreeMap<&'static str, &'static str>,
-) {
+fn collect_context_headers(tree: &ProcedureTree, out: &mut BTreeMap<&'static str, &'static str>) {
     for item in tree.values() {
         match item {
             TypesOrType::Types(children) => collect_context_headers(children, out),
@@ -1039,132 +864,110 @@ fn render_context_headers(
 fn generate_bindings(
     out: &mut String,
     fw: &FrameworkExporter<'_>,
-    procedures: &BTreeMap<Cow<'static, str>, TypesOrType>,
+    procedures: &ProcedureTree,
     mut on_procedure: impl FnMut(&RenderedProcedure<'_>),
 ) -> Result<(), ExportError> {
     fn inner(
         out: &mut String,
         fw: &FrameworkExporter<'_>,
         on_procedure: &mut impl FnMut(&RenderedProcedure<'_>),
-        source_pos: (usize, usize),
-        key: &str,
-        item: &TypesOrType,
+        tree: &ProcedureTree,
         depth: usize,
     ) -> Result<(), ExportError> {
-        match item {
-            TypesOrType::Type(procedure_type) => {
-                let input = fw.reference(&procedure_type.input)?;
-                let output = fw.reference(&procedure_type.output)?;
-                let error = fw.reference(&procedure_type.error)?;
-                let mut middleware_errors =
-                    Vec::with_capacity(procedure_type.middleware_errors.len());
-                for dt in &procedure_type.middleware_errors {
-                    let rendered = fw.reference(dt)?;
-                    if rendered != "never" && !middleware_errors.contains(&rendered) {
-                        middleware_errors.push(rendered);
-                    }
-                }
-                on_procedure(&RenderedProcedure {
-                    key,
-                    source_pos,
-                    procedure_type,
-                    input: &input,
-                    output: &output,
-                    error: &error,
-                    middleware_errors: &middleware_errors,
-                });
-
-                *out += "{ kind: ";
-                *out += match procedure_type.kind {
-                    ProcedureKind::Query => r#""query""#,
-                    ProcedureKind::Mutation => r#""mutation""#,
-                    ProcedureKind::Subscription => r#""subscription""#,
-                };
-
-                *out += ", input: ";
-                *out += &input;
-
-                *out += ", output: ";
-                *out += &output;
-
-                *out += ", error: ";
-                *out += &error;
-
-                if !procedure_type.context_headers.is_empty() {
-                    *out += ", context: { ";
-                    for (idx, spec) in procedure_type.context_headers.iter().enumerate() {
-                        if idx > 0 {
-                            *out += "; ";
-                        }
-                        push_ts_property_key(out, spec.key);
-                        *out += ": ContextHeaderValue<";
-                        let quoted_key = serde_json::to_string(spec.key)
-                            .unwrap_or_else(|_| format!("\"{}\"", spec.key));
-                        *out += &quoted_key;
-                        *out += ">";
-                        if !spec.required {
-                            *out += " | null";
+        *out += "{\n";
+        let indent = "\t".repeat(depth + 1);
+        for (key, item) in tree {
+            *out += &indent;
+            let key_offset = out.len();
+            push_ts_property_key(out, key);
+            *out += ": ";
+            match item {
+                TypesOrType::Types(children) => inner(out, fw, on_procedure, children, depth + 1)?,
+                TypesOrType::Type(procedure_type) => {
+                    let input = fw.reference(&procedure_type.input)?;
+                    let output = fw.reference(&procedure_type.output)?;
+                    let error = fw.reference(&procedure_type.error)?;
+                    let mut middleware_errors =
+                        Vec::with_capacity(procedure_type.middleware_errors.len());
+                    for dt in &procedure_type.middleware_errors {
+                        let rendered = fw.reference(dt)?;
+                        if rendered != "never" && !middleware_errors.contains(&rendered) {
+                            middleware_errors.push(rendered);
                         }
                     }
+                    on_procedure(&RenderedProcedure {
+                        key,
+                        prefix: &out[..key_offset],
+                        procedure_type,
+                        input: &input,
+                        output: &output,
+                        error: &error,
+                        middleware_errors: &middleware_errors,
+                    });
+
+                    *out += "{ kind: ";
+                    *out += match procedure_type.kind {
+                        ProcedureKind::Query => r#""query""#,
+                        ProcedureKind::Mutation => r#""mutation""#,
+                        ProcedureKind::Subscription => r#""subscription""#,
+                    };
+
+                    *out += ", input: ";
+                    *out += &input;
+
+                    *out += ", output: ";
+                    *out += &output;
+
+                    *out += ", error: ";
+                    *out += &error;
+
+                    if !procedure_type.context_headers.is_empty() {
+                        *out += ", context: { ";
+                        for (idx, spec) in procedure_type.context_headers.iter().enumerate() {
+                            if idx > 0 {
+                                *out += "; ";
+                            }
+                            push_ts_property_key(out, spec.key);
+                            *out += ": ContextHeaderValue<";
+                            let quoted_key = serde_json::to_string(spec.key)
+                                .unwrap_or_else(|_| format!("\"{}\"", spec.key));
+                            *out += &quoted_key;
+                            *out += ">";
+                            if !spec.required {
+                                *out += " | null";
+                            }
+                        }
+                        *out += " }";
+                    }
+
+                    if !middleware_errors.is_empty() {
+                        *out += ", middlewareError: ";
+                        *out += &middleware_errors.join(" | ");
+                    }
+
                     *out += " }";
                 }
-
-                if !middleware_errors.is_empty() {
-                    *out += ", middlewareError: ";
-                    *out += &middleware_errors.join(" | ");
-                }
-
-                *out += " }";
-                Ok(())
             }
-            TypesOrType::Types(btree_map) => {
-                *out += "{\n";
-
-                let child_indent = "\t".repeat(depth + 1);
-                for (key, item) in btree_map.iter() {
-                    *out += &child_indent;
-
-                    let source_pos = get_current_pos(out);
-
-                    push_ts_property_key(out, key);
-                    *out += ": ";
-                    inner(out, fw, on_procedure, source_pos, key, item, depth + 1)?;
-                    *out += ",\n";
-                }
-
-                *out += &"\t".repeat(depth);
-                *out += "}";
-                Ok(())
-            }
+            *out += ",\n";
         }
+        *out += &indent[..depth];
+        *out += "}";
+        Ok(())
     }
 
     *out += "export type Procedures = ";
-    inner(
-        out,
-        fw,
-        &mut on_procedure,
-        (0, 0),
-        "",
-        &TypesOrType::Types(procedures.clone()),
-        0,
-    )
+    inner(out, fw, &mut on_procedure, procedures, 0)
 }
 
 /// Collect the identifiers used by a rendered type reference. Imports must only name
 /// identifiers that actually appear in the body; anything else is dead or, worse, wrong.
 fn collect_reference_roots(reference: &str, out: &mut BTreeSet<String>) {
-    let mut current = String::new();
-    for c in reference.chars() {
-        if c.is_ascii_alphanumeric() || c == '_' || c == '$' {
-            current.push(c);
-        } else if !current.is_empty() {
-            out.insert(std::mem::take(&mut current));
-        }
-    }
-    if !current.is_empty() {
-        out.insert(current);
-    }
+    out.extend(
+        reference
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '$')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+    );
 }
 
 /// Render the single-file import block for the source map output.
@@ -1180,29 +983,17 @@ fn render_imports(fw: &FrameworkExporter<'_>, referenced: &BTreeSet<String>, pat
     let mut needs_namespace_root = false;
 
     for ndt in fw.types.iter_sorted().filter(|ndt| ndt.ty.is_some()) {
-        match fw.layout {
-            Layout::FlatFile => {
-                if referenced.contains(ndt.name.as_ref()) {
-                    names.insert(ndt.name.to_string());
-                }
+        let name = match fw.layout {
+            Layout::ModulePrefixedName => Cow::Owned(module_prefixed_type_name(ndt)),
+            Layout::Namespaces if !ndt.module_path.is_empty() => {
+                needs_namespace_root |= referenced.contains(NAMESPACE_ROOT);
+                continue;
             }
-            Layout::ModulePrefixedName => {
-                let name = module_prefixed_type_name(ndt);
-                if referenced.contains(&name) {
-                    names.insert(name);
-                }
-            }
-            Layout::Namespaces => {
-                if ndt.module_path.is_empty() {
-                    if referenced.contains(ndt.name.as_ref()) {
-                        names.insert(ndt.name.to_string());
-                    }
-                } else if referenced.contains(NAMESPACE_ROOT) {
-                    needs_namespace_root = true;
-                }
-            }
-            // Rejected before any output is generated.
-            Layout::Files => {}
+            Layout::Namespaces | Layout::FlatFile => Cow::Borrowed(ndt.name.as_ref()),
+            Layout::Files => continue, // Rejected before any output is generated.
+        };
+        if referenced.contains(name.as_ref()) {
+            names.insert(name);
         }
     }
 
@@ -1267,115 +1058,68 @@ fn construct_file(header: &str) -> String {
 
 #[derive(Default)]
 struct SourceMap {
-    mappings: BTreeMap<usize, Vec<(usize, usize, usize, (usize, usize))>>,
-    sources: Vec<String>,
+    mappings: String,
+    sources: Vec<&'static str>,
     names: Vec<String>,
+    previous_offset: usize,
+    previous_source: [i64; 4],
 }
 
 impl SourceMap {
-    pub fn insert(
-        &mut self,
-        name: String,
-        (generated_line, generated_col): (usize, usize),
-        source_pos: (usize, usize),
-        source_file: String,
-    ) {
-        if !self.sources.contains(&source_file) {
-            self.sources.push(source_file.clone());
+    // Bindings are emitted in order with each key on a fresh line. Only scan
+    // the text since the last key, including any multiline type references.
+    fn insert(&mut self, rendered: &RenderedProcedure<'_>) {
+        let prefix = rendered.prefix;
+        for _ in prefix[self.previous_offset..].match_indices('\n') {
+            self.mappings.push(';');
         }
-        let source_id = self
+        self.previous_offset = prefix.len();
+        let col = prefix.rsplit('\n').next().map_or(0, str::len);
+        encode_vlq(&mut self.mappings, col as i64);
+
+        let location = rendered.procedure_type.location;
+        let file = location.file();
+        let file_id = self
             .sources
             .iter()
-            .position(|s| *s == source_file)
-            .unwrap_or(0);
-
-        if !self.names.contains(&name) {
-            self.names.push(name.clone());
+            .position(|s| *s == file)
+            .unwrap_or_else(|| {
+                self.sources.push(file);
+                self.sources.len() - 1
+            });
+        let name_id = self
+            .names
+            .iter()
+            .position(|s| s == rendered.key)
+            .unwrap_or_else(|| {
+                self.names.push(rendered.key.to_owned());
+                self.names.len() - 1
+            });
+        let source = [
+            file_id as i64,
+            location.line().saturating_sub(1) as i64,
+            location.column().saturating_sub(1) as i64,
+            name_id as i64,
+        ];
+        for (value, previous) in source.iter().zip(self.previous_source) {
+            encode_vlq(&mut self.mappings, value - previous);
         }
-        let name_id = self.names.iter().position(|s| *s == name).unwrap_or(0);
-
-        self.mappings.entry(generated_line).or_default().push((
-            generated_col,
-            source_id,
-            name_id,
-            source_pos,
-        ));
+        self.previous_source = source;
     }
 
-    pub fn generate(&self, file: Cow<'static, str>, source_base_path: Cow<'static, str>) -> String {
-        let mut mappings = String::new();
-        let mut last_source_line = None::<usize>;
-        let mut last_source_col = None::<usize>;
-        let mut last_source_file = None::<usize>;
-        let mut last_name_id = None::<usize>;
-
-        for i in 1..((self.mappings.keys().max().copied().unwrap_or(0)) + 1) {
-            let mut last_col = None::<usize>;
-
-            if let Some(line_mappings) = self.mappings.get(&i) {
-                for (
-                    idx,
-                    (
-                        actual_col,
-                        actual_source_file,
-                        actual_name_id,
-                        (actual_source_line, actual_source_col),
-                    ),
-                ) in line_mappings.iter().enumerate()
-                {
-                    if idx != 0 {
-                        mappings.push(',');
-                    }
-
-                    let col = (*actual_col as i64) - last_col.map(|l| l as i64).unwrap_or(0);
-                    last_col = Some(*actual_col);
-
-                    let actual_source_line = actual_source_line.saturating_sub(1);
-                    let source_line = (actual_source_line as i64)
-                        - last_source_line.map(|l| l as i64).unwrap_or(0);
-                    last_source_line = Some(actual_source_line);
-
-                    let actual_source_col = actual_source_col.saturating_sub(1);
-                    let source_col =
-                        (actual_source_col as i64) - last_source_col.map(|l| l as i64).unwrap_or(0);
-                    last_source_col = Some(actual_source_col);
-
-                    let source_file = (*actual_source_file as i64)
-                        - last_source_file.map(|l| l as i64).unwrap_or(0);
-                    last_source_file = Some(*actual_source_file);
-
-                    let name_id =
-                        (*actual_name_id as i64) - last_name_id.map(|l| l as i64).unwrap_or(0);
-                    last_name_id = Some(*actual_name_id);
-
-                    let input = [col, source_file, source_line, source_col, name_id];
-
-                    mappings.push_str(&generate_vlq_segment(&input));
-                }
-            }
-
-            mappings.push(';');
+    fn generate(mut self, file: &str) -> String {
+        if !self.mappings.is_empty() {
+            self.mappings.push(';');
         }
-
         serde_json::to_string(&json!({
             "version": 3,
             "file": file,
-            "sources": self.sources
-                .iter()
-                .map(|n| format!("{source_base_path}{n}"))
-                .collect::<Vec<_>>(),
+            "sources": self.sources,
             "names": self.names,
-            "mappings": mappings
+            "mappings": self.mappings
         }))
         .expect("failed to generate source map")
     }
-}
-
-fn get_current_pos(s: &str) -> (usize, usize) {
-    (
-        s.split('\n').count(),
-        s.split('\n').next_back().map_or(0, str::len),
-    )
 }
 
 // Following copied from: https://docs.rs/sourcemap/latest/src/sourcemap/vlq.rs.html#307-313

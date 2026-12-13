@@ -8,6 +8,7 @@ import {
 	setupE2eServer,
 } from "../test/e2e-server";
 import {
+	type Client,
 	contextHeader,
 	createClient,
 	httpTransport,
@@ -18,6 +19,20 @@ import {
 } from "./index";
 
 const server = setupE2eServer();
+
+async function expectStreamDropped(
+	client: Client<E2eProcedures>,
+	beforeDrops: number,
+) {
+	const deadline = Date.now() + 2_000;
+	let afterDrops = beforeDrops;
+	while (Date.now() < deadline) {
+		afterDrops = await client.events.droppedCount.query();
+		if (afterDrops >= beforeDrops + 1) break;
+		await new Promise((r) => setTimeout(r, 40));
+	}
+	expect(afterDrops).toBe(beforeDrops + 1);
+}
 
 describe("E2E: @rspc/client against real rspc-axum server", () => {
 	it("executes GET/POST queries, percent-encoded keys, async headers, and mutations", async () => {
@@ -120,14 +135,7 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
 			}
 		}
 
-		const deadline = Date.now() + 2_000;
-		let afterDrops = beforeDrops;
-		while (Date.now() < deadline) {
-			afterDrops = await client.events.droppedCount.query();
-			if (afterDrops >= beforeDrops + 1) break;
-			await new Promise((r) => setTimeout(r, 40));
-		}
-		expect(afterDrops).toBe(beforeDrops + 1);
+		await expectStreamDropped(client, beforeDrops);
 	});
 
 	it("streams SSE subscriptions over GET and POST, handles terminal errors/panics, and drops idle stream on unsubscribe", async () => {
@@ -222,14 +230,7 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
 			});
 		});
 
-		const deadline = Date.now() + 2_000;
-		let afterDrops = beforeDrops;
-		while (Date.now() < deadline) {
-			afterDrops = await client.events.droppedCount.query();
-			if (afterDrops >= beforeDrops + 1) break;
-			await new Promise((r) => setTimeout(r, 40));
-		}
-		expect(afterDrops).toBe(beforeDrops + 1);
+		await expectStreamDropped(client, beforeDrops);
 	});
 
 	it("executes ContextHeader queries, mutations, SSE subscriptions, ContextHeader failures, and RspcMiddlewareError against real Rust server", async () => {

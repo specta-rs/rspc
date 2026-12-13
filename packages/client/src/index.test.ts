@@ -18,48 +18,35 @@ type AppError =
 	| { code: "NotFound"; detail: { id: number } }
 	| { code: "EmptyName" };
 
+type Route<Kind, Input, Output> = {
+	kind: Kind;
+	input: Input;
+	output: Output;
+	error: AppError;
+};
+
 type TestProcedures = {
-	version: {
-		kind: "query";
-		input: null;
-		output: string;
-		error: AppError;
-	};
-	"space key": {
-		kind: "query";
-		input: null;
-		output: string;
-		error: AppError;
-	};
+	version: Route<"query", null, string>;
+	"space key": Route<"query", null, string>;
 	users: {
-		get: {
-			kind: "query";
-			input: { id: number } | null;
-			output: { id: number; name: string } | null;
-			error: AppError;
-		};
-		create: {
-			kind: "mutation";
-			input: { name: string };
-			output: { id: number; name: string };
-			error: AppError;
-		};
+		get: Route<
+			"query",
+			{ id: number } | null,
+			{ id: number; name: string } | null
+		>;
+		create: Route<"mutation", { name: string }, { id: number; name: string }>;
 	};
 	events: {
-		ticks: {
-			kind: "subscription";
-			input: number;
-			output: string;
-			error: AppError;
-		};
-		ping: {
-			kind: "subscription";
-			input: null;
-			output: string;
-			error: AppError;
-		};
+		ticks: Route<"subscription", number, string>;
+		ping: Route<"subscription", null, string>;
 	};
 };
+
+function testClient(options: Omit<HttpTransportOptions, "url">) {
+	return createClient<TestProcedures>({
+		transport: httpTransport({ url: "/rspc", ...options }),
+	});
+}
 
 function jsonResponse(body: unknown, status = 200): Response {
 	return new Response(typeof body === "string" ? body : JSON.stringify(body), {
@@ -156,12 +143,9 @@ describe("CLIENT-01: URL construction, methods, inputs, headers", () => {
 			return jsonResponse({ type: "ok", data: { id: 1, name: "Ada" } });
 		};
 
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({
-				url: "/rspc",
-				fetch: mockFetch,
-				headers: async () => ({ Authorization: "Bearer tok" }),
-			}),
+		const client = testClient({
+			fetch: mockFetch,
+			headers: async () => ({ Authorization: "Bearer tok" }),
 		});
 
 		await client.users.create.mutate({ name: "Ada" });
@@ -188,15 +172,12 @@ describe("CLIENT-01: URL construction, methods, inputs, headers", () => {
 			return jsonResponse({ type: "ok", data: { id: 1, name: "Ada" } });
 		};
 
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({
-				url: "/rspc",
-				fetch: mockFetch,
-				headers: async () => ({
-					"X-Shared": "from-transport",
-					"X-Override": "old",
-					"Content-Type": "text/plain",
-				}),
+		const client = testClient({
+			fetch: mockFetch,
+			headers: async () => ({
+				"X-Shared": "from-transport",
+				"X-Override": "old",
+				"Content-Type": "text/plain",
 			}),
 		});
 
@@ -217,9 +198,7 @@ describe("CLIENT-04 / CLIENT-05 / CLIENT-06: Error discrimination and envelope v
 		const mockFetch: FetchLike = async () =>
 			jsonResponse({ type: "error", error: { code: "EmptyName" } }, 422);
 
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({ url: "/rspc", fetch: mockFetch }),
-		});
+		const client = testClient({ fetch: mockFetch });
 
 		await expect(client.users.create.mutate({ name: "" })).rejects.toSatisfy(
 			(err: unknown) => {
@@ -244,9 +223,7 @@ describe("CLIENT-04 / CLIENT-05 / CLIENT-06: Error discrimination and envelope v
 				429,
 			);
 
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({ url: "/rspc", fetch: mockFetch }),
-		});
+		const client = testClient({ fetch: mockFetch });
 
 		try {
 			await client.version.query();
@@ -277,11 +254,8 @@ describe("CLIENT-04 / CLIENT-05 / CLIENT-06: Error discrimination and envelope v
 		];
 
 		for (const { body, status } of badBodies) {
-			const client = createClient<TestProcedures>({
-				transport: httpTransport({
-					url: "/rspc",
-					fetch: async () => new Response(body, { status }),
-				}),
+			const client = testClient({
+				fetch: async () => new Response(body, { status }),
 			});
 
 			try {
@@ -320,11 +294,8 @@ describe("CLIENT-04 / CLIENT-05 / CLIENT-06: Error discrimination and envelope v
 	});
 
 	it("follows CLIENT-05: envelope decides kind even with mismatched HTTP status", async () => {
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({
-				url: "/rspc",
-				fetch: async () => jsonResponse({ type: "ok", data: "weird-500" }, 500),
-			}),
+		const client = testClient({
+			fetch: async () => jsonResponse({ type: "ok", data: "weird-500" }, 500),
 		});
 		expect(await client.version.query()).toBe("weird-500");
 	});
@@ -350,9 +321,7 @@ describe("CLIENT-02 / CLIENT-03 / CLIENT-08 / CLIENT-09 / CLIENT-10: SSE subscri
 			}),
 		);
 
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({ url: "/rspc", fetch: fetchMock }),
-		});
+		const client = testClient({ fetch: fetchMock });
 
 		const received: string[] = [];
 		let started = 0;
@@ -394,16 +363,13 @@ describe("CLIENT-02 / CLIENT-03 / CLIENT-08 / CLIENT-09 / CLIENT-10: SSE subscri
 				'data: {"type":"done"}\n\n',
 		);
 
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({
-				url: "/rspc",
-				fetch: async () =>
-					sseResponse([singleChunk], {
-						onCancel: () => {
-							canceled = true;
-						},
-					}),
-			}),
+		const client = testClient({
+			fetch: async () =>
+				sseResponse([singleChunk], {
+					onCancel: () => {
+						canceled = true;
+					},
+				}),
 		});
 
 		const received: string[] = [];
@@ -439,9 +405,7 @@ describe("CLIENT-02 / CLIENT-03 / CLIENT-08 / CLIENT-09 / CLIENT-10: SSE subscri
 			]),
 		);
 
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({ url: "/rspc", fetch: fetchMock }),
-		});
+		const client = testClient({ fetch: fetchMock });
 
 		const received: string[] = [];
 		const err = await new Promise<unknown>((resolve) => {
@@ -484,9 +448,7 @@ describe("CLIENT-02 / CLIENT-03 / CLIENT-08 / CLIENT-09 / CLIENT-10: SSE subscri
 		];
 
 		for (const c of cases) {
-			const client = createClient<TestProcedures>({
-				transport: httpTransport({ url: "/rspc", fetch: async () => c.res() }),
-			});
+			const client = testClient({ fetch: async () => c.res() });
 			let started = false;
 			const err = await new Promise<unknown>((resolve) => {
 				client.events.ticks.subscribe(1, {
@@ -513,9 +475,7 @@ describe("CLIENT-07: AbortSignal semantics", () => {
 			throw init?.signal?.reason;
 		};
 
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({ url: "/rspc", fetch: mockFetch }),
-		});
+		const client = testClient({ fetch: mockFetch });
 
 		try {
 			await client.version.query(undefined, { signal: ac.signal });
@@ -531,9 +491,7 @@ describe("CLIENT-07: AbortSignal semantics", () => {
 		ac.abort();
 		const fetchMock = vi.fn<FetchLike>();
 
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({ url: "/rspc", fetch: fetchMock }),
-		});
+		const client = testClient({ fetch: fetchMock });
 
 		const onStarted = vi.fn();
 		const onData = vi.fn();
@@ -560,30 +518,27 @@ describe("CLIENT-07: AbortSignal semantics", () => {
 		let canceled = false;
 		let releaseSecond: (() => void) | undefined;
 
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({
-				url: "/rspc",
-				fetch: async () =>
-					sseResponse(
-						[
-							new TextEncoder().encode('data: {"type":"ok","data":"one"}\n\n'),
-							new TextEncoder().encode('data: {"type":"ok","data":"two"}\n\n'),
-						],
-						{
-							onPull: async (idx) => {
-								if (idx === 1) {
-									await new Promise<void>((r) => {
-										releaseSecond = r;
-									});
-								}
-							},
-							onCancel: () => {
-								canceled = true;
-								releaseSecond?.();
-							},
+		const client = testClient({
+			fetch: async () =>
+				sseResponse(
+					[
+						new TextEncoder().encode('data: {"type":"ok","data":"one"}\n\n'),
+						new TextEncoder().encode('data: {"type":"ok","data":"two"}\n\n'),
+					],
+					{
+						onPull: async (idx) => {
+							if (idx === 1) {
+								await new Promise<void>((r) => {
+									releaseSecond = r;
+								});
+							}
 						},
-					),
-			}),
+						onCancel: () => {
+							canceled = true;
+							releaseSecond?.();
+						},
+					},
+				),
 		});
 
 		const received: string[] = [];
@@ -632,14 +587,11 @@ describe("CLIENT-11 & Proxy hygiene", () => {
 
 	it("keeps proxy paths immutable across detached method reuse and does not trap Promise.resolve", async () => {
 		const seen: string[] = [];
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({
-				url: "/rspc",
-				fetch: async (url) => {
-					seen.push(String(url));
-					return jsonResponse({ type: "ok", data: "ok" });
-				},
-			}),
+		const client = testClient({
+			fetch: async (url) => {
+				seen.push(String(url));
+				return jsonResponse({ type: "ok", data: "ok" });
+			},
 		});
 
 		// Must not hang when returned from an async function (`client.then` is undefined).
@@ -657,16 +609,13 @@ describe("CLIENT-11 & Proxy hygiene", () => {
 describe("Audit regressions: B2, I1–I8, and edge cases", () => {
 	it("B2: unary call rejects immediately on text/event-stream and cancels body", async () => {
 		let canceled = false;
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({
-				url: "/rspc",
-				fetch: async () =>
-					sseResponse([new TextEncoder().encode(": keepalive\n\n")], {
-						onCancel: () => {
-							canceled = true;
-						},
-					}),
-			}),
+		const client = testClient({
+			fetch: async () =>
+				sseResponse([new TextEncoder().encode(": keepalive\n\n")], {
+					onCancel: () => {
+						canceled = true;
+					},
+				}),
 		});
 
 		try {
@@ -764,27 +713,24 @@ describe("Audit regressions: B2, I1–I8, and edge cases", () => {
 		let fetchSignalAborted = false;
 
 		try {
-			const client = createClient<TestProcedures>({
-				transport: httpTransport({
-					url: "/rspc",
-					fetch: async (_url, init) => {
-						init?.signal?.addEventListener("abort", () => {
-							fetchSignalAborted = true;
-						});
-						return sseResponse(
-							[
-								new TextEncoder().encode(
-									'data: {"type":"ok","data":"first"}\n\ndata: {"type":"ok","data":"second"}\n\n',
-								),
-							],
-							{
-								onCancel: () => {
-									canceled = true;
-								},
+			const client = testClient({
+				fetch: async (_url, init) => {
+					init?.signal?.addEventListener("abort", () => {
+						fetchSignalAborted = true;
+					});
+					return sseResponse(
+						[
+							new TextEncoder().encode(
+								'data: {"type":"ok","data":"first"}\n\ndata: {"type":"ok","data":"second"}\n\n',
+							),
+						],
+						{
+							onCancel: () => {
+								canceled = true;
 							},
-						);
-					},
-				}),
+						},
+					);
+				},
 			});
 
 			const boom = new Error("user callback exploded");
@@ -812,11 +758,8 @@ describe("Audit regressions: B2, I1–I8, and edge cases", () => {
 	});
 
 	it("I4: onError fires asynchronously after subscribe() returns even for BigInt input", async () => {
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({
-				url: "/rspc",
-				fetch: async () => jsonResponse({ type: "ok", data: "unused" }),
-			}),
+		const client = testClient({
+			fetch: async () => jsonResponse({ type: "ok", data: "unused" }),
 		});
 
 		const err = await new Promise<unknown>((resolve) => {
@@ -870,18 +813,15 @@ describe("Audit regressions: B2, I1–I8, and edge cases", () => {
 		);
 	});
 
-	it("strips Content-Type on GET, handles already-aborted unary calls before BigInt/headers, and rejects invalid UTF-8 in SSE", async () => {
+	it("strips Content-Type on GET and handles already-aborted unary calls before BigInt/headers", async () => {
 		let seenGetCt: string | null = "not-checked";
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({
-				url: "/rspc",
-				headers: { "Content-Type": "application/json", "X-Custom": "1" },
-				fetch: async (_url, init) => {
-					const h = new Headers(init?.headers as HeadersInit);
-					seenGetCt = h.get("content-type");
-					return jsonResponse({ type: "ok", data: "ok" });
-				},
-			}),
+		const client = testClient({
+			headers: { "Content-Type": "application/json", "X-Custom": "1" },
+			fetch: async (_url, init) => {
+				const h = new Headers(init?.headers as HeadersInit);
+				seenGetCt = h.get("content-type");
+				return jsonResponse({ type: "ok", data: "ok" });
+			},
 		});
 		await client.version.query();
 		expect(seenGetCt).toBeNull();
@@ -891,34 +831,31 @@ describe("Audit regressions: B2, I1–I8, and edge cases", () => {
 		const reason = new Error("pre-aborted");
 		ac.abort(reason);
 		const headersSpy = vi.fn(() => ({}));
-		const abortClient = createClient<TestProcedures>({
-			transport: httpTransport({
-				url: "/rspc",
-				headers: headersSpy,
-				fetch: async () => jsonResponse({ type: "ok", data: "ok" }),
-			}),
+		const abortClient = testClient({
+			headers: headersSpy,
+			fetch: async () => jsonResponse({ type: "ok", data: "ok" }),
 		});
 		await expect(
 			(abortClient.users.create.mutate as any)(123n, { signal: ac.signal }),
 		).rejects.toBe(reason);
 		expect(headersSpy).not.toHaveBeenCalled();
+	});
 
-		// Invalid UTF-8 bytes in SSE stream -> RspcTransportError
-		const badUtf8Client = createClient<TestProcedures>({
-			transport: httpTransport({
-				url: "/rspc",
-				fetch: async () =>
-					sseResponse([new Uint8Array([0xff, 0xfe, 0x0a, 0x0a])]),
-			}),
+	it.each([
+		["in a chunk", [0xff, 0xfe, 0x0a, 0x0a]],
+		["at EOF", [0xe2, 0x82]],
+	] as const)("rejects invalid SSE UTF-8 %s", async (_, bytes) => {
+		const client = testClient({
+			fetch: async () => sseResponse([new Uint8Array(bytes)]),
 		});
-		const utf8Err = await new Promise<unknown>((resolve) => {
-			badUtf8Client.events.ping.subscribe(undefined, {
-				onError: (e) => resolve(e),
-			});
+		const err = await new Promise<unknown>((resolve) => {
+			client.events.ping.subscribe(undefined, { onError: resolve });
 		});
-		expect(utf8Err instanceof RspcError && utf8Err.kind === "transport").toBe(
-			true,
-		);
+		expect(err).toBeInstanceOf(RspcTransportError);
+		expect(err).toMatchObject({
+			kind: "transport",
+			message: expect.stringContaining("invalid UTF-8"),
+		});
 	});
 });
 
@@ -957,15 +894,12 @@ describe("Base URL query/fragment handling and headers abort races", () => {
 		const reason = { tag: "ABORTED_DURING_HEADERS" };
 		const headersError = new Error("headers failed");
 
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({
-				url: "/rspc",
-				headers: async () => {
-					ac.abort(reason);
-					throw headersError;
-				},
-				fetch: async () => jsonResponse({ type: "ok", data: "ok" }),
-			}),
+		const client = testClient({
+			headers: async () => {
+				ac.abort(reason);
+				throw headersError;
+			},
+			fetch: async () => jsonResponse({ type: "ok", data: "ok" }),
 		});
 
 		await expect(
@@ -981,15 +915,12 @@ describe("Base URL query/fragment handling and headers abort races", () => {
 			markStarted = resolve;
 		});
 
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({
-				url: "/rspc",
-				headers: () => {
-					markStarted();
-					return new Promise(() => {});
-				},
-				fetch: async () => jsonResponse({ type: "ok", data: "ok" }),
-			}),
+		const client = testClient({
+			headers: () => {
+				markStarted();
+				return new Promise(() => {});
+			},
+			fetch: async () => jsonResponse({ type: "ok", data: "ok" }),
 		});
 
 		const promise = client.version.query(undefined, { signal: ac.signal });
@@ -1022,23 +953,16 @@ describe("Base URL query/fragment handling and headers abort races", () => {
 			const boom = new Error("onData exploded");
 			let canceled = false;
 
-			const client = createClient<TestProcedures>({
-				transport: httpTransport({
-					url: "/rspc",
-					fetch: async () =>
-						sseResponse(
-							[
-								new TextEncoder().encode(
-									'data: {"type":"ok","data":"one"}\n\n',
-								),
-							],
-							{
-								onCancel: () => {
-									canceled = true;
-								},
+			const client = testClient({
+				fetch: async () =>
+					sseResponse(
+						[new TextEncoder().encode('data: {"type":"ok","data":"one"}\n\n')],
+						{
+							onCancel: () => {
+								canceled = true;
 							},
-						),
-				}),
+						},
+					),
 			});
 
 			client.events.ping.subscribe(undefined, {

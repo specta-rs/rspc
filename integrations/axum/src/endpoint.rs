@@ -203,6 +203,16 @@ impl CallRecorder {
         output_json: Option<String>,
         internal_error: Option<String>,
     ) {
+        self.emit(http_status, outcome, output_json, internal_error);
+    }
+
+    fn emit(
+        &mut self,
+        http_status: Option<u16>,
+        outcome: CallOutcome,
+        output_json: Option<String>,
+        internal_error: Option<String>,
+    ) {
         self.finished = true;
         let event = CallEvent {
             trace_id: self.trace_id,
@@ -219,10 +229,12 @@ impl CallRecorder {
         if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| {
             self.observer.on_call(event);
         })) {
-            tracing::error!(
-                panic = %format_panic(payload.as_ref()),
+            let message = if outcome == CallOutcome::Cancelled {
+                "CallObserver::on_call panicked on drop"
+            } else {
                 "CallObserver::on_call panicked"
-            );
+            };
+            tracing::error!(panic = %format_panic(payload.as_ref()), "{message}");
         }
     }
 }
@@ -230,27 +242,7 @@ impl CallRecorder {
 impl Drop for CallRecorder {
     fn drop(&mut self) {
         if !self.finished {
-            self.finished = true;
-            let event = CallEvent {
-                trace_id: self.trace_id,
-                key: self.key.clone(),
-                kind: self.kind,
-                http_status: None,
-                duration: self.started_at.elapsed(),
-                items_emitted: self.items_emitted,
-                outcome: CallOutcome::Cancelled,
-                input_json: self.input_json.take(),
-                output_json: None,
-                internal_error: None,
-            };
-            if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| {
-                self.observer.on_call(event);
-            })) {
-                tracing::error!(
-                    panic = %format_panic(payload.as_ref()),
-                    "CallObserver::on_call panicked on drop"
-                );
-            }
+            self.emit(None, CallOutcome::Cancelled, None, None);
         }
     }
 }
@@ -282,6 +274,24 @@ fn attach_trace_id(
         }
     }
     resp
+}
+
+fn record_json_response(
+    recorder: Option<CallRecorder>,
+    response: &Response<Vec<u8>>,
+    log_error: Option<String>,
+) {
+    if let Some(msg) = &log_error {
+        tracing::error!("{msg}");
+    }
+    if let Some(mut rec) = recorder {
+        let status = response.status();
+        let (outcome, preview) = classify_json_outcome(status, response.body());
+        if outcome == CallOutcome::Ok {
+            rec.items_emitted = 1;
+        }
+        rec.finish(Some(status.as_u16()), outcome, preview, log_error);
+    }
 }
 
 fn classify_json_outcome(status: StatusCode, body: &[u8]) -> (CallOutcome, Option<String>) {
@@ -791,19 +801,16 @@ where
 
     if let Some(err) = stream.take_immediate_error() {
         let (resp, log_err) = handle_immediate_error_with_limit(err, effective_response_limit);
-        if let Some(msg) = &log_err {
-            tracing::error!("{msg}");
-        }
-        if let Some(rec) = recorder {
-            let status = resp.status();
-            let (outcome, out_preview) = classify_json_outcome(status, resp.body());
-            rec.finish(Some(status.as_u16()), outcome, out_preview, log_err);
-        }
+        record_json_response(recorder, &resp, log_err);
         drop_procedure_stream(stream);
         return finish_json(resp.map(Body::from));
     }
 
-    // ORD-01 step 8: dispatch by kind.
+    // ORD-01 step 8: supervised mutations already hold their shutdown guard.
+    if in_flight_guard.is_none() && config.shutdown.is_shutting_down() {
+        drop_procedure_stream(stream);
+        return unavailable(recorder);
+    }
     match (kind, in_flight_guard) {
         (ProcedureKind::Mutation, Some(guard)) => {
             let (tx, rx) = oneshot::channel();
@@ -825,10 +832,6 @@ where
             finish_json(resp)
         }
         (ProcedureKind::Query | ProcedureKind::Mutation, _) => {
-            if config.shutdown.is_shutting_down() {
-                drop_procedure_stream(stream);
-                return unavailable(recorder);
-            }
             let resp = run_unary(
                 stream,
                 effective_response_limit,
@@ -840,10 +843,6 @@ where
             finish_json(resp)
         }
         (ProcedureKind::Subscription, _) => {
-            if config.shutdown.is_shutting_down() {
-                drop_procedure_stream(stream);
-                return unavailable(recorder);
-            }
             let resp = handle_subscription(
                 stream,
                 config.keep_alive,
@@ -887,17 +886,7 @@ async fn run_unary(
                 // ORD-03 / CANCEL-01: drop the procedure promptly, but contain a panic from an
                 // application `Drop` impl so the decided response is still sent.
                 drop_procedure_stream(stream);
-                if let Some(msg) = &log_error {
-                    tracing::error!("{msg}");
-                }
-                if let Some(mut rec) = recorder.take() {
-                    let status = response.status();
-                    let (outcome, out_preview) = classify_json_outcome(status, response.body());
-                    if outcome == CallOutcome::Ok {
-                        rec.items_emitted = 1;
-                    }
-                    rec.finish(Some(status.as_u16()), outcome, out_preview, log_error);
-                }
+                record_json_response(recorder.take(), &response, log_error);
                 return response.map(Body::from);
             }
         }

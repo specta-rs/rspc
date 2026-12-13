@@ -60,9 +60,7 @@ fn normalize_single_direction_defs(
     defs: &mut BTreeMap<String, Value>,
 ) {
     let mut renames: HashMap<String, String> = HashMap::new();
-    let existing: BTreeSet<String> = defs.keys().cloned().collect();
-
-    for name in &existing {
+    for name in defs.keys() {
         let (base, twin) = if let Some(b) = name.strip_suffix("_Serialize") {
             (b, format!("{b}_Deserialize"))
         } else if let Some(b) = name.strip_suffix("_Deserialize") {
@@ -70,7 +68,7 @@ fn normalize_single_direction_defs(
         } else {
             continue;
         };
-        if !base.is_empty() && !existing.contains(&twin) && !existing.contains(base) {
+        if !base.is_empty() && !defs.contains_key(&twin) && !defs.contains_key(base) {
             renames.insert(name.clone(), base.to_string());
         }
     }
@@ -134,24 +132,18 @@ pub fn procedure_schema_bundle(schema: &DevtoolsSchema, key: &str) -> Option<Val
     // Fixed-point expansion for transitive `$ref` dependencies in `$defs`.
     let mut expanded = BTreeSet::new();
     while let Some(name) = needed.pop_first() {
-        if !expanded.insert(name.clone()) {
+        if !expanded.insert(name) {
             continue;
         }
-        if let Some(def) = schema.defs.get(&name) {
-            let mut inner = BTreeSet::new();
-            collect_refs(def, &mut inner);
-            for next in inner {
-                if !expanded.contains(&next) {
-                    needed.insert(next);
-                }
-            }
+        if let Some(def) = schema.defs.get(name) {
+            collect_refs(def, &mut needed);
         }
     }
 
     let mut defs = JsonMap::new();
     for name in expanded {
-        if let Some(def) = schema.defs.get(&name) {
-            defs.insert(name, def.clone());
+        if let Some(def) = schema.defs.get(name) {
+            defs.insert(name.to_owned(), def.clone());
         }
     }
 
@@ -162,12 +154,12 @@ pub fn procedure_schema_bundle(schema: &DevtoolsSchema, key: &str) -> Option<Val
     }))
 }
 
-fn collect_refs(value: &Value, out: &mut BTreeSet<String>) {
+fn collect_refs<'a>(value: &'a Value, out: &mut BTreeSet<&'a str>) {
     match value {
         Value::Object(map) => {
             if let Some(Value::String(r)) = map.get("$ref") {
                 if let Some(name) = r.strip_prefix("#/$defs/") {
-                    out.insert(name.to_string());
+                    out.insert(name);
                 }
             }
             for v in map.values() {
@@ -189,24 +181,18 @@ fn convert_procedure(
     policy: PolicyMetadata,
 ) -> ProcedureSchema {
     let empty_generics = HashMap::new();
-    let (input_dt, output_dt, error_dt) = if converter.is_formatted {
-        (
-            select_phase_datatype(&info.input, converter.types, Phase::Deserialize),
-            select_phase_datatype(&info.output, converter.types, Phase::Serialize),
-            select_phase_datatype(&info.error, converter.types, Phase::Serialize),
-        )
-    } else {
-        (info.input.clone(), info.output.clone(), info.error.clone())
+    let mut convert = |dt: &DataType, phase| {
+        if converter.is_formatted {
+            let resolved = select_phase_datatype(dt, converter.types, phase);
+            converter.convert(&resolved, &empty_generics)
+        } else {
+            converter.convert(dt, &empty_generics)
+        }
     };
 
-    let mut mw_schemas: Vec<Value> = Vec::new();
+    let mut mw_schemas = Vec::new();
     for dt in &info.middleware_errors {
-        let resolved = if converter.is_formatted {
-            select_phase_datatype(dt, converter.types, Phase::Serialize)
-        } else {
-            dt.clone()
-        };
-        let schema = converter.convert(&resolved, &empty_generics);
+        let schema = convert(dt, Phase::Serialize);
         if schema != Value::Bool(false) && !mw_schemas.contains(&schema) {
             mw_schemas.push(schema);
         }
@@ -236,28 +222,15 @@ fn convert_procedure(
             column: info.location.column(),
         },
         policy,
-        input_schema: converter.convert(&input_dt, &empty_generics),
-        output_schema: converter.convert(&output_dt, &empty_generics),
-        error_schema: converter.convert(&error_dt, &empty_generics),
+        input_schema: convert(&info.input, Phase::Deserialize),
+        output_schema: convert(&info.output, Phase::Serialize),
+        error_schema: convert(&info.error, Phase::Serialize),
         context_header,
         middleware_error_schema,
     }
 }
 
 fn policy_to_metadata(policy: &ProcedurePolicy) -> PolicyMetadata {
-    let (timeout_ms, timeout_disabled) = match policy.timeout {
-        None => (None, false),
-        Some(Some(d)) => (
-            Some(u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
-            false,
-        ),
-        Some(None) => (None, true),
-    };
-    let (response_limit_bytes, response_limit_disabled) = match policy.response_limit {
-        None => (None, false),
-        Some(Some(n)) => (Some(n), false),
-        Some(None) => (None, true),
-    };
     let (max_concurrent_mutations, max_concurrent_mutations_unlimited) =
         match &policy.max_concurrent_mutations {
             ConcurrencyLimit::Inherit => (None, false),
@@ -266,10 +239,13 @@ fn policy_to_metadata(policy: &ProcedurePolicy) -> PolicyMetadata {
         };
 
     PolicyMetadata {
-        timeout_ms,
-        timeout_disabled,
-        response_limit_bytes,
-        response_limit_disabled,
+        timeout_ms: policy
+            .timeout
+            .flatten()
+            .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+        timeout_disabled: policy.timeout == Some(None),
+        response_limit_bytes: policy.response_limit.flatten(),
+        response_limit_disabled: policy.response_limit == Some(None),
         supervise_mutations: policy.supervise_mutations,
         max_concurrent_mutations,
         max_concurrent_mutations_unlimited,

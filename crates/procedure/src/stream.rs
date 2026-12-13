@@ -31,155 +31,78 @@ impl From<ProcedureError> for ProcedureStream {
     }
 }
 
+// Value outputs downcast the entire slot and take ownership. Serializable outputs
+// borrow the successful item until the next poll.
+type OutputFn<T> = fn(&mut Option<Result<T, ProcedureError>>) -> DynOutput<'_>;
+
+fn serialize_item<T: Serialize + Send + Sync>(
+    slot: &mut Option<Result<T, ProcedureError>>,
+) -> DynOutput<'_> {
+    // GenericDynReturnValue::value handles errors before calling this.
+    let Some(Ok(value)) = slot else {
+        unreachable!()
+    };
+    DynOutput::new_serialize(value)
+}
+
 impl ProcedureStream {
-    /// TODO
+    /// Wrap a stream of serializable items.
     pub fn from_stream<T, S>(s: S) -> Self
     where
         S: Stream<Item = Result<T, ProcedureError>> + Send + 'static,
         T: Serialize + Send + Sync + 'static,
     {
-        Self {
-            inner: Inner::Dyn(Box::pin(GenericDynReturnValue {
-                inner: s,
-                poll: |s, cx| s.poll_next(cx),
-                size_hint: |s| s.size_hint(),
-                resolved: |_| true,
-                as_value: |v| {
-                    DynOutput::new_serialize(
-                        v.as_mut()
-                            // Error's are caught before `as_value` is called.
-                            .expect("unreachable")
-                            .as_mut()
-                            // Attempted to access value when `Poll::Ready(None)` was not returned.
-                            .expect("unreachable"),
-                    )
-                },
-                unwound: false,
-                done: false,
-                value: None,
-            })),
-        }
+        Self::wrap_stream(s, serialize_item)
     }
 
-    /// TODO
+    /// Wrap a future yielding one serializable item.
     pub fn from_future<T, F>(f: F) -> Self
     where
         F: Future<Output = Result<T, ProcedureError>> + Send + 'static,
         T: Serialize + Send + Sync + 'static,
     {
-        pin_project! {
-            #[project = ReprProj]
-            struct Repr<F> {
-                #[pin]
-                inner: Option<F>,
-            }
-        }
-
-        Self {
-            inner: Inner::Dyn(Box::pin(GenericDynReturnValue {
-                inner: Repr { inner: Some(f) },
-                poll: |f, cx| {
-                    let mut this = f.project();
-                    let v = match this.inner.as_mut().as_pin_mut() {
-                        Some(fut) => ready!(fut.poll(cx)),
-                        None => return Poll::Ready(None),
-                    };
-
-                    this.inner.set(None);
-                    Poll::Ready(Some(v))
-                },
-                size_hint: |f| {
-                    if f.inner.is_some() {
-                        (1, Some(1))
-                    } else {
-                        (0, Some(0))
-                    }
-                },
-                as_value: |v| {
-                    DynOutput::new_serialize(
-                        v.as_mut()
-                            // Error's are caught before `as_value` is called.
-                            .expect("unreachable")
-                            .as_mut()
-                            // Attempted to access value when `Poll::Ready(None)` was not returned.
-                            .expect("unreachable"),
-                    )
-                },
-                resolved: |f| f.inner.is_none(),
-                unwound: false,
-                done: false,
-                value: None,
-            })),
-        }
+        Self::wrap_future(f, serialize_item)
     }
 
-    /// TODO
+    /// Wrap a future that resolves to a stream of serializable items.
     pub fn from_future_stream<T, F, S>(f: F) -> Self
     where
         F: Future<Output = Result<S, ProcedureError>> + Send + 'static,
         S: Stream<Item = Result<T, ProcedureError>> + Send + 'static,
         T: Serialize + Send + Sync + 'static,
     {
-        pin_project! {
-            #[project = ReprProj]
-            enum Repr<F, S> {
-                Future {
-                    #[pin]
-                    inner: F,
-                },
-                Stream {
-                    #[pin]
-                    inner: S,
-                },
-                Done,
-            }
-        }
-
-        Self {
-            inner: Inner::Dyn(Box::pin(GenericDynReturnValue {
-                inner: Repr::<F, S>::Future { inner: f },
-                poll: |mut f, cx| loop {
-                    let this = f.as_mut().project();
-                    match this {
-                        ReprProj::Future { inner } => match ready!(inner.poll(cx)) {
-                            Ok(stream) => {
-                                f.set(Repr::Stream { inner: stream });
-                                continue;
-                            }
-                            Err(err) => {
-                                f.set(Repr::Done);
-                                return Poll::Ready(Some(Err(err)));
-                            }
-                        },
-                        ReprProj::Stream { inner } => return inner.poll_next(cx),
-                        ReprProj::Done => return Poll::Ready(None),
-                    }
-                },
-                size_hint: |f| match f {
-                    Repr::Stream { inner } => inner.size_hint(),
-                    Repr::Future { .. } => (0, None),
-                    Repr::Done => (0, Some(0)),
-                },
-                resolved: |f| !matches!(f, Repr::Future { .. }),
-                as_value: |v| {
-                    DynOutput::new_serialize(
-                        v.as_mut()
-                            // Error's are caught before `as_value` is called.
-                            .expect("unreachable")
-                            .as_mut()
-                            // Attempted to access value when `Poll::Ready(None)` was not returned.
-                            .expect("unreachable"),
-                    )
-                },
-                unwound: false,
-                done: false,
-                value: None,
-            })),
-        }
+        Self::wrap_future_stream(f, serialize_item)
     }
 
-    /// TODO
+    /// Wrap a stream of owned values for [`DynOutput::as_value`].
     pub fn from_stream_value<T, S>(s: S) -> Self
+    where
+        S: Stream<Item = Result<T, ProcedureError>> + Send + 'static,
+        T: Send + Sync + 'static,
+    {
+        Self::wrap_stream(s, |v| DynOutput::new_value(v))
+    }
+
+    /// Wrap a future yielding one owned value for [`DynOutput::as_value`].
+    pub fn from_future_value<T, F>(f: F) -> Self
+    where
+        F: Future<Output = Result<T, ProcedureError>> + Send + 'static,
+        T: Send + Sync + 'static,
+    {
+        Self::wrap_future(f, |v| DynOutput::new_value(v))
+    }
+
+    /// Wrap a future that resolves to a stream of owned values for [`DynOutput::as_value`].
+    pub fn from_future_stream_value<T, F, S>(f: F) -> Self
+    where
+        F: Future<Output = Result<S, ProcedureError>> + Send + 'static,
+        S: Stream<Item = Result<T, ProcedureError>> + Send + 'static,
+        T: Send + Sync + 'static,
+    {
+        Self::wrap_future_stream(f, |v| DynOutput::new_value(v))
+    }
+
+    fn wrap_stream<T, S>(s: S, as_value: OutputFn<T>) -> Self
     where
         S: Stream<Item = Result<T, ProcedureError>> + Send + 'static,
         T: Send + Sync + 'static,
@@ -190,17 +113,14 @@ impl ProcedureStream {
                 poll: |s, cx| s.poll_next(cx),
                 size_hint: |s| s.size_hint(),
                 resolved: |_| true,
-                // We passthrough the whole `Option` intentionally.
-                as_value: |v| DynOutput::new_value(v),
-                unwound: false,
+                as_value,
                 done: false,
                 value: None,
             })),
         }
     }
 
-    /// TODO
-    pub fn from_future_value<T, F>(f: F) -> Self
+    fn wrap_future<T, F>(f: F, as_value: OutputFn<T>) -> Self
     where
         F: Future<Output = Result<T, ProcedureError>> + Send + 'static,
         T: Send + Sync + 'static,
@@ -227,23 +147,18 @@ impl ProcedureStream {
                     Poll::Ready(Some(v))
                 },
                 size_hint: |f| {
-                    if f.inner.is_some() {
-                        (1, Some(1))
-                    } else {
-                        (0, Some(0))
-                    }
+                    let remaining = usize::from(f.inner.is_some());
+                    (remaining, Some(remaining))
                 },
-                as_value: |v| DynOutput::new_value(v),
+                as_value,
                 resolved: |f| f.inner.is_none(),
-                unwound: false,
                 done: false,
                 value: None,
             })),
         }
     }
 
-    /// TODO
-    pub fn from_future_stream_value<T, F, S>(f: F) -> Self
+    fn wrap_future_stream<T, F, S>(f: F, as_value: OutputFn<T>) -> Self
     where
         F: Future<Output = Result<S, ProcedureError>> + Send + 'static,
         S: Stream<Item = Result<T, ProcedureError>> + Send + 'static,
@@ -290,8 +205,7 @@ impl ProcedureStream {
                     Repr::Done => (0, Some(0)),
                 },
                 resolved: |f| !matches!(f, Repr::Future { .. }),
-                as_value: |v| DynOutput::new_value(v),
-                unwound: false,
+                as_value,
                 done: false,
                 value: None,
             })),
@@ -321,26 +235,14 @@ impl ProcedureStream {
     pub fn size_hint(&self) -> (usize, Option<usize>) {
         match &self.inner {
             Inner::Dyn(stream) => stream.size_hint(),
-            Inner::Value(err) => {
-                if err.is_some() {
-                    (1, Some(1))
-                } else {
-                    (0, Some(0))
-                }
-            }
+            Inner::Value(err) => err.iter().size_hint(),
         }
     }
 
     fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<Option<()>> {
         match &mut self.inner {
             Inner::Dyn(v) => v.as_mut().poll_next_value(cx),
-            Inner::Value(v) => {
-                if v.is_some() {
-                    Poll::Ready(Some(()))
-                } else {
-                    Poll::Ready(None)
-                }
-            }
+            Inner::Value(v) => Poll::Ready(v.as_ref().map(|_| ())),
         }
     }
 
@@ -433,12 +335,10 @@ pin_project! {
         // `Stream::size_hint`
         size_hint: fn(&S) -> (usize, Option<usize>),
         // convert the current value to a `DynOutput`
-        as_value: fn(&mut Option<Result<T, ProcedureError>>) -> DynOutput<'_>,
+        as_value: OutputFn<T>,
         // detect when the stream has finished it's future if it has one.
         resolved: fn(&S) -> bool,
-        // has the user panicked?
-        unwound: bool,
-        // has the inner stream finished?
+        // Fused after either EOF or a panic.
         done: bool,
         // the last yielded value. We place `T` here so we can type-erase it and avoiding boxing every value.
         // Be extremely careful changing this type as it's used in `DynOutput`'s downcasting!
@@ -448,7 +348,7 @@ pin_project! {
 
 impl<S: Send, T: Send> DynReturnValue for GenericDynReturnValue<S, T> {
     fn poll_next_value(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<()>> {
-        if self.unwound || self.done {
+        if self.done {
             // The stream is fused once completed or unwound.
             return Poll::Ready(None);
         }
@@ -470,7 +370,7 @@ impl<S: Send, T: Send> DynReturnValue for GenericDynReturnValue<S, T> {
             }
             Ok(v) => v,
             Err(err) => {
-                *this.unwound = true;
+                *this.done = true;
                 *this.value = Some(Err(ProcedureError::Unwind(err)));
                 Poll::Ready(Some(()))
             }
@@ -491,7 +391,7 @@ impl<S: Send, T: Send> DynReturnValue for GenericDynReturnValue<S, T> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        if self.unwound || self.done {
+        if self.done {
             return (0, Some(0));
         }
         (self.size_hint)(&self.inner)

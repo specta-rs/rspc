@@ -58,8 +58,9 @@ fn json_response(
     is_head: bool,
     status: StatusCode,
     allow: Option<&'static str>,
-    bytes: Vec<u8>,
+    bytes: impl Into<Vec<u8>>,
 ) -> Response<Vec<u8>> {
+    let bytes = bytes.into();
     let content_length = bytes.len();
     let body = if is_head { Vec::new() } else { bytes };
     let mut resp = Response::new(body);
@@ -82,12 +83,7 @@ fn json_response(
 
 /// Build a `404 NotFound` JSON response (`HTTP-01`, `HTTP-02`, `HTTP-05`).
 pub fn not_found_response(is_head: bool) -> Response<Vec<u8>> {
-    json_response(
-        is_head,
-        StatusCode::NOT_FOUND,
-        None,
-        NOT_FOUND_JSON.as_bytes().to_vec(),
-    )
+    json_response(is_head, StatusCode::NOT_FOUND, None, NOT_FOUND_JSON)
 }
 
 /// Build a `405 MethodNotAllowed` JSON response with `Allow` header (`HTTP-03`, `HTTP-04`, `HTTP-05`).
@@ -100,7 +96,7 @@ pub fn method_not_allowed_response(is_head: bool, kind: ProcedureKind) -> Respon
         is_head,
         StatusCode::METHOD_NOT_ALLOWED,
         Some(allow),
-        METHOD_NOT_ALLOWED_JSON.as_bytes().to_vec(),
+        METHOD_NOT_ALLOWED_JSON,
     )
 }
 
@@ -110,7 +106,7 @@ pub fn unsupported_media_type_response() -> Response<Vec<u8>> {
         false,
         StatusCode::UNSUPPORTED_MEDIA_TYPE,
         None,
-        UNSUPPORTED_MEDIA_TYPE_JSON.as_bytes().to_vec(),
+        UNSUPPORTED_MEDIA_TYPE_JSON,
     )
 }
 
@@ -120,7 +116,7 @@ pub fn payload_too_large_response() -> Response<Vec<u8>> {
         false,
         StatusCode::PAYLOAD_TOO_LARGE,
         None,
-        PAYLOAD_TOO_LARGE_JSON.as_bytes().to_vec(),
+        PAYLOAD_TOO_LARGE_JSON,
     )
 }
 
@@ -145,7 +141,7 @@ pub fn internal_error_response() -> Response<Vec<u8>> {
         false,
         StatusCode::INTERNAL_SERVER_ERROR,
         None,
-        INTERNAL_FAILURE_JSON.as_bytes().to_vec(),
+        INTERNAL_FAILURE_JSON,
     )
 }
 
@@ -155,7 +151,7 @@ pub fn timeout_response() -> Response<Vec<u8>> {
         false,
         StatusCode::GATEWAY_TIMEOUT,
         None,
-        TIMEOUT_FAILURE_JSON.as_bytes().to_vec(),
+        TIMEOUT_FAILURE_JSON,
     )
 }
 
@@ -165,7 +161,7 @@ pub fn unavailable_response() -> Response<Vec<u8>> {
         false,
         StatusCode::SERVICE_UNAVAILABLE,
         None,
-        UNAVAILABLE_FAILURE_JSON.as_bytes().to_vec(),
+        UNAVAILABLE_FAILURE_JSON,
     )
 }
 
@@ -249,65 +245,43 @@ pub fn apply_context_headers(
     }
 }
 
-/// Serialize a middleware error into a `middleware_error` envelope (`PROTOCOL.md` ENV-01).
-///
-/// Status codes `400..=499` are sent directly (default `422`); `< 400` clamps to `422`; `>= 500`
-/// falls back to `500 Internal` with no detail leaked (`ENV-06`).
-pub(crate) fn middleware_error_response<E: Serialize>(
-    error: &E,
-    raw_status: u16,
+/// Immediate and polled errors use the same wire contract (RES-01, ENV-06, LIM-02).
+/// Only middleware can override 422, and only with a 4xx status.
+pub(crate) fn procedure_error_response(
+    err: ProcedureError,
     max_response_bytes: Option<usize>,
+    failure_message: &str,
 ) -> (Response<Vec<u8>>, Option<String>) {
-    if raw_status >= 500 {
-        return (
-            internal_error_response(),
-            Some(format!(
-                "middleware returned internal error status {raw_status}"
-            )),
-        );
-    }
-    let status = if (400..=499).contains(&raw_status) {
-        StatusCode::from_u16(raw_status).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY)
-    } else {
-        StatusCode::UNPROCESSABLE_ENTITY
+    let internal = |reason| (internal_error_response(), Some(reason));
+    let (error, kind, label, status) = match err {
+        ProcedureError::Deserialize(err) => return (bad_input_response(&err.to_string()), None),
+        ProcedureError::Resolver(err) => (err, "error", "domain", StatusCode::UNPROCESSABLE_ENTITY),
+        ProcedureError::Middleware(err) => {
+            let raw = err.status();
+            if raw >= 500 {
+                return internal(format!("middleware returned internal error status {raw}"));
+            }
+            let status = if raw >= 400 {
+                StatusCode::from_u16(raw).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY)
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            };
+            (err, "middleware_error", "middleware", status)
+        }
+        other => {
+            return internal(format!(
+                "{failure_message}: {}",
+                format_procedure_error(&other)
+            ))
+        }
     };
-    match serialize_vec_checked(
-        &ErrorEnvelope {
-            kind: "middleware_error",
-            error,
-        },
-        max_response_bytes,
-    ) {
+    let envelope = ErrorEnvelope {
+        kind,
+        error: error.value(),
+    };
+    match serialize_vec_checked(&envelope, max_response_bytes) {
         Ok(bytes) => (json_response(false, status, None, bytes), None),
-        Err(reason) => (
-            internal_error_response(),
-            Some(format!("failed to serialize middleware error: {reason}")),
-        ),
-    }
-}
-
-/// Serialize a domain error into a `422 Unprocessable Entity` `error` envelope (`RES-01`,
-/// `RES-02`, `RES-03`). Falls back to `500 Internal` plus log detail when serialization fails
-/// or exceeds `max_response_bytes` (`ENV-06`, `LIM-02`).
-pub(crate) fn domain_error_response<E: Serialize>(
-    error: &E,
-    max_response_bytes: Option<usize>,
-) -> (Response<Vec<u8>>, Option<String>) {
-    match serialize_vec_checked(
-        &ErrorEnvelope {
-            kind: "error",
-            error,
-        },
-        max_response_bytes,
-    ) {
-        Ok(bytes) => (
-            json_response(false, StatusCode::UNPROCESSABLE_ENTITY, None, bytes),
-            None,
-        ),
-        Err(reason) => (
-            internal_error_response(),
-            Some(format!("failed to serialize domain error: {reason}")),
-        ),
+        Err(reason) => internal(format!("failed to serialize {label} error: {reason}")),
     }
 }
 
@@ -338,10 +312,7 @@ pub struct UnaryCollector {
 
 impl UnaryCollector {
     pub fn new() -> Self {
-        Self {
-            first_ok: None,
-            max_response_bytes: None,
-        }
+        Self::default()
     }
 
     /// Create a [`UnaryCollector`] enforcing an optional maximum serialized response envelope size
@@ -373,33 +344,14 @@ impl UnaryCollector {
                 response: internal_error_response(),
                 log_error: Some("query or mutation yielded zero items".to_string()),
             },
-            Some(Err(ProcedureError::Resolver(err))) => {
+            Some(Err(err)) => {
                 let (response, log_error) =
-                    domain_error_response(&err.value(), self.max_response_bytes);
+                    procedure_error_response(err, self.max_response_bytes, "procedure failed");
                 UnaryStep::Respond {
                     response,
                     log_error,
                 }
             }
-            Some(Err(ProcedureError::Middleware(err))) => {
-                let (response, log_error) =
-                    middleware_error_response(&err.value(), err.status(), self.max_response_bytes);
-                UnaryStep::Respond {
-                    response,
-                    log_error,
-                }
-            }
-            Some(Err(ProcedureError::Deserialize(de_err))) => UnaryStep::Respond {
-                response: bad_input_response(&de_err.to_string()),
-                log_error: None,
-            },
-            Some(Err(other)) => UnaryStep::Respond {
-                response: internal_error_response(),
-                log_error: Some(format!(
-                    "procedure failed: {}",
-                    format_procedure_error(&other)
-                )),
-            },
             Some(Ok(out)) => {
                 let Some(ser) = out.as_serialize() else {
                     return UnaryStep::Respond {

@@ -73,7 +73,7 @@ impl<TCtx> Router<TCtx> {
         procedure: impl Into<ErasedProcedure<TCtx>>,
     ) -> Self {
         let key = key.into();
-        let caller = Location::caller().clone();
+        let caller = *Location::caller();
 
         if let Some(reason) = validate_key_segment(&key) {
             self.errors.push(RouterBuildError::InvalidProcedureKey {
@@ -189,8 +189,12 @@ impl<TCtx> Router<TCtx> {
     #[track_caller]
     pub fn nest(mut self, prefix: impl Into<Cow<'static, str>>, mut other: Self) -> Self {
         let prefix = prefix.into();
-        let caller = Location::caller().clone();
+        let caller = *Location::caller();
         other.bake_policy();
+        let nested_errors = other
+            .errors
+            .into_iter()
+            .map(|e| e.with_prefix(prefix.clone()));
 
         if let Some(reason) = validate_key_segment(&prefix) {
             self.errors.push(RouterBuildError::InvalidProcedureKey {
@@ -198,12 +202,7 @@ impl<TCtx> Router<TCtx> {
                 reason,
                 location: caller,
             });
-            self.errors.extend(
-                other
-                    .errors
-                    .into_iter()
-                    .map(|e| e.with_prefix(prefix.clone())),
-            );
+            self.errors.extend(nested_errors);
             return self;
         }
 
@@ -215,17 +214,11 @@ impl<TCtx> Router<TCtx> {
             });
         } else {
             self.setup.append(&mut other.setup);
-            self.errors.extend(
-                other
-                    .errors
-                    .into_iter()
-                    .map(|e| e.with_prefix(prefix.clone())),
-            );
+            self.errors.extend(nested_errors);
             self.types.extend(&other.types);
             self.procedures
-                .extend(other.procedures.into_iter().map(|(k, v)| {
-                    let mut key = vec![prefix.clone()];
-                    key.extend(k);
+                .extend(other.procedures.into_iter().map(|(mut key, v)| {
+                    key.insert(0, prefix.clone());
                     (key, v)
                 }));
         }
@@ -261,28 +254,15 @@ impl<TCtx> Router<TCtx> {
         }
 
         self.setup.append(&mut other.setup);
-        self.procedures.extend(other.procedures.into_iter());
+        self.procedures.extend(other.procedures);
         self.types.extend(&other.types);
         self.errors.extend(other.errors);
 
         self
     }
 
-    pub fn build(self) -> Result<(Procedures<TCtx>, Types), Vec<RouterBuildError>> {
-        self.build_with_state_inner(State::default())
-    }
-
-    // pub fn build_with_state(
-    //     self,
-    //     state: State,
-    // ) -> Result<(Procedures<TCtx>, Types), Vec<RouterBuildError>> {
-    //     self.build_with_state_inner(state)
-    // }
-
-    fn build_with_state_inner(
-        mut self,
-        mut state: State,
-    ) -> Result<(Procedures<TCtx>, Types), Vec<RouterBuildError>> {
+    pub fn build(mut self) -> Result<(Procedures<TCtx>, Types), Vec<RouterBuildError>> {
+        let mut state = State::default();
         if !self.errors.is_empty() {
             return Err(self.errors);
         }
@@ -316,7 +296,11 @@ impl<TCtx> Router<TCtx> {
         }
 
         // Run procedure-level setup hooks now that final nested keys are known.
-        for (key, p) in self.procedures.iter_mut() {
+        for (key, p) in self
+            .procedures
+            .iter_mut()
+            .filter(|(_, p)| !p.setup.is_empty())
+        {
             let full_key = get_flattened_name(key);
             for setup in p.setup.drain(..) {
                 setup(&mut state, full_key.clone());
@@ -328,24 +312,24 @@ impl<TCtx> Router<TCtx> {
         let procedures = self
             .procedures
             .into_iter()
-            .map(|(key, p)| {
+            .map(|(mut key, p)| {
                 let full_key = get_flattened_name(&key);
                 let policy = p.policy;
                 let (procedure, ty) = (p.inner)(full_key.clone(), state.clone(), &mut self.types);
                 let procedure = procedure.with_policy(policy);
 
                 let mut current = &mut procedure_types;
-                // TODO: if `key.len()` is `0` we might run into issues here. It shouldn't but probs worth protecting.
-                for part in &key[..(key.len() - 1)] {
-                    let a = current
-                        .entry(part.clone())
+                let name = key.pop().expect("every procedure has a name");
+                for part in key {
+                    let node = current
+                        .entry(part)
                         .or_insert_with(|| TypesOrType::Types(Default::default()));
-                    match a {
-                        TypesOrType::Type(_) => unreachable!(), // TODO: Confirm this is unreachable
-                        TypesOrType::Types(map) => current = map,
-                    }
+                    let TypesOrType::Types(children) = node else {
+                        unreachable!("validated paths cannot overlap");
+                    };
+                    current = children;
                 }
-                current.insert(key[key.len() - 1].clone(), TypesOrType::Type(ty));
+                current.insert(name, TypesOrType::Type(ty));
 
                 (full_key, procedure)
             })
@@ -353,8 +337,6 @@ impl<TCtx> Router<TCtx> {
 
         Ok((
             Procedures::new(procedures, state),
-            // TODO: Get rid of this and have `rspc-tracing` mount it
-            // .with_logger(|event| println!("{event:?}")),
             Types {
                 types: self.types,
                 procedures: procedure_types,
@@ -394,13 +376,13 @@ impl<'a, TCtx> IntoIterator for &'a Router<TCtx> {
     }
 }
 
-fn get_flattened_name(name: &Vec<Cow<'static, str>>) -> Cow<'static, str> {
+fn get_flattened_name(name: &[Cow<'static, str>]) -> Cow<'static, str> {
     if name.len() == 1 {
         // By cloning we are ensuring we passthrough to the `Cow` to avoid cloning if this is a `&'static str`.
         // Doing `.join` will always produce a new `String` removing the `&'static str` optimization.
         name[0].clone()
     } else {
-        name.join(".").to_string().into()
+        name.join(".").into()
     }
 }
 
@@ -518,48 +500,14 @@ pub enum RouterBuildError {
 }
 
 impl RouterBuildError {
-    fn with_prefix(self, prefix: Cow<'static, str>) -> Self {
-        match self {
-            Self::DuplicateProcedureKey {
-                path,
-                original,
-                duplicate,
-            } => {
-                let mut full = vec![prefix];
-                full.extend(path);
-                Self::DuplicateProcedureKey {
-                    path: full,
-                    original,
-                    duplicate,
-                }
-            }
-            Self::InvalidProcedureKey {
-                path,
-                reason,
-                location,
-            } => {
-                let mut full = vec![prefix];
-                full.extend(path);
-                Self::InvalidProcedureKey {
-                    path: full,
-                    reason,
-                    location,
-                }
-            }
-            Self::InvalidContextHeader {
-                path,
-                reason,
-                location,
-            } => {
-                let mut full = vec![prefix];
-                full.extend(path);
-                Self::InvalidContextHeader {
-                    path: full,
-                    reason,
-                    location,
-                }
-            }
-        }
+    fn with_prefix(mut self, prefix: Cow<'static, str>) -> Self {
+        let path = match &mut self {
+            Self::DuplicateProcedureKey { path, .. }
+            | Self::InvalidProcedureKey { path, .. }
+            | Self::InvalidContextHeader { path, .. } => path,
+        };
+        path.insert(0, prefix);
+        self
     }
 }
 
@@ -572,14 +520,7 @@ impl fmt::Debug for RouterBuildError {
                 duplicate,
             } => writeln!(
                 f,
-                "Duplicate procedure at path {:?}. Original: {}:{}:{} Duplicate: {}:{}:{}",
-                path,
-                original.file(),
-                original.line(),
-                original.column(),
-                duplicate.file(),
-                duplicate.line(),
-                duplicate.column()
+                "Duplicate procedure at path {path:?}. Original: {original} Duplicate: {duplicate}"
             ),
             Self::InvalidProcedureKey {
                 path,
@@ -587,12 +528,7 @@ impl fmt::Debug for RouterBuildError {
                 location,
             } => writeln!(
                 f,
-                "Invalid procedure key at path {:?}: {}. Location: {}:{}:{}",
-                path,
-                reason,
-                location.file(),
-                location.line(),
-                location.column()
+                "Invalid procedure key at path {path:?}: {reason}. Location: {location}"
             ),
             Self::InvalidContextHeader {
                 path,
@@ -600,12 +536,7 @@ impl fmt::Debug for RouterBuildError {
                 location,
             } => writeln!(
                 f,
-                "Invalid context header at path {:?}: {}. Location: {}:{}:{}",
-                path,
-                reason,
-                location.file(),
-                location.line(),
-                location.column()
+                "Invalid context header at path {path:?}: {reason}. Location: {location}"
             ),
         }
     }
