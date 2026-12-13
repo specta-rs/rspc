@@ -55,6 +55,62 @@ importers:
         specifier: ^19.3.0
         version: 19.3.0
 
+  examples/auth-clerk/web:
+    dependencies:
+      '@rspc/client':
+        specifier: workspace:*
+        version: link:../../../packages/client
+      '@rspc/tanstack-query':
+        specifier: workspace:*
+        version: link:../../../packages/tanstack-query
+      '@tanstack/react-query':
+        specifier: ^5.107.1
+        version: 5.107.1(@types/react@19.3.0)(react@19.3.1)
+      react:
+        specifier: ^19.3.1
+        version: 19.3.1
+    devDependencies:
+      '@types/node':
+        specifier: ^26.6.6
+        version: 26.6.6
+      '@types/react':
+        specifier: ^19.3.0
+        version: 19.3.0
+      typescript:
+        specifier: ^6.0.3
+        version: 6.0.3
+      vitest:
+        specifier: ^5.1.0
+        version: 5.1.0(@types/node@26.6.6)(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.2)(yaml@2.9.1))
+
+  examples/auth-workos/web:
+    dependencies:
+      '@rspc/client':
+        specifier: workspace:*
+        version: link:../../../packages/client
+      '@rspc/tanstack-query':
+        specifier: workspace:*
+        version: link:../../../packages/tanstack-query
+      '@tanstack/react-query':
+        specifier: ^5.107.1
+        version: 5.107.1(@types/react@19.3.0)(react@19.3.1)
+      react:
+        specifier: ^19.3.1
+        version: 19.3.1
+    devDependencies:
+      '@types/node':
+        specifier: ^26.6.6
+        version: 26.6.6
+      '@types/react':
+        specifier: ^19.3.0
+        version: 19.3.0
+      typescript:
+        specifier: ^6.0.3
+        version: 6.0.3
+      vitest:
+        specifier: ^5.1.0
+        version: 5.1.0(@types/node@26.6.6)(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.2)(yaml@2.9.1))
+
   examples/nextjs:
     dependencies:
       '@rspc/client':

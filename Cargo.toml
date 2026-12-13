@@ -10,6 +10,8 @@ members = [
     "./examples/tauri/src-tauri",
     "./examples/binario",
     "./examples/anyhow",
+    "./examples/auth-clerk",
+    "./examples/auth-workos",
 ]
 
 [workspace.dependencies]
