@@ -103,6 +103,15 @@ pub fn lookup_procedure<'a, TCtx>(
     raw_path: &str,
     procedures: &'a Procedures<TCtx>,
 ) -> Option<&'a Procedure<TCtx>> {
+    lookup_procedure_with_key(prefix, raw_path, procedures).map(|(_, proc)| proc)
+}
+
+/// Like [`lookup_procedure`], returning both the matched procedure key and [`Procedure`] reference.
+pub fn lookup_procedure_with_key<'a, TCtx>(
+    prefix: &str,
+    raw_path: &str,
+    procedures: &'a Procedures<TCtx>,
+) -> Option<(&'a Cow<'static, str>, &'a Procedure<TCtx>)> {
     let after_prefix = raw_path.strip_prefix(prefix)?;
     let segment = after_prefix.strip_prefix('/')?;
     if segment.is_empty() || segment.contains('/') {
@@ -114,7 +123,7 @@ pub fn lookup_procedure<'a, TCtx>(
     if decoded.contains('/') {
         return None;
     }
-    procedures.get(decoded.as_ref())
+    procedures.get_key_value(decoded.as_ref())
 }
 
 /// Run `ORD-01` steps 1 to 5 on an HTTP request head without executing any application code

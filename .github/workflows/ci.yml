@@ -22,7 +22,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        run: cargo fmt -p rspc-procedure -p rspc-http -p rspc -p rspc-axum -- --check
+        run: cargo fmt -p rspc-procedure -p rspc-http -p rspc -p rspc-axum -p rspc-tracing -p rspc-devtools -- --check
 
       - name: Check feature combinations (without dev-deps)
         run: |
@@ -31,6 +31,8 @@ jobs:
           cargo check -p rspc --no-default-features
           cargo check -p rspc --features typescript
           cargo check -p rspc-axum
+          cargo check -p rspc-tracing
+          cargo check -p rspc-devtools
           cargo check -p example-anyhow
 
       - name: Test rspc-procedure
@@ -45,8 +47,14 @@ jobs:
       - name: Test rspc-axum
         run: cargo test -p rspc-axum
 
-      - name: Clippy (strict on rspc-procedure, rspc-http & rspc-axum)
-        run: cargo clippy --no-deps -p rspc-procedure -p rspc-http -p rspc-axum --all-targets -- -D warnings -A clippy::cargo_common_metadata -A clippy::multiple_crate_versions
+      - name: Test rspc-tracing
+        run: cargo test -p rspc-tracing
+
+      - name: Test rspc-devtools
+        run: cargo test -p rspc-devtools
+
+      - name: Clippy (strict on rspc-procedure, rspc-http, rspc-axum, rspc-tracing & rspc-devtools)
+        run: cargo clippy --no-deps -p rspc-procedure -p rspc-http -p rspc-axum -p rspc-tracing -p rspc-devtools --all-features --all-targets -- -D warnings -A clippy::cargo_common_metadata -A clippy::multiple_crate_versions
 
       - name: Clippy (rspc)
         run: cargo clippy -p rspc --all-features --all-targets -- -A clippy::cargo_common_metadata -A clippy::multiple_crate_versions

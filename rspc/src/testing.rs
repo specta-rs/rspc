@@ -1,0 +1,297 @@
+//! Type-safe in-process unit testing caller for [`crate::Router`] and [`Procedures`].
+//!
+//! Lets Rust unit tests invoke queries, mutations, and subscriptions directly without opening TCP
+//! sockets, while still enforcing JSON serde round-tripping, procedure-kind checks, `RES-02`
+//! single-item semantics, and panic containment.
+
+use std::{
+    fmt,
+    panic::{catch_unwind, AssertUnwindSafe},
+};
+
+use rspc_procedure::{ProcedureError, ProcedureKind, Procedures};
+use serde::{de::DeserializeOwned, Serialize};
+
+use crate::{router::DuplicateProcedureKeyError, Router};
+
+/// Error returned by [`TestCaller`] when invoking a procedure in tests.
+#[derive(Debug)]
+pub enum TestError<E> {
+    /// Procedure returned a typed domain error, deserialized into `E`.
+    Domain(E),
+    /// No procedure exists at the given key.
+    NotFound(String),
+    /// Procedure exists, but its [`ProcedureKind`] did not match the called method.
+    WrongKind {
+        key: String,
+        expected: ProcedureKind,
+        actual: ProcedureKind,
+    },
+    /// Input serialization or procedure input deserialization failed (`400 BadInput`).
+    BadInput(String),
+    /// Framework/internal failure (panic, output/error serialization error, `RES-02` violation,
+    /// or test output/error deserialization mismatch).
+    Internal(String),
+}
+
+impl<E: fmt::Debug> fmt::Display for TestError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Domain(err) => write!(f, "domain error: {err:?}"),
+            Self::NotFound(key) => write!(f, "procedure not found: {key}"),
+            Self::WrongKind {
+                key,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "procedure '{key}' has kind {actual:?}, expected {expected:?}"
+            ),
+            Self::BadInput(msg) => write!(f, "bad input: {msg}"),
+            Self::Internal(msg) => write!(f, "internal error: {msg}"),
+        }
+    }
+}
+
+impl<E: fmt::Debug> std::error::Error for TestError<E> {}
+
+/// In-process, runtime-agnostic test caller for an rspc [`Router`] or built [`Procedures`].
+pub struct TestCaller<TCtx> {
+    procedures: Procedures<TCtx>,
+}
+
+impl<TCtx> Clone for TestCaller<TCtx> {
+    fn clone(&self) -> Self {
+        Self {
+            procedures: self.procedures.clone(),
+        }
+    }
+}
+
+impl<TCtx> TestCaller<TCtx> {
+    /// Build a [`Router`] and wrap its [`Procedures`] in a [`TestCaller`].
+    pub fn new(router: Router<TCtx>) -> Result<Self, Vec<DuplicateProcedureKeyError>> {
+        let (procedures, _) = router.build()?;
+        Ok(Self { procedures })
+    }
+
+    /// Wrap already-built [`Procedures`] in a [`TestCaller`].
+    pub fn from_procedures(procedures: Procedures<TCtx>) -> Self {
+        Self { procedures }
+    }
+
+    /// Borrow the underlying [`Procedures`].
+    pub fn procedures(&self) -> &Procedures<TCtx> {
+        &self.procedures
+    }
+
+    /// Execute a `query` procedure with typed JSON-roundtripped input, output, and domain error.
+    pub async fn query<TInput, TOutput, TError>(
+        &self,
+        ctx: TCtx,
+        key: &str,
+        input: &TInput,
+    ) -> Result<TOutput, TestError<TError>>
+    where
+        TInput: Serialize,
+        TOutput: DeserializeOwned,
+        TError: DeserializeOwned,
+    {
+        self.call_unary(ctx, ProcedureKind::Query, key, input).await
+    }
+
+    /// Execute a `mutation` procedure with typed JSON-roundtripped input, output, and domain error.
+    pub async fn mutation<TInput, TOutput, TError>(
+        &self,
+        ctx: TCtx,
+        key: &str,
+        input: &TInput,
+    ) -> Result<TOutput, TestError<TError>>
+    where
+        TInput: Serialize,
+        TOutput: DeserializeOwned,
+        TError: DeserializeOwned,
+    {
+        self.call_unary(ctx, ProcedureKind::Mutation, key, input)
+            .await
+    }
+
+    /// Execute a `subscription` procedure and collect every `ok` item until clean end-of-stream
+    /// or the first terminal error.
+    pub async fn subscription<TInput, TOutput, TError>(
+        &self,
+        ctx: TCtx,
+        key: &str,
+        input: &TInput,
+    ) -> Result<Vec<TOutput>, TestError<TError>>
+    where
+        TInput: Serialize,
+        TOutput: DeserializeOwned,
+        TError: DeserializeOwned,
+    {
+        let procedure = self
+            .procedures
+            .get(key)
+            .ok_or_else(|| TestError::NotFound(key.to_string()))?;
+        if procedure.kind() != ProcedureKind::Subscription {
+            return Err(TestError::WrongKind {
+                key: key.to_string(),
+                expected: ProcedureKind::Subscription,
+                actual: procedure.kind(),
+            });
+        }
+
+        let input_json = serde_json::to_string(input)
+            .map_err(|err| TestError::BadInput(format!("failed to serialize test input: {err}")))?;
+
+        let mut stream = {
+            let mut de = serde_json::Deserializer::from_str(&input_json);
+            procedure.exec_with_deserializer(ctx, &mut de)
+        };
+
+        if let Some(err) = stream.take_immediate_error() {
+            return Err(map_procedure_error(err));
+        }
+
+        let mut items = Vec::new();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(out) => {
+                    let bytes = serialize_output_checked(out)?;
+                    let parsed: TOutput = serde_json::from_slice(&bytes).map_err(|err| {
+                        TestError::Internal(format!(
+                            "failed to deserialize subscription item into test output type: {err}"
+                        ))
+                    })?;
+                    items.push(parsed);
+                }
+                Err(err) => return Err(map_procedure_error(err)),
+            }
+        }
+        Ok(items)
+    }
+
+    async fn call_unary<TInput, TOutput, TError>(
+        &self,
+        ctx: TCtx,
+        expected_kind: ProcedureKind,
+        key: &str,
+        input: &TInput,
+    ) -> Result<TOutput, TestError<TError>>
+    where
+        TInput: Serialize,
+        TOutput: DeserializeOwned,
+        TError: DeserializeOwned,
+    {
+        let procedure = self
+            .procedures
+            .get(key)
+            .ok_or_else(|| TestError::NotFound(key.to_string()))?;
+        if procedure.kind() != expected_kind {
+            return Err(TestError::WrongKind {
+                key: key.to_string(),
+                expected: expected_kind,
+                actual: procedure.kind(),
+            });
+        }
+
+        let input_json = serde_json::to_string(input)
+            .map_err(|err| TestError::BadInput(format!("failed to serialize test input: {err}")))?;
+
+        let mut stream = {
+            let mut de = serde_json::Deserializer::from_str(&input_json);
+            procedure.exec_with_deserializer(ctx, &mut de)
+        };
+
+        if let Some(err) = stream.take_immediate_error() {
+            return Err(map_procedure_error(err));
+        }
+
+        let first = match stream.next().await {
+            None => {
+                return Err(TestError::Internal(
+                    "query or mutation yielded zero items (RES-02)".to_string(),
+                ));
+            }
+            Some(Err(err)) => return Err(map_procedure_error(err)),
+            Some(Ok(out)) => serialize_output_checked(out)?,
+        };
+
+        // Enforce RES-02: unary streams must finish after exactly one item.
+        if stream.next().await.is_some() {
+            return Err(TestError::Internal(
+                "query or mutation yielded more than one item (RES-02)".to_string(),
+            ));
+        }
+
+        serde_json::from_slice(&first).map_err(|err| {
+            TestError::Internal(format!(
+                "failed to deserialize procedure output into test type: {err}"
+            ))
+        })
+    }
+}
+
+fn serialize_output_checked<E>(
+    out: rspc_procedure::DynOutput<'_>,
+) -> Result<Vec<u8>, TestError<E>> {
+    let Some(ser) = out.as_serialize() else {
+        return Err(TestError::Internal(
+            "procedure yielded non-serializable output".to_string(),
+        ));
+    };
+    match catch_unwind(AssertUnwindSafe(|| serde_json::to_vec(&ser))) {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(err)) => Err(TestError::Internal(format!(
+            "failed to serialize procedure output: {err}"
+        ))),
+        Err(payload) => Err(TestError::Internal(format!(
+            "Serialize impl panicked: {}",
+            format_panic(payload.as_ref())
+        ))),
+    }
+}
+
+fn map_procedure_error<E: DeserializeOwned>(err: ProcedureError) -> TestError<E> {
+    match err {
+        ProcedureError::Deserialize(de_err) => TestError::BadInput(de_err.to_string()),
+        ProcedureError::Resolver(res_err) => {
+            let bytes = match catch_unwind(AssertUnwindSafe(|| {
+                serde_json::to_vec(&res_err.value())
+            })) {
+                Ok(Ok(b)) => b,
+                Ok(Err(e)) => {
+                    return TestError::Internal(format!("failed to serialize domain error: {e}"));
+                }
+                Err(payload) => {
+                    return TestError::Internal(format!(
+                        "domain error Serialize impl panicked: {}",
+                        format_panic(payload.as_ref())
+                    ));
+                }
+            };
+            match serde_json::from_slice::<E>(&bytes) {
+                Ok(domain) => TestError::Domain(domain),
+                Err(e) => TestError::Internal(format!(
+                    "failed to deserialize domain error into test type: {e}"
+                )),
+            }
+        }
+        ProcedureError::Unwind(payload) => TestError::Internal(format!(
+            "procedure panicked: {}",
+            format_panic(payload.as_ref())
+        )),
+        ProcedureError::NotFound => TestError::Internal("procedure not found".to_string()),
+        ProcedureError::Downcast(err) => TestError::Internal(err.to_string()),
+    }
+}
+
+fn format_panic(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "<non-string panic payload>"
+    }
+}
