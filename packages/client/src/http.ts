@@ -1,8 +1,10 @@
 import { createParser } from "eventsource-parser";
+import { type ContextHeaderValue, isContextHeaderValue } from "./context";
 import {
 	RspcDomainError,
 	type RspcError,
 	RspcFrameworkError,
+	RspcMiddlewareError,
 	RspcTransportError,
 } from "./error";
 import type {
@@ -19,21 +21,26 @@ import type {
 
 const DEFAULT_MAX_SSE_BUFFER_SIZE = 16 * 1024 * 1024;
 
-type ParsedEnvelope =
+type UnaryEnvelope =
 	| { type: "ok"; data: unknown }
-	| { type: "error"; error: unknown }
-	| { type: "failure"; code: string; message: string }
-	| { type: "done" };
-
-function hasOwn(obj: object, key: string): boolean {
-	return Object.hasOwn(obj, key);
-}
+	| RspcError<unknown, unknown>;
+type ParsedEnvelope = UnaryEnvelope | { type: "done" };
 
 function parseEnvelope(
 	rawText: string,
 	status: number,
+	inStream: false,
+): UnaryEnvelope;
+function parseEnvelope(
+	rawText: string,
+	status: number,
+	inStream: true,
+): ParsedEnvelope;
+function parseEnvelope(
+	rawText: string,
+	status: number,
 	inStream: boolean,
-): ParsedEnvelope | RspcTransportError {
+): ParsedEnvelope {
 	let parsed: unknown;
 	try {
 		parsed = JSON.parse(rawText);
@@ -53,7 +60,7 @@ function parseEnvelope(
 	const record = parsed as Record<string, unknown>;
 	switch (record.type) {
 		case "ok":
-			if (!hasOwn(record, "data")) {
+			if (!Object.hasOwn(record, "data")) {
 				return new RspcTransportError(
 					'rspc "ok" envelope is missing "data" field',
 					{ status },
@@ -62,13 +69,22 @@ function parseEnvelope(
 			return { type: "ok", data: record.data };
 
 		case "error":
-			if (!hasOwn(record, "error")) {
+			if (!Object.hasOwn(record, "error")) {
 				return new RspcTransportError(
 					'rspc "error" envelope is missing "error" field',
 					{ status },
 				);
 			}
-			return { type: "error", error: record.error };
+			return new RspcDomainError(record.error, status);
+
+		case "middleware_error":
+			if (!Object.hasOwn(record, "error")) {
+				return new RspcTransportError(
+					'rspc "middleware_error" envelope is missing "error" field',
+					{ status },
+				);
+			}
+			return new RspcMiddlewareError(record.error, status);
 
 		case "failure":
 			if (
@@ -80,11 +96,7 @@ function parseEnvelope(
 					{ status },
 				);
 			}
-			return {
-				type: "failure",
-				code: record.code,
-				message: record.message,
-			};
+			return new RspcFrameworkError(record.code, record.message, status);
 
 		case "done":
 			if (!inStream) {
@@ -196,23 +208,106 @@ function applyHeadersRecord(
 	}
 }
 
-async function resolveHeaders(
+class HeaderResolutionError {
+	constructor(readonly cause: unknown) {}
+}
+
+async function resolveHeadersAndContext(
 	transportHeaders: HeadersInput | undefined,
 	callHeaders: HeadersRecord | undefined,
+	context: Record<string, ContextHeaderValue<string> | null> | undefined,
+	contextHeaders: Readonly<Record<string, string>> | undefined,
 	method: "GET" | "POST",
+	signal: AbortSignal | undefined,
 ): Promise<Headers> {
+	const contextEntries: {
+		key: string;
+		headerName: string;
+		entry: ContextHeaderValue<string>;
+	}[] = [];
+
+	if (context !== undefined) {
+		for (const [key, entry] of Object.entries(context)) {
+			const headerName = contextHeaders?.[key];
+			if (!headerName) {
+				throw new RspcFrameworkError(
+					"ContextHeader",
+					`missing contextHeaders mapping for context header "${key}"`,
+					0,
+				);
+			}
+			if (entry === null || entry === undefined) {
+				continue;
+			}
+			if (!isContextHeaderValue(entry) || entry.key !== key) {
+				throw new RspcFrameworkError(
+					"ContextHeader",
+					`invalid context header value for key "${key}"`,
+					0,
+				);
+			}
+			contextEntries.push({ key, headerName, entry });
+		}
+	}
+
+	// PROTOCOL.md CTX-06: resolve transport headers and all non-null context header
+	// values concurrently, passing `{ signal }` to every context value callback.
+	const transportHeadersPromise: Promise<HeadersRecord | undefined> =
+		typeof transportHeaders === "function"
+			? Promise.resolve()
+					.then(() => transportHeaders())
+					.catch((cause) => {
+						throw new HeaderResolutionError(cause);
+					})
+			: Promise.resolve(transportHeaders);
+
+	const contextValuePromises = contextEntries.map(
+		async ({ key, headerName, entry }) => {
+			const raw = await entry.value({ signal });
+			// PROTOCOL.md CTX-07: reject non-string or empty values locally without sending HTTP
+			// and without echoing the value in the error message.
+			if (typeof raw !== "string" || raw.length === 0) {
+				throw new RspcFrameworkError(
+					"ContextHeader",
+					`context header "${key}" resolved to an empty value`,
+					0,
+				);
+			}
+			return { key, headerName, value: raw };
+		},
+	);
+
+	const [resolvedTransportHeaders, ...resolvedContextValues] =
+		await Promise.all([transportHeadersPromise, ...contextValuePromises]);
+
 	const headers = new Headers();
 
-	if (transportHeaders !== undefined) {
-		const resolved =
-			typeof transportHeaders === "function"
-				? await transportHeaders()
-				: transportHeaders;
-		applyHeadersRecord(headers, resolved, false);
+	if (resolvedTransportHeaders !== undefined) {
+		applyHeadersRecord(headers, resolvedTransportHeaders, false);
 	}
 
 	if (callHeaders !== undefined) {
 		applyHeadersRecord(headers, callHeaders, true);
+	}
+
+	// PROTOCOL.md CTX-06: strip all declared context headers from static and
+	// per-call `headers` before applying per-call context values.
+	if (contextHeaders !== undefined) {
+		for (const headerName of Object.values(contextHeaders)) {
+			headers.delete(headerName);
+		}
+	}
+
+	for (const { key, headerName, value } of resolvedContextValues) {
+		try {
+			headers.set(headerName, value);
+		} catch {
+			throw new RspcFrameworkError(
+				"ContextHeader",
+				`context header "${key}" resolved to an invalid HTTP header value`,
+				0,
+			);
+		}
 	}
 
 	if (method === "POST") {
@@ -242,16 +337,25 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
 }
 
 /**
- * Resolves headers, but rejects with the exact abort reason as soon as the
- * signal aborts instead of waiting for a slow `headers()` promise to settle.
+ * Resolves headers and context headers concurrently, rejecting with the exact abort
+ * reason as soon as the signal aborts instead of waiting for slow promises to settle.
  */
-async function resolveHeadersOrAbort(
+async function resolveHeadersAndContextOrAbort(
 	transportHeaders: HeadersInput | undefined,
 	callHeaders: HeadersRecord | undefined,
+	context: Record<string, ContextHeaderValue<string> | null> | undefined,
+	contextHeaders: Readonly<Record<string, string>> | undefined,
 	method: "GET" | "POST",
 	signal: AbortSignal | undefined,
 ): Promise<Headers> {
-	const resolving = resolveHeaders(transportHeaders, callHeaders, method);
+	const resolving = resolveHeadersAndContext(
+		transportHeaders,
+		callHeaders,
+		context,
+		contextHeaders,
+		method,
+		signal,
+	);
 	if (!signal) return resolving;
 
 	return new Promise<Headers>((resolve, reject) => {
@@ -270,7 +374,7 @@ async function resolveHeadersOrAbort(
 			},
 		);
 		// Attach the rejection handler above before rejecting a pre-aborted signal,
-		// so the abandoned headers promise never becomes an unhandled rejection.
+		// so abandoned promises never become unhandled rejections.
 		if (signal.aborted) onAbort();
 	});
 }
@@ -326,18 +430,24 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 
 		let headers: Headers;
 		try {
-			headers = await resolveHeadersOrAbort(
+			headers = await resolveHeadersAndContextOrAbort(
 				options.headers,
 				opts?.headers,
+				opts?.context,
+				opts?.contextHeaders,
 				method,
 				signal,
 			);
 		} catch (cause) {
-			// PROTOCOL.md CLIENT-07: an abort during header resolution rejects with the exact abort value.
+			// PROTOCOL.md CLIENT-07: an abort during header or context resolution rejects with the exact abort value.
 			throwIfAborted(signal);
-			throw new RspcTransportError("failed to resolve request headers", {
-				cause,
-			});
+			if (cause instanceof HeaderResolutionError) {
+				throw new RspcTransportError("failed to resolve request headers", {
+					cause: cause.cause,
+				});
+			}
+			// PROTOCOL.md CTX-07: rethrow context header value() errors and ContextHeader framework errors unchanged.
+			throw cause;
 		}
 		throwIfAborted(signal);
 
@@ -386,32 +496,14 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 		throwIfAborted(signal);
 
 		const envelope = parseEnvelope(text, response.status, false);
-		if (envelope instanceof RspcTransportError) {
-			throw envelope;
-		}
-
-		switch (envelope.type) {
-			case "ok":
-				return envelope.data;
-			case "error":
-				throw new RspcDomainError(envelope.error, response.status);
-			case "failure":
-				throw new RspcFrameworkError(
-					envelope.code,
-					envelope.message,
-					response.status,
-				);
-			default:
-				throw new RspcTransportError("rspc envelope has unknown type", {
-					status: response.status,
-				});
-		}
+		if (envelope instanceof Error) throw envelope;
+		return envelope.data;
 	}
 
 	function executeSubscription(
 		path: string,
 		input: unknown,
-		opts?: SubscriptionOptions<unknown, unknown>,
+		opts?: SubscriptionOptions<unknown, unknown, unknown>,
 	): Unsubscribable {
 		// PROTOCOL.md CLIENT-07: already-aborted signal delivers nothing and does not fetch.
 		if (opts?.signal?.aborted) {
@@ -465,7 +557,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 			}
 		};
 
-		const fail = (err: RspcError<unknown>) => {
+		const fail = (err: RspcError<unknown, unknown>) => {
 			if (stopped) return;
 			stop();
 			invokeCallback(
@@ -493,15 +585,27 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 				try {
 					url = buildRequestUrl(base, path, method, input);
 					body = method === "POST" ? serializeInput(input) : undefined;
-					headers = await resolveHeaders(
+					headers = await resolveHeadersAndContextOrAbort(
 						options.headers,
 						opts?.headers,
+						opts?.context,
+						opts?.contextHeaders,
 						method,
+						controller.signal,
 					);
 					fetchFn = getFetch();
 				} catch (cause) {
 					if (stopped) return;
-					if (cause instanceof RspcTransportError) {
+					if (cause instanceof HeaderResolutionError) {
+						fail(
+							new RspcTransportError("failed to prepare subscription request", {
+								cause: cause.cause,
+							}),
+						);
+					} else if (
+						cause instanceof RspcFrameworkError ||
+						cause instanceof RspcTransportError
+					) {
 						fail(cause);
 					} else {
 						fail(
@@ -560,33 +664,15 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 
 					if (stopped) return;
 					const envelope = parseEnvelope(text, response.status, false);
-					if (envelope instanceof RspcTransportError) {
-						fail(envelope);
-						return;
-					}
-
-					switch (envelope.type) {
-						case "error":
-							fail(new RspcDomainError(envelope.error, response.status));
-							return;
-						case "failure":
-							fail(
-								new RspcFrameworkError(
-									envelope.code,
-									envelope.message,
-									response.status,
-								),
-							);
-							return;
-						default:
-							fail(
-								new RspcTransportError(
+					fail(
+						envelope instanceof Error
+							? envelope
+							: new RspcTransportError(
 									"expected text/event-stream for subscription",
 									{ status: response.status },
 								),
-							);
-							return;
-					}
+					);
+					return;
 				}
 
 				if (!response.body) {
@@ -641,7 +727,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 					for (const raw of items) {
 						if (stopped) return true;
 						const envelope = parseEnvelope(raw, response.status, true);
-						if (envelope instanceof RspcTransportError) {
+						if (envelope instanceof Error) {
 							fail(envelope);
 							return true;
 						}
@@ -659,18 +745,6 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 									return true;
 								}
 								break;
-							case "error":
-								fail(new RspcDomainError(envelope.error, response.status));
-								return true;
-							case "failure":
-								fail(
-									new RspcFrameworkError(
-										envelope.code,
-										envelope.message,
-										response.status,
-									),
-								);
-								return true;
 							case "done":
 								// PROTOCOL.md CLIENT-08: cancel reader and ignore any trailing bytes.
 								stop();

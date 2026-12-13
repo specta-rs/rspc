@@ -1,12 +1,16 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+	type ContextHeaderValue,
+	contextHeader,
 	createClient,
 	type FetchLike,
+	type HttpTransportOptions,
 	httpTransport,
 	isRspcError,
 	RspcDomainError,
 	RspcError,
 	RspcFrameworkError,
+	RspcMiddlewareError,
 	RspcTransportError,
 } from "./index";
 
@@ -1057,5 +1061,296 @@ describe("Base URL query/fragment handling and headers abort races", () => {
 				holder.reportError = original;
 			}
 		}
+	});
+});
+
+type AuthMwError = { code: "Expired" } | { code: "Forbidden" };
+
+type AuthProcedure<Kind, Input = null, Output = string> = {
+	kind: Kind;
+	input: Input;
+	output: Output;
+	error: AppError;
+	context: { auth: ContextHeaderValue<"auth"> };
+	middlewareError: AuthMwError;
+};
+
+type ContextProcedures = {
+	publicPing: {
+		kind: "query";
+		input: null;
+		output: string;
+		error: never;
+	};
+	profile: {
+		kind: "query";
+		input: null;
+		output: string;
+		error: AppError;
+		context: {
+			auth: ContextHeaderValue<"auth">;
+			tenant: ContextHeaderValue<"tenant"> | null;
+		};
+		middlewareError: AuthMwError;
+	};
+	update: AuthProcedure<"mutation", { name: string }>;
+	feed: AuthProcedure<"subscription">;
+};
+
+const ctxHeaders = {
+	auth: "authorization",
+	tenant: "x-tenant-id",
+} as const;
+
+function contextClient(options: Omit<HttpTransportOptions, "url">) {
+	return createClient<ContextProcedures>({
+		contextHeaders: ctxHeaders,
+		transport: httpTransport({ url: "/rspc", ...options }),
+	});
+}
+
+describe("ContextHeader & RspcMiddlewareError (CTX-06, CTX-07, ENV-01)", () => {
+	it("resolves static shorthand and dynamic value({ signal }) concurrently and strips contextHeaders from static/call headers", async () => {
+		const seenHeaders: Headers[] = [];
+		const seenSignals: (AbortSignal | undefined)[] = [];
+
+		// Barrier proving headers() and both context value() callbacks start concurrently (Promise.all).
+		let started = 0;
+		let releaseBarrier: () => void = () => {};
+		const barrier = new Promise<void>((resolve) => {
+			releaseBarrier = resolve;
+		});
+		const bump = async () => {
+			started += 1;
+			if (started === 3) releaseBarrier();
+			await barrier;
+		};
+
+		const client = contextClient({
+			headers: async () => {
+				await bump();
+				return {
+					Authorization: "Bearer STALE_STATIC_MUST_BE_STRIPPED",
+					"X-Tenant-Id": "STALE_TENANT_MUST_BE_STRIPPED",
+					"X-Custom": "keep-me",
+				};
+			},
+			fetch: async (_url, init) => {
+				seenHeaders.push(new Headers(init?.headers));
+				return jsonResponse({ type: "ok", data: "ok" });
+			},
+		});
+
+		const ac = new AbortController();
+		const auth = contextHeader("auth", {
+			id: "user_1",
+			value: async ({ signal }) => {
+				seenSignals.push(signal);
+				await bump();
+				return "Bearer fresh-token";
+			},
+		});
+		const tenant = contextHeader("tenant", {
+			id: "org_1",
+			value: async ({ signal }) => {
+				seenSignals.push(signal);
+				await bump();
+				return "org_1";
+			},
+		});
+
+		await client.profile.query(null, {
+			signal: ac.signal,
+			headers: {
+				authorization: "Bearer CALL_HEADER_MUST_BE_STRIPPED",
+				"x-other": "yes",
+			},
+			context: { auth, tenant },
+		});
+
+		expect(seenSignals).toEqual([ac.signal, ac.signal]);
+		expect(seenHeaders[0]?.get("authorization")).toBe("Bearer fresh-token");
+		expect(seenHeaders[0]?.get("x-tenant-id")).toBe("org_1");
+		expect(seenHeaders[0]?.get("x-custom")).toBe("keep-me");
+		expect(seenHeaders[0]?.get("x-other")).toBe("yes");
+
+		// Static shorthand + optional null: stripped even when tenant is null or procedure has no context!
+		const simpleClient = contextClient({
+			headers: {
+				Authorization: "Bearer SMUGGLED",
+				"X-Tenant-Id": "SMUGGLED_TENANT",
+			},
+			fetch: async (_url, init) => {
+				seenHeaders.push(new Headers(init?.headers));
+				return jsonResponse({ type: "ok", data: "ok" });
+			},
+		});
+
+		await simpleClient.publicPing.query();
+		expect(seenHeaders[1]?.get("authorization")).toBeNull();
+		expect(seenHeaders[1]?.get("x-tenant-id")).toBeNull();
+
+		await simpleClient.profile.query(null, {
+			context: {
+				auth: contextHeader("auth", "Bearer static-shorthand"),
+				tenant: null,
+			},
+		});
+		expect(seenHeaders[2]?.get("authorization")).toBe(
+			"Bearer static-shorthand",
+		);
+		expect(seenHeaders[2]?.get("x-tenant-id")).toBeNull();
+	});
+
+	it("rethrows value() errors unchanged and rejects empty/non-string values locally with ContextHeader (CTX-07)", async () => {
+		expect(() =>
+			contextHeader("auth", { id: "", value: () => "Bearer x" }),
+		).toThrow(TypeError);
+		expect(() => contextHeader("tenant", "")).toThrow(TypeError);
+
+		const fetchSpy = vi.fn(async () =>
+			jsonResponse({ type: "ok", data: "never" }),
+		);
+		const client = contextClient({ fetch: fetchSpy });
+
+		class SessionExpiredError extends Error {}
+		const sessionErr = new SessionExpiredError("re-login required");
+		const failingAuth = contextHeader("auth", {
+			id: "user_1",
+			value: async () => {
+				throw sessionErr;
+			},
+		});
+
+		await expect(
+			client.profile.query(null, {
+				context: { auth: failingAuth, tenant: null },
+			}),
+		).rejects.toBe(sessionErr);
+		expect(fetchSpy).not.toHaveBeenCalled();
+
+		const emptyAuth = contextHeader("auth", {
+			id: "user_1",
+			value: async () => "",
+		});
+		try {
+			await client.profile.query(null, {
+				context: { auth: emptyAuth, tenant: null },
+			});
+			expect.unreachable("empty context value must reject");
+		} catch (err) {
+			expect(err).toBeInstanceOf(RspcFrameworkError);
+			if (err instanceof RspcFrameworkError) {
+				expect(err.code).toBe("ContextHeader");
+				expect(err.status).toBe(0);
+			}
+		}
+		expect(fetchSpy).not.toHaveBeenCalled();
+	});
+
+	it("parses middleware_error into RspcMiddlewareError on unary and SSE calls", async () => {
+		const unaryClient = contextClient({
+			fetch: async () =>
+				jsonResponse(
+					{ type: "middleware_error", error: { code: "Forbidden" } },
+					403,
+				),
+		});
+
+		try {
+			await unaryClient.profile.query(null, {
+				context: {
+					auth: contextHeader("auth", "Bearer tok"),
+					tenant: null,
+				},
+			});
+			expect.unreachable("should throw RspcMiddlewareError");
+		} catch (err) {
+			expect(err).toBeInstanceOf(RspcError);
+			expect(err).toBeInstanceOf(RspcMiddlewareError);
+			expect(isRspcError(err)).toBe(true);
+			if (
+				isRspcError<AppError, AuthMwError>(err) &&
+				err.kind === "middleware"
+			) {
+				expect(err.status).toBe(403);
+				expect(err.error).toEqual({ code: "Forbidden" });
+			} else {
+				expect.unreachable("expected middleware error");
+			}
+		}
+
+		// SSE terminal middleware_error
+		const sseClient = contextClient({
+			fetch: async () =>
+				sseResponse([
+					new TextEncoder().encode(
+						'data: {"type":"middleware_error","error":{"code":"Expired"}}\n\n',
+					),
+				]),
+		});
+
+		const sseErr = await new Promise<unknown>((resolve) => {
+			sseClient.feed.subscribe(null, {
+				context: { auth: contextHeader("auth", "Bearer expired") },
+				onError: (e) => resolve(e),
+			});
+		});
+		expect(sseErr).toBeInstanceOf(RspcMiddlewareError);
+		if (
+			isRspcError<AppError, AuthMwError>(sseErr) &&
+			sseErr.kind === "middleware"
+		) {
+			expect(sseErr.error).toEqual({ code: "Expired" });
+			expect(sseErr.status).toBe(200);
+		} else {
+			expect.unreachable("expected middleware error from SSE");
+		}
+	});
+
+	it("enforces compile-time ContextHeader safety", () => {
+		const transport = httpTransport({
+			url: "/rspc",
+			fetch: async () => jsonResponse({ type: "ok", data: "ok" }),
+		});
+
+		function _typeChecks() {
+			// @ts-expect-error contextHeaders is required when router declares context header
+			createClient<ContextProcedures>({ transport });
+
+			const client = createClient<ContextProcedures>({
+				transport,
+				contextHeaders: ctxHeaders,
+			});
+
+			const auth = contextHeader("auth", "Bearer ok");
+			const tenant = contextHeader("tenant", "org_1");
+
+			// @ts-expect-error missing context on context-requiring procedure
+			client.profile.query(null);
+			// @ts-expect-error raw string rejected instead of ContextHeaderValue
+			client.profile.query(null, { context: { auth: "Bearer raw", tenant } });
+			// @ts-expect-error wrong key brand rejected
+			client.profile.query(null, { context: { auth: tenant, tenant: null } });
+			// @ts-expect-error null rejected for required context key
+			client.profile.query(null, { context: { auth: null, tenant: null } });
+			// @ts-expect-error context rejected on procedure without context header
+			client.publicPing.query(null, { context: { auth } });
+
+			// Valid calls compile cleanly
+			void client.profile.query(null, { context: { auth, tenant: null } });
+			void client.update.mutate({ name: "Ada" }, { context: { auth } });
+			void client.feed.subscribe(null, {
+				context: { auth },
+				onError: (err) => {
+					if (err.kind === "middleware") {
+						const _code: "Expired" | "Forbidden" = err.error.code;
+						void _code;
+					}
+				},
+			});
+		}
+
+		expect(typeof _typeChecks).toBe("function");
 	});
 });

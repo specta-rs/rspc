@@ -1,9 +1,12 @@
 import {
+	type ContextHeaderValue,
+	contextHeader,
 	createClient,
 	type FetchLike,
 	httpTransport,
 	isRspcError,
 	type RspcError,
+	RspcMiddlewareError,
 } from "@rspc/client";
 import {
 	type InfiniteData,
@@ -143,7 +146,7 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 			"version",
 			{ type: "query" },
 		]);
-		expect(rspc.version.queryKey(null)).toEqual([
+		expect(rspc.version.queryKey({ input: null })).toEqual([
 			"rspc",
 			"version",
 			{ type: "query" },
@@ -154,17 +157,17 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 		expect(queryClient.getQueryData(rspc.version.queryKey())).toBe("0.5.0");
 
 		const u1 = await queryClient.fetchQuery(
-			rspc.users.get.queryOptions({ id: 1 }),
+			rspc.users.get.queryOptions({ input: { id: 1 } }),
 		);
 		const u2 = await queryClient.fetchQuery(
-			rspc.users.get.queryOptions({ id: 2 }),
+			rspc.users.get.queryOptions({ input: { id: 2 } }),
 		);
 		expect(u1.name).toBe("user-1-v1");
 		expect(u2.name).toBe("user-2-v2");
 
 		// DataTag lets getQueryData/setQueryData infer User directly
 		const cached1 = queryClient.getQueryData(
-			rspc.users.get.queryKey({ id: 1 }),
+			rspc.users.get.queryKey({ input: { id: 1 } }),
 		);
 		expectTypeOf(cached1).toEqualTypeOf<User | undefined>();
 		expect(cached1).toEqual(u1);
@@ -172,11 +175,11 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 		// Invalidating `users` namespace marks BOTH users.get queries stale, not `version`
 		await queryClient.invalidateQueries(rspc.users.pathFilter());
 		expect(
-			queryClient.getQueryState(rspc.users.get.queryKey({ id: 1 }))
+			queryClient.getQueryState(rspc.users.get.queryKey({ input: { id: 1 } }))
 				?.isInvalidated,
 		).toBe(true);
 		expect(
-			queryClient.getQueryState(rspc.users.get.queryKey({ id: 2 }))
+			queryClient.getQueryState(rspc.users.get.queryKey({ input: { id: 2 } }))
 				?.isInvalidated,
 		).toBe(true);
 		expect(
@@ -215,7 +218,9 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 			{ type: "mutation" },
 		]);
 		const observer = new MutationObserver(queryClient, mutOpts);
-		expect(await observer.mutate({ email: "ada@example.com" })).toBe(true);
+		expect(await observer.mutate({ input: { email: "ada@example.com" } })).toBe(
+			true,
+		);
 		expect(seenUrls).toEqual(["http://test/rspc/newsletter.subscribe"]);
 
 		// N3: typo or non-util call throws a clear error instead of returning undefined silently
@@ -255,13 +260,14 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 		});
 
 		const rspc = createTanstackQueryUtils(client);
-		const opts = rspc.version.queryOptions(undefined, {
+		const opts = rspc.version.queryOptions({
 			rspc: { method: "POST", headers: { "X-Trace": "abc" } },
 			staleTime: 1000,
 		});
 
 		// `rspc` option must not leak into TanStack Query options object
 		expect("rspc" in opts).toBe(false);
+		expect("input" in opts).toBe(false);
 		expect(opts.staleTime).toBe(1000);
 
 		const queryClient = new QueryClient();
@@ -297,16 +303,10 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 		const foreignSkipped = rspc.users.get.queryOptions(foreignSkip);
 		expect(foreignSkipped.queryFn).toBe(foreignSkip);
 
-		const skippedInf = rspc.users.list.infiniteQueryOptions({
-			input: skipToken,
-			initialPageParam: null as string | null,
-			getNextPageParam: (p) => p.nextCursor,
-		});
-		expect(skippedInf.queryFn).toBe(skipToken);
+		const skippedInfDirect = rspc.users.list.infiniteQueryOptions(skipToken);
+		expect(skippedInfDirect.queryFn).toBe(skipToken);
 
-		const sub = rspc.events.ticks.subscribe(foreignSkip, {
-			onData: vi.fn(),
-		});
+		const sub = rspc.events.ticks.subscribe(foreignSkip);
 		sub.unsubscribe();
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
@@ -386,11 +386,11 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 			rspc.users.create.mutationOptions(),
 		);
 
-		const created = await observer.mutate({ name: "Ada" });
+		const created = await observer.mutate({ input: { name: "Ada" } });
 		expect(created).toEqual({ id: 9, name: "Ada" });
 
 		try {
-			await observer.mutate({ name: "" });
+			await observer.mutate({ input: { name: "" } });
 			expect.unreachable("should fail");
 		} catch (err) {
 			expect(isRspcError<AppError>(err) && err.kind === "domain").toBe(true);
@@ -409,13 +409,13 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 		const tenantB = createTanstackQueryUtils(client, { baseKey: ["tenant-b"] });
 
 		expect(tenantA.pathKey()).toEqual(["tenant-a"]);
-		expect(tenantA.users.get.queryKey({ id: 1 })).toEqual([
+		expect(tenantA.users.get.queryKey({ input: { id: 1 } })).toEqual([
 			"tenant-a",
 			"users",
 			"get",
 			{ type: "query", input: { id: 1 } },
 		]);
-		expect(tenantB.users.get.queryKey({ id: 1 })).toEqual([
+		expect(tenantB.users.get.queryKey({ input: { id: 1 } })).toEqual([
 			"tenant-b",
 			"users",
 			"get",
@@ -512,24 +512,28 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 
 		// 1. Default array accumulation + DataTag-typed getQueryData
 		const first = await queryClient.fetchQuery(
-			rspc.events.ticks.streamedQueryOptions(3),
+			rspc.events.ticks.streamedQueryOptions({ input: 3 }),
 		);
 		expect(first).toEqual([10, 11, 12]);
 		const cached = queryClient.getQueryData(
-			rspc.events.ticks.streamedQueryKey(3),
+			rspc.events.ticks.streamedQueryKey({ input: 3 }),
 		);
 		expectTypeOf(cached).toEqualTypeOf<number[] | undefined>();
 		expect(cached).toEqual([10, 11, 12]);
 
 		// 2. refetchMode: "append" appends subsequent stream items onto existing cache data
 		const appended = await queryClient.fetchQuery(
-			rspc.events.ticks.streamedQueryOptions(3, { refetchMode: "append" }),
+			rspc.events.ticks.streamedQueryOptions({
+				input: 3,
+				refetchMode: "append",
+			}),
 		);
 		expect(appended).toEqual([10, 11, 12, 20, 21, 22]);
 
 		// 3. Custom reducer + initialValue folds streamed items into a scalar
 		const sum = await queryClient.fetchQuery(
-			rspc.events.ticks.streamedQueryOptions(2, {
+			rspc.events.ticks.streamedQueryOptions({
+				input: 2,
 				initialValue: 100,
 				reducer: (acc: number, chunk: number) => acc + chunk,
 			}),
@@ -551,7 +555,9 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 
 		// 5. Mid-stream domain error rejects with typed RspcError
 		await expect(
-			queryClient.fetchQuery(rspc.events.ticks.streamedQueryOptions(-1)),
+			queryClient.fetchQuery(
+				rspc.events.ticks.streamedQueryOptions({ input: -1 }),
+			),
 		).rejects.toSatisfy(
 			(err: unknown) =>
 				isRspcError<AppError>(err) &&
@@ -561,11 +567,11 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 
 		// 6. Cancelling a streaming query aborts the underlying SSE fetch
 		const pending = queryClient.fetchQuery(
-			rspc.events.ticks.streamedQueryOptions(99),
+			rspc.events.ticks.streamedQueryOptions({ input: 99 }),
 		);
 		await new Promise((r) => setTimeout(r, 20));
 		await queryClient.cancelQueries({
-			queryKey: rspc.events.ticks.streamedQueryKey(99),
+			queryKey: rspc.events.ticks.streamedQueryKey({ input: 99 }),
 		});
 		await pending.catch(() => {});
 		expect(abortCount).toBeGreaterThanOrEqual(1);
@@ -578,32 +584,37 @@ function useTypeChecks(
 	maybeId: number | undefined,
 ) {
 	// Standard useQuery: data is User | undefined, error is RspcError<AppError> | null
-	const q1 = useQuery(rspc.users.get.queryOptions({ id: 1 }));
+	const q1 = useQuery(rspc.users.get.queryOptions({ input: { id: 1 } }));
 	expectTypeOf(q1.data).toEqualTypeOf<User | undefined>();
 	expectTypeOf(q1.error).toEqualTypeOf<RspcError<AppError> | null>();
 
 	// Defined initialData: data is User (never undefined!)
 	const q2 = useQuery(
-		rspc.users.get.queryOptions(
-			{ id: 1 },
-			{ initialData: { id: 1, name: "Fallback" } },
-		),
+		rspc.users.get.queryOptions({
+			input: { id: 1 },
+			initialData: { id: 1, name: "Fallback" },
+		}),
 	);
 	expectTypeOf(q2.data).toEqualTypeOf<User>();
 
 	// With select: data is string | undefined
 	const q3 = useQuery(
-		rspc.users.get.queryOptions({ id: 1 }, { select: (user) => user.name }),
+		rspc.users.get.queryOptions({
+			input: { id: 1 },
+			select: (user) => user.name,
+		}),
 	);
 	expectTypeOf(q3.data).toEqualTypeOf<string | undefined>();
 
-	// With skipToken: accepted by useQuery
+	// With opts | skipToken: accepted by useQuery and preserves `select` inference
 	const q4 = useQuery(
 		rspc.users.get.queryOptions(
-			maybeId !== undefined ? { id: maybeId } : skipToken,
+			maybeId !== undefined
+				? { input: { id: maybeId }, select: (user) => user.name }
+				: skipToken,
 		),
 	);
-	expectTypeOf(q4.data).toEqualTypeOf<User | undefined>();
+	expectTypeOf(q4.data).toEqualTypeOf<string | undefined>();
 
 	// Null-input query with 0 args + useSuspenseQuery
 	const sq = useSuspenseQuery(rspc.version.queryOptions());
@@ -642,28 +653,30 @@ function useTypeChecks(
 	);
 	expectTypeOf(siq.data).toEqualTypeOf<InfiniteData<PostPage, string | null>>();
 
-	// Mutation with required input, null input (0 args), and nullable `T | null` input (0 args or value — I7!)
+	// Mutation with uniform `{ input }` variables (and 0-arg `mutate()` for unit/nullable inputs)
 	const m1 = useMutation(rspc.users.create.mutationOptions());
-	m1.mutate({ name: "Ada" });
+	m1.mutate({ input: { name: "Ada" } });
 	expectTypeOf(m1.data).toEqualTypeOf<User | undefined>();
 	expectTypeOf(m1.error).toEqualTypeOf<RspcError<AppError> | null>();
 
 	const m2 = useMutation(rspc.users.reset.mutationOptions());
 	m2.mutate();
+	m2.mutate({ input: null });
 	expectTypeOf(m2.data).toEqualTypeOf<boolean | undefined>();
 
 	const m3 = useMutation(rspc.users.maybeUpdate.mutationOptions());
 	m3.mutate();
-	m3.mutate(null);
-	m3.mutate({ note: "hi" });
+	m3.mutate({ input: null });
+	m3.mutate({ input: { note: "hi" } });
 
 	// Streamed subscription query options: default array, custom reducer, skipToken, Suspense
-	const st1 = useQuery(rspc.events.ticks.streamedQueryOptions(5));
+	const st1 = useQuery(rspc.events.ticks.streamedQueryOptions({ input: 5 }));
 	expectTypeOf(st1.data).toEqualTypeOf<number[] | undefined>();
 	expectTypeOf(st1.error).toEqualTypeOf<RspcError<AppError> | null>();
 
 	const st2 = useQuery(
-		rspc.events.ticks.streamedQueryOptions(5, {
+		rspc.events.ticks.streamedQueryOptions({
+			input: 5,
 			initialValue: 0,
 			reducer: (acc, chunk) => acc + chunk,
 		}),
@@ -672,12 +685,14 @@ function useTypeChecks(
 
 	const stSkip = useQuery(
 		rspc.events.ticks.streamedQueryOptions(
-			maybeId !== undefined ? maybeId : skipToken,
+			maybeId !== undefined ? { input: maybeId } : skipToken,
 		),
 	);
 	expectTypeOf(stSkip.data).toEqualTypeOf<number[] | undefined>();
 
-	const stSusp = useSuspenseQuery(rspc.events.ticks.streamedQueryOptions(5));
+	const stSusp = useSuspenseQuery(
+		rspc.events.ticks.streamedQueryOptions({ input: 5 }),
+	);
 	expectTypeOf(stSusp.data).toEqualTypeOf<number[]>();
 
 	// @ts-expect-error skipToken is disallowed in useSuspenseQuery for streamed queries
@@ -689,3 +704,386 @@ describe("@rspc/tanstack-query type-level compatibility with @tanstack/react-que
 		expect(typeof useTypeChecks).toBe("function");
 	});
 });
+
+type AuthMwError = { code: "Expired" } | { code: "Forbidden" };
+
+type AuthProcedure<Kind, Input = null, Output = string> = {
+	kind: Kind;
+	input: Input;
+	output: Output;
+	error: AppError;
+	context: { auth: ContextHeaderValue<"auth"> };
+	middlewareError: AuthMwError;
+};
+
+type ContextTestProcedures = {
+	publicInfo: {
+		kind: "query";
+		input: null;
+		output: string;
+		error: AppError;
+	};
+	publicEchoEnvelope: {
+		kind: "mutation";
+		input: { input: string; context: { auth: null } };
+		output: { input: string; context: { auth: null } };
+		error: AppError;
+	};
+	ctx: {
+		profile: {
+			kind: "query";
+			input: null;
+			output: string;
+			error: AppError;
+			context: {
+				auth: ContextHeaderValue<"auth">;
+				tenant: ContextHeaderValue<"tenant"> | null;
+			};
+			middlewareError: AuthMwError;
+		};
+		feed: AuthProcedure<"query", { cursor: string | null }, PostPage>;
+		update: AuthProcedure<"mutation", { name: string }>;
+		ping: AuthProcedure<"mutation">;
+		stream: AuthProcedure<"subscription">;
+	};
+};
+
+const testContextHeaders = {
+	auth: "authorization",
+	tenant: "x-tenant-id",
+} as const;
+
+describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
+	it("keys caches by identity id (never tokens), rotates value() on refetch, supports skipToken, and unpacks mutation variables", async () => {
+		let tokenSeq = 0;
+		const seenAuthHeaders: (string | null)[] = [];
+		const valueSpy = vi.fn(async () => {
+			tokenSeq += 1;
+			return `Bearer token-${tokenSeq}`;
+		});
+
+		const mockFetch: FetchLike = async (input, init) => {
+			const url = String(input);
+			const headers = new Headers(init?.headers);
+			const auth = headers.get("authorization");
+			const tenant = headers.get("x-tenant-id");
+			seenAuthHeaders.push(auth);
+
+			if (url.includes("/ctx.profile")) {
+				if (auth === "Bearer forbidden") {
+					return jsonResponse(
+						{ type: "middleware_error", error: { code: "Forbidden" } },
+						403,
+					);
+				}
+				return jsonResponse({
+					type: "ok",
+					data: `${auth}:${tenant ?? "none"}`,
+				});
+			}
+			if (url.includes("/ctx.update")) {
+				const body = JSON.parse(String(init?.body)) as { name: string };
+				return jsonResponse({
+					type: "ok",
+					data: `${auth}:${body.name}`,
+				});
+			}
+			if (url.includes("/ctx.ping")) {
+				return jsonResponse({
+					type: "ok",
+					data: `pong:${auth}`,
+				});
+			}
+			if (url.includes("/publicEchoEnvelope")) {
+				return jsonResponse({
+					type: "ok",
+					data: JSON.parse(String(init?.body)),
+				});
+			}
+			return jsonResponse({ type: "ok", data: "public" });
+		};
+
+		const client = createClient<ContextTestProcedures>({
+			contextHeaders: testContextHeaders,
+			transport: httpTransport({ url: "/rspc", fetch: mockFetch }),
+		});
+		const rspc = createTanstackQueryUtils(client);
+		const queryClient = new QueryClient();
+
+		const aliceAuth = contextHeader("auth", {
+			id: "user_alice",
+			value: valueSpy,
+		});
+		const bobAuth = contextHeader("auth", {
+			id: "user_bob",
+			value: async () => "Bearer bob-tok",
+		});
+		const org1 = contextHeader("tenant", "org_1");
+
+		const aliceOpts = { context: { auth: aliceAuth, tenant: org1 } };
+		const bobOpts = { context: { auth: bobAuth, tenant: null } };
+
+		// Key construction MUST embed stable ids and MUST NOT call value()!
+		const aliceKey = rspc.ctx.profile.queryKey(aliceOpts);
+		expect(aliceKey).toEqual([
+			"rspc",
+			"ctx",
+			"profile",
+			{ type: "query", context: { auth: "user_alice", tenant: "org_1" } },
+		]);
+		expect(valueSpy).not.toHaveBeenCalled();
+
+		// Cache isolation across identities: Alice and Bob cache separately in one QueryClient!
+		const alice1 = await queryClient.fetchQuery(
+			rspc.ctx.profile.queryOptions(aliceOpts),
+		);
+		const bob1 = await queryClient.fetchQuery(
+			rspc.ctx.profile.queryOptions(bobOpts),
+		);
+		expect(alice1).toBe("Bearer token-1:org_1");
+		expect(bob1).toBe("Bearer bob-tok:none");
+		expect(queryClient.getQueryData(rspc.ctx.profile.queryKey(aliceOpts))).toBe(
+			"Bearer token-1:org_1",
+		);
+		expect(queryClient.getQueryData(rspc.ctx.profile.queryKey(bobOpts))).toBe(
+			"Bearer bob-tok:none",
+		);
+
+		// Invalidating via pathFilter invalidates across ALL identities and calls fresh value()!
+		await queryClient.invalidateQueries(rspc.ctx.pathFilter());
+		const alice2 = await queryClient.fetchQuery(
+			rspc.ctx.profile.queryOptions(aliceOpts),
+		);
+		expect(alice2).toBe("Bearer token-2:org_1");
+		expect(valueSpy).toHaveBeenCalledTimes(2);
+
+		// Native queryOptions(skipToken) skips fetch without requiring context!
+		const skipped = rspc.ctx.profile.queryOptions(skipToken);
+		expect(skipped.queryFn).toBe(skipToken);
+		expect(skipped.queryKey).toEqual([
+			"rspc",
+			"ctx",
+			"profile",
+			{ type: "query", skipped: true },
+		]);
+
+		// streamedQueryKey & streamedQueryOptions embed context ids without calling value()
+		const streamKey = rspc.ctx.stream.streamedQueryKey({
+			context: { auth: aliceAuth },
+		});
+		expect(streamKey).toEqual([
+			"rspc",
+			"ctx",
+			"stream",
+			{ type: "streamed", context: { auth: "user_alice" } },
+		]);
+		expect(valueSpy).toHaveBeenCalledTimes(2);
+
+		const skippedStream = rspc.ctx.stream.streamedQueryOptions(skipToken);
+		expect(skippedStream.queryFn).toBe(skipToken);
+		expect(skippedStream.queryKey).toEqual([
+			"rspc",
+			"ctx",
+			"stream",
+			{ type: "streamed", skipped: true },
+		]);
+
+		// Middleware error surfaces as RspcMiddlewareError
+		const forbiddenAuth = contextHeader("auth", {
+			id: "user_forbidden",
+			value: async () => "Bearer forbidden",
+		});
+		try {
+			await queryClient.fetchQuery(
+				rspc.ctx.profile.queryOptions({
+					context: { auth: forbiddenAuth, tenant: null },
+				}),
+			);
+			expect.unreachable("should reject with middleware error");
+		} catch (err) {
+			expect(err).toBeInstanceOf(RspcMiddlewareError);
+			if (
+				isRspcError<AppError, AuthMwError>(err) &&
+				err.kind === "middleware"
+			) {
+				expect(err.status).toBe(403);
+				expect(err.error).toEqual({ code: "Forbidden" });
+			}
+		}
+
+		// Mutation with { input, context } and unit-input { context } shorthand
+		const updateMut = new MutationObserver(
+			queryClient,
+			rspc.ctx.update.mutationOptions(),
+		);
+		expect(
+			await updateMut.mutate({
+				input: { name: "Grace" },
+				context: { auth: bobAuth },
+			}),
+		).toBe("Bearer bob-tok:Grace");
+
+		const pingMut = new MutationObserver(
+			queryClient,
+			rspc.ctx.ping.mutationOptions(),
+		);
+		expect(await pingMut.mutate({ context: { auth: bobAuth } })).toBe(
+			"pong:Bearer bob-tok",
+		);
+
+		// Context-free mutation whose input happens to have `{ input, context: { auth: null } }`
+		// is passed through untouched with zero shape guessing!
+		const echoMut = new MutationObserver(
+			queryClient,
+			rspc.publicEchoEnvelope.mutationOptions(),
+		);
+		const trickyPayload = { input: "hello", context: { auth: null } } as const;
+		expect(await echoMut.mutate({ input: trickyPayload })).toEqual(
+			trickyPayload,
+		);
+	});
+
+	it("enforces compile-time ContextHeader + RspcMiddlewareError types with @tanstack/react-query v5", () => {
+		expect(typeof useCtxTypeChecks).toBe("function");
+	});
+});
+
+// Compile-time check only — never executes React hooks outside a component.
+function useCtxTypeChecks(
+	rspc: ReturnType<typeof createTanstackQueryUtils<ContextTestProcedures>>,
+	auth: ContextHeaderValue<"auth">,
+	maybeAuth: ContextHeaderValue<"auth"> | undefined,
+) {
+	// Active context -> RspcError<AppError, AuthMwError> | null, compatible with useSuspenseQuery
+	const q = useQuery(
+		rspc.ctx.profile.queryOptions({
+			context: { auth, tenant: null },
+		}),
+	);
+	expectTypeOf(q.data).toEqualTypeOf<string | undefined>();
+	expectTypeOf(q.error).toEqualTypeOf<RspcError<
+		AppError,
+		AuthMwError
+	> | null>();
+
+	const sq = useSuspenseQuery(
+		rspc.ctx.profile.queryOptions({
+			context: { auth, tenant: null },
+		}),
+	);
+	expectTypeOf(sq.data).toEqualTypeOf<string>();
+
+	// Single-expression opts | skipToken works in useQuery and preserves `select` inference
+	const skippedQ = useQuery(
+		rspc.ctx.profile.queryOptions(
+			maybeAuth
+				? {
+						context: { auth: maybeAuth, tenant: null },
+						select: (s) => s.length,
+						staleTime: 60_000,
+					}
+				: skipToken,
+		),
+	);
+	expectTypeOf(skippedQ.data).toEqualTypeOf<number | undefined>();
+	expectTypeOf(skippedQ.error).toEqualTypeOf<RspcError<
+		AppError,
+		AuthMwError
+	> | null>();
+
+	useSuspenseQuery(
+		// @ts-expect-error useSuspenseQuery rejects skipToken
+		rspc.ctx.profile.queryOptions(skipToken),
+	);
+
+	useSuspenseQuery(
+		// @ts-expect-error useSuspenseQuery rejects conditional opts | skipToken
+		rspc.ctx.profile.queryOptions(
+			maybeAuth ? { context: { auth: maybeAuth, tenant: null } } : skipToken,
+		),
+	);
+
+	// @ts-expect-error context does not accept skipToken — use queryOptions(auth ? { context } : skipToken)
+	rspc.ctx.profile.queryOptions({ context: skipToken });
+
+	// @ts-expect-error missing context on context-requiring queryOptions
+	rspc.ctx.profile.queryOptions({});
+
+	// Infinite query: supports opts | skipToken; context rejects skipToken
+	const skippedInf = useInfiniteQuery(
+		rspc.ctx.feed.infiniteQueryOptions(
+			maybeAuth
+				? {
+						input: (cursor: string | null) => ({ cursor }),
+						context: { auth: maybeAuth },
+						initialPageParam: null as string | null,
+						getNextPageParam: (p) => p.nextCursor,
+					}
+				: skipToken,
+		),
+	);
+	expectTypeOf(skippedInf.data).toEqualTypeOf<
+		InfiniteData<PostPage, string | null> | undefined
+	>();
+	rspc.ctx.feed.infiniteQueryOptions(skipToken);
+	rspc.ctx.feed.infiniteQueryOptions({
+		input: (cursor: string | null) => ({ cursor }),
+		initialPageParam: null as string | null,
+		getNextPageParam: () => undefined,
+		// @ts-expect-error context does not accept skipToken on infiniteQueryOptions
+		context: skipToken,
+	});
+
+	// @ts-expect-error context is disallowed on mutationOptions (pass at mutate time instead)
+	rspc.ctx.update.mutationOptions({ context: { auth } });
+
+	// @ts-expect-error context is disallowed on procedure without context header
+	rspc.publicInfo.queryOptions({ context: { auth } });
+
+	// Mutations require { input, context } (and optional input for unit procedures)
+	const mUpdate = useMutation(rspc.ctx.update.mutationOptions());
+	mUpdate.mutate({ input: { name: "Ada" }, context: { auth } });
+	expectTypeOf(mUpdate.error).toEqualTypeOf<RspcError<
+		AppError,
+		AuthMwError
+	> | null>();
+
+	const mPing = useMutation(rspc.ctx.ping.mutationOptions());
+	mPing.mutate({ context: { auth } });
+
+	// Streamed query options with ContextHeader thread RspcError<AppError, AuthMwError> and require context
+	const sqStream = useQuery(
+		rspc.ctx.stream.streamedQueryOptions({ context: { auth } }),
+	);
+	expectTypeOf(sqStream.data).toEqualTypeOf<string[] | undefined>();
+	expectTypeOf(sqStream.error).toEqualTypeOf<RspcError<
+		AppError,
+		AuthMwError
+	> | null>();
+
+	const sqStreamSkipped = useQuery(
+		rspc.ctx.stream.streamedQueryOptions(
+			maybeAuth ? { context: { auth: maybeAuth } } : skipToken,
+		),
+	);
+	expectTypeOf(sqStreamSkipped.data).toEqualTypeOf<string[] | undefined>();
+
+	useSuspenseQuery(
+		// @ts-expect-error useSuspenseQuery rejects skipToken for streamedQueryOptions
+		rspc.ctx.stream.streamedQueryOptions(skipToken),
+	);
+
+	// @ts-expect-error context does not accept skipToken on streamedQueryOptions
+	rspc.ctx.stream.streamedQueryOptions({ context: skipToken });
+
+	// @ts-expect-error missing context on context-requiring streamedQueryOptions
+	rspc.ctx.stream.streamedQueryOptions({});
+
+	// subscribe accepts opts | skipToken, but rejects context: skipToken
+	rspc.ctx.stream.subscribe(skipToken);
+	rspc.ctx.stream.subscribe(
+		maybeAuth ? { context: { auth: maybeAuth }, onData: () => {} } : skipToken,
+	);
+	// @ts-expect-error context does not accept skipToken on subscribe
+	rspc.ctx.stream.subscribe({ context: skipToken });
+}

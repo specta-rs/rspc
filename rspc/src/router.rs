@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     panic::Location,
     sync::Arc,
@@ -9,7 +9,10 @@ use std::{
 
 use specta::Types as SpectaTypes;
 
-use rspc_procedure::{ConcurrencyLimit, ConcurrencyLimiter, ProcedurePolicy, Procedures};
+use rspc_procedure::{
+    is_reserved_header_name, is_valid_context_key, is_valid_header_name, ConcurrencyLimit,
+    ConcurrencyLimiter, ProcedurePolicy, Procedures,
+};
 
 use crate::{procedure::ErasedProcedure, types::TypesOrType, ProcedureKind, State, Types};
 
@@ -299,6 +302,9 @@ impl<TCtx> Router<TCtx> {
                 seen_flat.insert(full_key, proc.location);
             }
         }
+
+        validate_router_context_headers(&self.procedures, &mut self.errors);
+
         if !self.errors.is_empty() {
             return Err(self.errors);
         }
@@ -434,7 +440,60 @@ fn paths_overlap(a: &[Cow<'static, str>], b: &[Cow<'static, str>]) -> bool {
     min_len > 0 && a[..min_len] == b[..min_len]
 }
 
-/// Error returned by [`Router::build`] when procedure keys are duplicated or invalid.
+fn validate_router_context_headers<TCtx>(
+    procedures: &BTreeMap<Vec<Cow<'static, str>>, ErasedProcedure<TCtx>>,
+    errors: &mut Vec<RouterBuildError>,
+) {
+    let mut key_to_header = HashMap::new();
+    let mut header_to_key = HashMap::new();
+
+    for (path, proc) in procedures {
+        let mut invalid = |reason| {
+            errors.push(RouterBuildError::InvalidContextHeader {
+                path: path.clone(),
+                reason,
+                location: proc.location,
+            })
+        };
+        let mut seen_in_chain = HashSet::new();
+        for ctx in &proc.context_headers {
+            let (key, header) = (ctx.key, ctx.header);
+            if !is_valid_context_key(key) {
+                invalid(format!(
+                    "context header key '{key}' must be a valid non-reserved TypeScript identifier"
+                ));
+            }
+            if !is_valid_header_name(header) {
+                invalid(format!(
+                    "context header '{header}' must be a lowercase HTTP field name"
+                ));
+            } else if is_reserved_header_name(header) {
+                invalid(format!(
+                    "context header '{header}' is reserved or forbidden by Fetch"
+                ));
+            }
+            if !seen_in_chain.insert(key) {
+                invalid(format!(
+                    "context header key '{key}' is taken more than once in the same procedure chain"
+                ));
+            }
+            let prior_header = *key_to_header.entry(key).or_insert(header);
+            if prior_header != header {
+                invalid(format!(
+                    "context header key '{key}' is bound to conflicting headers '{prior_header}' and '{header}'"
+                ));
+            }
+            let prior_key = *header_to_key.entry(header).or_insert(key);
+            if prior_key != key {
+                invalid(format!(
+                    "context header '{header}' is bound to conflicting keys '{prior_key}' and '{key}'"
+                ));
+            }
+        }
+    }
+}
+
+/// Error returned by [`Router::build`] when procedure keys or context header declarations are invalid.
 #[derive(Clone, PartialEq, Eq)]
 pub enum RouterBuildError {
     /// Two procedures or nested routers conflict at the same path or flattened key.
@@ -448,6 +507,12 @@ pub enum RouterBuildError {
     InvalidProcedureKey {
         path: Vec<Cow<'static, str>>,
         reason: &'static str,
+        location: Location<'static>,
+    },
+    /// A [`crate::ContextHeader`] declaration violated `PROTOCOL.md` CTX-01.
+    InvalidContextHeader {
+        path: Vec<Cow<'static, str>>,
+        reason: String,
         location: Location<'static>,
     },
 }
@@ -476,6 +541,19 @@ impl RouterBuildError {
                 let mut full = vec![prefix];
                 full.extend(path);
                 Self::InvalidProcedureKey {
+                    path: full,
+                    reason,
+                    location,
+                }
+            }
+            Self::InvalidContextHeader {
+                path,
+                reason,
+                location,
+            } => {
+                let mut full = vec![prefix];
+                full.extend(path);
+                Self::InvalidContextHeader {
                     path: full,
                     reason,
                     location,
@@ -510,6 +588,19 @@ impl fmt::Debug for RouterBuildError {
             } => writeln!(
                 f,
                 "Invalid procedure key at path {:?}: {}. Location: {}:{}:{}",
+                path,
+                reason,
+                location.file(),
+                location.line(),
+                location.column()
+            ),
+            Self::InvalidContextHeader {
+                path,
+                reason,
+                location,
+            } => writeln!(
+                f,
+                "Invalid context header at path {:?}: {}. Location: {}:{}:{}",
                 path,
                 reason,
                 location.file(),

@@ -8,17 +8,19 @@
 use std::{collections::HashMap, sync::Arc};
 
 use rspc_http::{
-    apply_sse_headers, evaluate_head, format_panic, handle_immediate_error,
-    handle_immediate_error_with_limit,
+    apply_context_headers, apply_sse_headers, context_header_error_response, evaluate_head,
+    format_panic, handle_immediate_error, handle_immediate_error_with_limit,
     http::{header, HeaderMap, HeaderValue, Method, Request, Response, StatusCode},
     lookup_procedure, normalize_prefix, timeout_response, unavailable_response, BodyReader,
-    HeadDecision, SseFramer, UnaryCollector, UnaryStep, DEFAULT_BODY_LIMIT,
+    HeadDecision, HeaderMapLookup, SseFramer, UnaryCollector, UnaryStep, DEFAULT_BODY_LIMIT,
     DEFAULT_MAX_CONCURRENT_MUTATIONS, DEFAULT_RESPONSE_LIMIT, JSON_CACHE_CONTROL,
-    JSON_CONTENT_TYPE, SSE_CACHE_CONTROL, SSE_KEEPALIVE_COMMENT, SSE_X_ACCEL_BUFFERING,
+    JSON_CONTENT_TYPE, JSON_PRIVATE_CACHE_CONTROL, SSE_CACHE_CONTROL, SSE_KEEPALIVE_COMMENT,
+    SSE_X_ACCEL_BUFFERING,
 };
 use rspc_procedure::{
-    DynOutput, Procedure, ProcedureError, ProcedureKind, ProcedureStream, Procedures,
-    ResolverError, State,
+    ContextHeaderFailure, ContextHeaderParseError, ContextHeaderSpec, DynOutput, HeaderLookup,
+    HeaderLookupResult, Procedure, ProcedureError, ProcedureKind, ProcedureStream, Procedures,
+    RegisteredContextHeader, ResolverError, State,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -798,5 +800,162 @@ fn mutation_coverage_edge_cases_in_request_and_bounded_serializer() {
     assert!(
         !msg.contains("exceeded limit"),
         "serializer error must not be misclassified as limit exceeded: {msg}"
+    );
+}
+
+#[test]
+fn ctx_03_04_05_and_middleware_error_sans_io() {
+    // HeaderMapLookup: Missing, Single, Duplicate, InvalidBytes (CTX-03)
+    let mut map = HeaderMap::new();
+    assert!(matches!(
+        HeaderMapLookup(&map).lookup_header("authorization"),
+        HeaderLookupResult::Missing
+    ));
+
+    map.insert("authorization", HeaderValue::from_static("Bearer abc"));
+    assert!(matches!(
+        HeaderMapLookup(&map).lookup_header("authorization"),
+        HeaderLookupResult::Single("Bearer abc")
+    ));
+
+    map.append("authorization", HeaderValue::from_static("Bearer def"));
+    assert!(matches!(
+        HeaderMapLookup(&map).lookup_header("authorization"),
+        HeaderLookupResult::Duplicate
+    ));
+
+    let mut invalid_map = HeaderMap::new();
+    invalid_map.insert("x-raw", HeaderValue::from_bytes(&[0xff, 0xfe]).unwrap());
+    assert!(matches!(
+        HeaderMapLookup(&invalid_map).lookup_header("x-raw"),
+        HeaderLookupResult::InvalidBytes
+    ));
+
+    // context_header_error_response: 401/400/403, <400 clamps to 400, >=500 & panic -> 500 Internal
+    let (resp, log_err) = context_header_error_response(ContextHeaderFailure::Rejected(
+        ContextHeaderParseError::unauthorized("missing header"),
+    ));
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert!(log_err.is_none());
+    assert_eq!(
+        parse_json(&resp),
+        json!({ "type": "failure", "code": "ContextHeader", "message": "missing header" })
+    );
+
+    let (resp, log_err) = context_header_error_response(ContextHeaderFailure::Rejected(
+        ContextHeaderParseError::new(200, "weird status"),
+    ));
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert!(log_err.is_none());
+
+    let (resp, log_err) = context_header_error_response(ContextHeaderFailure::Rejected(
+        ContextHeaderParseError::new(503, "TOP_SECRET_PARSER_503"),
+    ));
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(log_err.unwrap().contains("TOP_SECRET_PARSER_503"));
+    assert!(!String::from_utf8_lossy(resp.body()).contains("TOP_SECRET"));
+
+    let (resp, log_err) = context_header_error_response(ContextHeaderFailure::Panicked(Box::new(
+        "TOP_SECRET_PARSER_PANIC",
+    )));
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(log_err.unwrap().contains("TOP_SECRET_PARSER_PANIC"));
+    assert!(!String::from_utf8_lossy(resp.body()).contains("TOP_SECRET"));
+
+    // apply_context_headers (CTX-05): private, no-store + Vary on GET, no Vary on POST
+    let specs = vec![
+        RegisteredContextHeader {
+            spec: ContextHeaderSpec {
+                key: "auth",
+                header: "authorization",
+                required: true,
+            },
+            parse: Arc::new(|_| Ok(Box::new(()))),
+        },
+        RegisteredContextHeader {
+            spec: ContextHeaderSpec {
+                key: "tenant",
+                header: "x-tenant-id",
+                required: false,
+            },
+            parse: Arc::new(|_| Ok(Box::new(()))),
+        },
+    ];
+    let mut get_headers = HeaderMap::new();
+    get_headers.insert(
+        header::VARY,
+        HeaderValue::from_static("Origin, Authorization"),
+    );
+    apply_context_headers(&mut get_headers, &Method::GET, &specs);
+    assert_eq!(
+        get_headers[header::CACHE_CONTROL],
+        JSON_PRIVATE_CACHE_CONTROL
+    );
+    assert_eq!(
+        get_headers[header::VARY],
+        "Origin, Authorization, x-tenant-id"
+    );
+
+    let mut post_headers = HeaderMap::new();
+    apply_context_headers(&mut post_headers, &Method::POST, &specs);
+    assert_eq!(
+        post_headers[header::CACHE_CONTROL],
+        JSON_PRIVATE_CACHE_CONTROL
+    );
+    assert!(post_headers.get(header::VARY).is_none());
+
+    // middleware_error in UnaryCollector, handle_immediate_error, and SseFramer
+    let mut collector = UnaryCollector::new();
+    let mw_err = ProcedureError::Middleware(
+        ResolverError::from_value(DomainErr { code: "FORBIDDEN" }).with_status(403),
+    );
+    let UnaryStep::Respond {
+        response,
+        log_error,
+    } = collector.on_next(Some(Err(mw_err)))
+    else {
+        panic!("expected Respond");
+    };
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(log_error.is_none());
+    assert_eq!(
+        parse_json(&response),
+        json!({ "type": "middleware_error", "error": { "code": "FORBIDDEN" } })
+    );
+
+    // Middleware error with status >= 500 becomes 500 Internal with log detail and no leak
+    let (resp, log_err) = handle_immediate_error(ProcedureError::Middleware(
+        ResolverError::from_value(DomainErr { code: "SECRET_500" }).with_status(502),
+    ));
+    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(log_err.unwrap().contains("502"));
+    assert!(!String::from_utf8_lossy(resp.body()).contains("SECRET_500"));
+
+    // SseFramer terminal middleware_error frame (and >=500 -> Internal)
+    let mut framer = SseFramer::new();
+    let frame = framer
+        .on_next(Some(Err(ProcedureError::Middleware(
+            ResolverError::from_value(DomainErr { code: "EXPIRED" }).with_status(401),
+        ))))
+        .unwrap();
+    assert!(frame.is_terminal);
+    assert!(frame.log_error.is_none());
+    assert_eq!(
+        frame.data,
+        r#"{"type":"middleware_error","error":{"code":"EXPIRED"}}"#
+    );
+    assert!(framer.on_next(None).is_none());
+
+    let mut framer_500 = SseFramer::new();
+    let frame = framer_500
+        .on_next(Some(Err(ProcedureError::Middleware(
+            ResolverError::from_value(DomainErr { code: "SECRET" }).with_status(500),
+        ))))
+        .unwrap();
+    assert!(frame.is_terminal);
+    assert!(frame.log_error.is_some());
+    assert_eq!(
+        frame.data,
+        r#"{"type":"failure","code":"Internal","message":"internal server error"}"#
     );
 }

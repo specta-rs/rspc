@@ -11,7 +11,13 @@ use std::{
 
 use serde::Deserializer;
 
-use crate::{DynInput, ProcedureError, ProcedureKind, ProcedureStream};
+use crate::{
+    context_header::{
+        parse_context_headers, ContextHeaderFailure, HeaderLookup, ParsedContextHeaders,
+        RegisteredContextHeader,
+    },
+    DynInput, ProcedureError, ProcedureKind, ProcedureStream,
+};
 
 /// Lock-free, runtime-agnostic concurrency limiter (`PROTOCOL.md` LIM-03).
 ///
@@ -132,11 +138,15 @@ impl ProcedurePolicy {
 
 // TODO: Discuss cancellation safety
 
+type ProcedureHandler<TCtx> =
+    Arc<dyn Fn(TCtx, DynInput, ParsedContextHeaders) -> ProcedureStream + Send + Sync>;
+
 /// A single type-erased operation that the server can execute.
 pub struct Procedure<TCtx> {
     kind: ProcedureKind,
     policy: ProcedurePolicy,
-    handler: Arc<dyn Fn(TCtx, DynInput) -> ProcedureStream + Send + Sync>,
+    context_headers: Arc<[RegisteredContextHeader]>,
+    handler: ProcedureHandler<TCtx>,
 
     #[cfg(debug_assertions)]
     handler_name: &'static str,
@@ -147,9 +157,21 @@ impl<TCtx> Procedure<TCtx> {
         kind: ProcedureKind,
         handler: F,
     ) -> Self {
+        Self::new_with_context_headers(kind, Vec::new(), move |ctx, input, _| handler(ctx, input))
+    }
+
+    /// Construct a [`Procedure`] with declared [`RegisteredContextHeader`] extractors.
+    pub fn new_with_context_headers<
+        F: Fn(TCtx, DynInput, ParsedContextHeaders) -> ProcedureStream + Send + Sync + 'static,
+    >(
+        kind: ProcedureKind,
+        context_headers: Vec<RegisteredContextHeader>,
+        handler: F,
+    ) -> Self {
         Self {
             kind,
             policy: ProcedurePolicy::default(),
+            context_headers: Arc::from(context_headers),
             handler: Arc::new(handler),
             #[cfg(debug_assertions)]
             handler_name: type_name::<F>(),
@@ -158,6 +180,22 @@ impl<TCtx> Procedure<TCtx> {
 
     pub fn kind(&self) -> ProcedureKind {
         self.kind
+    }
+
+    /// Declared context header extractors required or accepted by this procedure in chain order.
+    pub fn context_headers(&self) -> &[RegisteredContextHeader] {
+        &self.context_headers
+    }
+
+    /// Extract and parse all declared context headers from `headers` (`PROTOCOL.md` CTX-03).
+    pub fn parse_context_header(
+        &self,
+        headers: &dyn HeaderLookup,
+    ) -> Result<ParsedContextHeaders, ContextHeaderFailure> {
+        if self.context_headers.is_empty() {
+            return Ok(ParsedContextHeaders::default());
+        }
+        parse_context_headers(&self.context_headers, headers)
     }
 
     /// Replace the resolved [`ProcedurePolicy`] on this procedure.
@@ -216,8 +254,19 @@ impl<TCtx> Procedure<TCtx> {
     }
 
     pub fn exec(&self, ctx: TCtx, input: DynInput) -> ProcedureStream {
-        let (Ok(v) | Err(v)) = catch_unwind(AssertUnwindSafe(|| (self.handler)(ctx, input)))
-            .map_err(|err| ProcedureError::Unwind(err).into());
+        self.exec_with_context_header(ctx, input, ParsedContextHeaders::default())
+    }
+
+    pub fn exec_with_context_header(
+        &self,
+        ctx: TCtx,
+        input: DynInput,
+        context_headers: ParsedContextHeaders,
+    ) -> ProcedureStream {
+        let (Ok(v) | Err(v)) = catch_unwind(AssertUnwindSafe(|| {
+            (self.handler)(ctx, input, context_headers)
+        }))
+        .map_err(|err| ProcedureError::Unwind(err).into());
         v
     }
 
@@ -226,11 +275,22 @@ impl<TCtx> Procedure<TCtx> {
         ctx: TCtx,
         input: D,
     ) -> ProcedureStream {
+        self.exec_with_deserializer_and_context(ctx, input, ParsedContextHeaders::default())
+    }
+
+    pub fn exec_with_deserializer_and_context<'de, D: Deserializer<'de> + Send>(
+        &self,
+        ctx: TCtx,
+        input: D,
+        context_headers: ParsedContextHeaders,
+    ) -> ProcedureStream {
         let mut deserializer = <dyn erased_serde::Deserializer>::erase(input);
         let value = DynInput::new_deserializer(&mut deserializer);
 
-        let (Ok(v) | Err(v)) = catch_unwind(AssertUnwindSafe(|| (self.handler)(ctx, value)))
-            .map_err(|err| ProcedureError::Unwind(err).into());
+        let (Ok(v) | Err(v)) = catch_unwind(AssertUnwindSafe(|| {
+            (self.handler)(ctx, value, context_headers)
+        }))
+        .map_err(|err| ProcedureError::Unwind(err).into());
         v
     }
 }
@@ -240,6 +300,7 @@ impl<TCtx> Clone for Procedure<TCtx> {
         Self {
             kind: self.kind,
             policy: self.policy.clone(),
+            context_headers: Arc::clone(&self.context_headers),
             handler: self.handler.clone(),
             #[cfg(debug_assertions)]
             handler_name: self.handler_name,

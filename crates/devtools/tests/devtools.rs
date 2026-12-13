@@ -891,3 +891,64 @@ mod axum_integration {
         assert_eq!(stats_arr.len(), 2);
     }
 }
+
+#[test]
+fn devtools_schema_exposes_context_header_and_middleware_error_schema() {
+    use rspc::{middleware::Layer, ContextHeader, ContextHeaderError};
+
+    struct AuthHeader(String);
+    impl ContextHeader for AuthHeader {
+        const KEY: &'static str = "auth";
+        const HEADER: &'static str = "authorization";
+        fn parse(raw: &str) -> Result<Self, ContextHeaderError> {
+            Ok(Self(raw.to_string()))
+        }
+    }
+
+    #[allow(dead_code)]
+    #[derive(Debug, Serialize, Type)]
+    #[serde(tag = "code")]
+    enum AuthMwErr {
+        Expired,
+        Forbidden,
+    }
+
+    impl rspc::Error for AuthMwErr {
+        fn into_procedure_error(self) -> ProcedureError {
+            ResolverError::from_value(self).into()
+        }
+        fn http_status(&self) -> u16 {
+            401
+        }
+    }
+
+    let router = Router::<()>::new().procedure(
+        "secret",
+        Procedure::builder::<AppError>()
+            .with(Layer::<(), String, AuthHeader, AuthMwErr>::map(
+                |(), auth: AuthHeader| async move { Ok(auth.0) },
+            ))
+            .query(|user: String, _: ()| async move { Ok(user) }),
+    );
+
+    let (procs, types) = router.build().unwrap();
+    let (_, handle) = Devtools::new(procs, &types).mount();
+
+    let schema = handle.schema();
+    let secret = schema
+        .procedures
+        .iter()
+        .find(|p| p.key == "secret")
+        .unwrap();
+    assert_eq!(secret.context_header.len(), 1);
+    assert_eq!(secret.context_header[0].key, "auth");
+    assert_eq!(secret.context_header[0].header, "authorization");
+    assert!(secret.context_header[0].required);
+    assert_eq!(
+        secret.middleware_error_schema,
+        Some(json!({ "$ref": "#/$defs/AuthMwErr" }))
+    );
+
+    let bundle = procedure_schema_bundle(schema, "secret").unwrap();
+    assert!(bundle["$defs"].get("AuthMwErr").is_some());
+}

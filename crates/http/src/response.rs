@@ -3,8 +3,10 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
 };
 
-use http::{header, HeaderValue, Response, StatusCode};
-use rspc_procedure::{DynOutput, ProcedureError, ProcedureKind};
+use http::{header, HeaderMap, HeaderValue, Method, Response, StatusCode};
+use rspc_procedure::{
+    ContextHeaderFailure, DynOutput, ProcedureError, ProcedureKind, RegisteredContextHeader,
+};
 use serde::Serialize;
 
 /// `Content-Type` header for unary JSON responses (`RES-01`).
@@ -12,6 +14,9 @@ pub const JSON_CONTENT_TYPE: &str = "application/json";
 
 /// `Cache-Control` header for unary JSON responses (`RES-01`).
 pub const JSON_CACHE_CONTROL: &str = "no-store";
+
+/// `Cache-Control` header for non-SSE responses of procedures declaring context header (`CTX-05`).
+pub const JSON_PRIVATE_CACHE_CONTROL: &str = "private, no-store";
 
 pub(crate) const INTERNAL_FAILURE_JSON: &str =
     r#"{"type":"failure","code":"Internal","message":"internal server error"}"#;
@@ -164,6 +169,123 @@ pub fn unavailable_response() -> Response<Vec<u8>> {
     )
 }
 
+/// Build a `ContextHeader` failure response (`PROTOCOL.md` CTX-03, CTX-04, ENV-04, ENV-06).
+///
+/// Parser errors with status `>= 500` and caught panics become constant `500 Internal` responses
+/// with details returned in `log_error` only.
+pub fn context_header_error_response(
+    failure: ContextHeaderFailure,
+) -> (Response<Vec<u8>>, Option<String>) {
+    match failure {
+        ContextHeaderFailure::Rejected(err) => {
+            let raw_status = err.status();
+            if raw_status >= 500 {
+                return (
+                    internal_error_response(),
+                    Some(format!(
+                        "context header parser returned {raw_status}: {}",
+                        err.message()
+                    )),
+                );
+            }
+            let status = if (400..=499).contains(&raw_status) {
+                StatusCode::from_u16(raw_status).unwrap_or(StatusCode::BAD_REQUEST)
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            let bytes = serde_json::to_vec(&FailureEnvelope {
+                kind: "failure",
+                code: "ContextHeader",
+                message: err.message(),
+            })
+            .unwrap_or_else(|_| {
+                r#"{"type":"failure","code":"ContextHeader","message":"invalid context header"}"#
+                    .as_bytes()
+                    .to_vec()
+            });
+            (json_response(false, status, None, bytes), None)
+        }
+        ContextHeaderFailure::Panicked(payload) => (
+            internal_error_response(),
+            Some(format!(
+                "context header parser panicked: {}",
+                format_panic(payload.as_ref())
+            )),
+        ),
+    }
+}
+
+/// Apply `Cache-Control: private, no-store` (and `Vary` on `GET`) to non-SSE responses of
+/// procedures that declare context header (`PROTOCOL.md` CTX-05).
+pub fn apply_context_headers(
+    headers: &mut HeaderMap,
+    method: &Method,
+    contexts: &[RegisteredContextHeader],
+) {
+    if contexts.is_empty() {
+        return;
+    }
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(JSON_PRIVATE_CACHE_CONTROL),
+    );
+    if method == Method::GET {
+        let existing = headers
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let mut vary_names: Vec<&str> = Vec::new();
+        for name in existing.chain(contexts.iter().map(|ctx| ctx.spec.header)) {
+            if !vary_names.iter().any(|v| v.eq_ignore_ascii_case(name)) {
+                vary_names.push(name);
+            }
+        }
+        if let Ok(val) = HeaderValue::from_str(&vary_names.join(", ")) {
+            headers.insert(header::VARY, val);
+        }
+    }
+}
+
+/// Serialize a middleware error into a `middleware_error` envelope (`PROTOCOL.md` ENV-01).
+///
+/// Status codes `400..=499` are sent directly (default `422`); `< 400` clamps to `422`; `>= 500`
+/// falls back to `500 Internal` with no detail leaked (`ENV-06`).
+pub(crate) fn middleware_error_response<E: Serialize>(
+    error: &E,
+    raw_status: u16,
+    max_response_bytes: Option<usize>,
+) -> (Response<Vec<u8>>, Option<String>) {
+    if raw_status >= 500 {
+        return (
+            internal_error_response(),
+            Some(format!(
+                "middleware returned internal error status {raw_status}"
+            )),
+        );
+    }
+    let status = if (400..=499).contains(&raw_status) {
+        StatusCode::from_u16(raw_status).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY)
+    } else {
+        StatusCode::UNPROCESSABLE_ENTITY
+    };
+    match serialize_vec_checked(
+        &ErrorEnvelope {
+            kind: "middleware_error",
+            error,
+        },
+        max_response_bytes,
+    ) {
+        Ok(bytes) => (json_response(false, status, None, bytes), None),
+        Err(reason) => (
+            internal_error_response(),
+            Some(format!("failed to serialize middleware error: {reason}")),
+        ),
+    }
+}
+
 /// Serialize a domain error into a `422 Unprocessable Entity` `error` envelope (`RES-01`,
 /// `RES-02`, `RES-03`). Falls back to `500 Internal` plus log detail when serialization fails
 /// or exceeds `max_response_bytes` (`ENV-06`, `LIM-02`).
@@ -254,6 +376,14 @@ impl UnaryCollector {
             Some(Err(ProcedureError::Resolver(err))) => {
                 let (response, log_error) =
                     domain_error_response(&err.value(), self.max_response_bytes);
+                UnaryStep::Respond {
+                    response,
+                    log_error,
+                }
+            }
+            Some(Err(ProcedureError::Middleware(err))) => {
+                let (response, log_error) =
+                    middleware_error_response(&err.value(), err.status(), self.max_response_bytes);
                 UnaryStep::Respond {
                     response,
                     log_error,

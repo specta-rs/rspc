@@ -16,6 +16,7 @@
     html_favicon_url = "https://github.com/specta-rs/rspc/raw/main/.github/logo.png"
 )]
 
+mod context_header;
 mod dyn_input;
 mod dyn_output;
 mod error;
@@ -26,6 +27,12 @@ mod procedures;
 mod state;
 mod stream;
 
+pub use context_header::{
+    is_reserved_header_name, is_valid_context_key, is_valid_field_value, is_valid_header_name,
+    parse_context_headers, ContextHeaderFailure, ContextHeaderParseError, ContextHeaderParser,
+    ContextHeaderSpec, HeaderLookup, HeaderLookupResult, ParsedContextHeaders,
+    RegisteredContextHeader,
+};
 pub use dyn_input::DynInput;
 pub use dyn_output::DynOutput;
 pub use error::{DeserializeError, DowncastError, ProcedureError, ResolverError};

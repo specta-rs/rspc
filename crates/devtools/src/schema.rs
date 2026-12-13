@@ -12,7 +12,10 @@ use specta::{
 };
 use specta_serde::{select_phase_datatype, Phase, PhasesFormat};
 
-use crate::types::{kind_str, DevtoolsSchema, PolicyMetadata, ProcedureSchema, SourceLocation};
+use crate::types::{
+    kind_str, ContextHeaderMetadata, DevtoolsSchema, PolicyMetadata, ProcedureSchema,
+    SourceLocation,
+};
 
 const PROTOCOL_VERSION: &str = "rspc-http-v1";
 
@@ -87,6 +90,9 @@ fn normalize_single_direction_defs(
         rewrite_refs(&mut proc.input_schema, &renames);
         rewrite_refs(&mut proc.output_schema, &renames);
         rewrite_refs(&mut proc.error_schema, &renames);
+        if let Some(mw_err) = &mut proc.middleware_error_schema {
+            rewrite_refs(mw_err, &renames);
+        }
     }
 }
 
@@ -121,6 +127,9 @@ pub fn procedure_schema_bundle(schema: &DevtoolsSchema, key: &str) -> Option<Val
     collect_refs(&proc.input_schema, &mut needed);
     collect_refs(&proc.output_schema, &mut needed);
     collect_refs(&proc.error_schema, &mut needed);
+    if let Some(mw_err) = &proc.middleware_error_schema {
+        collect_refs(mw_err, &mut needed);
+    }
 
     // Fixed-point expansion for transitive `$ref` dependencies in `$defs`.
     let mut expanded = BTreeSet::new();
@@ -190,6 +199,34 @@ fn convert_procedure(
         (info.input.clone(), info.output.clone(), info.error.clone())
     };
 
+    let mut mw_schemas: Vec<Value> = Vec::new();
+    for dt in &info.middleware_errors {
+        let resolved = if converter.is_formatted {
+            select_phase_datatype(dt, converter.types, Phase::Serialize)
+        } else {
+            dt.clone()
+        };
+        let schema = converter.convert(&resolved, &empty_generics);
+        if schema != Value::Bool(false) && !mw_schemas.contains(&schema) {
+            mw_schemas.push(schema);
+        }
+    }
+    let middleware_error_schema = match mw_schemas.len() {
+        0 => None,
+        1 => mw_schemas.pop(),
+        _ => Some(json!({ "anyOf": mw_schemas })),
+    };
+
+    let context_header = info
+        .context_headers
+        .iter()
+        .map(|spec| ContextHeaderMetadata {
+            key: spec.key.to_string(),
+            header: spec.header.to_string(),
+            required: spec.required,
+        })
+        .collect();
+
     ProcedureSchema {
         key: info.key.to_string(),
         kind: kind_str(info.kind).to_string(),
@@ -202,6 +239,8 @@ fn convert_procedure(
         input_schema: converter.convert(&input_dt, &empty_generics),
         output_schema: converter.convert(&output_dt, &empty_generics),
         error_schema: converter.convert(&error_dt, &empty_generics),
+        context_header,
+        middleware_error_schema,
     }
 }
 

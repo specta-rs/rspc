@@ -167,6 +167,39 @@ impl SseFramer {
                     }),
                 }
             }
+            Some(Err(ProcedureError::Middleware(err))) => {
+                self.finished = true;
+                if err.status() >= 500 {
+                    return Some(SseFrame {
+                        data: INTERNAL_FAILURE_JSON.to_string(),
+                        is_terminal: true,
+                        log_error: Some(format!(
+                            "subscription middleware returned internal status {}",
+                            err.status()
+                        )),
+                    });
+                }
+                match serialize_string_checked(
+                    &ErrorEnvelope {
+                        kind: "middleware_error",
+                        error: err.value(),
+                    },
+                    self.max_frame_bytes,
+                ) {
+                    Ok(data) => Some(SseFrame {
+                        data,
+                        is_terminal: true,
+                        log_error: None,
+                    }),
+                    Err(reason) => Some(SseFrame {
+                        data: INTERNAL_FAILURE_JSON.to_string(),
+                        is_terminal: true,
+                        log_error: Some(format!(
+                            "failed to serialize subscription middleware error: {reason}"
+                        )),
+                    }),
+                }
+            }
             Some(Err(other)) => {
                 // SSE-06: panic or non-domain error is terminal.
                 self.finished = true;

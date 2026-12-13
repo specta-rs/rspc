@@ -1,37 +1,48 @@
 use std::{fmt, future::Future, marker::PhantomData, sync::Arc, time::Duration};
 
 use crate::{
-    middleware::{IntoMiddleware, MiddlewareHandler},
+    middleware::{CallError, CallHandler, IntoMiddleware, LayersOpen, MiddlewareErrorTypeFn},
     Error, Procedure,
 };
 
 use super::{ErasedProcedure, ProcedureKind, ProcedureMeta};
 
 use futures_util::{FutureExt, Stream};
-use rspc_procedure::{ConcurrencyLimit, ConcurrencyLimiter, State};
+use rspc_procedure::{ConcurrencyLimit, ConcurrencyLimiter, RegisteredContextHeader, State};
 
 // TODO: Document the generics like `Middleware`. What order should they be in?
-pub struct ProcedureBuilder<TError, TBaseCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult> {
+pub struct ProcedureBuilder<
+    TError,
+    TBaseCtx,
+    TCtx,
+    TBaseInput,
+    TInput,
+    TBaseResult,
+    TResult,
+    TStage = LayersOpen,
+> {
     pub(crate) build: Box<
         dyn FnOnce(
             ProcedureKind,
             Vec<Box<dyn FnOnce(&mut State, ProcedureMeta) + 'static>>,
-            MiddlewareHandler<TError, TCtx, TInput, TResult>,
+            Vec<RegisteredContextHeader>,
+            Vec<MiddlewareErrorTypeFn>,
+            CallHandler<TError, TCtx, TInput, TResult>,
         ) -> ErasedProcedure<TBaseCtx>,
     >,
-    pub(crate) phantom: PhantomData<(TBaseInput, TBaseResult)>,
+    pub(crate) phantom: PhantomData<(TBaseInput, TBaseResult, TStage)>,
 }
 
-impl<TBaseCtx, TError, TCtx, TBaseInput, TInput, TBaseResult, TResult> fmt::Debug
-    for ProcedureBuilder<TError, TBaseCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult>
+impl<TBaseCtx, TError, TCtx, TBaseInput, TInput, TBaseResult, TResult, TStage> fmt::Debug
+    for ProcedureBuilder<TError, TBaseCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult, TStage>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Procedure").finish()
     }
 }
 
-impl<TRootCtx, TCtx, TError, TBaseInput, TInput, TBaseResult, TResult>
-    ProcedureBuilder<TError, TRootCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult>
+impl<TRootCtx, TCtx, TError, TBaseInput, TInput, TBaseResult, TResult, TStage>
+    ProcedureBuilder<TError, TRootCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult, TStage>
 where
     TError: Error,
     TRootCtx: 'static,
@@ -40,18 +51,23 @@ where
     TBaseInput: 'static,
     TResult: 'static,
     TBaseResult: 'static,
+    TStage: 'static,
 {
     pub fn with<
-        M: IntoMiddleware<TError, TRootCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult>,
+        M: IntoMiddleware<TError, TRootCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult, TStage>,
     >(
         self,
         mw: M,
-    ) -> ProcedureBuilder<TError, TRootCtx, M::TNextCtx, TBaseInput, M::I, TBaseResult, M::R>
-// where
-    //     TNextCtx: 'static,
-    //     I: 'static,
-    //     R: 'static,
-    {
+    ) -> ProcedureBuilder<
+        TError,
+        TRootCtx,
+        M::TNextCtx,
+        TBaseInput,
+        M::I,
+        TBaseResult,
+        M::R,
+        M::NextStage,
+    > {
         mw.build(self)
     }
 
@@ -65,12 +81,12 @@ where
     /// populated by the router's setup hooks.
     pub fn setup(self, func: impl FnOnce(&mut State, ProcedureMeta) + 'static) -> Self {
         Self {
-            build: Box::new(|ty, setups, handler| {
+            build: Box::new(|ty, setups, context_headers, mw_errors, handler| {
                 let mut all_setups: Vec<Box<dyn FnOnce(&mut State, ProcedureMeta) + 'static>> =
                     Vec::with_capacity(setups.len() + 1);
                 all_setups.push(Box::new(func));
                 all_setups.extend(setups);
-                (self.build)(ty, all_setups, handler)
+                (self.build)(ty, all_setups, context_headers, mw_errors, handler)
             }),
             phantom: PhantomData,
         }
@@ -91,14 +107,7 @@ where
                 "procedure timeout must be greater than zero"
             );
         }
-        Self {
-            build: Box::new(move |ty, setups, handler| {
-                let mut erased = (self.build)(ty, setups, handler);
-                erased.policy.timeout = Some(duration);
-                erased
-            }),
-            phantom: PhantomData,
-        }
+        self.with_policy(move |policy| policy.timeout = Some(duration))
     }
 
     /// Configure a per-procedure maximum serialized response or SSE frame payload size in bytes
@@ -114,14 +123,7 @@ where
         if let Some(limit) = bytes {
             assert!(limit > 0, "response_limit must be greater than zero");
         }
-        Self {
-            build: Box::new(move |ty, setups, handler| {
-                let mut erased = (self.build)(ty, setups, handler);
-                erased.policy.response_limit = Some(bytes);
-                erased
-            }),
-            phantom: PhantomData,
-        }
+        self.with_policy(move |policy| policy.response_limit = Some(bytes))
     }
 
     /// Configure whether this mutation continues running to completion in a supervised task if the
@@ -129,14 +131,7 @@ where
     ///
     /// Overrides router-level and endpoint-level settings.
     pub fn supervise_mutations(self, enabled: bool) -> Self {
-        Self {
-            build: Box::new(move |ty, setups, handler| {
-                let mut erased = (self.build)(ty, setups, handler);
-                erased.policy.supervise_mutations = Some(enabled);
-                erased
-            }),
-            phantom: PhantomData,
-        }
+        self.with_policy(move |policy| policy.supervise_mutations = Some(enabled))
     }
 
     /// Configure a per-procedure maximum number of concurrent executions for this mutation
@@ -159,10 +154,17 @@ where
             }
             None => ConcurrencyLimit::Unlimited,
         };
+        self.with_policy(move |policy| policy.max_concurrent_mutations = concurrency_limit)
+    }
+
+    fn with_policy(
+        self,
+        update: impl FnOnce(&mut rspc_procedure::ProcedurePolicy) + 'static,
+    ) -> Self {
         Self {
-            build: Box::new(move |ty, setups, handler| {
-                let mut erased = (self.build)(ty, setups, handler);
-                erased.policy.max_concurrent_mutations = concurrency_limit;
+            build: Box::new(move |ty, setups, context_headers, mw_errors, handler| {
+                let mut erased = (self.build)(ty, setups, context_headers, mw_errors, handler);
+                update(&mut erased.policy);
                 erased
             }),
             phantom: PhantomData,
@@ -173,28 +175,31 @@ where
         self,
         handler: impl Fn(TCtx, TInput) -> F + Send + Sync + 'static,
     ) -> Procedure<TRootCtx, TBaseInput, TBaseResult> {
-        Procedure {
-            build: Box::new(move |setups| {
-                (self.build)(
-                    ProcedureKind::Query,
-                    setups,
-                    Arc::new(move |ctx, input, _| Box::pin(handler(ctx, input))),
-                )
-            }),
-            phantom: PhantomData,
-        }
+        self.unary(ProcedureKind::Query, handler)
     }
 
     pub fn mutation<F: Future<Output = Result<TResult, TError>> + Send + 'static>(
         self,
         handler: impl Fn(TCtx, TInput) -> F + Send + Sync + 'static,
     ) -> Procedure<TRootCtx, TBaseInput, TBaseResult> {
+        self.unary(ProcedureKind::Mutation, handler)
+    }
+
+    fn unary<F: Future<Output = Result<TResult, TError>> + Send + 'static>(
+        self,
+        kind: ProcedureKind,
+        handler: impl Fn(TCtx, TInput) -> F + Send + Sync + 'static,
+    ) -> Procedure<TRootCtx, TBaseInput, TBaseResult> {
         Procedure {
             build: Box::new(move |setups| {
                 (self.build)(
-                    ProcedureKind::Mutation,
+                    kind,
                     setups,
-                    Arc::new(move |ctx, input, _| Box::pin(handler(ctx, input))),
+                    Vec::new(),
+                    Vec::new(),
+                    Arc::new(move |ctx, input, _, _| {
+                        Box::pin(handler(ctx, input).map(|r| r.map_err(CallError::Domain)))
+                    }),
                 )
             }),
             phantom: PhantomData,
@@ -202,8 +207,17 @@ where
     }
 }
 
-impl<TRootCtx, TCtx, TError, TBaseInput, TInput, TBaseResult, TResult, S>
-    ProcedureBuilder<TError, TRootCtx, TCtx, TBaseInput, TInput, TBaseResult, crate::Stream<S>>
+impl<TRootCtx, TCtx, TError, TBaseInput, TInput, TBaseResult, TResult, S, TStage>
+    ProcedureBuilder<
+        TError,
+        TRootCtx,
+        TCtx,
+        TBaseInput,
+        TInput,
+        TBaseResult,
+        crate::Stream<S>,
+        TStage,
+    >
 where
     TError: Error,
     TRootCtx: 'static,
@@ -213,6 +227,7 @@ where
     TResult: 'static,
     TBaseResult: 'static,
     S: Stream<Item = TResult> + 'static,
+    TStage: 'static,
 {
     pub fn subscription<F: Future<Output = Result<S, TError>> + Send + 'static>(
         self,
@@ -223,8 +238,13 @@ where
                 (self.build)(
                     ProcedureKind::Subscription,
                     setups,
-                    Arc::new(move |ctx, input, _| {
-                        Box::pin(handler(ctx, input).map(|f| f.map(|s| crate::Stream(s))))
+                    Vec::new(),
+                    Vec::new(),
+                    Arc::new(move |ctx, input, _, _| {
+                        Box::pin(handler(ctx, input).map(|f| match f {
+                            Ok(s) => Ok(crate::Stream(s)),
+                            Err(e) => Err(CallError::Domain(e)),
+                        }))
                     }),
                 )
             }),

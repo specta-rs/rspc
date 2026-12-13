@@ -5,6 +5,7 @@ export type KnownFailureCode =
 	| "UnsupportedMediaType"
 	| "PayloadTooLarge"
 	| "BadInput"
+	| "ContextHeader"
 	| "Internal"
 	| "Timeout"
 	| "Unavailable";
@@ -19,7 +20,7 @@ const RSPC_ERROR_BRAND = Symbol.for("rspc.error");
 
 abstract class RspcErrorBase extends Error {
 	readonly [RSPC_ERROR_BRAND] = true as const;
-	abstract readonly kind: "domain" | "framework" | "transport";
+	abstract readonly kind: "domain" | "middleware" | "framework" | "transport";
 
 	static [Symbol.hasInstance](value: unknown): boolean {
 		return isRspcError(value);
@@ -47,6 +48,36 @@ export class RspcDomainError<TError = unknown> extends RspcErrorBase {
 
 	static override [Symbol.hasInstance](value: unknown): boolean {
 		return isRspcError(value) && value.kind === "domain";
+	}
+}
+
+/**
+ * Typed middleware error returned by a middleware layer (`{"type":"middleware_error","error":M}`).
+ * See PROTOCOL.md ENV-01, ENV-03, and CLIENT-04.
+ *
+ * Note: for unary calls `status` is the `400`–`499` HTTP status (default `422`), whereas for
+ * terminal `middleware_error` frames emitted inside an open SSE subscription `status` is `200`.
+ * Match on `err.kind === "middleware"` and `err.error` rather than relying solely on `err.status`.
+ */
+export class RspcMiddlewareError<
+	TMiddlewareError = unknown,
+> extends RspcErrorBase {
+	readonly kind = "middleware" as const;
+	readonly error: TMiddlewareError;
+	readonly status: number;
+
+	override get name(): string {
+		return "RspcMiddlewareError";
+	}
+
+	constructor(error: TMiddlewareError, status: number) {
+		super("rspc middleware error");
+		this.error = error;
+		this.status = status;
+	}
+
+	static override [Symbol.hasInstance](value: unknown): boolean {
+		return isRspcError(value) && value.kind === "middleware";
 	}
 }
 
@@ -105,10 +136,16 @@ export class RspcTransportError extends RspcErrorBase {
 
 /**
  * Discriminated union of all rspc error kinds (PROTOCOL.md CLIENT-04).
- * Narrow on `err.kind` (`"domain" | "framework" | "transport"`).
+ * Narrow on `err.kind` (`"domain" | "middleware" | "framework" | "transport"`).
+ *
+ * When `TMiddlewareError` is `never` (the default for procedures without typed
+ * middleware layers), the `"middleware"` branch collapses out of the union.
  */
-export type RspcError<TError = unknown> =
+export type RspcError<TError = unknown, TMiddlewareError = never> =
 	| RspcDomainError<TError>
+	| ([TMiddlewareError] extends [never]
+			? never
+			: RspcMiddlewareError<TMiddlewareError>)
 	| RspcFrameworkError
 	| RspcTransportError;
 
@@ -118,15 +155,15 @@ export type RspcError<TError = unknown> =
  */
 export const RspcError = RspcErrorBase as unknown as abstract new (
 	...args: never[]
-) => RspcError;
+) => RspcError<unknown, unknown>;
 
 /**
- * Type guard that narrows `unknown` to `RspcError<TError>`.
+ * Type guard that narrows `unknown` to `RspcError<TError, TMiddlewareError>`.
  * Uses a global symbol brand so it works across dual ESM/CJS module graphs.
  */
-export function isRspcError<TError = unknown>(
+export function isRspcError<TError = unknown, TMiddlewareError = unknown>(
 	value: unknown,
-): value is RspcError<TError> {
+): value is RspcError<TError, TMiddlewareError> {
 	return (
 		typeof value === "object" &&
 		value !== null &&

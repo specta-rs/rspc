@@ -28,9 +28,10 @@ use futures_core::Stream;
 use futures_util::FutureExt;
 use http_body_util::BodyExt;
 use rspc_http::{
-    apply_sse_headers, evaluate_head, format_panic, handle_immediate_error_with_limit,
-    internal_error_response, lookup_procedure_with_key, normalize_prefix, timeout_response,
-    unavailable_response, HeadDecision, SseFramer, UnaryCollector, UnaryStep,
+    apply_context_headers, apply_sse_headers, context_header_error_response, evaluate_head,
+    format_panic, handle_immediate_error_with_limit, internal_error_response, lookup_procedure,
+    lookup_procedure_with_key, normalize_prefix, timeout_response, unavailable_response,
+    HeadDecision, HeaderMapLookup, SseFramer, UnaryCollector, UnaryStep,
 };
 use rspc_procedure::{
     CallEvent, CallObserver, CallOutcome, ConcurrencyLimit, ConcurrencyLimiter, ProcedureKind,
@@ -281,6 +282,23 @@ fn attach_trace_id(
         }
     }
     resp
+}
+
+fn classify_json_outcome(status: StatusCode, body: &[u8]) -> (CallOutcome, Option<String>) {
+    let preview = body_utf8_preview(body);
+    if status == StatusCode::OK {
+        return (CallOutcome::Ok, preview);
+    }
+    if body.starts_with(br#"{"type":"middleware_error""#) {
+        return (CallOutcome::MiddlewareError, preview);
+    }
+    if body.starts_with(br#"{"type":"error""#) {
+        return (CallOutcome::DomainError, preview);
+    }
+    if status == StatusCode::BAD_REQUEST {
+        return (CallOutcome::BadInput, preview);
+    }
+    (CallOutcome::Internal, None)
 }
 
 enum EndpointMutationLimiter {
@@ -570,10 +588,17 @@ where
     // LIM-04: reject new calls immediately during graceful shutdown without reading body or
     // running application code.
     if config.shutdown.is_shutting_down() {
-        return unavailable_for_method(req.method());
+        let mut resp = unavailable_for_method(req.method());
+        if let Some(matched) =
+            lookup_procedure(&config.prefix, req.uri().path(), &config.procedures)
+        {
+            apply_context_headers(resp.headers_mut(), req.method(), matched.context_headers());
+        }
+        return resp;
     }
 
     let (parts, mut body) = req.into_parts();
+    let method = parts.method.clone();
 
     // ORD-01 steps 1 to 5 (pure sans-I/O check via rspc-http; runs no application code).
     let (procedure, raw_json) = match evaluate_head(
@@ -582,7 +607,14 @@ where
         &config.procedures,
         config.body_limit,
     ) {
-        HeadDecision::Respond(resp) => return resp.map(Body::from),
+        HeadDecision::Respond(mut resp) => {
+            if let Some(matched) =
+                lookup_procedure(&config.prefix, parts.uri.path(), &config.procedures)
+            {
+                apply_context_headers(resp.headers_mut(), &method, matched.context_headers());
+            }
+            return resp.map(Body::from);
+        }
         HeadDecision::Ready {
             procedure,
             raw_json,
@@ -591,31 +623,45 @@ where
             procedure,
             body: mut reader,
         } => {
-            while let Some(frame_res) = body.frame().await {
-                match frame_res {
-                    Ok(frame) => {
-                        if let Ok(data) = frame.into_data() {
-                            if let Err(resp) = reader.push(&data) {
-                                return resp.map(Body::from);
-                            }
-                        }
-                    }
+            let reject_body = |mut resp: Response<Vec<u8>>| {
+                apply_context_headers(resp.headers_mut(), &method, procedure.context_headers());
+                resp.map(Body::from)
+            };
+            while let Some(frame) = body.frame().await {
+                let frame = match frame {
+                    Ok(frame) => frame,
                     Err(err) => {
                         tracing::warn!(error = %err, "failed reading request body");
-                        return reader.fail_io().map(Body::from);
+                        return reject_body(reader.fail_io());
+                    }
+                };
+                if let Ok(data) = frame.into_data() {
+                    if let Err(resp) = reader.push(&data) {
+                        return reject_body(resp);
                     }
                 }
             }
             match reader.finish() {
                 Ok(raw_json) => (procedure, raw_json),
-                Err(resp) => return resp.map(Body::from),
+                Err(resp) => return reject_body(resp),
             }
         }
     };
 
     let kind = procedure.kind();
+    let context_headers = procedure.context_headers();
     let trace_id = config.alloc_trace_id();
     let expose_trace_id = config.expose_trace_id_header;
+    let finish_json = |mut resp: Response<Body>| {
+        apply_context_headers(resp.headers_mut(), &method, context_headers);
+        attach_trace_id(resp, trace_id, expose_trace_id)
+    };
+    let unavailable = |recorder: Option<CallRecorder>| {
+        if let Some(rec) = recorder {
+            rec.finish(Some(503), CallOutcome::Unavailable, None, None);
+        }
+        finish_json(unavailable_response().map(Body::from))
+    };
     let recorder = config.observer.as_ref().and_then(|observer| {
         let (key, _) =
             lookup_procedure_with_key(&config.prefix, parts.uri.path(), &config.procedures)?;
@@ -639,6 +685,38 @@ where
             .supervise_mutations
             .unwrap_or(config.supervise_mutations);
 
+    // CTX-03: parse declared context headers before mutation permits and ctx_fn.
+    let parsed_context_headers = match procedure
+        .parse_context_header(&HeaderMapLookup(&parts.headers))
+    {
+        Ok(parsed) => parsed,
+        Err(failure) => {
+            let (mut resp, mut log_err) = context_header_error_response(failure);
+            if let Some(limit) = effective_response_limit {
+                if resp.body().len() > limit {
+                    log_err = Some(format!(
+                            "context header error response ({} bytes) exceeded response limit ({limit} bytes)",
+                            resp.body().len()
+                        ));
+                    resp = internal_error_response();
+                }
+            }
+            if let Some(msg) = &log_err {
+                tracing::error!("{msg}");
+            }
+            if let Some(rec) = recorder {
+                let status = resp.status();
+                let (outcome, out_preview) = if status.is_server_error() {
+                    (CallOutcome::Internal, None)
+                } else {
+                    (CallOutcome::ContextHeader, body_utf8_preview(resp.body()))
+                };
+                rec.finish(Some(status.as_u16()), outcome, out_preview, log_err);
+            }
+            return finish_json(resp.map(Body::from));
+        }
+    };
+
     // LIM-03: enforce concurrent mutation limit before running context construction.
     let mutation_permit = if kind == ProcedureKind::Mutation {
         let limiter = match &policy.max_concurrent_mutations {
@@ -649,16 +727,7 @@ where
         if let Some(limiter) = limiter {
             match limiter.try_acquire() {
                 Some(permit) => Some(permit),
-                None => {
-                    if let Some(rec) = recorder {
-                        rec.finish(Some(503), CallOutcome::Unavailable, None, None);
-                    }
-                    return attach_trace_id(
-                        unavailable_response().map(Body::from),
-                        trace_id,
-                        expose_trace_id,
-                    );
-                }
+                None => return unavailable(recorder),
             }
         } else {
             None
@@ -671,26 +740,12 @@ where
     // re-check shutdown for other requests in case shutdown began while reading a request body.
     let in_flight_guard = if is_supervised {
         let Some(guard) = config.shutdown.try_enter_supervised_mutation() else {
-            if let Some(rec) = recorder {
-                rec.finish(Some(503), CallOutcome::Unavailable, None, None);
-            }
-            return attach_trace_id(
-                unavailable_response().map(Body::from),
-                trace_id,
-                expose_trace_id,
-            );
+            return unavailable(recorder);
         };
         Some(guard)
     } else {
         if config.shutdown.is_shutting_down() {
-            if let Some(rec) = recorder {
-                rec.finish(Some(503), CallOutcome::Unavailable, None, None);
-            }
-            return attach_trace_id(
-                unavailable_response().map(Body::from),
-                trace_id,
-                expose_trace_id,
-            );
+            return unavailable(recorder);
         }
         None
     };
@@ -711,11 +766,7 @@ where
                     Some("context construction failed".to_string()),
                 );
             }
-            return attach_trace_id(
-                internal_error_response().map(Body::from),
-                trace_id,
-                expose_trace_id,
-            );
+            return finish_json(internal_error_response().map(Body::from));
         }
         Err(payload) => {
             let msg = format!(
@@ -726,11 +777,7 @@ where
             if let Some(rec) = recorder {
                 rec.finish(Some(500), CallOutcome::Internal, None, Some(msg));
             }
-            return attach_trace_id(
-                internal_error_response().map(Body::from),
-                trace_id,
-                expose_trace_id,
-            );
+            return finish_json(internal_error_response().map(Body::from));
         }
     };
 
@@ -738,7 +785,7 @@ where
     // immediately so slow calls do not retain up to `body_limit` bytes in memory.
     let mut stream = {
         let mut deserializer = serde_json::Deserializer::from_str(&raw_json);
-        procedure.exec_with_deserializer(ctx, &mut deserializer)
+        procedure.exec_with_deserializer_and_context(ctx, &mut deserializer, parsed_context_headers)
     };
     drop(raw_json);
 
@@ -749,64 +796,18 @@ where
         }
         if let Some(rec) = recorder {
             let status = resp.status();
-            let (outcome, out_preview) = match status {
-                StatusCode::BAD_REQUEST => (CallOutcome::BadInput, body_utf8_preview(resp.body())),
-                StatusCode::UNPROCESSABLE_ENTITY => {
-                    (CallOutcome::DomainError, body_utf8_preview(resp.body()))
-                }
-                _ => (CallOutcome::Internal, None),
-            };
+            let (outcome, out_preview) = classify_json_outcome(status, resp.body());
             rec.finish(Some(status.as_u16()), outcome, out_preview, log_err);
         }
         drop_procedure_stream(stream);
-        return attach_trace_id(resp.map(Body::from), trace_id, expose_trace_id);
+        return finish_json(resp.map(Body::from));
     }
 
     // ORD-01 step 8: dispatch by kind.
-    let resp = match kind {
-        ProcedureKind::Query => {
-            if config.shutdown.is_shutting_down() {
-                drop_procedure_stream(stream);
-                if let Some(rec) = recorder {
-                    rec.finish(Some(503), CallOutcome::Unavailable, None, None);
-                }
-                unavailable_response().map(Body::from)
-            } else {
-                run_unary(
-                    stream,
-                    effective_response_limit,
-                    effective_timeout,
-                    recorder,
-                )
-                .await
-            }
-        }
-        ProcedureKind::Mutation => {
-            if let Some(guard) = in_flight_guard {
-                let (tx, rx) = oneshot::channel();
-                tokio::spawn(async move {
-                    let resp = run_unary(
-                        stream,
-                        effective_response_limit,
-                        effective_timeout,
-                        recorder,
-                    )
-                    .await;
-                    drop(mutation_permit);
-                    drop(guard);
-                    let _ = tx.send(resp);
-                });
-                match rx.await {
-                    Ok(resp) => resp,
-                    Err(_) => internal_error_response().map(Body::from),
-                }
-            } else if config.shutdown.is_shutting_down() {
-                drop_procedure_stream(stream);
-                if let Some(rec) = recorder {
-                    rec.finish(Some(503), CallOutcome::Unavailable, None, None);
-                }
-                unavailable_response().map(Body::from)
-            } else {
+    match (kind, in_flight_guard) {
+        (ProcedureKind::Mutation, Some(guard)) => {
+            let (tx, rx) = oneshot::channel();
+            tokio::spawn(async move {
                 let resp = run_unary(
                     stream,
                     effective_response_limit,
@@ -815,29 +816,44 @@ where
                 )
                 .await;
                 drop(mutation_permit);
-                resp
-            }
+                drop(guard);
+                let _ = tx.send(resp);
+            });
+            let resp = rx
+                .await
+                .unwrap_or_else(|_| internal_error_response().map(Body::from));
+            finish_json(resp)
         }
-        ProcedureKind::Subscription => {
+        (ProcedureKind::Query | ProcedureKind::Mutation, _) => {
             if config.shutdown.is_shutting_down() {
                 drop_procedure_stream(stream);
-                if let Some(rec) = recorder {
-                    rec.finish(Some(503), CallOutcome::Unavailable, None, None);
-                }
-                unavailable_response().map(Body::from)
-            } else {
-                handle_subscription(
-                    stream,
-                    config.keep_alive,
-                    effective_response_limit,
-                    config.shutdown.subscribe(),
-                    recorder,
-                )
+                return unavailable(recorder);
             }
+            let resp = run_unary(
+                stream,
+                effective_response_limit,
+                effective_timeout,
+                recorder,
+            )
+            .await;
+            drop(mutation_permit);
+            finish_json(resp)
         }
-    };
-
-    attach_trace_id(resp, trace_id, expose_trace_id)
+        (ProcedureKind::Subscription, _) => {
+            if config.shutdown.is_shutting_down() {
+                drop_procedure_stream(stream);
+                return unavailable(recorder);
+            }
+            let resp = handle_subscription(
+                stream,
+                config.keep_alive,
+                effective_response_limit,
+                config.shutdown.subscribe(),
+                recorder,
+            );
+            attach_trace_id(resp, trace_id, expose_trace_id)
+        }
+    }
 }
 
 async fn run_unary(
@@ -876,19 +892,10 @@ async fn run_unary(
                 }
                 if let Some(mut rec) = recorder.take() {
                     let status = response.status();
-                    let (outcome, out_preview) = match status {
-                        StatusCode::OK => {
-                            rec.items_emitted = 1;
-                            (CallOutcome::Ok, body_utf8_preview(response.body()))
-                        }
-                        StatusCode::UNPROCESSABLE_ENTITY => {
-                            (CallOutcome::DomainError, body_utf8_preview(response.body()))
-                        }
-                        StatusCode::BAD_REQUEST => {
-                            (CallOutcome::BadInput, body_utf8_preview(response.body()))
-                        }
-                        _ => (CallOutcome::Internal, None),
-                    };
+                    let (outcome, out_preview) = classify_json_outcome(status, response.body());
+                    if outcome == CallOutcome::Ok {
+                        rec.items_emitted = 1;
+                    }
                     rec.finish(Some(status.as_u16()), outcome, out_preview, log_error);
                 }
                 return response.map(Body::from);
@@ -999,6 +1006,11 @@ impl Stream for SseEnvelopeStream {
                     || frame.data.starts_with(r#"{"type":"failure""#)
                 {
                     (CallOutcome::Internal, None)
+                } else if frame.data.starts_with(r#"{"type":"middleware_error""#) {
+                    (
+                        CallOutcome::MiddlewareError,
+                        Some(truncate_utf8_preview(&frame.data)),
+                    )
                 } else if frame.data.starts_with(r#"{"type":"error""#) {
                     (
                         CallOutcome::DomainError,

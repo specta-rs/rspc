@@ -28,10 +28,13 @@ function Example({ name }: { name: string }) {
 	const { data: version } = useQuery(utils.newstuff.queryOptions());
 	const { data: cached } = useQuery(utils.cached.queryOptions());
 	const { data: echo } = useQuery(
-		utils.sendMsg.queryOptions("Hello From Frontend!"),
+		utils.sendMsg.queryOptions({ input: "Hello From Frontend!" }),
 	);
 	const { error } = useQuery(
-		utils.validator.queryOptions({ mail: "not-an-email" }, { retry: false }),
+		utils.validator.queryOptions({
+			input: { mail: "not-an-email" },
+			retry: false,
+		}),
 	);
 	// The example router doesn't declare any mutation procedures, so call the query directly.
 	// For a mutation procedure you would write: `useMutation(utils.sendMsg.mutationOptions())`.

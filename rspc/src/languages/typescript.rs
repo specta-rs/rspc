@@ -225,8 +225,11 @@ impl Typescript {
 
         let exporter = self.inner.clone().framework_runtime(move |mut fw| {
             let procedures = resolve_procedures(&selected, &fallback_procedures, bigint);
+            let mut context_headers = BTreeMap::new();
+            collect_context_headers(&procedures, &mut context_headers);
             let mut out = render_types_block(&mut fw)?;
             out += &format!("export type {{ Procedures }} from './{stem_for_reexport}_t';");
+            render_context_headers(&mut out, &context_headers);
 
             let mut source_map = SourceMap::default();
             let mut d_ts_file = construct_file(&header);
@@ -242,9 +245,19 @@ impl Typescript {
                     for reference in [rendered.input, rendered.output, rendered.error] {
                         collect_reference_roots(reference, &mut referenced);
                     }
+                    for reference in rendered.middleware_errors {
+                        collect_reference_roots(reference, &mut referenced);
+                    }
                 })?;
             }
-            d_ts_file += &render_imports(&fw, &referenced, &stem_for_imports);
+            let imports = render_imports(&fw, &referenced, &stem_for_imports);
+            if !context_headers.is_empty() {
+                d_ts_file += "import type { ContextHeaderValue } from \"@rspc/client\";\n";
+                if imports.is_empty() {
+                    d_ts_file.push('\n');
+                }
+            }
+            d_ts_file += &imports;
 
             generate_bindings(&mut d_ts_file, &fw, &procedures, |rendered| {
                 source_map.insert(
@@ -285,8 +298,15 @@ impl Typescript {
         let bigint = self.bigint;
         self.inner.clone().framework_runtime(move |mut fw| {
             let procedures = resolve_procedures(&selected, &fallback_procedures, bigint);
-            let mut out = render_types_block(&mut fw)?;
+            let mut context_headers = BTreeMap::new();
+            collect_context_headers(&procedures, &mut context_headers);
+            let mut out = String::new();
+            if !context_headers.is_empty() {
+                out += "import type { ContextHeaderValue } from \"@rspc/client\";\n\n";
+            }
+            out += &render_types_block(&mut fw)?;
             generate_bindings(&mut out, &fw, &procedures, |_| {})?;
+            render_context_headers(&mut out, &context_headers);
             Ok(Cow::Owned(out))
         })
     }
@@ -369,6 +389,7 @@ struct ProbeHandles {
     input: NamedReference,
     output: NamedReference,
     error: NamedReference,
+    middleware_errors: Vec<NamedReference>,
 }
 
 impl Format for DirectionalSerdeFormat {
@@ -547,10 +568,22 @@ fn declare_procedure_probes(
                     format!("__rspc_probe_{idx}_err"),
                     proc_ty.error.clone(),
                 ));
+                let middleware_errors = proc_ty
+                    .middleware_errors
+                    .iter()
+                    .enumerate()
+                    .map(|(mw_idx, dt)| {
+                        types.declare(make_probe_ndt(
+                            format!("__rspc_probe_{idx}_mw_err_{mw_idx}"),
+                            dt.clone(),
+                        ))
+                    })
+                    .collect();
                 probes.push(ProbeHandles {
                     input,
                     output,
                     error,
+                    middleware_errors,
                 });
             }
         }
@@ -588,6 +621,11 @@ fn extract_procedure_probes(
                 proc_ty.input = extract_probe_body(&handles.input, resolved, Phase::Deserialize);
                 proc_ty.output = extract_probe_body(&handles.output, resolved, Phase::Serialize);
                 proc_ty.error = extract_probe_body(&handles.error, resolved, Phase::Serialize);
+                proc_ty.middleware_errors = handles
+                    .middleware_errors
+                    .iter()
+                    .map(|handle| extract_probe_body(handle, resolved, Phase::Serialize))
+                    .collect();
             }
         }
     }
@@ -727,6 +765,9 @@ fn redirect_procedure_tree(
                 redirect_datatype(&mut p.input, types, merged);
                 redirect_datatype(&mut p.output, types, merged);
                 redirect_datatype(&mut p.error, types, merged);
+                for mw_err in &mut p.middleware_errors {
+                    redirect_datatype(mw_err, types, merged);
+                }
             }
         }
     }
@@ -785,6 +826,9 @@ fn collect_procedure_references(
                 collect_named_references(&mut p.input, out);
                 collect_named_references(&mut p.output, out);
                 collect_named_references(&mut p.error, out);
+                for mw_err in &mut p.middleware_errors {
+                    collect_named_references(mw_err, out);
+                }
             }
         }
     }
@@ -866,6 +910,9 @@ fn rewrite_procedure_tree_bigint(
                 rewrite_datatype_bigint(&mut p.input, behavior);
                 rewrite_datatype_bigint(&mut p.output, behavior);
                 rewrite_datatype_bigint(&mut p.error, behavior);
+                for mw_err in &mut p.middleware_errors {
+                    rewrite_datatype_bigint(mw_err, behavior);
+                }
             }
         }
     }
@@ -943,7 +990,7 @@ fn render_types_block(fw: &mut FrameworkExporter<'_>) -> Result<String, ExportEr
 }
 
 /// A procedure rendered into the bindings, with the references the configured `Layout`
-/// produced for its input, output and error types.
+/// produced for its input, output, error, and middleware error types.
 struct RenderedProcedure<'a> {
     key: &'a str,
     source_pos: (usize, usize),
@@ -951,6 +998,42 @@ struct RenderedProcedure<'a> {
     input: &'a str,
     output: &'a str,
     error: &'a str,
+    middleware_errors: &'a [String],
+}
+
+fn collect_context_headers(
+    tree: &BTreeMap<Cow<'static, str>, TypesOrType>,
+    out: &mut BTreeMap<&'static str, &'static str>,
+) {
+    for item in tree.values() {
+        match item {
+            TypesOrType::Types(children) => collect_context_headers(children, out),
+            TypesOrType::Type(proc_ty) => {
+                for spec in &proc_ty.context_headers {
+                    out.insert(spec.key, spec.header);
+                }
+            }
+        }
+    }
+}
+
+fn render_context_headers(
+    out: &mut String,
+    context_headers: &BTreeMap<&'static str, &'static str>,
+) {
+    if context_headers.is_empty() {
+        return;
+    }
+    *out += "\n\nexport const contextHeaders = {\n";
+    for (key, header) in context_headers {
+        *out += "\t";
+        push_ts_property_key(out, key);
+        *out += ": ";
+        let quoted = serde_json::to_string(header).unwrap_or_else(|_| format!("\"{header}\""));
+        *out += &quoted;
+        *out += ",\n";
+    }
+    *out += "} as const;";
 }
 
 fn generate_bindings(
@@ -973,6 +1056,14 @@ fn generate_bindings(
                 let input = fw.reference(&procedure_type.input)?;
                 let output = fw.reference(&procedure_type.output)?;
                 let error = fw.reference(&procedure_type.error)?;
+                let mut middleware_errors =
+                    Vec::with_capacity(procedure_type.middleware_errors.len());
+                for dt in &procedure_type.middleware_errors {
+                    let rendered = fw.reference(dt)?;
+                    if rendered != "never" && !middleware_errors.contains(&rendered) {
+                        middleware_errors.push(rendered);
+                    }
+                }
                 on_procedure(&RenderedProcedure {
                     key,
                     source_pos,
@@ -980,6 +1071,7 @@ fn generate_bindings(
                     input: &input,
                     output: &output,
                     error: &error,
+                    middleware_errors: &middleware_errors,
                 });
 
                 *out += "{ kind: ";
@@ -997,6 +1089,30 @@ fn generate_bindings(
 
                 *out += ", error: ";
                 *out += &error;
+
+                if !procedure_type.context_headers.is_empty() {
+                    *out += ", context: { ";
+                    for (idx, spec) in procedure_type.context_headers.iter().enumerate() {
+                        if idx > 0 {
+                            *out += "; ";
+                        }
+                        push_ts_property_key(out, spec.key);
+                        *out += ": ContextHeaderValue<";
+                        let quoted_key = serde_json::to_string(spec.key)
+                            .unwrap_or_else(|_| format!("\"{}\"", spec.key));
+                        *out += &quoted_key;
+                        *out += ">";
+                        if !spec.required {
+                            *out += " | null";
+                        }
+                    }
+                    *out += " }";
+                }
+
+                if !middleware_errors.is_empty() {
+                    *out += ", middlewareError: ";
+                    *out += &middleware_errors.join(" | ");
+                }
 
                 *out += " }";
                 Ok(())

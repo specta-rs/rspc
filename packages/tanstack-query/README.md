@@ -19,7 +19,7 @@ pnpm add @rspc/tanstack-query @rspc/client @tanstack/query-core @tanstack/react-
 `@tanstack/react-query`) depend on it too. If your package manager resolves
 two copies, the `DataTag` brand type comes from a different copy than the one
 your adapter uses, and typed methods such as
-`queryClient.getQueryData(utils.post.byId.queryKey({ id }))` silently lose
+`queryClient.getQueryData(utils.post.byId.queryKey({ input: { id } }))` silently lose
 their result type.
 
 Keep one copy of `@tanstack/query-core` in the tree, for example with a pnpm
@@ -45,7 +45,7 @@ import { createTanstackQueryUtils } from "@rspc/tanstack-query";
 
 const utils = createTanstackQueryUtils(client);
 
-useQuery(utils.post.byId.queryOptions({ id: 1 }));
+useQuery(utils.post.byId.queryOptions({ input: { id: 1 } }));
 ```
 
 ## Streamed Subscriptions (`streamedQueryOptions`)
@@ -54,11 +54,14 @@ Subscriptions can stream Server-Sent Events straight into TanStack Query cache v
 
 ```ts
 // Default: accumulates streamed chunks into `TOutput[]`
-const { data } = useQuery(utils.events.ticks.streamedQueryOptions(5));
+const { data } = useQuery(
+	utils.events.ticks.streamedQueryOptions({ input: 5 }),
+);
 
 // Custom reducer: fold chunks into any accumulated shape
 const { data: total } = useQuery(
-	utils.events.ticks.streamedQueryOptions(5, {
+	utils.events.ticks.streamedQueryOptions({
+		input: 5,
 		initialValue: 0,
 		reducer: (acc, chunk) => acc + chunk,
 		refetchMode: "reset",
@@ -93,7 +96,7 @@ import { useRspc } from "./rspc/client";
 
 export function UserProfile({ id }: { id: number }) {
 	const rspc = useRspc();
-	const { data } = useQuery(rspc.users.byId.queryOptions({ id }));
+	const { data } = useQuery(rspc.users.byId.queryOptions({ input: { id } }));
 	return <p>{data?.name}</p>;
 }
 ```
@@ -126,7 +129,9 @@ export default async function Page() {
 	const queryClient = getQueryClient();
 	const rspc = getServerRspc();
 
-	await queryClient.prefetchQuery(rspc.users.byId.queryOptions({ id: 1 }));
+	await queryClient.prefetchQuery(
+		rspc.users.byId.queryOptions({ input: { id: 1 } }),
+	);
 
 	return (
 		<HydrationBoundary state={dehydrate(queryClient)}>

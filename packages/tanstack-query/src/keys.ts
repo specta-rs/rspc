@@ -37,17 +37,33 @@ export function buildPathKey(
 	return [...baseKey, ...path];
 }
 
+function buildKeyMeta(
+	type: "query" | "infinite" | "subscription" | "streamed",
+	input?: unknown,
+	skipped?: boolean,
+	context?: Record<string, string | null>,
+): Record<string, unknown> {
+	if (skipped) {
+		return { type, skipped: true };
+	}
+	const meta: Record<string, unknown> = { type };
+	if (input !== undefined && input !== null) {
+		meta.input = input;
+	}
+	if (context !== undefined) {
+		meta.context = context;
+	}
+	return meta;
+}
+
 export function buildQueryKey<TOutput, TError>(
 	baseKey: readonly unknown[],
 	path: readonly string[],
 	input?: unknown,
 	skipped?: boolean,
+	context?: Record<string, string | null>,
 ): TaggedQueryKey<TOutput, TError> {
-	const meta = skipped
-		? ({ type: "query", skipped: true } as const)
-		: input === undefined || input === null
-			? ({ type: "query" } as const)
-			: ({ type: "query", input } as const);
+	const meta = buildKeyMeta("query", input, skipped, context);
 	return [...baseKey, ...path, meta] as unknown as TaggedQueryKey<
 		TOutput,
 		TError
@@ -59,12 +75,9 @@ export function buildInfiniteQueryKey<TOutput, TPageParam, TError>(
 	path: readonly string[],
 	input?: unknown,
 	skipped?: boolean,
+	context?: Record<string, string | null>,
 ): TaggedInfiniteQueryKey<TOutput, TPageParam, TError> {
-	const meta = skipped
-		? ({ type: "infinite", skipped: true } as const)
-		: input === undefined || input === null
-			? ({ type: "infinite" } as const)
-			: ({ type: "infinite", input } as const);
+	const meta = buildKeyMeta("infinite", input, skipped, context);
 	return [...baseKey, ...path, meta] as unknown as TaggedInfiniteQueryKey<
 		TOutput,
 		TPageParam,
@@ -83,11 +96,9 @@ export function buildSubscriptionKey(
 	baseKey: readonly unknown[],
 	path: readonly string[],
 	input?: unknown,
+	context?: Record<string, string | null>,
 ): RspcSubscriptionKey {
-	const meta =
-		input === undefined || input === null
-			? ({ type: "subscription" } as const)
-			: ({ type: "subscription", input } as const);
+	const meta = buildKeyMeta("subscription", input, false, context);
 	return [...baseKey, ...path, meta];
 }
 
@@ -96,12 +107,9 @@ export function buildStreamedQueryKey<TData, TError>(
 	path: readonly string[],
 	input?: unknown,
 	skipped?: boolean,
+	context?: Record<string, string | null>,
 ): TaggedStreamedQueryKey<TData, TError> {
-	const meta = skipped
-		? ({ type: "streamed", skipped: true } as const)
-		: input === undefined || input === null
-			? ({ type: "streamed" } as const)
-			: ({ type: "streamed", input } as const);
+	const meta = buildKeyMeta("streamed", input, skipped, context);
 	return [...baseKey, ...path, meta] as unknown as TaggedStreamedQueryKey<
 		TData,
 		TError

@@ -79,6 +79,17 @@ where
                     return CommandResult::failed(ProcedureError::NotFound);
                 };
 
+                if !procedure.context_headers().is_empty() {
+                    return CommandResult::Failed {
+                        code: 400,
+                        value: serde_json::json!({
+                            "~rspc": true,
+                            "variant": "ContextHeader",
+                            "message": "HTTP ContextHeader is not supported on the Tauri transport",
+                        }),
+                    };
+                }
+
                 let mut stream = match input {
                     Some(i) => procedure.exec_with_deserializer(ctx, i.as_ref()),
                     None => procedure.exec_with_deserializer(ctx, serde_json::Value::Null),
@@ -284,6 +295,11 @@ fn error_code(err: &ProcedureError) -> u16 {
         ProcedureError::Deserialize(_) => 400,
         ProcedureError::Downcast(_) => 400,
         ProcedureError::Resolver(_) => 500,
+        ProcedureError::Middleware(mw) => match mw.status() {
+            s @ 400..=499 => s,
+            500.. => 500,
+            _ => 422,
+        },
         ProcedureError::Unwind(_) => 500,
     }
 }

@@ -1,0 +1,536 @@
+use std::{
+    convert::Infallible,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex,
+    },
+};
+
+use futures_util::stream;
+use rspc::{
+    middleware::{DownstreamErrorKind, Layer, LayerError},
+    ContextHeader, ContextHeaderError, Error, Procedure, ProcedureError, ResolverError, Router,
+    RouterBuildError, TestCaller, TestError,
+};
+use serde::{Deserialize, Serialize};
+use specta::Type;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AuthToken(String);
+
+impl ContextHeader for AuthToken {
+    const KEY: &'static str = "auth";
+    const HEADER: &'static str = "authorization";
+
+    fn parse(raw: &str) -> Result<Self, ContextHeaderError> {
+        let Some(token) = raw.strip_prefix("Bearer ") else {
+            return Err(ContextHeaderError::unauthorized("expected Bearer token"));
+        };
+        if token.is_empty() {
+            return Err(ContextHeaderError::unauthorized("empty Bearer token"));
+        }
+        Ok(Self(token.to_string()))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TenantHeader(String);
+
+impl ContextHeader for TenantHeader {
+    const KEY: &'static str = "tenant";
+    const HEADER: &'static str = "x-tenant-id";
+
+    fn parse(raw: &str) -> Result<Self, ContextHeaderError> {
+        if raw.starts_with("org_") {
+            Ok(Self(raw.to_string()))
+        } else {
+            Err(ContextHeaderError::bad_request(
+                "tenant id must start with org_",
+            ))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "code")]
+enum AuthError {
+    Expired,
+    Forbidden,
+    InternalMisconfig,
+}
+
+impl Error for AuthError {
+    fn into_procedure_error(self) -> ProcedureError {
+        ResolverError::from_value(self).into()
+    }
+
+    fn http_status(&self) -> u16 {
+        match self {
+            Self::Expired => 401,
+            Self::Forbidden => 403,
+            Self::InternalMisconfig => 500,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+struct RateLimitError {
+    retry_after_secs: u32,
+    #[serde(skip_serializing)]
+    internal_bucket: String,
+}
+
+impl Error for RateLimitError {
+    fn into_procedure_error(self) -> ProcedureError {
+        ResolverError::from_value(self).into()
+    }
+
+    fn http_status(&self) -> u16 {
+        429
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "code")]
+enum DomainError {
+    NotFound,
+}
+
+impl Error for DomainError {
+    fn into_procedure_error(self) -> ProcedureError {
+        ResolverError::from_value(self).into()
+    }
+}
+
+#[derive(Clone, Default)]
+struct BaseCtx {
+    tag: &'static str,
+}
+
+#[derive(Clone)]
+struct AuthedCtx {
+    user: String,
+    tenant: Option<String>,
+    tag: &'static str,
+}
+
+fn require_auth() -> Layer<BaseCtx, AuthedCtx, AuthToken, AuthError> {
+    Layer::map(|base: BaseCtx, token: AuthToken| async move {
+        match token.0.as_str() {
+            "expired" => Err(AuthError::Expired),
+            "forbidden" => Err(AuthError::Forbidden),
+            user => Ok(AuthedCtx {
+                user: user.to_string(),
+                tenant: None,
+                tag: base.tag,
+            }),
+        }
+    })
+}
+
+fn optional_tenant() -> Layer<AuthedCtx, AuthedCtx, Option<TenantHeader>, Infallible> {
+    Layer::map(
+        |mut ctx: AuthedCtx, tenant: Option<TenantHeader>| async move {
+            ctx.tenant = tenant.map(|t| t.0);
+            Ok(ctx)
+        },
+    )
+}
+
+#[test]
+fn layers_context_header_around_and_test_caller() {
+    futures_executor::block_on(async {
+        let observed = Arc::new(Mutex::new(Vec::<(
+            String,
+            Option<(DownstreamErrorKind, u16)>,
+        )>::new()));
+        let observed_c = Arc::clone(&observed);
+        let setup_hits = Arc::new(AtomicUsize::new(0));
+        let setup_hits_c = Arc::clone(&setup_hits);
+
+        let audit_layer = move || {
+            let observed = Arc::clone(&observed_c);
+            let setup_hits = Arc::clone(&setup_hits_c);
+            Layer::<AuthedCtx, AuthedCtx, (), RateLimitError>::around(move |ctx, (), meta, next| {
+                let observed = Arc::clone(&observed);
+                async move {
+                    if ctx.user == "rate-limited" {
+                        // Uses `?` on own TErr (`From<RateLimitError> for LayerError<RateLimitError>`).
+                        Err(RateLimitError {
+                            retry_after_secs: 60,
+                            internal_bucket: "secret".into(),
+                        })?;
+                    }
+                    let key = meta.name().to_string();
+                    match next.exec(ctx).await {
+                        Ok(out) => {
+                            observed.lock().unwrap().push((key, None));
+                            Ok(out)
+                        }
+                        Err(downstream) => {
+                            observed
+                                .lock()
+                                .unwrap()
+                                .push((key, Some((downstream.kind(), downstream.status()))));
+                            // Uses `?` on DownstreamError (`From<DownstreamError> for LayerError<E>`).
+                            Err(downstream)?;
+                            unreachable!()
+                        }
+                    }
+                }
+            })
+            .setup(move |_state, _meta| {
+                setup_hits.fetch_add(1, Ordering::SeqCst);
+            })
+        };
+
+        let router = Router::<BaseCtx>::new()
+            .procedure(
+                "profile",
+                Procedure::builder::<DomainError>()
+                    .with(require_auth())
+                    .with(optional_tenant())
+                    .with(audit_layer())
+                    .query(|ctx: AuthedCtx, id: u32| async move {
+                        if id == 0 {
+                            return Err(DomainError::NotFound);
+                        }
+                        Ok(format!(
+                            "{}:{}:{}:{}",
+                            ctx.tag,
+                            ctx.user,
+                            ctx.tenant.as_deref().unwrap_or("none"),
+                            id
+                        ))
+                    }),
+            )
+            .procedure(
+                "opt_only",
+                Procedure::builder::<Infallible>()
+                    .with(Layer::<
+                        BaseCtx,
+                        Option<String>,
+                        Option<AuthToken>,
+                        Infallible,
+                    >::map(
+                        |_base, token: Option<AuthToken>| async move { Ok(token.map(|t| t.0)) },
+                    ))
+                    .query(|user: Option<String>, _: ()| async move { Ok(user) }),
+            )
+            .procedure(
+                "update",
+                Procedure::builder::<DomainError>()
+                    .with(require_auth())
+                    .mutation(|ctx: AuthedCtx, name: String| async move {
+                        Ok(format!("{}:{name}", ctx.user))
+                    }),
+            )
+            .procedure(
+                "feed",
+                Procedure::builder::<DomainError>()
+                    .with(require_auth())
+                    .subscription(|ctx: AuthedCtx, _: ()| async move {
+                        Ok(stream::iter([
+                            Ok::<_, DomainError>(format!("{}:1", ctx.user)),
+                            Ok(format!("{}:2", ctx.user)),
+                        ]))
+                    }),
+            );
+
+        let caller = TestCaller::new(router).unwrap();
+        assert_eq!(setup_hits.load(Ordering::SeqCst), 1);
+
+        // Required header missing -> ContextHeader 401
+        let missing = caller
+            .query::<_, String, DomainError>(BaseCtx { tag: "t" }, "profile", &1u32)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            missing,
+            TestError::ContextHeader { status: 401, .. }
+        ));
+
+        async fn profile(
+            caller: &TestCaller<BaseCtx>,
+            ctx: BaseCtx,
+            id: u32,
+            headers: &[(&str, &str)],
+        ) -> Result<String, TestError<DomainError>> {
+            caller
+                .query_with_headers(ctx, "profile", &id, headers)
+                .await
+        }
+
+        let alice = ("authorization", "Bearer alice");
+        for (headers, expected) in [
+            (&[alice][..], "t:alice:none:5"),
+            (&[alice, ("x-tenant-id", "org_42")][..], "t:alice:org_42:5"),
+        ] {
+            let result = profile(&caller, BaseCtx { tag: "t" }, 5, headers)
+                .await
+                .unwrap();
+            assert_eq!(result, expected);
+        }
+
+        // Invalid optional tenant must never degrade to None.
+        let bad_tenant = profile(
+            &caller,
+            BaseCtx { tag: "t" },
+            5,
+            &[alice, ("x-tenant-id", "bad_tenant")],
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            bad_tenant,
+            TestError::ContextHeader { status: 400, .. }
+        ));
+
+        // Same key `auth` required on `profile` and optional on `opt_only`: absent returns None!
+        let anon: Option<String> = caller
+            .query::<_, Option<String>, serde_json::Value>(BaseCtx::default(), "opt_only", &())
+            .await
+            .unwrap();
+        assert_eq!(anon, None);
+
+        for (token, expected_status, expected_error) in [
+            (
+                "Bearer expired",
+                401,
+                serde_json::json!({ "code": "Expired" }),
+            ),
+            (
+                "Bearer rate-limited",
+                429,
+                serde_json::json!({ "retry_after_secs": 60 }),
+            ),
+        ] {
+            let err = profile(&caller, BaseCtx::default(), 1, &[("authorization", token)])
+                .await
+                .unwrap_err();
+            let TestError::Middleware { status, error } = err else {
+                panic!("expected Middleware {expected_status}, got {err:?}");
+            };
+            assert_eq!(status, expected_status);
+            assert_eq!(error, expected_error);
+        }
+
+        // Domain error passes through Layer::around and is observed with status 422.
+        let not_found = profile(&caller, BaseCtx::default(), 0, &[alice])
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            not_found,
+            TestError::Domain(DomainError::NotFound)
+        ));
+
+        let log = observed.lock().unwrap();
+        assert!(log
+            .iter()
+            .any(|(k, err)| k == "profile" && *err == Some((DownstreamErrorKind::Domain, 422))));
+
+        // Mutation & subscription with headers
+        let updated: String = caller
+            .mutation_with_headers::<_, String, DomainError>(
+                BaseCtx::default(),
+                "update",
+                &"ada".to_string(),
+                &[("authorization", "Bearer bob")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated, "bob:ada");
+
+        let items: Vec<String> = caller
+            .subscription_with_headers::<_, String, DomainError>(
+                BaseCtx::default(),
+                "feed",
+                &(),
+                &[("authorization", "Bearer carol")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(items, vec!["carol:1", "carol:2"]);
+
+        // Verify LayerError variant ergonomics
+        let own: LayerError<AuthError> = AuthError::Forbidden.into();
+        assert!(matches!(own, LayerError::Own(AuthError::Forbidden)));
+    });
+}
+
+#[test]
+fn router_build_validates_context_header_invariants() {
+    macro_rules! bad_ctx {
+        ($name:ident, $key:expr, $header:expr) => {
+            struct $name;
+            impl ContextHeader for $name {
+                const KEY: &'static str = $key;
+                const HEADER: &'static str = $header;
+                fn parse(_: &str) -> Result<Self, ContextHeaderError> {
+                    Ok(Self)
+                }
+            }
+        };
+    }
+
+    bad_ctx!(BadKeyEmpty, "", "x-ok");
+    bad_ctx!(BadKeyDash, "bad-key", "x-ok");
+    bad_ctx!(BadKeyProto, "__proto__", "x-ok");
+    bad_ctx!(BadHeaderUpper, "ok", "X-Upper");
+    bad_ctx!(BadHeaderSpace, "ok", "x bad");
+    bad_ctx!(ReservedCookie, "cookieCtx", "cookie");
+    bad_ctx!(ReservedContentType, "ct", "content-type");
+    bad_ctx!(ReservedHost, "hostCtx", "host");
+    bad_ctx!(ReservedSec, "secCtx", "sec-fetch-site");
+    bad_ctx!(ReservedProxy, "proxyCtx", "proxy-authorization");
+
+    bad_ctx!(ConflictA, "shared", "x-header-a");
+    bad_ctx!(ConflictB, "shared", "x-header-b");
+    bad_ctx!(SameHeaderA, "keyA", "x-same-header");
+    bad_ctx!(SameHeaderB, "keyB", "x-same-header");
+
+    fn assert_invalid_ctx(res: Result<(), Vec<RouterBuildError>>) {
+        let errs = res.expect_err("expected InvalidContextHeader error");
+        assert!(
+            errs.iter()
+                .any(|e| matches!(e, RouterBuildError::InvalidContextHeader { .. })),
+            "expected InvalidContextHeader, got: {errs:?}"
+        );
+    }
+
+    fn header_layer<C: ContextHeader>() -> Layer<(), (), C> {
+        Layer::map(|(), _| async { Ok(()) })
+    }
+
+    fn query<C: ContextHeader>() -> Procedure<(), (), ()> {
+        Procedure::builder::<Infallible>()
+            .with(header_layer::<C>())
+            .query(|(), _: ()| async { Ok(()) })
+    }
+
+    fn build_single<C: ContextHeader>() -> Result<(), Vec<RouterBuildError>> {
+        Router::new()
+            .procedure("p", query::<C>())
+            .build()
+            .map(|_| ())
+    }
+
+    assert_invalid_ctx(build_single::<BadKeyEmpty>());
+    assert_invalid_ctx(build_single::<BadKeyDash>());
+    assert_invalid_ctx(build_single::<BadKeyProto>());
+    assert_invalid_ctx(build_single::<BadHeaderUpper>());
+    assert_invalid_ctx(build_single::<BadHeaderSpace>());
+    assert_invalid_ctx(build_single::<ReservedCookie>());
+    assert_invalid_ctx(build_single::<ReservedContentType>());
+    assert_invalid_ctx(build_single::<ReservedHost>());
+    assert_invalid_ctx(build_single::<ReservedSec>());
+    assert_invalid_ctx(build_single::<ReservedProxy>());
+
+    // Duplicate key in the same procedure chain
+    let dup_chain = Router::<()>::new()
+        .procedure(
+            "dup",
+            Procedure::builder::<Infallible>()
+                .with(header_layer::<AuthToken>())
+                .with(Layer::<(), (), Option<AuthToken>, Infallible>::map(
+                    |(), _| async { Ok(()) },
+                ))
+                .query(|(), _: ()| async { Ok(()) }),
+        )
+        .build()
+        .map(|_| ());
+    assert_invalid_ctx(dup_chain);
+
+    fn build_pair<A: ContextHeader, B: ContextHeader>() -> Result<(), Vec<RouterBuildError>> {
+        Router::new()
+            .procedure("a", query::<A>())
+            .procedure("b", query::<B>())
+            .build()
+            .map(|_| ())
+    }
+
+    // Reject conflicts in both directions across procedures.
+    assert_invalid_ctx(build_pair::<ConflictA, ConflictB>());
+    assert_invalid_ctx(build_pair::<SameHeaderA, SameHeaderB>());
+}
+
+#[cfg(feature = "typescript")]
+#[test]
+fn typescript_export_emits_context_middleware_error_headers_and_source_maps() {
+    let router = Router::<BaseCtx>::new()
+        .procedure(
+            "public",
+            Procedure::builder::<Infallible>().query(|_, _: ()| async { Ok("hi") }),
+        )
+        .procedure(
+            "protected",
+            Procedure::builder::<DomainError>()
+                .with(require_auth())
+                .with(optional_tenant())
+                .with(Layer::<AuthedCtx, AuthedCtx, (), RateLimitError>::map(
+                    |ctx, ()| async move { Ok(ctx) },
+                ))
+                .query(|_, _: ()| async { Ok("secret") }),
+        );
+
+    let (_, types) = router.build().unwrap();
+    let exported = rspc::Typescript::default().export(&types).unwrap();
+
+    assert!(
+        exported.contains(r#"import type { ContextHeaderValue } from "@rspc/client";"#),
+        "expected ContextHeaderValue import:\n{exported}"
+    );
+    assert!(
+        exported
+            .contains(r#"public: { kind: "query", input: null, output: string, error: never }"#),
+        "public procedure must omit context and middlewareError:\n{exported}"
+    );
+    assert!(
+        exported.contains(
+            r#"protected: { kind: "query", input: null, output: string, error: DomainError, context: { auth: ContextHeaderValue<"auth">; tenant: ContextHeaderValue<"tenant"> | null }, middlewareError: AuthError | RateLimitError }"#
+        ),
+        "protected procedure must emit context and middlewareError union:\n{exported}"
+    );
+    assert!(
+        exported.contains("export const contextHeaders = {\n\tauth: \"authorization\",\n\ttenant: \"x-tenant-id\",\n} as const;"),
+        "expected contextHeaders const:\n{exported}"
+    );
+    // Directional serde (Phase::Serialize) strips `skip_serializing` fields from middleware errors!
+    assert!(
+        !exported.contains("internal_bucket"),
+        "skip_serializing field must not appear on middlewareError type:\n{exported}"
+    );
+
+    // Source maps mode: `contextHeaders` in bindings.ts, `ContextHeaderValue` + error imports in `_t.d.ts`
+    let dir = std::env::temp_dir().join(format!("rspc-ctx-sourcemap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let bindings_path = dir.join("bindings.ts");
+    rspc::Typescript::default()
+        .enable_source_maps()
+        .export_to(&bindings_path, &types)
+        .unwrap();
+
+    let main_ts = std::fs::read_to_string(&bindings_path).unwrap();
+    let d_ts = std::fs::read_to_string(dir.join("bindings_t.d.ts")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(main_ts.contains("export const contextHeaders = {"));
+    assert!(!main_ts.contains("ContextHeaderValue"));
+    assert!(d_ts.contains(r#"import type { ContextHeaderValue } from "@rspc/client";"#));
+    assert!(d_ts.contains("AuthError"));
+    assert!(d_ts.contains("RateLimitError"));
+    assert!(d_ts.contains("DomainError"));
+
+    // A router WITHOUT context header emits neither import nor contextHeaders.
+    let (_, plain_types) = Router::<()>::new()
+        .procedure(
+            "ping",
+            Procedure::builder::<Infallible>().query(|(), _: ()| async { Ok("pong") }),
+        )
+        .build()
+        .unwrap();
+    let plain = rspc::Typescript::default().export(&plain_types).unwrap();
+    assert!(!plain.contains("ContextHeaderValue"));
+    assert!(!plain.contains("contextHeaders"));
+    assert!(!plain.contains("middlewareError"));
+}
