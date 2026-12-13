@@ -564,3 +564,449 @@ fn source_maps_reject_layout_files_before_writing_anything() {
         "the exporter should fail before writing anything"
     );
 }
+
+#[allow(dead_code)]
+#[derive(Deserialize, Serialize, Type)]
+struct BidirectionalProfile {
+    name: String,
+    bio: Option<String>,
+    #[serde(default)]
+    active: bool,
+    #[serde(skip_deserializing)]
+    server_only: u32,
+    #[serde(skip_serializing)]
+    client_only: String,
+}
+
+#[allow(dead_code)]
+#[derive(Serialize, Type)]
+struct OutputOnlyRecord {
+    id: u32,
+    note: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tag: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize, Type)]
+struct InputOnlyFilter {
+    query: String,
+    #[serde(default)]
+    limit: u32,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize, Serialize, Type)]
+struct TaggedFilter {
+    #[specta(type = rspc::typescript::Phased<Vec<String>, String>)]
+    tags: Vec<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize, Serialize, Type)]
+struct Page<T> {
+    items: Vec<T>,
+    #[serde(default)]
+    next_cursor: Option<String>,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize, Serialize, Type)]
+#[specta(inline)]
+struct InlinePatch {
+    #[serde(default)]
+    count: u32,
+    #[serde(skip_deserializing)]
+    version: u32,
+    #[serde(skip_serializing)]
+    secret: String,
+}
+
+fn custom_ser_str<S: serde::Serializer>(value: &str, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(value)
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize, Serialize, Type)]
+struct IdenticalHalvesCodec {
+    #[serde(serialize_with = "custom_ser_str")]
+    #[specta(type = String)]
+    value: String,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize, Serialize, Type)]
+struct RenamedPerPhase {
+    #[serde(rename(serialize = "displayName", deserialize = "inputName"))]
+    name: String,
+}
+
+#[test]
+fn directional_export_splits_dual_direction_types_and_preserves_single_direction_names() {
+    let (_, types) = Router::<()>::new()
+        .procedure(
+            "profile.update",
+            Procedure::builder::<AppError>()
+                .mutation(|_, input: BidirectionalProfile| async move { Ok(input) }),
+        )
+        .procedure(
+            "records.get",
+            Procedure::builder::<AppError>().query(|_, _: InputOnlyFilter| async move {
+                Ok(OutputOnlyRecord {
+                    id: 1,
+                    note: None,
+                    tag: None,
+                })
+            }),
+        )
+        .build()
+        .expect("router should build");
+
+    let exported = Typescript::default()
+        .export(&types)
+        .expect("export should succeed");
+
+    // Dual-direction diverging type exports _Serialize and _Deserialize, with no wrapper enum.
+    assert!(
+        exported.contains("export type BidirectionalProfile_Serialize = {"),
+        "missing Serialize half:\n{exported}"
+    );
+    assert!(
+        exported.contains("export type BidirectionalProfile_Deserialize = {"),
+        "missing Deserialize half:\n{exported}"
+    );
+    assert!(
+        !exported.contains("export type BidirectionalProfile ="),
+        "synthetic phase wrapper must be pruned:\n{exported}"
+    );
+    assert!(
+        exported.contains(
+            "\"profile.update\": { kind: \"mutation\", input: BidirectionalProfile_Deserialize, output: BidirectionalProfile_Serialize, error: AppError }"
+        ),
+        "procedure must reference directional halves:\n{exported}"
+    );
+
+    // Serialize half: bio required (`string | null`), active required, server_only present, client_only omitted.
+    let ser_block = exported
+        .split("export type BidirectionalProfile_Serialize = {")
+        .nth(1)
+        .unwrap()
+        .split("};")
+        .next()
+        .unwrap();
+    assert!(ser_block.contains("bio: string | null"), "ser: {ser_block}");
+    assert!(ser_block.contains("active: boolean"), "ser: {ser_block}");
+    assert!(
+        ser_block.contains("server_only: number"),
+        "ser: {ser_block}"
+    );
+    assert!(!ser_block.contains("client_only"), "ser: {ser_block}");
+
+    // Deserialize half: bio optional, active optional, client_only present, server_only omitted.
+    let de_block = exported
+        .split("export type BidirectionalProfile_Deserialize = {")
+        .nth(1)
+        .unwrap()
+        .split("};")
+        .next()
+        .unwrap();
+    assert!(de_block.contains("bio?: string | null"), "de: {de_block}");
+    assert!(de_block.contains("active?: boolean"), "de: {de_block}");
+    assert!(de_block.contains("client_only: string"), "de: {de_block}");
+    assert!(!de_block.contains("server_only"), "de: {de_block}");
+
+    // Single-direction output keeps original name, keeps Option required unless skip_serializing_if.
+    assert!(
+        exported.contains("export type OutputOnlyRecord = {"),
+        "single-direction output should keep original name:\n{exported}"
+    );
+    assert!(!exported.contains("OutputOnlyRecord_Serialize"));
+    assert!(!exported.contains("OutputOnlyRecord_Deserialize"));
+    let out_block = exported
+        .split("export type OutputOnlyRecord = {")
+        .nth(1)
+        .unwrap()
+        .split("};")
+        .next()
+        .unwrap();
+    assert!(
+        out_block.contains("note: string | null"),
+        "output Option must be required:\n{out_block}"
+    );
+    assert!(
+        out_block.contains("tag?: string"),
+        "skip_serializing_if Option must be optional string without null:\n{out_block}"
+    );
+    assert!(
+        !out_block.contains("tag?: string | null"),
+        "skip_serializing_if Option should omit null on Serialize:\n{out_block}"
+    );
+
+    // Single-direction input keeps original name, keeps #[serde(default)] optional.
+    assert!(
+        exported.contains("export type InputOnlyFilter = {"),
+        "single-direction input should keep original name:\n{exported}"
+    );
+    assert!(!exported.contains("InputOnlyFilter_Deserialize"));
+    assert!(!exported.contains("InputOnlyFilter_Serialize"));
+    let in_block = exported
+        .split("export type InputOnlyFilter = {")
+        .nth(1)
+        .unwrap()
+        .split("};")
+        .next()
+        .unwrap();
+    assert!(
+        in_block.contains("limit?: number"),
+        "input default field must be optional:\n{in_block}"
+    );
+}
+
+#[test]
+fn directional_export_handles_phased_generics_inline_and_merges_identical_halves() {
+    let (_, types) = Router::<()>::new()
+        .procedure(
+            "tags",
+            Procedure::builder::<AppError>()
+                .mutation(|_, input: TaggedFilter| async move { Ok(input) }),
+        )
+        .procedure(
+            "page",
+            Procedure::builder::<AppError>()
+                .mutation(|_, input: Page<BidirectionalProfile>| async move { Ok(input) }),
+        )
+        .procedure(
+            "inline",
+            Procedure::builder::<AppError>()
+                .mutation(|_, input: InlinePatch| async move { Ok(input) }),
+        )
+        .procedure(
+            "codec",
+            Procedure::builder::<AppError>()
+                .mutation(|_, input: IdenticalHalvesCodec| async move { Ok(input) }),
+        )
+        .procedure(
+            "renamed",
+            Procedure::builder::<AppError>()
+                .mutation(|_, input: RenamedPerPhase| async move { Ok(input) }),
+        )
+        .build()
+        .expect("router should build");
+
+    let exported = Typescript::default()
+        .export(&types)
+        .expect("export should succeed");
+
+    // Explicit Phased<Vec<String>, String>
+    let tag_ser = exported
+        .split("export type TaggedFilter_Serialize = {")
+        .nth(1)
+        .unwrap()
+        .split("};")
+        .next()
+        .unwrap();
+    let tag_de = exported
+        .split("export type TaggedFilter_Deserialize = {")
+        .nth(1)
+        .unwrap()
+        .split("};")
+        .next()
+        .unwrap();
+    assert!(tag_ser.contains("tags: string[]"), "tag_ser: {tag_ser}");
+    assert!(tag_de.contains("tags: string"), "tag_de: {tag_de}");
+
+    // Concrete generic arguments preserved in both directions.
+    assert!(
+        exported.contains(
+            "page: { kind: \"mutation\", input: Page_Deserialize<BidirectionalProfile_Deserialize>, output: Page_Serialize<BidirectionalProfile_Serialize>, error: AppError }"
+        ),
+        "generic args lost or wrong direction:\n{exported}"
+    );
+
+    // Inline directional struct formatted separately for input vs output.
+    let inline_section = exported
+        .split("inline: { kind: \"mutation\"")
+        .nth(1)
+        .expect("missing inline procedure")
+        .split(", error: AppError }")
+        .next()
+        .expect("missing inline end");
+    let (in_part, out_part) = inline_section
+        .split_once(", output: ")
+        .expect("missing output section");
+    assert!(in_part.contains("count?: number"), "inline in: {in_part}");
+    assert!(in_part.contains("secret: string"), "inline in: {in_part}");
+    assert!(!in_part.contains("version"), "inline in: {in_part}");
+    assert!(out_part.contains("count: number"), "inline out: {out_part}");
+    assert!(
+        out_part.contains("version: number"),
+        "inline out: {out_part}"
+    );
+    assert!(!out_part.contains("secret"), "inline out: {out_part}");
+
+    // Identical halves merged into one type name.
+    assert!(
+        exported.contains("export type IdenticalHalvesCodec = {"),
+        "identical halves should merge:\n{exported}"
+    );
+    assert!(!exported.contains("IdenticalHalvesCodec_Serialize"));
+    assert!(!exported.contains("IdenticalHalvesCodec_Deserialize"));
+    assert!(
+        exported.contains(
+            "codec: { kind: \"mutation\", input: IdenticalHalvesCodec, output: IdenticalHalvesCodec, error: AppError }"
+        ),
+        "merged type reference wrong:\n{exported}"
+    );
+
+    // Per-phase field rename splits cleanly.
+    assert!(exported.contains("displayName: string"));
+    assert!(exported.contains("inputName: string"));
+}
+
+#[test]
+fn directional_export_source_maps_typecheck_across_layouts() {
+    let (_, types) = Router::<()>::new()
+        .procedure(
+            "profile",
+            Procedure::builder::<AppError>()
+                .mutation(|_, input: BidirectionalProfile| async move { Ok(input) }),
+        )
+        .procedure(
+            "records",
+            Procedure::builder::<AppError>().query(|_, _: InputOnlyFilter| async move {
+                Ok(OutputOnlyRecord {
+                    id: 1,
+                    note: None,
+                    tag: None,
+                })
+            }),
+        )
+        .build()
+        .expect("router should build");
+
+    for (layout, tag) in [
+        (Layout::FlatFile, "dir_flat"),
+        (Layout::ModulePrefixedName, "dir_prefixed"),
+        (Layout::Namespaces, "dir_ns"),
+    ] {
+        let dir = std::env::temp_dir().join(format!(
+            "rspc_sm_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or_default()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let bindings_path = dir.join("bindings.ts");
+
+        Typescript::default()
+            .layout(layout)
+            .enable_source_maps()
+            .export_to(&bindings_path, &types)
+            .expect("directional source map export should succeed");
+
+        let output = SourceMapOutput {
+            bindings: std::fs::read_to_string(&bindings_path).unwrap(),
+            d_ts: std::fs::read_to_string(dir.join("bindings_t.d.ts")).unwrap(),
+            dir,
+        };
+
+        assert!(output.d_ts.contains("BidirectionalProfile_Deserialize"));
+        assert!(output.d_ts.contains("BidirectionalProfile_Serialize"));
+        assert!(!output
+            .bindings
+            .contains("export type BidirectionalProfile ="));
+        assert_typechecks(&output);
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize, Serialize, Type)]
+struct BigIntAndDatePayload {
+    id: i64,
+    count: u64,
+    size: usize,
+    created_at: std::time::SystemTime,
+    #[specta(type = String)]
+    iso_timestamp: String,
+    by_id: std::collections::BTreeMap<i64, u64>,
+    #[specta(type = rspc::typescript::Phased<i64, String>)]
+    phased_num: i64,
+}
+
+#[allow(dead_code)]
+#[derive(Deserialize, Serialize, Type)]
+struct AnnotatedBigInt {
+    #[specta(type = rspc::typescript::Number)]
+    safe_id: i64,
+    #[specta(type = String)]
+    iso_date: String,
+}
+
+#[test]
+fn bigint_export_behaviors_and_system_time_and_date_wrappers() {
+    use rspc::BigIntExportBehavior;
+
+    // Explicit per-field overrides pass under default BigIntExportBehavior::Fail.
+    let (_, annotated_types) = Router::<()>::new()
+        .procedure(
+            "annotated",
+            Procedure::builder::<AppError>()
+                .mutation(|_, input: AnnotatedBigInt| async move { Ok(input) }),
+        )
+        .build()
+        .expect("router should build");
+    let annotated = Typescript::default()
+        .export(&annotated_types)
+        .expect("explicit Number and String overrides should pass under Fail");
+    assert!(annotated.contains("safe_id: number"));
+    assert!(annotated.contains("iso_date: string"));
+
+    // Unannotated i64/u64/usize/SystemTime fails by default.
+    let (_, raw_types) = Router::<()>::new()
+        .procedure(
+            "payload",
+            Procedure::builder::<AppError>()
+                .mutation(|_, input: BigIntAndDatePayload| async move { Ok(input) }),
+        )
+        .build()
+        .expect("router should build");
+    assert!(Typescript::default().export(&raw_types).is_err());
+
+    // BigIntExportBehavior::Number rewrites i64/u64/usize, SystemTime fields, and Phased<i64, _>.
+    let as_number = Typescript::default()
+        .bigint(BigIntExportBehavior::Number)
+        .export(&raw_types)
+        .expect("BigIntExportBehavior::Number should succeed");
+    assert!(as_number.contains("id: number"), "{as_number}");
+    assert!(as_number.contains("count: number"), "{as_number}");
+    assert!(as_number.contains("size: number"), "{as_number}");
+    assert!(as_number.contains("iso_timestamp: string"), "{as_number}");
+    assert!(
+        as_number.contains("secs_since_epoch: number"),
+        "{as_number}"
+    );
+    assert!(as_number.contains("phased_num: number"), "{as_number}");
+    assert!(as_number.contains("phased_num: string"), "{as_number}");
+
+    // BigIntExportBehavior::String rewrites to string.
+    let as_string = Typescript::default()
+        .bigint(BigIntExportBehavior::String)
+        .export(&raw_types)
+        .expect("BigIntExportBehavior::String should succeed");
+    assert!(as_string.contains("id: string"), "{as_string}");
+    assert!(as_string.contains("count: string"), "{as_string}");
+
+    // BigIntExportBehavior::BigInt rewrites values to bigint and map keys to string.
+    let as_bigint = Typescript::default()
+        .bigint(BigIntExportBehavior::BigInt)
+        .export(&raw_types)
+        .expect("BigIntExportBehavior::BigInt should succeed");
+    assert!(as_bigint.contains("id: bigint"), "{as_bigint}");
+    assert!(as_bigint.contains("count: bigint"), "{as_bigint}");
+    assert!(
+        as_bigint.contains("by_id: { [key in string]: bigint }"),
+        "bigint map key should stay string:\n{as_bigint}"
+    );
+}
