@@ -1,12 +1,20 @@
 import type { Procedure } from "@rspc/client";
-import { createEffect, createSignal, onCleanup, untrack } from "solid-js";
+import {
+	createEffect,
+	createMemo,
+	createSignal,
+	onCleanup,
+	untrack,
+} from "solid-js";
 import {
 	IDLE_STATE,
 	runSubscription,
 	type SubscribableUtils,
 	type SubscribeOptions,
 	type SubscriptionState,
+	stateForHash,
 	subscriptionHash,
+	type TaggedSubscriptionState,
 } from "./subscription";
 import type {
 	ProcedureTypes,
@@ -34,27 +42,41 @@ export function createSubscription<P extends Procedure>(
 	options: () => SubscribeArgs<P>[0],
 ): SubscriptionState<ProcedureTypes<P>["output"], ProcedureTypes<P>["error"]> {
 	const proc = procedure as unknown as SubscribableUtils;
-	const [state, setState] =
-		createSignal<SubscriptionState<unknown, unknown>>(IDLE_STATE);
+	const [stored, setStored] = createSignal<TaggedSubscriptionState>({
+		hash: null,
+		client: undefined,
+		state: IDLE_STATE,
+	});
 
 	let latest: SubscribeOptions = {};
 
-	// Resubscribe only when the identity changes, not on every new options object.
-	const [hash, setHash] = createSignal<string | null>(null);
-	createEffect(() => {
+	// A memo computes on creation, so the first render (and SSR, where effects
+	// don't run) already knows whether the stream is skipped. Equal hashes don't
+	// notify, so new options objects with the same identity don't resubscribe.
+	const hash = createMemo(() => {
 		const opts = options() as SubscribeOptions | symbol | undefined;
 		if (typeof opts === "object") latest = opts;
-		setHash(subscriptionHash(proc, opts as SubscribeOptions | undefined));
+		return subscriptionHash(proc, opts as SubscribeOptions | undefined);
 	});
 
 	createEffect(() => {
-		if (hash() === null) {
-			setState(IDLE_STATE);
+		const current = hash();
+		if (current === null) {
+			setStored({ hash: null, client: undefined, state: IDLE_STATE });
 			return;
 		}
-		const stop = untrack(() => runSubscription(proc, () => latest, setState));
+		const stop = untrack(() =>
+			runSubscription(
+				proc,
+				() => latest,
+				(state) => setStored({ hash: current, client: undefined, state }),
+			),
+		);
 		onCleanup(stop);
 	});
+
+	// Until the effect opens the stream, report `connecting` rather than `idle`.
+	const state = () => stateForHash(stored(), hash(), undefined);
 
 	return {
 		get status() {

@@ -100,6 +100,18 @@ describe("createSubscription", () => {
 		expect(seen).toEqual([20, 21, 30, 31, 32]);
 	});
 
+	it("reports connecting before the effect runs", () => {
+		const { utils } = setup();
+		// Read during setup, as a component body or SSR would, before effects flush.
+		const { initial, dispose } = createRoot((dispose) => {
+			const sub = createSubscription(utils.ticks, () => ({ input: 1 }));
+			const skipped = createSubscription(utils.ticks, () => skipToken);
+			return { dispose, initial: [sub.status, skipped.status] };
+		});
+		expect(initial).toEqual(["connecting", "idle"]);
+		dispose();
+	});
+
 	it("does not resubscribe when only the callbacks change", async () => {
 		const { utils, requests } = setup();
 		const [label, setLabel] = createSignal("a");
