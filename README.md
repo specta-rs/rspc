@@ -20,197 +20,201 @@
 
 <br />
 
-rspc exposes Rust queries, mutations, and Server-Sent Event (SSE) subscriptions over a clean HTTP + SSE protocol ([`PROTOCOL.md`](PROTOCOL.md)) and generates direction-aware TypeScript bindings powered by [Specta](https://github.com/specta-rs/specta).
-
-## Quickstart
-
-### 1. Define a Rust router and export TypeScript bindings
-
-```rust
-use std::{convert::Infallible, time::Duration};
-use rspc::{Procedure, ProcedureExt, Query, ResolverError, Router};
-use serde::{Deserialize, Serialize};
-use specta::Type;
-
-#[derive(Clone, Default)]
-struct Ctx {
-    user_id: Option<u32>,
-}
-
-#[derive(Debug, Deserialize, Serialize, Type)]
-#[serde(tag = "code", content = "detail")]
-enum AppError {
-    NotFound { id: u32 },
-}
-
-impl rspc::Error for AppError {
-    fn into_procedure_error(self) -> rspc::ProcedureError {
-        ResolverError::from_value(self).into()
-    }
-}
-
-#[derive(Deserialize, Serialize, Type)]
-struct User {
-    id: u32,
-    name: String,
-}
-
-#[derive(Deserialize, Type)]
-struct CreateUser {
-    name: String,
-}
-
-fn get_user() -> Query<Ctx, u32, User, AppError> {
-    Procedure::builder::<AppError>().query(|_ctx, id: u32| async move {
-        if id == 0 {
-            return Err(AppError::NotFound { id });
-        }
-        Ok(User { id, name: format!("user-{id}") })
-    })
-}
-
-fn build_router() -> Router<Ctx> {
-    let users = Router::<Ctx>::new()
-        .register("get", get_user)
-        .procedure(
-            "create",
-            Procedure::builder::<AppError>().mutation_with_invalidation(
-                |_ctx, input: CreateUser, changes| async move {
-                    let user = User { id: 1, name: input.name };
-                    changes.invalidate(get_user.at(user.id))
-                        .expect("get_user is registered and u32 always serializes");
-                    Ok(user)
-                },
-            ),
-        );
-
-    Router::<Ctx>::new()
-        .timeout(Some(Duration::from_secs(30)))
-        .procedure(
-            "version",
-            Procedure::builder::<Infallible>().query(|_ctx, _: ()| async { Ok("0.5.0") }),
-        )
-        .nest("users", users)
-}
-```
-
-Export TypeScript bindings and mount the Axum HTTP + SSE endpoint:
-
-```rust
-use axum::http::request::Parts;
-use rspc_axum::Endpoint;
-use rspc_devtools::Devtools;
-
-let (procedures, types) = build_router().build()?;
-
-// Generates direction-aware TypeScript bindings (`Deserialize` inputs, `Serialize` outputs/errors).
-rspc::Typescript::default().export_to("./web/src/bindings.ts", &types)?;
-
-// Optional local devtools (`~rspc.devtools.{schema,procedure,traces,stats}`).
-let (procedures, devtools) = Devtools::new(procedures, &types).mount();
-
-let (rpc_router, shutdown) = Endpoint::new(&procedures, |_parts: Parts| Ctx::default())
-    .observer(devtools.observer())
-    .expose_trace_id_header(true)
-    .supervise_mutations(true)
-    .mount_with_shutdown("/rspc");
-```
-
-### 2. Call from TypeScript (`@rspc/client` & `@rspc/tanstack-query`)
+Define your API in Rust and call it from TypeScript. Your editor knows which
+procedures you can call, what they take and what they return.
 
 ```ts
-import { createClient, httpTransport, RspcError } from "@rspc/client";
-import { createTanstackQueryUtils } from "@rspc/tanstack-query";
-import { useMutation, useQuery } from "@tanstack/react-query";
+const todo = await client.todos.get.query(1); // { id: 1, done: false }
+
+if (!todo.done) {
+  await client.todos.complete.mutate(todo.id);
+}
+```
+
+The **query** reads a todo by ID. The **mutation** marks it complete.
+Both take a number. Pass `"1"` or try to read `todo.title` and TypeScript
+catches the mistake before you send a request.
+
+On the [Rust server](examples/invalidation/src/main.rs), the `Todo` struct defines
+the response. Nesting the routes under `"todos"` gives you `client.todos`.
+
+```rust
+#[derive(Clone, serde::Serialize, specta::Type)]
+struct Todo {
+    id: u32,
+    done: bool,
+}
+
+let todos = Router::new()
+    .register("get", get)
+    .register("list", list)
+    .register("complete", complete);
+
+let router = Router::new().nest("todos", todos);
+```
+
+rspc uses [Specta](https://github.com/specta-rs/specta) to generate
+[TypeScript bindings](examples/invalidation/bindings.ts) from your router.
+When you change a field in Rust, regenerate the bindings and TypeScript
+shows you which callers need updating.
+
+## Try it
+
+This example uses the **0.5 alpha** on `main`. You'll need Rust, Node.js 22+
+and pnpm 9. Run these commands from the repository root.
+
+```sh
+pnpm install --frozen-lockfile --filter @rspc/examples-invalidation...
+pnpm --filter @rspc/examples-invalidation test:e2e
+```
+
+The [test](examples/invalidation/todos.test.ts) starts a local Axum server,
+completes todo 1 and checks that it moves from the open list to the completed
+list. You should see one passing test. The server stops automatically.
+
+<details>
+<summary><strong>How does the Rust query work?</strong></summary>
+
+The server keeps the todos in memory. It supplies the shared list on each
+request, so the client only sends the ID.
+
+```rust
+use std::sync::Arc;
+use rspc::{Procedure, Query, Router};
+use tokio::sync::RwLock;
+
+type Todos = Arc<RwLock<Vec<Todo>>>;
+
+fn get() -> Query<Todos, u32, Todo, String> {
+    Procedure::builder().query(|todos: Todos, id| async move {
+        let todos = todos.read().await;
+        todos
+            .iter()
+            .find(|todo| todo.id == id)
+            .cloned()
+            .ok_or_else(|| "Unknown todo".into())
+    })
+}
+```
+
+Read `Query<Todos, u32, Todo, String>` from left to right. The handler
+receives the server context (`Todos`) and the client's input (`u32`). It
+returns a `Todo` on success or a `String` on failure.
+
+The router calls `get` once during registration. The closure inside
+`.query(...)` runs on each request. See the [full server](examples/invalidation/src/main.rs)
+for the list query and the mutation.
+
+</details>
+
+<details>
+<summary><strong>How do I connect the server and client?</strong></summary>
+
+Enable the `typescript` feature on `rspc` as in the
+[example's Cargo.toml](examples/invalidation/Cargo.toml). Building the router
+gives you the procedures to serve and the types to export.
+
+```rust
+let (procedures, types) = router.build().unwrap();
+rspc::Typescript::default()
+    .export_to("bindings.ts", &types)
+    .unwrap();
+```
+
+Mount the procedures on [Axum](integrations/axum) and supply the request
+context. Here each request gets a handle to the same in-memory list.
+
+```rust
+let todos = Arc::new(RwLock::new(vec![Todo { id: 1, done: false }]));
+let app = rspc_axum::Endpoint::new(procedures, move || todos.clone())
+    .mount("/rspc");
+```
+
+The [example server](examples/invalidation/src/main.rs) starts a listener
+and writes `bindings.ts` at startup. Put that file next to your client and
+import the generated `Procedures` type. If the browser app and API share an
+origin, use the path you mounted above.
+
+```ts
+import { createClient, httpTransport } from "@rspc/client";
 import type { Procedures } from "./bindings";
 
 const client = createClient<Procedures>({
   transport: httpTransport({ url: "/rspc" }),
 });
-
-// Direct calls
-const version = await client.version.query();
-const user = await client.users.get.query(1);
-
-// Framework-agnostic TanStack Query v5 options
-const rspc = createTanstackQueryUtils(client);
-const userQuery = useQuery(rspc.users.get.queryOptions({ input: 1 }));
-const createUser = useMutation(rspc.users.create.mutationOptions());
-
-// Stream an SSE subscription directly into TanStack Query cache (`experimental_streamedQuery`):
-// const ticks = useQuery(rspc.events.ticks.streamedQueryOptions({ input: 5 }));
 ```
 
-For React and Next.js App Router SSR / RSC usage, see [`packages/tanstack-query/README.md`](packages/tanstack-query/README.md) and [`examples/nextjs`](examples/nextjs).
+The [example test](examples/invalidation/todos.test.ts) runs in Node.js, so
+it uses the full URL printed by the server. It adds TanStack Query for caching.
 
-### 3. Test procedures in-process (`TestCaller`)
+</details>
+
+<details>
+<summary><strong>How does the UI know what to refresh?</strong></summary>
+
+Completing a todo changes its detail view and moves it between two lists.
+Even an empty completed list is now out of date. Inside
+`.mutation_with_invalidation(...)`, the Rust handler can tell the calling
+client which queries changed.
 
 ```rust
-let caller = rspc::TestCaller::new(build_router())?;
-let user = caller.call(Ctx::default(), get_user.at(42)).await?;
+changes.invalidate(get.at(id)).map_err(|e| e.to_string())?;
+changes.invalidate_all(list.reference()).map_err(|e| e.to_string())?;
 ```
 
-## Typed references and mutation invalidation
+| Target | What happens in the [todo example](examples/invalidation) |
+| --- | --- |
+| `get.at(id)` | The active detail for todo 1 refetches immediately. Todo 2 stays fresh. |
+| `list.reference()` | Both inactive lists become stale. Each refreshes on its next read. |
 
-Use `.register("get", get_user)` to give a named factory a path. You can still
-use `.procedure` for inline definitions. Register each factory once per router,
-including nested routers. Give intentional aliases separate factory functions.
-The return types `Query<Ctx, Input, Output, Error>`, `Mutation` and
-`Subscription` preserve the kind and domain error. For subscriptions the
-output type is one item.
-
-`get_user.at(42)` describes a call without running it. Rust checks the public
-input before middleware. A mutation can use different middleware and a
-different handler context from its target. Both share the router's root
-context. A refetch runs the query's own middleware.
-
-- `changes.invalidate(get_user.at(42))` selects one input. Use `.at(())` for a unit input.
-- `changes.invalidate_all(get_user.reference())` selects every input, including
-  infinite queries. Prefer this form for paginated data or if Serde defaults,
-  aliases or custom serializers can change the input's JSON shape.
-
-Queue hints before returning success. Both methods return a `Result` so you can
-handle an unregistered factory or a serialization failure before committing a
-write. Exact inputs require `Serialize` and appear in the response. Keep secrets
-out of them. Only successful mutations send hints. Delivery depends on the
-caller receiving the response.
-
-[The TanStack adapter](packages/tanstack-query/README.md#mutation-invalidation)
-applies hints automatically. With the HTTP client, pass a per-call callback.
-Its return value does not change the mutation result.
+The [TanStack Query adapter](packages/tanstack-query/README.md#mutation-invalidation)
+applies these hints automatically. With the plain client, pass an
+`onInvalidate` callback to handle them yourself.
 
 ```ts
-const created = await client.users.create.mutate(
-  { name: "Ada" },
-  { onInvalidate: (hints) => console.log(hints) },
-);
+await client.todos.complete.mutate(1, {
+  onInvalidate: (hints) => console.log(hints),
+});
 ```
 
-Run the [todo example](examples/invalidation) to see one detail refetch
-immediately and two filtered lists refresh on their next read. The
-[Clerk example](examples/auth-clerk/src/router.rs) also shows how to limit
-profile invalidation to the signed-in user.
+Rust checks `get.at(id)` against the query's input type without running the
+query. Both invalidation methods return a `Result` because a target might be
+unregistered. An exact hint also requires a serializable input and can fail
+during serialization. The example handles both errors before changing the todo.
 
-## Features
+Only successful mutations send hints. An exact hint includes the serialized
+input in the response. Keep secrets out of it. Prefer whole-query invalidation
+for paginated data or when the input's serialized form can differ from what
+the client sent.
 
-- **End-to-end TypeScript codegen**: Direction-aware serde shapes (`specta-serde` `PhasesFormat`), configurable `BigIntExportBehavior`, and optional source maps.
-- **Clean HTTP + SSE transport (`PROTOCOL.md` v1)**: Sans-I/O protocol core (`rspc-http`) and Axum 0.8 adapter (`rspc-axum`) with GET/POST queries, CSRF-guarded POST mutations, and fetch-based SSE subscriptions.
-- **Production server controls**: Multi-level cascading policies (`Endpoint << root Router << nested/merged Router << Procedure`) for unary timeouts (`504`), bounded response serialization (`LIM-02`), supervised mutations (`CANCEL-01`), scoped concurrency caps (`503`), and graceful shutdown (`ShutdownHandle`).
-- **Observability, devtools, and testing**: Transport `CallObserver` hook, opt-in `X-Rspc-Trace-Id` header, configurable `rspc-tracing`, transport-agnostic `rspc-devtools` (Draft 2020-12 JSON Schema, redacted trace ring buffer, rolling `p50`/`p95`/`p99` stats), and in-process `TestCaller`.
-- **Framework-agnostic TanStack Query v5**: `@rspc/tanstack-query` works with React, Vue, Solid, Svelte, and standalone `QueryClient` SSR/RSC, with optional `@rspc/tanstack-query/react` context helpers.
+</details>
 
-## Workspace Layout
+## Explore
 
-| Crate / Package | Role |
+| I want to… | Start here |
 | --- | --- |
-| [`rspc`](rspc) | Router, `ProcedureBuilder`, middleware, `TestCaller`, and TypeScript exporter |
-| [`rspc-procedure`](crates/procedure) | Type-erased procedure runtime, `ProcedurePolicy`, `ConcurrencyLimiter`, and `CallObserver` |
-| [`rspc-http`](crates/http) | Sans-I/O HTTP + SSE implementation of [`PROTOCOL.md`](PROTOCOL.md) |
-| [`rspc-axum`](integrations/axum) | Axum 0.8 HTTP + SSE adapter (`Endpoint`, `ShutdownHandle`) |
-| [`rspc-devtools`](crates/devtools) | Draft 2020-12 JSON Schema catalog, redacted trace ring buffer, stats, and `~rspc.devtools.*` procedures |
-| [`rspc-tracing`](crates/tracing) | Configurable `tracing` middleware and `TracingObserver` |
-| [`@rspc/client`](packages/client) | Zero-dependency typed HTTP + SSE client |
-| [`@rspc/tanstack-query`](packages/tanstack-query) | TanStack Query v5 option builders (`queryOptions`, `infiniteQueryOptions`, `mutationOptions`, `streamedQueryOptions`) and `/react` context |
+| Build a UI with React, Vue, Solid or Svelte | [TanStack Query](packages/tanstack-query/README.md) |
+| Stream updates over Server-Sent Events | [Subscriptions](packages/tanstack-query/README.md#streamed-subscriptions-streamedqueryoptions) |
+| Render on the server | [Next.js App Router](examples/nextjs) |
+| Authenticate requests | [Clerk](examples/auth-clerk) or [WorkOS](examples/auth-workos) |
+| Test procedures without a server | [TestCaller examples](rspc/tests/references.rs) |
+| Understand the HTTP requests and responses | [Protocol](PROTOCOL.md) |
+
+<details>
+<summary><strong>Where does the code live?</strong></summary>
+
+| Package | Role |
+| --- | --- |
+| [`rspc`](rspc) | Router, procedures, middleware, testing and TypeScript export |
+| [`rspc-procedure`](crates/procedure) | Procedure execution, limits and observation |
+| [`rspc-http`](crates/http) | HTTP and Server-Sent Events protocol |
+| [`rspc-axum`](integrations/axum) | Axum endpoints, request handling and graceful shutdown |
+| [`rspc-devtools`](crates/devtools) | Experimental schema inspection, traces and statistics |
+| [`rspc-tracing`](crates/tracing) | Tracing middleware and observer |
+| [`@rspc/client`](packages/client) | TypeScript client and HTTP transport |
+| [`@rspc/tanstack-query`](packages/tanstack-query) | TanStack Query options and React context helpers |
+
+</details>
 
 ## Inspiration
 
