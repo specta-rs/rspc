@@ -55,7 +55,8 @@ export function createSubscription<P extends Procedure>(
 	// notify, so new options objects with the same identity don't resubscribe.
 	const hash = createMemo(() => {
 		const opts = options() as SubscribeOptions | symbol | undefined;
-		if (typeof opts === "object") latest = opts;
+		// Reset on `undefined` too, or the next stream would reuse the previous input.
+		latest = typeof opts === "object" ? opts : {};
 		return subscriptionHash(proc, opts as SubscribeOptions | undefined);
 	});
 

@@ -12,6 +12,12 @@ type Procedures = {
 		output: number;
 		error: { code: "Boom" };
 	};
+	maybeTicks: {
+		kind: "subscription";
+		input: number | null;
+		output: number;
+		error: { code: "Boom" };
+	};
 };
 
 function setup() {
@@ -109,6 +115,28 @@ describe("createSubscription", () => {
 			return { dispose, initial: [sub.status, skipped.status] };
 		});
 		expect(initial).toEqual(["connecting", "idle"]);
+		dispose();
+	});
+
+	it("drops the previous input when the options become undefined", async () => {
+		const { utils, requests, aborted } = setup();
+		const [input, setInput] = createSignal<number | undefined>(2);
+
+		const { sub, dispose } = createRoot((dispose) => ({
+			dispose,
+			sub: createSubscription(utils.maybeTicks, () => {
+				const value = input();
+				return value === undefined ? undefined : { input: value };
+			}),
+		}));
+
+		await waitFor(() => sub.data === 21);
+		setInput(undefined);
+		await waitFor(() => requests.length === 2);
+		expect(aborted).toHaveLength(1);
+		expect(
+			new URL(requests[1]!, "http://test").searchParams.get("input"),
+		).not.toBe("2");
 		dispose();
 	});
 
