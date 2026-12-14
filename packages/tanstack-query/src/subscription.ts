@@ -9,11 +9,7 @@ import { hashKey, type SkipToken, skipToken } from "@tanstack/query-core";
  * - `error`: the stream failed. `data` keeps the last value received before the error.
  */
 export type SubscriptionStatus =
-	| "idle"
-	| "connecting"
-	| "active"
-	| "complete"
-	| "error";
+	"idle" | "connecting" | "active" | "complete" | "error";
 
 export interface SubscriptionState<TData, TError> {
 	status: SubscriptionStatus;
