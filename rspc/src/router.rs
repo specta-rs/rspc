@@ -66,6 +66,20 @@ impl<TCtx> Router<TCtx> {
         Self::default()
     }
 
+    /// Register a named factory by identity. Pass the item itself, e.g.
+    /// `router.register("get", get)`. A factory can only be mounted once per router.
+    #[track_caller]
+    pub fn register<F>(self, key: impl Into<Cow<'static, str>>, factory: F) -> Self
+    where
+        F: crate::ProcedureExt,
+        F::Procedure: crate::Definition<Context = TCtx> + Into<ErasedProcedure<TCtx>>,
+    {
+        let mut procedure = factory.build_definition().into();
+        let reference = factory.reference();
+        procedure.factory = Some((reference.id, *Location::caller()));
+        self.procedure(key, procedure)
+    }
+
     #[track_caller]
     pub fn procedure(
         mut self,
@@ -270,8 +284,24 @@ impl<TCtx> Router<TCtx> {
         // Detect distinct key paths that flatten to the same wire key (for example
         // `.procedure("users.get", ..)` and `.nest("users", ..procedure("get", ..))`).
         let mut seen_flat: HashMap<Cow<'static, str>, Location<'static>> = HashMap::new();
+        let mut targets = crate::reference::Targets::new();
         for (key, proc) in &self.procedures {
             let full_key = get_flattened_name(key);
+            if let Some((id, location)) = proc.factory {
+                let target = crate::reference::Target {
+                    location,
+                    key: full_key.to_string(),
+                    path: key.iter().map(ToString::to_string).collect(),
+                };
+                if let Some(previous) = targets.insert(id, target) {
+                    self.errors.push(RouterBuildError::DuplicateFactory {
+                        path: key.clone(),
+                        other: previous.key,
+                        original: previous.location,
+                        duplicate: location,
+                    });
+                }
+            }
             if let Some(&original) = seen_flat.get(&full_key) {
                 self.errors.push(RouterBuildError::DuplicateProcedureKey {
                     path: key.clone(),
@@ -289,6 +319,9 @@ impl<TCtx> Router<TCtx> {
             return Err(self.errors);
         }
 
+        if !targets.is_empty() {
+            state.insert(targets);
+        }
         self.bake_policy();
 
         for setup in self.setup {
@@ -315,7 +348,12 @@ impl<TCtx> Router<TCtx> {
             .map(|(mut key, p)| {
                 let full_key = get_flattened_name(&key);
                 let policy = p.policy;
-                let (procedure, ty) = (p.inner)(full_key.clone(), state.clone(), &mut self.types);
+                let (procedure, ty) = (p.inner)(
+                    full_key.clone(),
+                    state.clone(),
+                    &mut self.types,
+                    p.invalidates,
+                );
                 let procedure = procedure.with_policy(policy);
 
                 let mut current = &mut procedure_types;
@@ -478,6 +516,13 @@ fn validate_router_context_headers<TCtx>(
 /// Error returned by [`Router::build`] when procedure keys or context header declarations are invalid.
 #[derive(Clone, PartialEq, Eq)]
 pub enum RouterBuildError {
+    /// A named factory must have exactly one path in a built router.
+    DuplicateFactory {
+        path: Vec<Cow<'static, str>>,
+        other: String,
+        original: Location<'static>,
+        duplicate: Location<'static>,
+    },
     /// Two procedures or nested routers conflict at the same path or flattened key.
     DuplicateProcedureKey {
         path: Vec<Cow<'static, str>>,
@@ -502,7 +547,8 @@ pub enum RouterBuildError {
 impl RouterBuildError {
     fn with_prefix(mut self, prefix: Cow<'static, str>) -> Self {
         let path = match &mut self {
-            Self::DuplicateProcedureKey { path, .. }
+            Self::DuplicateFactory { path, .. }
+            | Self::DuplicateProcedureKey { path, .. }
             | Self::InvalidProcedureKey { path, .. }
             | Self::InvalidContextHeader { path, .. } => path,
         };
@@ -514,6 +560,16 @@ impl RouterBuildError {
 impl fmt::Debug for RouterBuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::DuplicateFactory {
+                path,
+                other,
+                original,
+                duplicate,
+            } => write!(
+                f,
+                "Procedure factory mounted at both '{other}' ({original}) and '{}' ({duplicate}). Use a separate named factory for each alias.",
+                path.join(".")
+            ),
             Self::DuplicateProcedureKey {
                 path,
                 original,

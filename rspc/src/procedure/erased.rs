@@ -8,6 +8,8 @@ use crate::{procedure::ProcedureType, ProcedureKind, State};
 pub type ProcedureSetupFn = Box<dyn FnOnce(&mut State, Cow<'static, str>) + 'static>;
 
 pub struct ErasedProcedure<TCtx> {
+    pub(crate) factory: Option<(std::any::TypeId, Location<'static>)>,
+    pub(crate) invalidates: bool,
     pub(crate) setup: Vec<ProcedureSetupFn>,
     pub(crate) location: Location<'static>,
     pub(crate) kind: ProcedureKind,
@@ -18,6 +20,7 @@ pub struct ErasedProcedure<TCtx> {
             Cow<'static, str>,
             Arc<State>,
             &mut SpectaTypes,
+            bool,
         ) -> (rspc_procedure::Procedure<TCtx>, ProcedureType),
     >,
 }

@@ -1,10 +1,4 @@
-use std::{
-    borrow::Cow,
-    collections::HashMap,
-    fmt,
-    ops::{Deref, DerefMut},
-    sync::Arc,
-};
+use std::{borrow::Cow, collections::HashMap, fmt, ops::Deref, sync::Arc};
 
 use crate::{Procedure, State};
 
@@ -19,6 +13,17 @@ impl<TCtx> Procedures<TCtx> {
     // TODO: Also accept `Into` maybe?
     pub fn new(procedures: HashMap<Cow<'static, str>, Procedure<TCtx>>, state: Arc<State>) -> Self {
         Self { procedures, state }
+    }
+
+    /// Add a transport or tooling procedure without replacing a typed registration.
+    /// Returns false if the key already exists.
+    pub fn insert(&mut self, key: Cow<'static, str>, procedure: Procedure<TCtx>) -> bool {
+        if let std::collections::hash_map::Entry::Vacant(slot) = self.procedures.entry(key) {
+            slot.insert(procedure);
+            true
+        } else {
+            false
+        }
     }
 
     pub fn state(&self) -> &Arc<State> {
@@ -77,11 +82,5 @@ impl<TCtx> Deref for Procedures<TCtx> {
 
     fn deref(&self) -> &Self::Target {
         &self.procedures
-    }
-}
-
-impl<TCtx> DerefMut for Procedures<TCtx> {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.procedures
     }
 }

@@ -15,7 +15,7 @@ use futures_core::Stream;
 use futures_util::stream;
 use rspc::{
     middleware::Layer, ContextHeader, ContextHeaderError, Error, Procedure, ProcedureError,
-    ResolverError, Router,
+    ProcedureExt, ResolverError, Router,
 };
 use rspc_axum::Endpoint;
 use serde::{Deserialize, Serialize};
@@ -122,6 +122,19 @@ impl Stream for IdleDropStream {
     }
 }
 
+fn user() -> rspc::Query<Ctx, u32, User, AppError> {
+    Procedure::builder::<AppError>().query(|_, id: u32| async move {
+        Ok(User {
+            id,
+            name: format!("user-{id}"),
+        })
+    })
+}
+
+fn list() -> rspc::Query<Ctx, u32, Vec<User>, AppError> {
+    Procedure::builder::<AppError>().query(|_, _: u32| async { Ok(Vec::new()) })
+}
+
 #[tokio::main]
 async fn main() {
     let sub_drops = Arc::new(AtomicU32::new(0));
@@ -129,26 +142,23 @@ async fn main() {
     let sub_drops_read = Arc::clone(&sub_drops);
 
     let users = Router::<Ctx>::new()
-        .procedure(
-            "get",
-            Procedure::builder::<AppError>().query(|_, id: u32| async move {
-                Ok(User {
-                    id,
-                    name: format!("user-{id}"),
-                })
-            }),
-        )
+        .register("get", user)
+        .register("list", list)
         .procedure(
             "create",
-            Procedure::builder::<AppError>().mutation(|_, input: CreateInput| async move {
-                if input.name.is_empty() {
-                    return Err(AppError::EmptyName);
-                }
-                Ok(User {
-                    id: 7,
-                    name: input.name,
-                })
-            }),
+            Procedure::builder::<AppError>().mutation_with_invalidation(
+                |_, input: CreateInput, changes| async move {
+                    changes.invalidate(user.at(7)).unwrap();
+                    changes.invalidate_all(list.reference()).unwrap();
+                    if input.name.is_empty() {
+                        return Err(AppError::EmptyName);
+                    }
+                    Ok(User {
+                        id: 7,
+                        name: input.name,
+                    })
+                },
+            ),
         );
 
     let events = Router::<Ctx>::new()

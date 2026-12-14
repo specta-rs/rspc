@@ -116,7 +116,14 @@ impl SseFramer {
                 .as_serialize()
                 .ok_or_else(|| "procedure yielded non-serializable output".to_string())
                 .and_then(|data| {
-                    serialize_string_checked(&OkEnvelope { kind: "ok", data }, self.max_frame_bytes)
+                    serialize_string_checked(
+                        &OkEnvelope {
+                            kind: "ok",
+                            data,
+                            invalidations: Vec::new(),
+                        },
+                        self.max_frame_bytes,
+                    )
                 })
                 .map_err(|reason| format!("failed to serialize subscription item: {reason}")),
             Some(Err(err)) => self.serialize_error(&err),

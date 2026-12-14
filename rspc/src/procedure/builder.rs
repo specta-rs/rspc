@@ -174,33 +174,53 @@ where
     pub fn query<F: Future<Output = Result<TResult, TError>> + Send + 'static>(
         self,
         handler: impl Fn(TCtx, TInput) -> F + Send + Sync + 'static,
-    ) -> Procedure<TRootCtx, TBaseInput, TBaseResult> {
-        self.unary(ProcedureKind::Query, handler)
+    ) -> crate::Query<TRootCtx, TBaseInput, TBaseResult, TError> {
+        self.unary(ProcedureKind::Query, false, move |ctx, input, _| {
+            handler(ctx, input)
+        })
     }
 
     pub fn mutation<F: Future<Output = Result<TResult, TError>> + Send + 'static>(
         self,
         handler: impl Fn(TCtx, TInput) -> F + Send + Sync + 'static,
-    ) -> Procedure<TRootCtx, TBaseInput, TBaseResult> {
-        self.unary(ProcedureKind::Mutation, handler)
+    ) -> crate::Mutation<TRootCtx, TBaseInput, TBaseResult, TError> {
+        self.unary(ProcedureKind::Mutation, false, move |ctx, input, _| {
+            handler(ctx, input)
+        })
     }
 
-    fn unary<F: Future<Output = Result<TResult, TError>> + Send + 'static>(
+    /// Give this mutation a request-local invalidator. Only successful mutations
+    /// return hints. Do not include secrets in exact inputs sent to the caller.
+    pub fn mutation_with_invalidation<
+        F: Future<Output = Result<TResult, TError>> + Send + 'static,
+    >(
+        self,
+        handler: impl Fn(TCtx, TInput, crate::Invalidator<TRootCtx>) -> F + Send + Sync + 'static,
+    ) -> crate::Mutation<TRootCtx, TBaseInput, TBaseResult, TError> {
+        self.unary(ProcedureKind::Mutation, true, move |ctx, input, meta| {
+            handler(ctx, input, crate::Invalidator::new(meta))
+        })
+    }
+
+    fn unary<K, F: Future<Output = Result<TResult, TError>> + Send + 'static>(
         self,
         kind: ProcedureKind,
-        handler: impl Fn(TCtx, TInput) -> F + Send + Sync + 'static,
-    ) -> Procedure<TRootCtx, TBaseInput, TBaseResult> {
+        invalidates: bool,
+        handler: impl Fn(TCtx, TInput, ProcedureMeta) -> F + Send + Sync + 'static,
+    ) -> Procedure<TRootCtx, TBaseInput, TBaseResult, TError, K> {
         Procedure {
             build: Box::new(move |setups| {
-                (self.build)(
+                let mut procedure = (self.build)(
                     kind,
                     setups,
                     Vec::new(),
                     Vec::new(),
-                    Arc::new(move |ctx, input, _, _| {
-                        Box::pin(handler(ctx, input).map(|r| r.map_err(CallError::Domain)))
+                    Arc::new(move |ctx, input, meta, _| {
+                        Box::pin(handler(ctx, input, meta).map(|r| r.map_err(CallError::Domain)))
                     }),
-                )
+                );
+                procedure.invalidates = invalidates;
+                procedure
             }),
             phantom: PhantomData,
         }
@@ -232,7 +252,15 @@ where
     pub fn subscription<F: Future<Output = Result<S, TError>> + Send + 'static>(
         self,
         handler: impl Fn(TCtx, TInput) -> F + Send + Sync + 'static,
-    ) -> Procedure<TRootCtx, TBaseInput, crate::Stream<S>> {
+    ) -> crate::Subscription<
+        TRootCtx,
+        TBaseInput,
+        <TBaseResult as super::ResolverOutput<TError>>::T,
+        TError,
+    >
+    where
+        TBaseResult: super::ResolverOutput<TError>,
+    {
         Procedure {
             build: Box::new(move |setups| {
                 (self.build)(

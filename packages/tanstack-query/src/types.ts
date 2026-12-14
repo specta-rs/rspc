@@ -13,6 +13,7 @@ import type {
 	InfiniteData,
 	InfiniteQueryObserverOptions,
 	InitialDataFunction,
+	MutationFunctionContext,
 	MutationObserverOptions,
 	NonUndefinedGuard,
 	OmitKeyof,
@@ -347,7 +348,10 @@ export type RspcMutationOptionsResult<
 	"mutationKey" | "mutationFn"
 > & {
 	mutationKey: RspcMutationKey;
-	mutationFn: (variables: TVariables) => Promise<TOutput>;
+	mutationFn: (
+		variables: TVariables,
+		context?: MutationFunctionContext,
+	) => Promise<TOutput>;
 };
 
 type ProcedureKey<P extends Procedure> = TaggedQueryKey<

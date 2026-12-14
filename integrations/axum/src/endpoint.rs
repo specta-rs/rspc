@@ -861,7 +861,8 @@ async fn run_unary(
     timeout: Option<Duration>,
     mut recorder: Option<CallRecorder>,
 ) -> Response<Body> {
-    let mut collector = UnaryCollector::with_response_limit(response_limit);
+    let mut collector = UnaryCollector::with_response_limit(response_limit)
+        .with_invalidations(stream.take_invalidations());
     let deadline = timeout.map(|dur| tokio::time::Instant::now() + dur);
     loop {
         let item = match deadline {

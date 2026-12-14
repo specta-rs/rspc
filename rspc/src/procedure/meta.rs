@@ -25,11 +25,17 @@ pub struct ProcedureMeta {
     name: Cow<'static, str>,
     kind: ProcedureKind,
     state: Arc<State>,
+    pub(crate) invalidations: Option<rspc_procedure::Invalidations>,
 }
 
 impl ProcedureMeta {
     pub(crate) fn new(name: Cow<'static, str>, kind: ProcedureKind, state: Arc<State>) -> Self {
-        Self { name, kind, state }
+        Self {
+            name,
+            kind,
+            state,
+            invalidations: None,
+        }
     }
 }
 

@@ -959,3 +959,37 @@ fn ctx_03_04_05_and_middleware_error_sans_io() {
         r#"{"type":"failure","code":"Internal","message":"internal server error"}"#
     );
 }
+
+#[test]
+fn mutation_hints_include_explicit_null_and_obey_the_final_envelope_limit() {
+    let collect = |limit| {
+        let queue = rspc_procedure::Invalidations::default();
+        let mut collector =
+            UnaryCollector::with_response_limit(limit).with_invalidations(Some(queue.clone()));
+        queue.push(rspc_procedure::Invalidation {
+            path: vec!["me".into(), "profile".into()],
+            input: Some(Value::Null),
+        });
+        let mut data = "updated";
+        let result = collector.on_next(Some(Ok(DynOutput::new_serialize(&mut data))));
+        let result = if matches!(result, UnaryStep::PollEnd) {
+            collector.on_next(None)
+        } else {
+            result
+        };
+        let UnaryStep::Respond { response, .. } = result else {
+            panic!("expected response")
+        };
+        response
+    };
+    let response = collect(None);
+    assert_eq!(
+        parse_json(&response),
+        json!({"type":"ok","data":"updated","invalidations":[{"path":["me","profile"],"input":null}]})
+    );
+    let size = response.body().len();
+    assert_eq!(collect(Some(size)).status(), StatusCode::OK);
+    let exceeded = collect(Some(size - 1));
+    assert_eq!(exceeded.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(parse_json(&exceeded).get("invalidations").is_none());
+}

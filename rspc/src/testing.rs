@@ -15,7 +15,10 @@ use rspc_procedure::{
 };
 use serde::{de::DeserializeOwned, Serialize};
 
-use crate::{Router, RouterBuildError};
+use crate::{
+    Call, Definition, Invalidation, Mutation, ProcedureRef, Router, RouterBuildError, Subscription,
+    Unary,
+};
 
 /// Error returned by [`TestCaller`] when invoking a procedure in tests.
 #[derive(Debug)]
@@ -119,6 +122,72 @@ impl<TCtx> TestCaller<TCtx> {
     /// Borrow the underlying [`Procedures`].
     pub fn procedures(&self) -> &Procedures<TCtx> {
         &self.procedures
+    }
+
+    /// Execute a registered query or mutation through its complete middleware pipeline.
+    pub async fn call<P>(&self, ctx: TCtx, call: Call<P>) -> Result<P::Output, TestError<P::Error>>
+    where
+        P: Definition<Context = TCtx>,
+        P::Kind: Unary,
+        P::Input: Serialize,
+        P::Output: DeserializeOwned,
+        P::Error: DeserializeOwned,
+    {
+        self.call_with_headers(ctx, call, &[]).await
+    }
+
+    /// Like [Self::call], with explicit headers for the context pipeline.
+    pub async fn call_with_headers<P>(
+        &self,
+        ctx: TCtx,
+        call: Call<P>,
+        headers: &[(&str, &str)],
+    ) -> Result<P::Output, TestError<P::Error>>
+    where
+        P: Definition<Context = TCtx>,
+        P::Kind: Unary,
+        P::Input: Serialize,
+        P::Output: DeserializeOwned,
+        P::Error: DeserializeOwned,
+    {
+        let key = self.registered_key(call.procedure)?;
+        self.call_unary(ctx, P::Kind::KIND, key, &call.input, headers)
+            .await
+    }
+
+    /// Execute a mutation and inspect the hints that would accompany its success response.
+    /// Pass an empty slice for a mutation without context headers.
+    pub async fn call_with_invalidations<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+        &self,
+        ctx: TCtx,
+        call: Call<Mutation<TCtx, I, O, E>>,
+        headers: &[(&str, &str)],
+    ) -> Result<(O, Vec<Invalidation>), TestError<E>> {
+        let key = self.registered_key(call.procedure)?;
+        let mut stream =
+            self.start_call(ctx, ProcedureKind::Mutation, key, &call.input, headers)?;
+        let hints = stream.take_invalidations();
+        let data = Self::finish_unary(stream).await?;
+        Ok((data, hints.map(|queue| queue.take()).unwrap_or_default()))
+    }
+
+    fn registered_key<P, E>(&self, procedure: ProcedureRef<P>) -> Result<&str, TestError<E>> {
+        procedure.key(self.procedures.state()).ok_or_else(|| {
+            TestError::NotFound(format!(
+                "{} (mount the factory with Router::register)",
+                procedure.name
+            ))
+        })
+    }
+
+    /// Collect all items of a finite registered subscription.
+    pub async fn collect<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+        &self,
+        ctx: TCtx,
+        call: Call<Subscription<TCtx, I, O, E>>,
+    ) -> Result<Vec<O>, TestError<E>> {
+        let key = self.registered_key(call.procedure)?;
+        self.subscription(ctx, key, &call.input).await
     }
 
     /// Execute a `query` procedure with typed JSON-roundtripped input, output, and domain error.
@@ -248,7 +317,13 @@ impl<TCtx> TestCaller<TCtx> {
         TOutput: DeserializeOwned,
         TError: DeserializeOwned,
     {
-        let mut stream = self.start_call(ctx, expected_kind, key, input, headers)?;
+        let stream = self.start_call(ctx, expected_kind, key, input, headers)?;
+        Self::finish_unary(stream).await
+    }
+
+    async fn finish_unary<TOutput: DeserializeOwned, TError: DeserializeOwned>(
+        mut stream: rspc_procedure::ProcedureStream,
+    ) -> Result<TOutput, TestError<TError>> {
         let first = match stream.next().await {
             None => {
                 return Err(TestError::Internal(

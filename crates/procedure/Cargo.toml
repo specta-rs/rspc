@@ -18,9 +18,10 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 # Public
 futures-core = { workspace = true, default-features = false }
-serde = { workspace = true, default-features = false }
+serde = { workspace = true, features = ["derive", "std"] }
 
 # Private
+serde_json = { workspace = true, features = ["std"] }
 erased-serde = { workspace = true, default-features = false, features = [
     "std",
 ] }
@@ -29,8 +30,6 @@ pin-project-lite = { workspace = true, default-features = false }
 [dev-dependencies]
 futures-util = { workspace = true }
 futures-executor = "0.3"
-serde = { workspace = true, features = ["derive", "std"] }
-serde_json = { workspace = true, features = ["std"] }
 
 [lints]
 workspace = true

@@ -7,7 +7,6 @@ use rspc::{
     middleware::Middleware, Procedure, ProcedureBuilder, ResolverInput, ResolverOutput, Router,
 };
 use rspc_cache::{cache, cache_ttl, CacheState, Memory};
-use rspc_invalidation::Invalidate;
 use rspc_zer::Zer;
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -105,7 +104,6 @@ pub fn mount() -> Router<Ctx> {
         })
         .procedure("newstuff2", {
             <BaseProcedure>::builder()
-                // .with(invalidation(|ctx: Ctx, key, event| false))
                 .with(Middleware::new(
                     move |ctx: Ctx, input: (), next| async move {
                         let result = next.exec(ctx, input).await;
@@ -139,42 +137,11 @@ pub fn mount() -> Router<Ctx> {
                         result
                     },
                 ))
-                .with(Invalidator::with(|event| {
-                    println!("--- BEFORE");
-                    if let InvalidateEvent::Post { id } = event {
-                        return Invalidate::One((id.to_string(), ()));
-                    }
-                    Invalidate::None
-                }))
                 .query(|_, id: String| async {
                     println!("FETCH POST FROM DB");
                     Ok(id)
                 })
-            // .with(Invalidator::with(|event| {
-            //     println!("--- AFTER");
-            //     if let InvalidateEvent::Post { id } = event {
-            //         return Invalidate::One((id.to_string(), ()));
-            //     }
-            //     Invalidate::None
-            // }))
         })
-        // .procedure("sfmPostEdit", {
-        //     <BaseProcedure>::builder().query(|ctx, id: String| async move {
-        //         println!("UPDATE THE POST {id:?}");
-        //         ctx.invalidator.invalidate(InvalidateEvent::Post { id });
-        //         Ok(())
-        //     })
-        // })
-        // .procedure("sfmStatefulPost", {
-        //     <BaseProcedure>::builder()
-        //         // .with(Invalidator::mw(|ctx, input, event| {
-        //         //     event == InvalidateEvent::InvalidateKey(input.id)
-        //         // }))
-        //         .query(|_, id: String| async {
-        //             // Fetch the post from the DB
-        //             Ok(id)
-        //         })
-        // })
         // .procedure("manualFlush", {
         //     <BaseProcedure>::builder()
         //         .manual_flush()
@@ -215,20 +182,6 @@ pub fn mount() -> Router<Ctx> {
     //     <BaseProcedure>::builder().query(|_, _: File| async { Ok(env!("CARGO_PKG_VERSION")) })
     // })
 }
-
-// .with(Invalidator::mw(|ctx, input, event| {
-//     event == InvalidateEvent::InvalidateKey("abc".into())
-// }))
-// .with(Invalidator::mw_with_result(|ctx, input, result, event| {
-//     event == InvalidateEvent::InvalidateKey("abc".into())
-// }))
-
-#[derive(Debug, Clone, Serialize, Type, PartialEq, Eq)]
-pub enum InvalidateEvent {
-    Post { id: String },
-    InvalidateKey(String),
-}
-pub type Invalidator = rspc_invalidation::Invalidator<InvalidateEvent>;
 
 // TODO: Debug, etc
 pub struct File<T = ()>(T);

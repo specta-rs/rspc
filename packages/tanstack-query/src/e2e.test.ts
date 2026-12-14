@@ -6,7 +6,11 @@ import {
 	RspcError,
 	RspcMiddlewareError,
 } from "@rspc/client";
-import { MutationObserver, QueryClient } from "@tanstack/query-core";
+import {
+	MutationObserver,
+	QueryClient,
+	QueryObserver,
+} from "@tanstack/query-core";
 import { describe, expect, it } from "vitest";
 import {
 	type AppError,
@@ -21,6 +25,61 @@ import { createTanstackQueryUtils } from "./index";
 const server = setupE2eServer();
 
 describe("E2E: @rspc/tanstack-query + QueryClient against real rspc-axum server", () => {
+	it("refetches the exact active input on a committed write and preserves onSuccess", async () => {
+		let reads = 0;
+		const client = createClient<E2eProcedures>({
+			transport: httpTransport({
+				url: server.url,
+				fetch: (url, init) => {
+					if (url.includes("/users.get")) reads++;
+					return fetch(url, init);
+				},
+			}),
+		});
+		const rspc = createTanstackQueryUtils(client, { baseKey: ["demo", 1] });
+		const cache = new QueryClient();
+		const get = rspc.users.get;
+		const opts = get.queryOptions({ input: 7, staleTime: Infinity });
+		cache.setQueryData(opts.queryKey, { id: 7, name: "old" });
+		const other = get.queryKey({ input: 8 });
+		cache.setQueryData(other, { id: 8, name: "other" });
+		const pages = [0, 1].map((input) => rspc.users.list.queryKey({ input }));
+		for (const page of pages) cache.setQueryData(page, []);
+		const observer = new QueryObserver(cache, opts);
+		const unsubscribe = observer.subscribe(() => {});
+		try {
+			const seen: string[] = [];
+			const mutation = new MutationObserver(
+				cache,
+				rspc.users.create.mutationOptions({
+					onSuccess: (user) => {
+						seen.push(user.name);
+					},
+				}),
+			);
+			await expect(
+				mutation.mutate({ input: { name: "" } }),
+			).rejects.toMatchObject({ kind: "domain" });
+			expect(reads).toBe(0);
+			for (const page of pages)
+				expect(cache.getQueryState(page)?.isInvalidated).toBe(false);
+			await mutation.mutate({ input: { name: "Ada" } });
+			expect(reads).toBe(1);
+			expect(seen).toEqual(["Ada"]);
+			for (const page of pages)
+				expect(cache.getQueryState(page)?.isInvalidated).toBe(true);
+			expect(cache.getQueryData(opts.queryKey)?.name).toBe("user-7");
+			expect(cache.getQueryState(other)?.isInvalidated).toBe(false);
+			unsubscribe();
+			await mutation.mutate({ input: { name: "Grace" } });
+			expect(cache.getQueryState(opts.queryKey)?.isInvalidated).toBe(true);
+			expect(reads).toBe(1);
+		} finally {
+			unsubscribe();
+			cache.clear();
+		}
+	});
+
 	it("runs queryOptions, mutationOptions, domain errors, and subscribe against real Rust server", async () => {
 		const client = createClient<E2eProcedures>({
 			transport: httpTransport({

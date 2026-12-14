@@ -14,6 +14,8 @@ import type {
 	HeadersInput,
 	HeadersRecord,
 	HttpTransportOptions,
+	Invalidation,
+	MutationCallOptions,
 	SubscriptionOptions,
 	Transport,
 	Unsubscribable,
@@ -22,7 +24,7 @@ import type {
 const DEFAULT_MAX_SSE_BUFFER_SIZE = 16 * 1024 * 1024;
 
 type UnaryEnvelope =
-	| { type: "ok"; data: unknown }
+	| { type: "ok"; data: unknown; invalidations?: unknown }
 	| RspcError<unknown, unknown>;
 type ParsedEnvelope = UnaryEnvelope | { type: "done" };
 
@@ -66,7 +68,11 @@ function parseEnvelope(
 					{ status },
 				);
 			}
-			return { type: "ok", data: record.data };
+			return {
+				type: "ok",
+				data: record.data,
+				invalidations: record.invalidations,
+			};
 
 		case "error":
 		case "middleware_error":
@@ -106,6 +112,16 @@ function parseEnvelope(
 				status,
 			});
 	}
+}
+
+function isInvalidation(hint: unknown): hint is Invalidation {
+	if (!hint || typeof hint !== "object" || !("path" in hint)) return false;
+	const { path } = hint;
+	return (
+		Array.isArray(path) &&
+		path.length > 0 &&
+		path.every((segment) => typeof segment === "string" && segment.length > 0)
+	);
 }
 
 function isEventStream(headers: Headers): boolean {
@@ -382,7 +398,7 @@ function reportCallbackError(err: unknown): void {
 	if (typeof reporter === "function") {
 		reporter(err);
 	} else {
-		console.error("rspc: subscription callback threw an error", err);
+		console.error("rspc: callback threw an error", err);
 	}
 }
 
@@ -412,6 +428,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 		input: unknown,
 		method: "GET" | "POST",
 		opts?: CallOptions,
+		onInvalidate?: MutationCallOptions["onInvalidate"],
 	): Promise<unknown> {
 		const signal = opts?.signal;
 		// PROTOCOL.md CLIENT-07: already-aborted signal rejects with its abort reason immediately.
@@ -487,6 +504,20 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 
 		const envelope = parseEnvelope(text, response.status, false);
 		if (envelope instanceof Error) throw envelope;
+		const hints = envelope.invalidations;
+		if (onInvalidate && hints !== undefined) {
+			// A committed write must never be retried because of a cache callback.
+			try {
+				if (!Array.isArray(hints) || !hints.every(isInvalidation)) {
+					throw new RspcTransportError("invalid rspc invalidation hints", {
+						status: response.status,
+					});
+				}
+				if (hints.length) await onInvalidate(hints);
+			} catch (error) {
+				reportCallbackError(error);
+			}
+		}
 		return envelope.data;
 	}
 
@@ -833,7 +864,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 			);
 		},
 		mutation(path, input, opts) {
-			return executeUnary(path, input, "POST", opts);
+			return executeUnary(path, input, "POST", opts, opts?.onInvalidate);
 		},
 		subscription(path, input, opts) {
 			return executeSubscription(path, input, opts);

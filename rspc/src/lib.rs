@@ -18,8 +18,10 @@ pub mod middleware;
 mod context_header;
 mod error;
 mod extension;
+mod invalidation;
 mod languages;
 mod procedure;
+mod reference;
 mod router;
 mod stream;
 pub mod testing;
@@ -28,10 +30,14 @@ mod types;
 pub use context_header::{ContextHeader, ContextHeaderError, FromContextHeader};
 pub use error::Error;
 pub use extension::Extension;
+pub use invalidation::{InvalidationError, Invalidator};
 #[allow(unused)]
 pub use languages::*;
 pub use procedure::{
     ErasedProcedure, Procedure, ProcedureBuilder, ProcedureMeta, ResolverInput, ResolverOutput,
+};
+pub use reference::{
+    Call, Definition, Mutation, ProcedureExt, ProcedureRef, Query, Subscription, Unary,
 };
 pub use router::{Router, RouterBuildError};
 pub use stream::Stream;
@@ -40,8 +46,8 @@ pub use types::{ProcedureInfo, Types};
 
 // We only re-export types that are useful for a general user.
 pub use rspc_procedure::{
-    CallEvent, CallObserver, CallOutcome, ContextHeaderSpec, DynInput, ProcedureError,
-    ProcedureKind, ProcedureStream, Procedures, ResolverError, State,
+    CallEvent, CallObserver, CallOutcome, ContextHeaderSpec, DynInput, Invalidation,
+    ProcedureError, ProcedureKind, ProcedureStream, Procedures, ResolverError, State,
 };
 
 // TODO: Potentially remove these once Axum stuff is sorted.

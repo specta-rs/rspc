@@ -12,6 +12,7 @@ import {
 	type InfiniteData,
 	MutationObserver,
 	QueryClient,
+	QueryObserver,
 	type SkipToken,
 	skipToken,
 } from "@tanstack/query-core";
@@ -1038,3 +1039,142 @@ function useCtxTypeChecks(
 	// @ts-expect-error context does not accept skipToken on subscribe
 	rspc.ctx.stream.subscribe({ context: skipToken });
 }
+
+describe("server-directed invalidation", () => {
+	it("distinguishes unit, exact and whole-query inputs, base keys and stream kinds", async () => {
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({
+				url: "/rspc",
+				fetch: async () =>
+					jsonResponse({
+						type: "ok",
+						data: true,
+						invalidations: [
+							{ path: ["anyInput"], input: null },
+							{ path: ["users", "get"], input: { id: 1 } },
+							{ path: ["users", "list"] },
+							{ path: ["events", "ticks"] },
+						],
+					}),
+			}),
+		});
+		const cache = new QueryClient();
+		const rspc = createTanstackQueryUtils(client, { baseKey: ["test", 1] });
+		const list = { limit: 1, cursor: null };
+		const stale = [
+			rspc.anyInput.queryKey(),
+			rspc.users.get.queryKey({ input: { id: 1 } }),
+			rspc.users.list.queryKey({ input: list }),
+			rspc.users.list.infiniteQueryKey({ input: list }),
+		];
+		const fresh = [
+			rspc.anyInput.queryKey({ input: 0 }),
+			rspc.anyInput.queryKey({ input: false }),
+			rspc.users.get.queryKey({ input: { id: 1, page: 2 } as { id: number } }),
+			rspc.events.ticks.streamedQueryKey({ input: 1 }),
+			rspc.users.list.queryOptions(skipToken).queryKey,
+			createTanstackQueryUtils(client).users.list.queryKey({ input: list }),
+			["test", 1, "users", "list", "descendant", { type: "query" }],
+		];
+		for (const key of [...stale, ...fresh])
+			cache.setQueryData(key as readonly unknown[], "seed");
+		const observer = new MutationObserver(
+			cache,
+			rspc.users.reset.mutationOptions(),
+		);
+		await observer.mutate(undefined);
+		for (const key of stale)
+			expect(cache.getQueryState(key)?.isInvalidated).toBe(true);
+		for (const key of fresh)
+			expect(cache.getQueryState(key)?.isInvalidated).toBe(false);
+	});
+
+	it("matches public and same-user queries and skips missing or different identities", async () => {
+		const client = createClient<ContextTestProcedures>({
+			contextHeaders: testContextHeaders,
+			transport: httpTransport({
+				url: "/rspc",
+				fetch: async () =>
+					jsonResponse({
+						type: "ok",
+						data: "saved",
+						invalidations: [
+							{ path: ["publicInfo"] },
+							{ path: ["ctx", "feed"] },
+							{ path: ["ctx", "profile"] },
+						],
+					}),
+			}),
+		});
+		const cache = new QueryClient();
+		const rspc = createTanstackQueryUtils(client);
+		const auth = contextHeader("auth", "alice");
+		const feed = (user: typeof auth) =>
+			rspc.ctx.feed.queryKey({
+				input: { cursor: null },
+				context: { auth: user },
+			});
+		const stale = [rspc.publicInfo.queryKey(), feed(auth)];
+		const fresh = [
+			feed(contextHeader("auth", "bob")),
+			rspc.ctx.profile.queryKey({ context: { auth, tenant: null } }),
+			rspc.ctx.profile.queryKey({
+				context: { auth, tenant: contextHeader("tenant", "org_1") },
+			}),
+		];
+		for (const key of [...stale, ...fresh])
+			cache.setQueryData(key as readonly unknown[], "seed");
+		await new MutationObserver(cache, rspc.ctx.ping.mutationOptions()).mutate({
+			context: { auth },
+		});
+		for (const key of stale)
+			expect(cache.getQueryState(key)?.isInvalidated).toBe(true);
+		for (const key of fresh)
+			expect(cache.getQueryState(key)?.isInvalidated).toBe(false);
+	});
+
+	it("replaces an in-flight initial read before onSuccess", async () => {
+		const first = Promise.withResolvers<Response>();
+		const started = Promise.withResolvers<void>();
+		let reads = 0;
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({
+				url: "/rspc",
+				fetch: async (url) => {
+					if (url.endsWith("/users.reset"))
+						return jsonResponse({
+							type: "ok",
+							data: true,
+							invalidations: [{ path: ["version"] }],
+						});
+					if (++reads === 1) {
+						started.resolve();
+						return first.promise;
+					}
+					return jsonResponse({ type: "ok", data: "new" });
+				},
+			}),
+		});
+		const cache = new QueryClient();
+		const rspc = createTanstackQueryUtils(client);
+		const opts = rspc.version.queryOptions();
+		const unsubscribe = new QueryObserver(cache, opts).subscribe(() => {});
+		try {
+			await started.promise;
+			const mutation = new MutationObserver(
+				cache,
+				rspc.users.reset.mutationOptions({
+					onSuccess: () => {
+						expect(cache.getQueryData(opts.queryKey)).toBe("new");
+					},
+				}),
+			);
+			await mutation.mutate(undefined);
+			expect(reads).toBe(2);
+		} finally {
+			first.resolve(jsonResponse({ type: "ok", data: "old" }));
+			unsubscribe();
+			cache.clear();
+		}
+	});
+});

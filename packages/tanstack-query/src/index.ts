@@ -2,16 +2,19 @@ import {
 	type Client,
 	type ContextHeaderValue,
 	extractContextIds,
+	type Invalidation,
 	type Procedures,
 	traverseClient,
 } from "@rspc/client";
 import {
 	experimental_streamedQuery,
+	type MutationFunctionContext,
 	type QueryFilters,
 	type QueryFunctionContext,
 	type SkipToken,
 	skipToken,
 } from "@tanstack/query-core";
+import { invalidateQueries } from "./invalidation";
 import {
 	buildInfiniteQueryKey,
 	buildMutationKey,
@@ -327,16 +330,24 @@ export function createTanstackQueryUtils<P extends Procedures>(
 				return {
 					...rest,
 					mutationKey: buildMutationKey(baseKey, path),
-					mutationFn: (variables?: CallFields) => {
+					mutationFn: (
+						variables?: CallFields,
+						mutation?: MutationFunctionContext,
+					) => {
 						const proc = traverseClient(client, path) as {
 							mutate: (input: unknown, callOpts?: unknown) => Promise<unknown>;
 						};
 						const input = variables?.input;
 						const context = variables?.context;
-						return proc.mutate(
-							input,
-							context !== undefined ? { ...rspcOpts, context } : rspcOpts,
-						);
+						const callOpts =
+							context !== undefined ? { ...rspcOpts, context } : rspcOpts;
+						if (!mutation) return proc.mutate(input, callOpts);
+						const ids = extractContextIds(context);
+						return proc.mutate(input, {
+							...callOpts,
+							onInvalidate: (hints: readonly Invalidation[]) =>
+								invalidateQueries(mutation.client, baseKey, ids, hints),
+						});
 					},
 				};
 			}
