@@ -79,16 +79,16 @@
 	},
 	"devDependencies": {
 		"@rspc/client": "workspace:*",
-		"@tanstack/query-core": "^5.107.1",
-		"@tanstack/react-query": "^5.107.1",
-		"@types/node": "^26.6.6",
-		"@types/react": "^19.3.0",
+		"@tanstack/query-core": "^5.108.7",
+		"@tanstack/react-query": "^5.108.7",
+		"@types/node": "^26.6.12",
+		"@types/react": "^19.3.3",
 		"@types/react-dom": "^19.3.0",
 		"react": "^19.3.1",
 		"react-dom": "^19.3.1",
 		"solid-js": "^1.9.19",
 		"tsup": "^9.0.0",
 		"typescript": "^6.0.3",
-		"vitest": "^5.1.0"
+		"vitest": "^5.1.2"
 	}
 }

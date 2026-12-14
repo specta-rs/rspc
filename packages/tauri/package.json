@@ -48,10 +48,10 @@
 		"@rspc/client": "workspace:*"
 	},
 	"devDependencies": {
-		"@tauri-apps/api": "^2.12.5",
+		"@tauri-apps/api": "^2.13.0",
 		"tsup": "^9.0.0",
 		"typescript": "^6.0.3",
-		"vitest": "^5.1.0"
+		"vitest": "^5.1.2"
 	},
 	"peerDependencies": {
 		"@tauri-apps/api": "^2.1.1"

@@ -10,11 +10,11 @@
 	"dependencies": {
 		"@rspc/client": "workspace:*",
 		"@rspc/tanstack-query": "workspace:*",
-		"@tanstack/query-core": "^5.107.1"
+		"@tanstack/query-core": "^5.108.7"
 	},
 	"devDependencies": {
-		"@types/node": "^26.6.6",
+		"@types/node": "^26.6.12",
 		"typescript": "^6.0.3",
-		"vitest": "^5.1.0"
+		"vitest": "^5.1.2"
 	}
 }
