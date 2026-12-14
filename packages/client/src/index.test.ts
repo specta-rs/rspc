@@ -1287,26 +1287,16 @@ it("reports invalidation callback failures and malformed hints without rejecting
 		const onInvalidate = vi.fn(async () => {
 			throw failure;
 		});
-		let hints: unknown = [{ path: ["items"] }];
+		const body = { type: "ok", data: 42, invalidations: [{ path: ["items"] }] };
 		const transport = httpTransport({
 			url: "/rspc",
-			fetch: async () =>
-				new Response(
-					JSON.stringify({
-						type: "ok",
-						data: 42,
-						invalidations: hints,
-					}),
-				),
+			fetch: async () => new Response(JSON.stringify(body)),
 		});
-		await expect(
-			transport.mutation("save", null, { onInvalidate }),
-		).resolves.toBe(42);
+		const save = () => transport.mutation("save", null, { onInvalidate });
+		await expect(save()).resolves.toBe(42);
 		expect(report).toHaveBeenCalledWith(failure);
-		hints = [{ path: [] }];
-		await expect(
-			transport.mutation("save", null, { onInvalidate }),
-		).resolves.toBe(42);
+		body.invalidations = [{ path: [] }];
+		await expect(save()).resolves.toBe(42);
 		expect(report).toHaveBeenCalledTimes(2);
 		expect(onInvalidate).toHaveBeenCalledTimes(1);
 	} finally {
