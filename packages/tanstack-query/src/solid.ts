@@ -28,8 +28,8 @@ export type { SubscriptionState, SubscriptionStatus } from "./subscription";
  *
  * `options` is tracked: return `skipToken` to disconnect, and the stream
  * reopens when the input or context IDs change. The stream closes when the
- * owner is disposed. A stream that completed or errored stays closed until the
- * input or context IDs change, or `skipToken` is returned and then removed.
+ * owner is disposed. A stream stays closed after completion or error
+ * unless you supply `reconnect`.
  * The result's fields are reactive getters, so don't destructure them.
  */
 export function createSubscription<P extends Procedure>(

@@ -5,7 +5,7 @@ import {
 	type RspcError,
 } from "@rspc/client";
 import { skipToken } from "@tanstack/query-core";
-import { describe, expect, expectTypeOf, it } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { createTanstackQueryUtils } from "./index";
 import { useSubscription } from "./react";
 import {
@@ -90,6 +90,116 @@ function waitFor(check: () => boolean) {
 }
 
 describe("runSubscription", () => {
+	it("reopens with fresh options, resets backoff on data and cancels pending retries", () => {
+		vi.useFakeTimers();
+		try {
+			const calls: Parameters<SubscribableUtils["subscribe"]>[0][] = [];
+			const reconnect = vi.fn(() => 10);
+			const states: SubscriptionState<unknown, unknown>[] = [];
+			const stop = runSubscription(
+				{
+					subscriptionKey: () => [],
+					subscribe(options) {
+						calls.push(options);
+						return { unsubscribe() {} };
+					},
+				},
+				() => ({ headers: { version: calls.length }, reconnect }),
+				(state) => states.push(state),
+			);
+			const err = new Error("offline") as RspcError<unknown, unknown>;
+			calls[0].onError!(err);
+			vi.advanceTimersByTime(9);
+			expect(calls).toHaveLength(1);
+			vi.advanceTimersByTime(1);
+			expect(calls[1].headers).toEqual({ version: 1 });
+			expect(states.at(-1)).toMatchObject({
+				status: "connecting",
+				error: undefined,
+			});
+			calls[1].onStarted!();
+			calls[1].onError!(err);
+			vi.advanceTimersByTime(10);
+			calls[2].onData!(42);
+			calls[0].onData!(1);
+			calls[2].onComplete!();
+			expect(states.at(-1)).toMatchObject({ status: "complete", data: 42 });
+			expect(reconnect.mock.calls).toEqual([
+				[0, err],
+				[1, err],
+				[0, null],
+			]);
+			stop();
+			vi.advanceTimersByTime(100);
+			expect(calls).toHaveLength(3);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("stops when the policy declines a retry or is removed during backoff", () => {
+		vi.useFakeTimers();
+		try {
+			let enabled = true;
+			const subscribe = vi.fn(
+				(opts: Parameters<SubscribableUtils["subscribe"]>[0]) => {
+					opts.onComplete?.();
+					return { unsubscribe() {} };
+				},
+			);
+			const procedure = { subscriptionKey: () => [], subscribe };
+			const stop = runSubscription(
+				procedure,
+				() => (enabled ? { reconnect: () => 10 } : {}),
+				() => {},
+			);
+			enabled = false;
+			vi.advanceTimersByTime(10);
+			expect(subscribe).toHaveBeenCalledTimes(1);
+			stop();
+			const close = runSubscription(
+				procedure,
+				() => ({ reconnect: () => false }),
+				() => {},
+			);
+			vi.advanceTimersByTime(10);
+			expect(subscribe).toHaveBeenCalledTimes(2);
+			close();
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("closes a retry disposed from a synchronous callback", () => {
+		vi.useFakeTimers();
+		try {
+			const unsubscribe = vi.fn();
+			let count = 0;
+			const stop = runSubscription(
+				{
+					subscriptionKey: () => [],
+					subscribe(options) {
+						options.onComplete?.();
+						return { unsubscribe };
+					},
+				},
+				() => ({
+					reconnect: () => 1,
+					onComplete() {
+						if (++count === 2) stop();
+					},
+				}),
+				() => {},
+			);
+			vi.advanceTimersByTime(10);
+			expect(count).toBe(2);
+			expect(unsubscribe).toHaveBeenCalledTimes(2);
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("moves from connecting to active to complete and keeps the last value", async () => {
 		const utils = utilsFor(sseFetch().fetch);
 		const states: SubscriptionState<unknown, unknown>[] = [];

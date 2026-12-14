@@ -22,7 +22,46 @@ import {
 } from "../../client/test/e2e-server";
 import { createTanstackQueryUtils } from "./index";
 
+import { runSubscription, type SubscribableUtils } from "./subscription";
+
 const server = setupE2eServer();
+
+it("opens a fresh HTTP stream and resolves headers again on reconnect", async () => {
+	let connections = 0;
+	const api = createTanstackQueryUtils(
+		createClient<E2eProcedures>({
+			transport: httpTransport({
+				url: server.url,
+				headers: () => ({ "x-attempt": String(++connections) }),
+			}),
+		}),
+	);
+	const values: unknown[] = [];
+	let stop: (() => void) | undefined;
+	try {
+		await new Promise<void>((resolve, reject) => {
+			stop = runSubscription(
+				api.events.ticks as unknown as SubscribableUtils,
+				() => ({
+					input: 2,
+					onData: (value) => values.push(value),
+					onError: reject,
+					reconnect: (_, error) => {
+						if (error) return false;
+						if (connections === 1) return 1;
+						resolve();
+						return false;
+					},
+				}),
+				() => {},
+			);
+		});
+		expect(connections).toBe(2);
+		expect(values).toEqual([0, 1, 0, 1]);
+	} finally {
+		stop?.();
+	}
+});
 
 describe("E2E: @rspc/tanstack-query + QueryClient against real rspc-axum server", () => {
 	it("refetches the exact active input on a committed write and preserves onSuccess", async () => {
