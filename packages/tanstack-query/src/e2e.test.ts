@@ -26,37 +26,45 @@ import { runSubscription, type SubscribableUtils } from "./subscription";
 
 const server = setupE2eServer();
 
-it("opens a fresh HTTP stream and resolves headers again on reconnect", async () => {
+it("reconnects a truncated HTTP stream by default with fresh headers and stops on done", async () => {
 	let connections = 0;
+	const attempts: string[] = [];
 	const api = createTanstackQueryUtils(
 		createClient<E2eProcedures>({
 			transport: httpTransport({
 				url: server.url,
 				headers: () => ({ "x-attempt": String(++connections) }),
+				async fetch(url, init) {
+					attempts.push(init!.headers!.get("x-attempt")!);
+					const response = await fetch(url, init);
+					if (attempts.length !== 1) return response;
+					// Simulate a proxy dropping the connection before the terminal frame.
+					const text = await response.text();
+					return new Response(text.slice(0, text.lastIndexOf("data:")), {
+						headers: response.headers,
+					});
+				},
 			}),
 		}),
 	);
 	const values: unknown[] = [];
+	const errors: unknown[] = [];
 	let stop: (() => void) | undefined;
 	try {
-		await new Promise<void>((resolve, reject) => {
+		await new Promise<void>((resolve) => {
 			stop = runSubscription(
 				api.events.ticks as unknown as SubscribableUtils,
 				() => ({
 					input: 2,
 					onData: (value) => values.push(value),
-					onError: reject,
-					reconnect: (_, error) => {
-						if (error) return false;
-						if (connections === 1) return 1;
-						resolve();
-						return false;
-					},
+					onError: (error) => errors.push(error),
+					onComplete: resolve,
 				}),
 				() => {},
 			);
 		});
-		expect(connections).toBe(2);
+		expect(errors).toMatchObject([{ kind: "transport", reconnectable: true }]);
+		expect(attempts).toEqual(["1", "2"]);
 		expect(values).toEqual([0, 1, 0, 1]);
 	} finally {
 		stop?.();

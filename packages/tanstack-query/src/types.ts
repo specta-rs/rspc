@@ -752,7 +752,7 @@ export type inferError<T extends AnyProcedureUtils> = T["~types"]["error"];
 
 /**
  * Arguments for `useSubscription` and `createSubscription`. The hooks own
- * reconnection and cancellation: the hooks close the stream on unmount or
+ * reconnection and cancellation. They close the stream on unmount or
  * `skipToken`, and an external abort would leave their status stale.
  */
 export type SubscribeArgs<P extends Procedure> = CallArgs<
@@ -763,14 +763,17 @@ export type SubscribeArgs<P extends Procedure> = CallArgs<
 	  > &
 			CallFields<P> & {
 				/**
-				 * Opt into reconnecting after an error or clean completion (null).
+				 * By default retry connection loss and Unavailable with jittered backoff.
+				 * Set false to disable, or supply a policy for errors and clean completion (null).
 				 * Return a delay in ms or false to stop. Attempts start at zero and
 				 * reset on data. Each retry opens a new stream without replay.
 				 */
-				reconnect?: (
-					attempt: number,
-					error: ProcedureTypes<P>["error"] | null,
-				) => number | false;
+				reconnect?:
+					| false
+					| ((
+							attempt: number,
+							error: ProcedureTypes<P>["error"] | null,
+					  ) => number | false);
 			})
 	| SkipToken
 >;

@@ -111,6 +111,8 @@ export class RspcFrameworkError extends RspcErrorBase {
  */
 export class RspcTransportError extends RspcErrorBase {
 	readonly kind = "transport" as const;
+	/** A subscription lost its connection. Never authorizes retrying a write. */
+	readonly reconnectable: boolean;
 	readonly status: number | undefined;
 	declare readonly cause?: unknown;
 
@@ -120,13 +122,18 @@ export class RspcTransportError extends RspcErrorBase {
 
 	constructor(
 		message: string,
-		options?: { cause?: unknown; status?: number | undefined },
+		options?: {
+			cause?: unknown;
+			status?: number | undefined;
+			reconnectable?: boolean;
+		},
 	) {
 		super(
 			message,
 			options?.cause !== undefined ? { cause: options.cause } : undefined,
 		);
 		this.status = options?.status;
+		this.reconnectable = options?.reconnectable ?? false;
 	}
 
 	static override [Symbol.hasInstance](value: unknown): boolean {

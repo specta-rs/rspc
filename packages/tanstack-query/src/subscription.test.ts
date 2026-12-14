@@ -3,6 +3,7 @@ import {
 	type FetchLike,
 	httpTransport,
 	type RspcError,
+	RspcTransportError,
 } from "@rspc/client";
 import { skipToken } from "@tanstack/query-core";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
@@ -90,6 +91,155 @@ function waitFor(check: () => boolean) {
 }
 
 describe("runSubscription", () => {
+	it("only retries connection failures, unexpected EOF and Unavailable by default", async () => {
+		const stream = (frame: string) =>
+			new Response(frame, { headers: { "content-type": "text/event-stream" } });
+		const cases: [string, () => Response, boolean][] = [
+			[
+				"network",
+				() => {
+					throw new TypeError("offline");
+				},
+				true,
+			],
+			[
+				"read",
+				() =>
+					new Response(
+						new ReadableStream({
+							start(c) {
+								c.error(new Error("reset"));
+							},
+						}),
+						{ headers: { "content-type": "text/event-stream" } },
+					),
+				true,
+			],
+			["truncated", () => stream(": keepalive\n\n"), true],
+			[
+				"shutdown",
+				() =>
+					stream(
+						'data: {"type":"failure","code":"Unavailable","message":"restart"}\n\n',
+					),
+				true,
+			],
+			["complete", () => stream('data: {"type":"done"}\n\n'), false],
+			["malformed", () => stream("data: bad json\n\n"), false],
+			[
+				"domain",
+				() => stream('data: {"type":"error","error":"gone"}\n\n'),
+				false,
+			],
+			[
+				"middleware",
+				() => stream('data: {"type":"middleware_error","error":"denied"}\n\n'),
+				false,
+			],
+			[
+				"internal",
+				() =>
+					stream(
+						'data: {"type":"failure","code":"Internal","message":"failed"}\n\n',
+					),
+				false,
+			],
+			[
+				"auth",
+				() =>
+					new Response('{"type":"middleware_error","error":"denied"}', {
+						status: 401,
+					}),
+				false,
+			],
+			[
+				"invalid response",
+				() => new Response("<html>error</html>", { status: 503 }),
+				false,
+			],
+			[
+				"abort",
+				() => {
+					throw new DOMException("cancelled", "AbortError");
+				},
+				false,
+			],
+		];
+		vi.useFakeTimers();
+		try {
+			for (const [name, response, retry] of cases) {
+				const fetch = vi.fn<FetchLike>(async () => response());
+				const ended = vi.fn();
+				const stop = runSubscription(
+					utilsFor(fetch).ticks as unknown as SubscribableUtils,
+					() => ({ input: 1, onError: ended, onComplete: ended }),
+					() => {},
+				);
+				await vi.advanceTimersByTimeAsync(999);
+				expect(ended, name).toHaveBeenCalledTimes(1);
+				expect(fetch, name).toHaveBeenCalledTimes(1);
+				await vi.advanceTimersByTimeAsync(201);
+				expect(fetch, name).toHaveBeenCalledTimes(retry ? 2 : 1);
+				stop();
+			}
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("jitters exponential backoff up to 30 seconds, resets on data and honors opt-out", () => {
+		vi.useFakeTimers();
+		const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+		try {
+			let disabled = false;
+			const calls: Parameters<SubscribableUtils["subscribe"]>[0][] = [];
+			const procedure: SubscribableUtils = {
+				subscriptionKey: () => [],
+				subscribe(options) {
+					calls.push(options);
+					return { unsubscribe() {} };
+				},
+			};
+			const offline = new RspcTransportError("lost", { reconnectable: true });
+			const stop = runSubscription(
+				procedure,
+				() => (disabled ? { reconnect: false } : {}),
+				() => {},
+			);
+			for (const delay of [1100, 2200, 4400, 8800, 17600, 27500, 27500]) {
+				const count = calls.length;
+				calls.at(-1)!.onStarted?.();
+				calls.at(-1)!.onError?.(offline);
+				vi.advanceTimersByTime(delay - 1);
+				expect(calls).toHaveLength(count);
+				vi.advanceTimersByTime(1);
+				expect(calls).toHaveLength(count + 1);
+			}
+			random.mockReturnValue(0);
+			calls.at(-1)!.onData?.(5);
+			calls.at(-1)!.onError?.(offline);
+			vi.advanceTimersByTime(1000);
+			expect(calls).toHaveLength(9);
+			calls.at(-1)!.onError?.(offline);
+			disabled = true;
+			vi.advanceTimersByTime(30000);
+			expect(calls).toHaveLength(9);
+			stop();
+			const close = runSubscription(
+				procedure,
+				() => ({ reconnect: false }),
+				() => {},
+			);
+			calls.at(-1)!.onError?.(offline);
+			vi.advanceTimersByTime(30000);
+			expect(calls).toHaveLength(10);
+			close();
+		} finally {
+			random.mockRestore();
+			vi.useRealTimers();
+		}
+	});
+
 	it("reopens with fresh options, resets backoff on data and cancels pending retries", () => {
 		vi.useFakeTimers();
 		try {
@@ -420,6 +570,7 @@ describe("types", () => {
 			RspcError<AppError> | undefined
 		>();
 		() => useSubscription(utils.ticks, skipToken);
+		() => useSubscription(utils.ticks, { input: 1, reconnect: false });
 		// @ts-expect-error input must be a number
 		() => useSubscription(utils.ticks, { input: "nope" });
 		const signal = AbortSignal.abort();

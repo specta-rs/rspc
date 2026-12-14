@@ -421,6 +421,7 @@ describe("CLIENT-02 / CLIENT-03 / CLIENT-08 / CLIENT-09 / CLIENT-10: SSE subscri
 		expect(received).toEqual(["partial"]);
 		expect(err).toBeInstanceOf(RspcTransportError);
 		if (isRspcError(err) && err.kind === "transport") {
+			expect(err.reconnectable).toBe(true);
 			expect(err.status).toBe(200);
 		}
 	});

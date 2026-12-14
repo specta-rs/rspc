@@ -28,8 +28,8 @@ export type { SubscriptionState, SubscriptionStatus } from "./subscription";
  *
  * `options` is tracked: return `skipToken` to disconnect, and the stream
  * reopens when the input or context IDs change. The stream closes when the
- * owner is disposed. A stream stays closed after completion or error
- * unless you supply `reconnect`.
+ * owner is disposed. Connection loss and Unavailable trigger backoff unless
+ * `reconnect: false`. Normal completion and other failures are terminal by default.
  * The result's fields are reactive getters, so don't destructure them.
  */
 export function createSubscription<P extends Procedure>(
@@ -70,7 +70,7 @@ export function createSubscription<P extends Procedure>(
 		// Once the options move to another stream, this one's events get no callbacks.
 		return runSubscription(
 			proc,
-			() => (untrack(hash) === current ? latest() : {}),
+			() => (untrack(hash) === current ? latest() : { reconnect: false }),
 			(state) => setStored({ hash: current, client: undefined, state }),
 		);
 	});

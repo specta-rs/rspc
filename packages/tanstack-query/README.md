@@ -210,9 +210,9 @@ const pings = createSubscription(utils.pings, () =>
 
 Pass `skipToken` to stay disconnected. The stream reopens when the input or
 context IDs change, or when `useSubscription` is given a different client. It
-closes on unmount, or when the Solid owner is disposed. By default, a completed
-or failed stream stays closed. Pass `skipToken` and then the options again
-for a manual retry. The hooks own cancellation and don't take a `signal`.
+closes on unmount or when the Solid owner is disposed. Pass `skipToken` and then
+the options again for a manual retry. The hooks own cancellation and don't
+take a `signal`.
 Callbacks always see the latest values without reopening the stream. If a
 callback throws, the error is passed to `reportError` and the stream stays open. Read
 `createSubscription`'s result as `pings.data`; destructuring it loses
@@ -220,21 +220,34 @@ reactivity.
 
 ### Reconnecting subscriptions
 
-For live streams, choose a delay in milliseconds or
-return `false` to stop. A clean completion passes `null` as the error.
+React and Solid automatically reconnect after a failed connection, an
+interrupted stream, EOF without a terminal frame, or an `Unavailable` failure.
+The delay starts at one second, doubles with jitter and stays within 30 seconds.
+Receiving data resets the backoff. Each attempt resolves current credentials.
+
+Clean completion, domain and middleware errors, other framework failures,
+invalid frames and request preparation errors stay terminal by default.
+The raw client never reconnects. To opt out or replace the hook policy, use
+`reconnect` on the subscription.
 
 ```ts
+useSubscription(utils.notifications, { input: null, reconnect: false });
+
 useSubscription(utils.notifications, {
-	input: null,
-	reconnect: (attempt, error) =>
-		error?.kind === "transport" ? Math.min(1000 * 2 ** attempt, 15000) : false,
+    input: null,
+    reconnect: (attempt, error) =>
+        error?.kind === "transport" && error.reconnectable && attempt < 3
+            ? 5000
+            : false,
 });
 ```
 
-The counter starts at zero and resets only when data arrives. Each attempt
-fires its own error or completion callback before the retry decision and opens a
-fresh subscription using the current options. The hook keeps the last value
-while reconnecting. Use an application snapshot to catch up on missed events.
+A policy receives a zero-based attempt and an error, or `null` on clean
+completion. Return a delay in milliseconds or `false` to stop. Error and
+completion callbacks run for each attempt before this decision.
+
+The hook keeps the last value during backoff. Each new stream can miss events
+or repeat earlier ones. Refresh a snapshot on reconnect when continuity matters.
 Skipping, changing subscriptions or disposing cancels pending retries.
 
 ## React Context (`@rspc/tanstack-query/react`)

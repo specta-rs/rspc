@@ -128,8 +128,9 @@ export function createRspcContext<P extends Procedures>(): RspcContext<P> {
  * ```
  *
  * Pass `skipToken` to stay disconnected. The hook resubscribes when the input,
- * the context IDs or the client changes and closes the stream on unmount. A
- * stream stays closed after completion or error unless you supply `reconnect`.
+ * the context IDs or the client changes and closes the stream on unmount.
+ * Connection loss and Unavailable trigger backoff unless `reconnect: false`.
+ * Normal completion and other failures are terminal by default.
  * Callbacks always see the latest render without resubscribing.
  */
 export function useSubscription<P extends Procedure>(
@@ -168,7 +169,8 @@ export function useSubscription<P extends Procedure>(
 				// A commit for a new input lands before this effect's cleanup closes the old
 				// stream. Don't hand the old stream's events to the new render's callbacks.
 				const current = latest.current;
-				if (current.hash !== hash || current.client !== client) return {};
+				if (current.hash !== hash || current.client !== client)
+					return { reconnect: false };
 				return (current.opts ?? {}) as SubscribeOptions;
 			},
 			(state) => setStored({ hash, client, state }),

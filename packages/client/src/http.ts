@@ -760,6 +760,9 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 					if (stopped) return;
 					fail(
 						new RspcTransportError("rspc subscription request failed", {
+							reconnectable: !(
+								cause instanceof Error && cause.name === "AbortError"
+							),
 							cause,
 						}),
 					);
@@ -894,6 +897,9 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 						if (stopped) return;
 						fail(
 							new RspcTransportError("rspc subscription stream read failed", {
+								reconnectable:
+									response.ok &&
+									!(cause instanceof Error && cause.name === "AbortError"),
 								cause,
 								status: response.status,
 							}),
@@ -943,6 +949,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 							new RspcTransportError(
 								"rspc stream ended without a terminal frame",
 								{
+									reconnectable: response.ok,
 									status: response.status,
 								},
 							),

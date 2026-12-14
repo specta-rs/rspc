@@ -55,10 +55,12 @@ export function stateForHash(
 }
 
 type Callbacks = {
-	reconnect?: (
-		attempt: number,
-		error: RspcError<unknown, unknown> | null,
-	) => number | false;
+	reconnect?:
+		| false
+		| ((
+				attempt: number,
+				error: RspcError<unknown, unknown> | null,
+		  ) => number | false);
 	onStarted?: (() => void) | undefined;
 	onData?: ((value: unknown) => void) | undefined;
 	onError?: ((err: RspcError<unknown, unknown>) => void) | undefined;
@@ -127,6 +129,21 @@ function call(fn: (() => void) | undefined): void {
 	}
 }
 
+function defaultReconnect(
+	attempt: number,
+	error: RspcError<unknown, unknown> | null,
+) {
+	if (
+		!(error?.kind === "transport" && error.reconnectable) &&
+		!(error?.kind === "framework" && error.code === "Unavailable")
+	)
+		return false;
+
+	// Leave room for jitter even at the 30-second ceiling.
+	const delay = Math.min(1_000 * 2 ** attempt, 25_000);
+	return Math.round(delay * (1 + Math.random() * 0.2));
+}
+
 /**
  * Open a subscription and report each state change to `setState`.
  * `getOptions` is read on every event so callers can pass the latest callbacks
@@ -148,13 +165,14 @@ export function runSubscription(
 		setState(state);
 	};
 
-	function connect() {
+	function connect(customRetry = false) {
 		if (disposed) return;
 		timer = undefined;
 		// A hook owns cancellation. Keep its reconnect policy out of the transport.
 		const { signal: _signal, reconnect, ...options } = getOptions();
 		// A new render may have disabled reconnects or switched keys before cleanup.
-		if (attempt > 0 && !reconnect) return;
+		if (attempt > 0 && (reconnect === false || (customRetry && !reconnect)))
+			return;
 		update({ status: "connecting", error: undefined });
 		let ended = false;
 		function finish(error: RspcError<unknown, unknown> | null) {
@@ -169,16 +187,19 @@ export function runSubscription(
 				call(onError && (() => onError(error)));
 			}
 			const { reconnect } = getOptions();
-			if (!reconnect || disposed) return;
+			if (reconnect === false || disposed) return;
 			call(() => {
-				const delay = reconnect(attempt++, error);
+				const delay = (reconnect ?? defaultReconnect)(attempt++, error);
 				if (
 					!disposed &&
 					delay !== false &&
 					Number.isFinite(delay) &&
 					delay >= 0
 				) {
-					timer = setTimeout(connect, Math.min(delay, 2_147_483_647));
+					timer = setTimeout(
+						() => connect(reconnect !== undefined),
+						Math.min(delay, 2_147_483_647),
+					);
 				}
 			});
 		}
