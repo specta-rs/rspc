@@ -13,6 +13,7 @@ import {
 	useState,
 } from "react";
 import { createTanstackQueryUtils } from "./index";
+import { scopedKey } from "./scope";
 import {
 	IDLE_STATE,
 	runSubscription,
@@ -69,11 +70,13 @@ export function createRspcContext<P extends Procedures>(): RspcContext<P> {
 	// biome-ignore lint/correctness/noComponentHookFactories: createRspcContext is a module-level context factory called once per router.
 	function RspcProvider({
 		client,
-		baseKey,
+		baseKey: root,
+		scope,
 		singleFlight,
 		children,
 	}: RspcProviderProps<P>): ReactElement {
-		const baseKeyHash = baseKey !== undefined ? hashKey(baseKey) : undefined;
+		const baseKey = scopedKey(root, scope);
+		const baseKeyHash = hashKey(baseKey);
 		const policyKey =
 			typeof singleFlight === "object" ? hashKey([singleFlight]) : singleFlight;
 		// biome-ignore lint/correctness/useExhaustiveDependencies: compare inline keys and read limits by value.
@@ -85,7 +88,13 @@ export function createRspcContext<P extends Procedures>(): RspcContext<P> {
 			[client, baseKeyHash, policyKey],
 		);
 
-		return createElement(Context.Provider, { value }, children);
+		// Remount observers on account changes so placeholderData cannot carry
+		// a previous account's value into the new render.
+		return createElement(
+			Context.Provider,
+			{ value, key: JSON.stringify(scope) },
+			children,
+		);
 	}
 	RspcProvider.displayName = "RspcProvider";
 

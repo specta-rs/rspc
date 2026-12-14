@@ -23,6 +23,7 @@ import {
 	buildStreamedQueryKey,
 	buildSubscriptionKey,
 } from "./keys";
+import { scopedKey } from "./scope";
 import { isSkipToken, UTILS_CLIENT } from "./subscription";
 import type {
 	CreateTanstackQueryUtilsOptions,
@@ -33,8 +34,6 @@ import type {
 
 export * from "./keys";
 export * from "./types";
-
-const DEFAULT_BASE_KEY: readonly unknown[] = ["rspc"];
 
 const METHOD_NAMES = [
 	"pathKey",
@@ -216,10 +215,7 @@ export function createTanstackQueryUtils<P extends Procedures>(
 				parts.length === path.length &&
 				parts.every((part, i) => part === path[i]),
 		);
-	const baseKey =
-		options?.baseKey !== undefined
-			? [...options.baseKey]
-			: [...DEFAULT_BASE_KEY];
+	const baseKey = [...scopedKey(options?.baseKey, options?.scope)];
 
 	function createProxy(path: readonly string[]): unknown {
 		// Fresh target per proxy avoids shared module-level mutable state.

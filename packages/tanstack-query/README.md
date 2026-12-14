@@ -292,3 +292,37 @@ export default async function Page() {
 ```
 
 See `examples/nextjs` for a complete App Router example.
+
+## Cookie sessions and account changes
+
+When the browser attaches credentials automatically, pass a public cache
+partition to the adapter. Use the same value for SSR and hydration.
+
+```tsx
+const utils = createTanstackQueryUtils(client, {
+    baseKey: ["api"],
+    scope: session?.cachePartition ?? null,
+});
+
+<RspcProvider client={client} baseKey={["api"]} scope={session?.cachePartition ?? null}>
+    <App />
+</RspcProvider>
+```
+
+The scope adds a structured segment to the existing base key. It partitions
+queries, mutations, filters, inline reads and subscriptions. React remounts
+the provider subtree on scope changes. In Solid, recreate the owner and
+utilities when the signed-in scope changes. Omitting scope preserves existing
+keys. Explicit `null` selects an anonymous partition.
+
+Cache keys can be logged or persisted. Never use a token or a secret session ID.
+Include a fresh epoch on each sign-in or permission change, even for the same
+account. Propagate changes between tabs in your application. The adapter cannot
+detect cookie changes. Stop the old observers, cancel pending reads and remove
+the old partition before switching credentials. Alternatively discard the old
+QueryClient. Do not retry pending writes under another identity.
+
+```ts
+await queryClient.cancelQueries(utils.pathFilter());
+queryClient.removeQueries(utils.pathFilter());
+```

@@ -1219,7 +1219,7 @@ describe("single-flight cache reconciliation", () => {
 				cache,
 				api.newsletter.subscribe.mutationOptions(),
 			).mutate({ input: { email: "user@example.org" } });
-		return { writes, cache, key, stop, write, subscribe };
+		return { client, writes, cache, key, stop, write, subscribe };
 	}
 
 	it("requires both manifest and adapter consent and keeps ordinary refetches", async () => {
@@ -1372,6 +1372,86 @@ describe("single-flight cache reconciliation", () => {
 			}
 			expect(cache.getQueryData(key)).toBe("refetch-2");
 			stop();
+			cache.clear();
+		}
+	});
+
+	it("keeps late reads, subscriptions and root filters in the original scope", async () => {
+		let finish!: (value: Response) => void;
+		const client = testClient(
+			() =>
+				new Promise((resolve) => {
+					finish = resolve;
+				}),
+		);
+		const a = createTanstackQueryUtils(client, { scope: "a" });
+		const b = createTanstackQueryUtils(client, { scope: null });
+		const cache = freshCache();
+		const pending = cache.fetchQuery(a.version.queryOptions());
+		await vi.waitFor(() => expect(finish).toBeDefined());
+		cache.setQueryData(b.version.queryKey(), "anonymous");
+		finish(jsonResponse({ type: "ok", data: "private" }));
+		await pending;
+		await cache.invalidateQueries(a.pathFilter());
+		expect(cache.getQueryData(b.version.queryKey())).toBe("anonymous");
+		expect(cache.getQueryState(b.version.queryKey())?.isInvalidated).toBe(
+			false,
+		);
+		expect(a.events.ticks.subscriptionKey({ input: 1 })).not.toEqual(
+			b.events.ticks.subscriptionKey({ input: 1 }),
+		);
+		expect(a.users.reset.mutationKey()).not.toEqual(
+			b.users.reset.mutationKey(),
+		);
+		cache.clear();
+	});
+
+	it("does not recreate a removed session after a late mutation", async () => {
+		const { client, cache, key, stop, write, writes } = setup({
+			scope: "a-1",
+			singleFlight: true,
+		});
+		const old = createTanstackQueryUtils(client, { scope: "a-1" });
+		const next = createTanstackQueryUtils(client, { scope: "a-2" });
+		const pending = write();
+		await vi.waitFor(() => expect(writes).toHaveLength(1));
+		stop();
+		await cache.cancelQueries(old.pathFilter());
+		cache.removeQueries(old.pathFilter());
+		cache.setQueryData(next.version.queryKey(), "new");
+		const state = cache.getQueryState(next.version.queryKey());
+		writes[0].finish(reply("old"));
+		await pending;
+		expect(cache.getQueryState(key)).toBeUndefined();
+		expect(cache.getQueryState(next.version.queryKey())).toBe(state);
+		cache.clear();
+	});
+
+	it("isolates offers, late inline results and ordinary hints on the same client", async () => {
+		for (const disabled of [true, false]) {
+			const { client, cache, writes, write, stop, key } = setup({
+				scope: "a",
+				singleFlight: true,
+			});
+			const b = createTanstackQueryUtils(client, {
+				scope: "b",
+				singleFlight: true,
+			});
+			const other = b.version.queryOptions();
+			cache.setQueryData(other.queryKey, "other");
+			const stopOther = new QueryObserver(cache, other).subscribe(() => {});
+			const pending = write(disabled);
+			await vi.waitFor(() => expect(writes).toHaveLength(1));
+			expect(writes[0].body.refresh).toEqual(
+				disabled ? undefined : [{ path: ["version"], input: null }],
+			);
+			writes[0].finish(reply("updated"));
+			await pending;
+			expect(cache.getQueryData(key)).toBe(disabled ? "refetch-1" : "updated");
+			expect(cache.getQueryData(other.queryKey)).toBe("other");
+			expect(cache.getQueryState(other.queryKey)?.isInvalidated).toBe(false);
+			stop();
+			stopOther();
 			cache.clear();
 		}
 	});

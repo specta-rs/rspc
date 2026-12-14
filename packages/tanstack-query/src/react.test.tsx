@@ -157,6 +157,18 @@ describe("@rspc/tanstack-query/react", () => {
 			</RspcProvider>,
 		);
 		expect(observedKey).toEqual(["me", { type: "query" }]);
+
+		renderToString(
+			<RspcProvider client={client} baseKey={["api"]} scope="blue">
+				<Inspector ctx={ctx} onInspect={record} />
+			</RspcProvider>,
+		);
+		expect(observedKey).toEqual([
+			"api",
+			{ scope: "blue" },
+			"me",
+			{ type: "query" },
+		]);
 	});
 
 	it("isolates concurrent per-request SSR prefetch + HydrationBoundary trees with distinct clients", async () => {

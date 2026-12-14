@@ -774,4 +774,10 @@ export interface CreateTanstackQueryUtilsOptions {
 	 * and never invalidates unrelated queries in a shared `QueryClient`.
 	 */
 	baseKey?: readonly unknown[] | undefined;
+	/**
+	 * Public cache partition for ambient credentials, appended to baseKey.
+	 * Use a new opaque identifier for each sign-in or permission change and
+	 * null for anonymous access. Never put tokens or session cookies here.
+	 */
+	scope?: string | null | undefined;
 }
