@@ -90,6 +90,50 @@ const { data: total } = useQuery(
 );
 ```
 
+## Inferring procedure types
+
+`inferInput`, `inferOutput` and `inferError` read types straight off the utils,
+so components don't need to import `Procedures`:
+
+```ts
+import type { inferError, inferInput, inferOutput } from "@rspc/tanstack-query";
+
+type NewUser = inferInput<typeof utils.users.create>;
+type User = inferOutput<typeof utils.users.byId>;
+type UserError = inferError<typeof utils.users.byId>; // the RspcError TanStack Query reports
+```
+
+## Subscription hooks
+
+`streamedQueryOptions` is the right choice when the stream should live in the
+query cache. To consume a subscription in a single component, use
+`useSubscription` (React) or `createSubscription` (Solid). They return the
+latest value, the error and a status of `idle`, `connecting`, `active`,
+`complete` or `error`.
+
+```tsx
+import { useSubscription } from "@rspc/tanstack-query/react";
+
+const pings = useSubscription(utils.pings, {
+	input: 10,
+	onData: (value) => console.log(value),
+});
+```
+
+```tsx
+import { createSubscription } from "@rspc/tanstack-query/solid";
+
+const pings = createSubscription(utils.pings, () =>
+	enabled() ? { input: 10 } : skipToken,
+);
+```
+
+Pass `skipToken` to stay disconnected. The stream reopens when the input or
+context IDs change and closes on unmount, or when the Solid owner is disposed.
+Callbacks always see the latest values without reopening the stream. Read
+`createSubscription`'s result as `pings.data`; destructuring it loses
+reactivity.
+
 ## React Context (`@rspc/tanstack-query/react`)
 
 For React applications and SSR frameworks, `@rspc/tanstack-query/react` exports

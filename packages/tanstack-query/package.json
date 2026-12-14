@@ -7,7 +7,8 @@
 		"tanstack-query",
 		"react-query",
 		"rust",
-		"typescript"
+		"typescript",
+		"solid-query"
 	],
 	"author": "Oscar Beaumont",
 	"license": "MIT",
@@ -36,6 +37,16 @@
 				"types": "./dist/react.d.cts",
 				"default": "./dist/react.cjs"
 			}
+		},
+		"./solid": {
+			"import": {
+				"types": "./dist/solid.d.ts",
+				"default": "./dist/solid.js"
+			},
+			"require": {
+				"types": "./dist/solid.d.cts",
+				"default": "./dist/solid.cjs"
+			}
 		}
 	},
 	"files": [
@@ -44,7 +55,7 @@
 	"scripts": {
 		"dev": "tsup --watch",
 		"build": "tsup",
-		"test": "vitest run src/index.test.ts src/react.test.tsx",
+		"test": "vitest run src/index.test.ts src/react.test.tsx src/subscription.test.ts && vitest run --config vitest.solid.config.ts",
 		"test:e2e": "vitest run src/e2e.test.ts",
 		"typecheck": "tsc --noEmit",
 		"prepare": "tsup"
@@ -55,10 +66,14 @@
 	"peerDependencies": {
 		"@rspc/client": "workspace:^",
 		"@tanstack/query-core": "^5.90.1",
-		"react": ">=18.0.0"
+		"react": ">=18.0.0",
+		"solid-js": "^1.8.0"
 	},
 	"peerDependenciesMeta": {
 		"react": {
+			"optional": true
+		},
+		"solid-js": {
 			"optional": true
 		}
 	},
@@ -71,6 +86,7 @@
 		"@types/react-dom": "^19.3.0",
 		"react": "^19.3.1",
 		"react-dom": "^19.3.1",
+		"solid-js": "^1.9.19",
 		"tsup": "^9.0.0",
 		"typescript": "^6.0.3",
 		"vitest": "^5.1.0"

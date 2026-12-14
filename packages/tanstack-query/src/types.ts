@@ -100,6 +100,21 @@ type ProcError<P extends Procedure> = RspcError<
 	ProcMiddlewareError<P>
 >;
 
+/**
+ * Type-only brand carried by every procedure's utils so `inferInput`,
+ * `inferOutput` and `inferError` work on `typeof utils.some.procedure`.
+ */
+export interface ProcedureTypes<P extends Procedure> {
+	input: P["input"];
+	output: P["output"];
+	error: ProcError<P>;
+}
+
+interface ProcedureTypesBrand<P extends Procedure> {
+	/** Type-only. Holds no value at runtime; read it through `inferInput`, `inferOutput` or `inferError`. */
+	readonly "~types": ProcedureTypes<P>;
+}
+
 /** Base query options accepted by `queryOptions` (framework-agnostic, excludes `suspense`/`queryKey`/`queryFn`). */
 export type RspcQueryObserverOptions<
 	TOutput,
@@ -395,7 +410,9 @@ type InfiniteOpts<
 > &
 	ContextField<P>;
 
-interface QueryUtils<P extends Procedure> extends NamespaceUtils {
+interface QueryUtils<P extends Procedure>
+	extends NamespaceUtils,
+		ProcedureTypesBrand<P> {
 	/** Tagged keys use only context IDs, never the wire value. */
 	queryKey(...args: KeyArgs<P>): ProcedureKey<P>;
 	/** Pass `exact: true` to avoid partial matching on nested object fields. */
@@ -523,7 +540,7 @@ interface QueryUtils<P extends Procedure> extends NamespaceUtils {
 
 export type QueryProcedureUtils<P extends Procedure> = QueryUtils<P>;
 
-interface MutationUtils<P extends Procedure> {
+interface MutationUtils<P extends Procedure> extends ProcedureTypesBrand<P> {
 	/** Path prefix key for this procedure. */
 	pathKey(): RspcPathKey;
 	/** Mutation key for `useMutationState` and mutation filters. */
@@ -618,7 +635,8 @@ type ReducerOpts<
 > &
 	CallFields<P>;
 
-interface SubscriptionUtils<P extends Procedure> {
+interface SubscriptionUtils<P extends Procedure>
+	extends ProcedureTypesBrand<P> {
 	/** Path prefix key for this procedure. */
 	pathKey(): RspcPathKey;
 	/** Deterministic identity for hashing in effects, including context IDs. */
@@ -717,6 +735,22 @@ export type TanstackQueryUtils<P extends Procedures> = NamespaceUtils & {
 			? TanstackQueryUtils<P[K]>
 			: never;
 };
+
+type AnyProcedureUtils = {
+	readonly "~types": { input: unknown; output: unknown; error: unknown };
+};
+
+/** Input accepted by a procedure, e.g. `inferInput<typeof utils.users.create>`. */
+export type inferInput<T extends AnyProcedureUtils> = T["~types"]["input"];
+/** Output returned by a procedure, e.g. `inferOutput<typeof utils.users.get>`. */
+export type inferOutput<T extends AnyProcedureUtils> = T["~types"]["output"];
+/** The `RspcError` a procedure's queries, mutations and subscriptions reject with. */
+export type inferError<T extends AnyProcedureUtils> = T["~types"]["error"];
+
+/** Arguments for `subscribe`, `useSubscription` and `createSubscription`. */
+export type SubscribeArgs<P extends Procedure> = Parameters<
+	SubscriptionUtils<P>["subscribe"]
+>;
 
 export interface CreateTanstackQueryUtilsOptions {
 	/**

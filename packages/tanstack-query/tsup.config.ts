@@ -22,4 +22,13 @@ export default defineConfig([
 			js: '"use client";',
 		},
 	},
+	{
+		entry: ["src/solid.ts"],
+		format: ["esm", "cjs"],
+		dts: true,
+		splitting: false,
+		clean: false,
+		sourcemap: true,
+		external: ["@rspc/client", "@tanstack/query-core", "solid-js"],
+	},
 ]);

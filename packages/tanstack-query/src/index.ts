@@ -12,7 +12,6 @@ import {
 	type QueryFilters,
 	type QueryFunctionContext,
 	type SkipToken,
-	skipToken,
 } from "@tanstack/query-core";
 import { invalidateQueries } from "./invalidation";
 import {
@@ -23,6 +22,7 @@ import {
 	buildStreamedQueryKey,
 	buildSubscriptionKey,
 } from "./keys";
+import { isSkipToken } from "./subscription";
 import type {
 	CreateTanstackQueryUtilsOptions,
 	RspcCallOptions,
@@ -164,12 +164,6 @@ function subscriptionToAsyncIterable<T>(
 			};
 		},
 	};
-}
-
-function isSkipToken(value: unknown): value is SkipToken {
-	// Recognise both the local `skipToken` and a `skipToken` symbol imported from
-	// another ESM/CJS copy of `@tanstack/query-core`.
-	return value === skipToken || typeof value === "symbol";
 }
 
 /**

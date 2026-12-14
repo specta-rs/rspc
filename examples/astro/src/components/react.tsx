@@ -1,12 +1,13 @@
 import { createClient, httpTransport } from "@rspc/client";
 import { createTanstackQueryUtils } from "@rspc/tanstack-query";
+import { useSubscription } from "@rspc/tanstack-query/react";
 import {
 	QueryClient,
 	QueryClientProvider,
 	useMutation,
 	useQuery,
 } from "@tanstack/react-query";
-import React, { useEffect, useState } from "react";
+import React, { useState } from "react";
 
 // Export from Rust. Run `cargo run -p example-axum` to start server and export it!
 import type { Procedures } from "../../../bindings";
@@ -36,11 +37,7 @@ function Example({ name }: { name: string }) {
 			retry: false,
 		}),
 	);
-	// The example router doesn't declare any mutation procedures, so call the query directly.
-	// For a mutation procedure you would write: `useMutation(utils.sendMsg.mutationOptions())`.
-	const { mutate, isPending } = useMutation({
-		mutationFn: (message: string) => client.sendMsg.query(message),
-	});
+	const { mutate, isPending } = useMutation(utils.setMessage.mutationOptions());
 
 	return (
 		<div
@@ -57,7 +54,7 @@ function Example({ name }: { name: string }) {
 			<button onClick={() => setRendererProp(Date.now().toString())}>
 				Rerender subscription
 			</button>
-			<button onClick={() => mutate("Hello!")} disabled={isPending}>
+			<button onClick={() => mutate({ input: "Hello!" })} disabled={isPending}>
 				Send Msg!
 			</button>
 		</div>
@@ -66,20 +63,16 @@ function Example({ name }: { name: string }) {
 
 function ExampleSubscription({ rerenderProp }: { rerenderProp: string }) {
 	const [i, setI] = useState(0);
-
-	useEffect(() => {
-		// The example router doesn't declare any subscription procedures, so subscribe over the
-		// transport here. For a subscription procedure `pings` you would write:
-		//   const subscription = utils.pings.subscribe(null, { onData: () => setI((i) => i + 1) });
-		const subscription = transport.subscription("pings", null, {
-			onData: () => setI((i) => i + 1),
-		});
-		return () => subscription.unsubscribe();
-	}, [rerenderProp]);
+	// Changing the input resubscribes. Unmounting closes the stream.
+	const pings = useSubscription(utils.pings, {
+		input: 10,
+		onData: () => setI((i) => i + 1),
+	});
 
 	return (
 		<p>
-			Pings received: {i} {rerenderProp}
+			Pings received: {i} ({pings.status}, latest {pings.data ?? "none"}){" "}
+			{rerenderProp}
 		</p>
 	);
 }
