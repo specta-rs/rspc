@@ -186,8 +186,10 @@ const created = await client.users.create.mutate(
 );
 ```
 
-See the [Clerk example](examples/auth-clerk/src/router.rs) for a profile edit
-that invalidates the signed-in user's profile.
+Run the [todo example](examples/invalidation) to see one detail refetch
+immediately and two filtered lists refresh on their next read. The
+[Clerk example](examples/auth-clerk/src/router.rs) also shows how to limit
+profile invalidation to the signed-in user.
 
 ## Features
 

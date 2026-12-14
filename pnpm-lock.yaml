@@ -111,6 +111,28 @@ importers:
         specifier: ^5.1.0
         version: 5.1.0(@types/node@26.6.6)(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.2)(yaml@2.9.1))
 
+  examples/invalidation:
+    dependencies:
+      '@rspc/client':
+        specifier: workspace:*
+        version: link:../../packages/client
+      '@rspc/tanstack-query':
+        specifier: workspace:*
+        version: link:../../packages/tanstack-query
+      '@tanstack/query-core':
+        specifier: ^5.107.1
+        version: 5.107.1
+    devDependencies:
+      '@types/node':
+        specifier: ^26.6.6
+        version: 26.6.6
+      typescript:
+        specifier: ^6.0.3
+        version: 6.0.3
+      vitest:
+        specifier: ^5.1.0
+        version: 5.1.0(@types/node@26.6.6)(vite@8.3.8(@types/node@26.6.6)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.2)(yaml@2.9.1))
+
   examples/nextjs:
     dependencies:
       '@rspc/client':

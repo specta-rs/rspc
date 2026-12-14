@@ -1,6 +1,7 @@
 packages:
   - packages/*
   - examples/astro
+  - examples/invalidation
   - examples/nextjs
   - examples/tauri
   - examples/sfm

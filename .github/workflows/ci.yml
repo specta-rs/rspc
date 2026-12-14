@@ -77,7 +77,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile --filter @rspc/client... --filter @rspc/tanstack-query...
+        run: pnpm install --frozen-lockfile --filter @rspc/client... --filter @rspc/tanstack-query... --filter @rspc/examples-invalidation...
 
       - name: Build & typecheck TypeScript packages
         run: |
@@ -95,3 +95,9 @@ jobs:
         run: |
           pnpm --filter @rspc/client test:e2e
           pnpm --filter @rspc/tanstack-query test:e2e
+
+      - name: Run the query invalidation example
+        run: |
+          pnpm --filter @rspc/examples-invalidation test:e2e
+          pnpm --filter @rspc/examples-invalidation typecheck
+          git diff --exit-code -- examples/invalidation/bindings.ts
