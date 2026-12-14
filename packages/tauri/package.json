@@ -25,32 +25,19 @@
 		"dist"
 	],
 	"scripts": {
-		"dev": "tsup --watch",
-		"build": "tsup",
+		"dev": "tsdown --watch",
+		"build": "tsdown",
 		"test": "vitest run src/index.test.ts",
 		"typecheck": "tsc --noEmit",
-		"prepare": "tsup"
-	},
-	"tsup": {
-		"entry": [
-			"src/index.ts"
-		],
-		"format": [
-			"esm",
-			"cjs"
-		],
-		"dts": true,
-		"splitting": true,
-		"clean": true,
-		"sourcemap": true
+		"prepare": "tsdown"
 	},
 	"dependencies": {
 		"@rspc/client": "workspace:*"
 	},
 	"devDependencies": {
 		"@tauri-apps/api": "^2.13.0",
-		"tsup": "^9.0.0",
-		"typescript": "^6.0.3",
+		"tsdown": "^0.23.10",
+		"typescript": "^7.0.2",
 		"vitest": "^5.1.2"
 	},
 	"peerDependencies": {
