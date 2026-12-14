@@ -205,8 +205,8 @@ export function createTanstackQueryUtils<P extends Procedures>(
 		maxReads !== undefined ||
 		maxCandidates !== undefined ||
 		timeoutMs !== undefined;
-	const manifest =
-		enabled && singleFlightEnabled(limits) ? runtime.singleFlight : undefined;
+	const allowed = enabled && singleFlightEnabled(limits);
+	const manifest = allowed ? runtime.singleFlight : undefined;
 	const includes = (
 		paths: readonly (readonly string[])[] | undefined,
 		path: readonly string[],
@@ -365,14 +365,21 @@ export function createTanstackQueryUtils<P extends Procedures>(
 					singleFlight,
 					...rest
 				} = opts ?? {};
-				const mode =
-					singleFlight !== false &&
-					includes(manifest?.mutations, path) &&
-					!hasOverrides(rspcOpts)
-						? limits
-						: includes(runtime.singleFlight?.nonInvalidatingMutations, path)
-							? "nonInvalidating"
-							: "invalidate";
+				const skip =
+					!allowed || singleFlight === false
+						? "disabled"
+						: !manifest
+							? "missing-manifest"
+							: !includes(manifest.mutations, path)
+								? "not-eligible"
+								: hasOverrides(rspcOpts)
+									? "call-overrides"
+									: undefined;
+				const mode = !skip
+					? limits
+					: includes(runtime.singleFlight?.nonInvalidatingMutations, path)
+						? "nonInvalidating"
+						: "invalidate";
 				return {
 					...rest,
 					mutationKey: buildMutationKey(baseKey, path),
@@ -395,6 +402,8 @@ export function createTanstackQueryUtils<P extends Procedures>(
 							path,
 							input,
 							call,
+							options?.onSingleFlight,
+							skip,
 						);
 					},
 				};

@@ -1222,6 +1222,75 @@ describe("single-flight cache reconciliation", () => {
 		return { writes, cache, key, stop, write, subscribe };
 	}
 
+	it("reports redacted decisions and isolates a broken diagnostic callback", async () => {
+		for (const reason of [
+			"missing-manifest",
+			"disabled",
+			"applied",
+			"no-results",
+			"stale-entry",
+			"no-eligible-query",
+		]) {
+			const events: unknown[] = [];
+			const { writes, write, cache, stop, key } = setup(
+				{
+					singleFlight: true,
+					baseKey: ["PRIVATE"],
+					onSingleFlight: (event) => {
+						events.push(event);
+					},
+				},
+				reason !== "missing-manifest",
+			);
+			if (reason === "no-eligible-query") stop();
+			const pending = write(reason === "disabled");
+			await vi.waitFor(() => expect(writes).toHaveLength(1));
+			if (reason === "stale-entry") cache.setQueryData(key, "PRIVATE");
+			writes[0].finish(
+				reason === "no-results"
+					? jsonResponse({
+							type: "ok",
+							data: true,
+							invalidations: [{ path: ["version"] }],
+						})
+					: reply("PRIVATE"),
+			);
+			await pending;
+			expect(events).toMatchObject([
+				{ reason, applied: reason === "applied" ? 1 : 0 },
+			]);
+			expect(JSON.stringify(events)).not.toContain("PRIVATE");
+			stop();
+			cache.clear();
+		}
+		const reporter = vi.fn();
+		vi.stubGlobal("reportError", reporter);
+		try {
+			for (const failure of [
+				() => {
+					throw new Error("sync");
+				},
+				async () => {
+					throw new Error("async");
+				},
+			]) {
+				const { writes, write, cache, stop } = setup({
+					singleFlight: true,
+					onSingleFlight: failure,
+				});
+				const pending = write();
+				await vi.waitFor(() => expect(writes).toHaveLength(1));
+				writes[0].finish(reply("done"));
+				await expect(pending).resolves.toBe(true);
+				stop();
+				cache.clear();
+			}
+			expect(reporter).toHaveBeenCalledTimes(2);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
 	it("requires both manifest and adapter consent and keeps ordinary refetches", async () => {
 		for (const [metadata, policy, inline] of [
 			[true, undefined, false],
