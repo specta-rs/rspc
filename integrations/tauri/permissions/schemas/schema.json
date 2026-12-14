@@ -297,17 +297,20 @@
         {
           "description": "Enables the handle_rpc command without any pre-configured scope.",
           "type": "string",
-          "const": "allow-handle-rpc"
+          "const": "allow-handle-rpc",
+          "markdownDescription": "Enables the handle_rpc command without any pre-configured scope."
         },
         {
           "description": "Denies the handle_rpc command without any pre-configured scope.",
           "type": "string",
-          "const": "deny-handle-rpc"
+          "const": "deny-handle-rpc",
+          "markdownDescription": "Denies the handle_rpc command without any pre-configured scope."
         },
         {
-          "description": "Allows making rspc requests",
+          "description": "Allows making rspc requests\n#### This default permission set includes:\n\n- `allow-handle-rpc`",
           "type": "string",
-          "const": "default"
+          "const": "default",
+          "markdownDescription": "Allows making rspc requests\n#### This default permission set includes:\n\n- `allow-handle-rpc`"
         }
       ]
     }
