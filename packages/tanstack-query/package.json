@@ -42,10 +42,6 @@
 			"import": {
 				"types": "./dist/solid.d.ts",
 				"default": "./dist/solid.js"
-			},
-			"require": {
-				"types": "./dist/solid.d.cts",
-				"default": "./dist/solid.cjs"
 			}
 		}
 	},

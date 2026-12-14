@@ -107,7 +107,8 @@ type UserError = inferError<typeof utils.users.byId>; // the RspcError TanStack 
 
 `streamedQueryOptions` is the right choice when the stream should live in the
 query cache. To consume a subscription in a single component, use
-`useSubscription` (React) or `createSubscription` (Solid 2). They return the
+`useSubscription` (React) or `createSubscription` (Solid 2). Like Solid 2 itself,
+`@rspc/tanstack-query/solid` is ESM-only. The hooks return the
 latest value, the error and a status of `idle`, `connecting`, `active`,
 `complete` or `error`.
 
