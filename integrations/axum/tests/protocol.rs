@@ -2743,3 +2743,84 @@ async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
     }
     assert_eq!(checks.load(Ordering::SeqCst), 4);
 }
+
+#[tokio::test]
+async fn extractor_snapshot_is_request_local_and_reads_reauthorize() {
+    use rspc::{middleware::Layer, ProcedureExt};
+
+    #[derive(Clone)]
+    struct Identity {
+        name: String,
+        checks: Arc<AtomicUsize>,
+    }
+    fn profile() -> rspc::Query<Identity, u32, String, String> {
+        Procedure::builder::<String>()
+            .with(Layer::<Identity, String, (), String>::map(
+                |ctx, ()| async move {
+                    ctx.checks.fetch_add(1, Ordering::SeqCst);
+                    if ctx.name == "blocked" {
+                        return Err("denied".into());
+                    }
+                    Ok(ctx.name)
+                },
+            ))
+            .query(|name, _: u32| async move { Ok(name) })
+    }
+
+    let (procedures, _) = Router::new()
+        .single_flight(true)
+        .register("profile", profile)
+        .procedure(
+            "write",
+            Procedure::builder::<String>().mutation_with_invalidation(
+                |mut ctx: Identity, _: (), changes| async move {
+                    ctx.name.clear();
+                    changes.invalidate_all(profile.reference()).unwrap();
+                    Ok(())
+                },
+            ),
+        )
+        .build()
+        .unwrap();
+    let extractions = Arc::new(AtomicUsize::new(0));
+    let checks = Arc::new(AtomicUsize::new(0));
+    let extracted = extractions.clone();
+    let seen = checks.clone();
+    let (app, shutdown) = Endpoint::new(procedures, move |parts: Parts| {
+        extracted.fetch_add(1, Ordering::SeqCst);
+        Identity {
+            name: parts.headers["cookie"]
+                .to_str()
+                .unwrap()
+                .strip_prefix("demo=")
+                .unwrap()
+                .to_owned(),
+            checks: seen.clone(),
+        }
+    })
+    .clone_context_for_reads()
+    .supervise_mutations(true)
+    .mount_with_shutdown("/rpc");
+    let addr = serve(app).await;
+    let request = |name: &str| {
+        let body = r#"{"input":null,"refresh":[{"path":["profile"],"input":1},{"path":["profile"],"input":2}]}"#;
+        format!("POST /rpc/write HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nCookie: demo={name}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())
+    };
+    for name in ["first", "blocked", "second"] {
+        let res = send_raw(addr, &request(name)).await;
+        assert_eq!(res.status, 200);
+        let body = res.json();
+        assert_eq!(body["invalidations"], json!([{"path":["profile"]}]));
+        if name == "blocked" {
+            assert!(body.get("refreshed").is_none());
+        } else {
+            let reads = body["refreshed"].as_array().unwrap();
+            assert_eq!(reads.len(), 2);
+            assert!(reads.iter().all(|r| r["data"] == name));
+        }
+    }
+    shutdown.begin_shutdown();
+    assert_eq!(send_raw(addr, &request("late")).await.status, 503);
+    assert_eq!(extractions.load(Ordering::SeqCst), 3);
+    assert_eq!(checks.load(Ordering::SeqCst), 6);
+}

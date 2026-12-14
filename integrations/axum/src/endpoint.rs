@@ -403,6 +403,7 @@ impl SingleFlight {
 pub struct Endpoint<TCtx, TCtxFn, TCtxFnMarker, S> {
     procedures: Procedures<TCtx>,
     ctx_fn: TCtxFn,
+    clone_context: Option<fn(&TCtx) -> TCtx>,
     body_limit: usize,
     response_limit: Option<usize>,
     keep_alive: Duration,
@@ -419,6 +420,7 @@ struct EndpointConfig<TCtx, TCtxFn> {
     prefix: Arc<str>,
     procedures: Procedures<TCtx>,
     ctx_fn: TCtxFn,
+    clone_context: Option<fn(&TCtx) -> TCtx>,
     body_limit: usize,
     response_limit: Option<usize>,
     keep_alive: Duration,
@@ -464,6 +466,7 @@ where
         Self {
             procedures: procedures.borrow().clone(),
             ctx_fn,
+            clone_context: None,
             body_limit: DEFAULT_BODY_LIMIT,
             response_limit: Some(DEFAULT_RESPONSE_LIMIT),
             keep_alive: DEFAULT_KEEP_ALIVE,
@@ -475,6 +478,24 @@ where
             expose_trace_id_header: false,
             phantom: PhantomData,
         }
+    }
+
+    /// Enable single-flight reads for contexts built with Axum extractors.
+    ///
+    /// Extract once, after admission, and clone the unmodified root context for
+    /// each read. Every query still runs its own middleware. Zero-argument
+    /// factories already run once per call and do not need this option.
+    ///
+    /// Only opt in if clones can safely be used concurrently after the write.
+    /// A shared connection pool and immutable identity are suitable. A mutable
+    /// cookie jar, request transaction or cached permission decision may not be.
+    /// Leave single-flight off on mutations that change the request identity.
+    pub fn clone_context_for_reads(mut self) -> Self
+    where
+        TCtx: Clone,
+    {
+        self.clone_context = Some(Clone::clone);
+        self
     }
 
     /// Configure the maximum accepted POST request body size in bytes (`PROTOCOL.md` IN-05).
@@ -617,6 +638,7 @@ where
             prefix: Arc::from(normalized_prefix),
             procedures: self.procedures,
             ctx_fn: self.ctx_fn,
+            clone_context: self.clone_context,
             body_limit: self.body_limit,
             response_limit: self.response_limit,
             keep_alive: self.keep_alive,
@@ -773,34 +795,56 @@ where
 
     // Parse the target's headers before the context factory consumes the request parts.
     // Keep the factory lazy so admission and header failures run no extractors.
-    let refresh = TCtxFn::REBUILD
-        .filter(|_| {
-            limits.max_reads > 0
-                && !limits.timeout.is_zero()
-                && limits.response_limit > 0
-                && !candidates.is_empty()
-        })
-        .map(|rebuild| (rebuild, parts.headers.clone()));
+    let mut refresh_headers = ((TCtxFn::REBUILD.is_some() || config.clone_context.is_some())
+        && limits.max_reads > 0
+        && !limits.timeout.is_zero()
+        && limits.response_limit > 0
+        && !candidates.is_empty())
+    .then(|| parts.headers.clone());
+    let mut snapshot = None;
     let headers = procedure.parse_context_header(&HeaderMapLookup(&parts.headers));
     let response = run_call(
         &config,
         procedure,
         raw_json,
         headers,
-        || config.ctx_fn.exec(parts, &state),
+        || async {
+            let ctx = config.ctx_fn.exec(parts, &state).await?;
+            if refresh_headers.is_some() && TCtxFn::REBUILD.is_none() {
+                if let Some(clone) = config.clone_context {
+                    // A broken optional snapshot must not prevent the primary write.
+                    match std::panic::catch_unwind(AssertUnwindSafe(|| clone(&ctx))) {
+                        Ok(root) => snapshot = Some((root, clone)),
+                        Err(_) => {
+                            tracing::warn!(
+                                "skipping single-flight reads after a context clone panic"
+                            );
+                            refresh_headers = None;
+                        }
+                    }
+                }
+            }
+            Ok(ctx)
+        },
         recorder,
     )
     .await;
     let response = match response {
         CallResponse::Json(mut response, hints) => {
-            if let Some(source) = refresh.filter(|_| !hints.is_empty()) {
+            if let Some(headers) = refresh_headers.filter(|_| !hints.is_empty()) {
+                let rebuild = || match &snapshot {
+                    Some((root, clone)) => Ok(clone(root)),
+                    None => TCtxFn::REBUILD
+                        .map(|factory| factory(&config.ctx_fn))
+                        .ok_or(()),
+                };
                 let matches = rspc_http::matching_candidates(&candidates, &hints);
                 let reads = refresh_queries(
                     &config,
                     procedure,
                     matches,
                     limits,
-                    &source,
+                    (&rebuild, &headers),
                     trace_id,
                     &mut response,
                 );
@@ -822,7 +866,10 @@ async fn refresh_queries<'a, TCtx, TCtxFn>(
     procedure: &Procedure<TCtx>,
     candidates: impl Iterator<Item = &'a rspc_http::Candidate>,
     limits: SingleFlight,
-    (rebuild, headers): &(fn(&TCtxFn) -> TCtx, axum::http::HeaderMap),
+    (rebuild, headers): (
+        &(impl Fn() -> Result<TCtx, ()> + Sync),
+        &axum::http::HeaderMap,
+    ),
     trace_id: Option<u64>,
     response: &mut Response<Vec<u8>>,
 ) {
@@ -897,7 +944,7 @@ async fn refresh_queries<'a, TCtx, TCtxFn>(
                         &target,
                         Cow::Borrowed(&candidate.input),
                         target.parse_context_header(&HeaderMapLookup(headers)),
-                        || std::future::ready(Ok(rebuild(&config.ctx_fn))),
+                        || std::future::ready(rebuild()),
                         recorder,
                     )
                     .await;

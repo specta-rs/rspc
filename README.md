@@ -197,8 +197,8 @@ const { data, invalidations, refreshed } = await client.todos.complete.execute(1
 ```
 
 Enable this only where the write commits before returning and each query
-authorizes its own read. Axum requires a zero-argument context factory for
-inline reads. Request extractors still work with ordinary invalidation.
+authorizes its own read. Axum supports zero-argument factories and explicit
+[request context snapshots](docs/execution-0.5.md#authentication) for extractors.
 Deploy the server and client together because [HTTP v2](PROTOCOL.md)
 wraps every POST input, including POST queries and subscriptions.
 

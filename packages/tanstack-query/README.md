@@ -143,7 +143,7 @@ Two providers with the same account ID can have different permissions.
 If you construct them separately, TanStack refetches with the query's
 own provider. Matching explicit `null` values also work.
 
-The server needs a repeatable zero-argument context factory. Each query
+Use a zero-argument factory or opt into [cloning the extracted root context](../../docs/execution-0.5.md#authentication). Each query
 runs its own middleware on the mutation request's headers. Disable the
 optimization for credential changes and reads from lagging replicas.
 See the [todo example](../../examples/invalidation) and [protocol](../../PROTOCOL.md#single-flight-mutations).
