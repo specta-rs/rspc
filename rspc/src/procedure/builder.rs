@@ -5,10 +5,10 @@ use crate::{
     Error, Procedure,
 };
 
-use super::{ErasedProcedure, ProcedureKind, ProcedureMeta};
+use super::{ErasedProcedure, ProcedureKind, ProcedureMeta, SetupHook};
 
 use futures_util::{FutureExt, Stream};
-use rspc_procedure::{ConcurrencyLimit, ConcurrencyLimiter, RegisteredContextHeader, State};
+use rspc_procedure::{RegisteredContextHeader, State};
 
 // TODO: Document the generics like `Middleware`. What order should they be in?
 pub struct ProcedureBuilder<
@@ -24,7 +24,7 @@ pub struct ProcedureBuilder<
     pub(crate) build: Box<
         dyn FnOnce(
             ProcedureKind,
-            Vec<Box<dyn FnOnce(&mut State, ProcedureMeta) + 'static>>,
+            Vec<SetupHook>,
             Vec<RegisteredContextHeader>,
             Vec<MiddlewareErrorTypeFn>,
             CallHandler<TError, TCtx, TInput, TResult>,
@@ -82,8 +82,7 @@ where
     pub fn setup(self, func: impl FnOnce(&mut State, ProcedureMeta) + 'static) -> Self {
         Self {
             build: Box::new(|ty, setups, context_headers, mw_errors, handler| {
-                let mut all_setups: Vec<Box<dyn FnOnce(&mut State, ProcedureMeta) + 'static>> =
-                    Vec::with_capacity(setups.len() + 1);
+                let mut all_setups: Vec<SetupHook> = Vec::with_capacity(setups.len() + 1);
                 all_setups.push(Box::new(func));
                 all_setups.extend(setups);
                 (self.build)(ty, all_setups, context_headers, mw_errors, handler)
@@ -101,12 +100,7 @@ where
     ///
     /// Panics if `duration` is `Some(Duration::ZERO)`.
     pub fn timeout(self, duration: Option<Duration>) -> Self {
-        if let Some(dur) = duration {
-            assert!(
-                !dur.is_zero(),
-                "procedure timeout must be greater than zero"
-            );
-        }
+        super::check_timeout(duration);
         self.with_policy(move |policy| policy.timeout = Some(duration))
     }
 
@@ -144,16 +138,7 @@ where
     ///
     /// Panics if `limit` is `Some(0)`.
     pub fn max_concurrent_mutations(self, limit: Option<usize>) -> Self {
-        let concurrency_limit = match limit {
-            Some(cap) => {
-                assert!(
-                    cap > 0,
-                    "max_concurrent_mutations must be greater than zero"
-                );
-                ConcurrencyLimit::Limited(Arc::new(ConcurrencyLimiter::new(cap)))
-            }
-            None => ConcurrencyLimit::Unlimited,
-        };
+        let concurrency_limit = super::mutation_limit(limit);
         self.with_policy(move |policy| policy.max_concurrent_mutations = concurrency_limit)
     }
 
@@ -175,18 +160,14 @@ where
         self,
         handler: impl Fn(TCtx, TInput) -> F + Send + Sync + 'static,
     ) -> crate::Query<TRootCtx, TBaseInput, TBaseResult, TError> {
-        self.unary(ProcedureKind::Query, false, move |ctx, input, _| {
-            handler(ctx, input)
-        })
+        self.unary(false, move |ctx, input, _| handler(ctx, input))
     }
 
     pub fn mutation<F: Future<Output = Result<TResult, TError>> + Send + 'static>(
         self,
         handler: impl Fn(TCtx, TInput) -> F + Send + Sync + 'static,
     ) -> crate::Mutation<TRootCtx, TBaseInput, TBaseResult, TError> {
-        self.unary(ProcedureKind::Mutation, false, move |ctx, input, _| {
-            handler(ctx, input)
-        })
+        self.unary(false, move |ctx, input, _| handler(ctx, input))
     }
 
     /// Give this mutation a request-local invalidator. Only successful mutations
@@ -197,28 +178,32 @@ where
         self,
         handler: impl Fn(TCtx, TInput, crate::Invalidator<TRootCtx>) -> F + Send + Sync + 'static,
     ) -> crate::Mutation<TRootCtx, TBaseInput, TBaseResult, TError> {
-        self.unary(ProcedureKind::Mutation, true, move |ctx, input, meta| {
+        self.unary(true, move |ctx, input, meta| {
             handler(ctx, input, crate::Invalidator::new(meta))
         })
     }
 
-    fn unary<K, F: Future<Output = Result<TResult, TError>> + Send + 'static>(
+    fn unary<K: crate::Unary, F: Future<Output = Result<TResult, TError>> + Send + 'static>(
+        self,
+        invalidates: bool,
+        handler: impl Fn(TCtx, TInput, ProcedureMeta) -> F + Send + Sync + 'static,
+    ) -> Procedure<TRootCtx, TBaseInput, TBaseResult, TError, K> {
+        self.finish(K::KIND, invalidates, move |ctx, input, meta| {
+            handler(ctx, input, meta).map(|r| r.map_err(CallError::Domain))
+        })
+    }
+
+    fn finish<O, K, F: Future<Output = Result<TResult, CallError<TError>>> + Send + 'static>(
         self,
         kind: ProcedureKind,
         invalidates: bool,
         handler: impl Fn(TCtx, TInput, ProcedureMeta) -> F + Send + Sync + 'static,
-    ) -> Procedure<TRootCtx, TBaseInput, TBaseResult, TError, K> {
+    ) -> Procedure<TRootCtx, TBaseInput, O, TError, K> {
         Procedure {
             build: Box::new(move |setups| {
-                let mut procedure = (self.build)(
-                    kind,
-                    setups,
-                    Vec::new(),
-                    Vec::new(),
-                    Arc::new(move |ctx, input, meta, _| {
-                        Box::pin(handler(ctx, input, meta).map(|r| r.map_err(CallError::Domain)))
-                    }),
-                );
+                let handler: CallHandler<_, _, _, _> =
+                    Arc::new(move |ctx, input, meta, _| Box::pin(handler(ctx, input, meta)));
+                let mut procedure = (self.build)(kind, setups, Vec::new(), Vec::new(), handler);
                 procedure.invalidates = invalidates;
                 procedure
             }),
@@ -261,22 +246,8 @@ where
     where
         TBaseResult: super::ResolverOutput<TError>,
     {
-        Procedure {
-            build: Box::new(move |setups| {
-                (self.build)(
-                    ProcedureKind::Subscription,
-                    setups,
-                    Vec::new(),
-                    Vec::new(),
-                    Arc::new(move |ctx, input, _, _| {
-                        Box::pin(handler(ctx, input).map(|f| match f {
-                            Ok(s) => Ok(crate::Stream(s)),
-                            Err(e) => Err(CallError::Domain(e)),
-                        }))
-                    }),
-                )
-            }),
-            phantom: PhantomData,
-        }
+        self.finish(ProcedureKind::Subscription, false, move |ctx, input, _| {
+            handler(ctx, input).map(|r| r.map(crate::Stream).map_err(CallError::Domain))
+        })
     }
 }

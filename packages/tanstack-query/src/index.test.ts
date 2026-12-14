@@ -4,6 +4,7 @@ import {
 	createClient,
 	type FetchLike,
 	httpTransport,
+	type Invalidation,
 	isRspcError,
 	type RspcError,
 	RspcMiddlewareError,
@@ -59,6 +60,12 @@ type TestProcedures = {
 	};
 };
 
+function testClient(fetch: FetchLike, url = "http://test/rspc") {
+	return createClient<TestProcedures>({
+		transport: httpTransport({ url, fetch }),
+	});
+}
+
 function jsonResponse(body: unknown, status = 200): Response {
 	return new Response(JSON.stringify(body), {
 		status,
@@ -89,9 +96,7 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 			);
 		};
 
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({ url: "http://test/rspc", fetch: fetchMock }),
-		});
+		const client = testClient(fetchMock);
 		const rspc = createTanstackQueryUtils(client);
 		const queryClient = new QueryClient();
 
@@ -156,14 +161,9 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 
 	it("B1 & N3: allows procedures named like util methods (e.g. newsletter.subscribe) and throws on invalid calls", async () => {
 		const seenUrls: string[] = [];
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({
-				url: "http://test/rspc",
-				fetch: async (url) => {
-					seenUrls.push(url);
-					return jsonResponse({ type: "ok", data: true });
-				},
-			}),
+		const client = testClient(async (url) => {
+			seenUrls.push(url);
+			return jsonResponse({ type: "ok", data: true });
 		});
 		const rspc = createTanstackQueryUtils(client);
 		const queryClient = new QueryClient();
@@ -198,23 +198,17 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 		let seenHeader: string | null = null;
 		let aborted = false;
 
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({
-				url: "http://test/rspc",
-				fetch: async (_url, init) => {
-					seenMethod = init?.method;
-					seenHeader = init?.headers?.get("x-trace") ?? null;
-					return await new Promise<Response>((_resolve, reject) => {
-						init?.signal?.addEventListener("abort", () => {
-							aborted = true;
-							reject(
-								init.signal?.reason ??
-									new DOMException("Aborted", "AbortError"),
-							);
-						});
-					});
-				},
-			}),
+		const client = testClient(async (_url, init) => {
+			seenMethod = init?.method;
+			seenHeader = init?.headers?.get("x-trace") ?? null;
+			return await new Promise<Response>((_resolve, reject) => {
+				init?.signal?.addEventListener("abort", () => {
+					aborted = true;
+					reject(
+						init.signal?.reason ?? new DOMException("Aborted", "AbortError"),
+					);
+				});
+			});
 		});
 
 		const rspc = createTanstackQueryUtils(client);
@@ -241,9 +235,7 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 
 	it("I4 & I5: supports local and cross-realm skipToken and isolates skipped query keys from queryKey()", () => {
 		const fetchMock = vi.fn<FetchLike>();
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({ url: "http://test/rspc", fetch: fetchMock }),
-		});
+		const client = testClient(fetchMock);
 		const rspc = createTanstackQueryUtils(client);
 		const queryClient = new QueryClient();
 
@@ -270,25 +262,20 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 	});
 
 	it("paginates infiniteQueryOptions and keeps infinite cache separate from regular queries", async () => {
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({
-				url: "http://test/rspc",
-				fetch: async (url) => {
-					const input = JSON.parse(
-						new URL(url, "http://test").searchParams.get("input")!,
-					) as { limit: number; cursor: string | null };
-					if (input.cursor === null) {
-						return jsonResponse({
-							type: "ok",
-							data: { items: ["a", "b"], nextCursor: "p2" },
-						});
-					}
-					return jsonResponse({
-						type: "ok",
-						data: { items: ["c"], nextCursor: null },
-					});
-				},
-			}),
+		const client = testClient(async (url) => {
+			const input = JSON.parse(
+				new URL(url, "http://test").searchParams.get("input")!,
+			) as { limit: number; cursor: string | null };
+			if (input.cursor === null) {
+				return jsonResponse({
+					type: "ok",
+					data: { items: ["a", "b"], nextCursor: "p2" },
+				});
+			}
+			return jsonResponse({
+				type: "ok",
+				data: { items: ["c"], nextCursor: null },
+			});
 		});
 
 		const rspc = createTanstackQueryUtils(client);
@@ -318,23 +305,18 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 	});
 
 	it("executes mutationOptions and propagates typed RspcError", async () => {
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({
-				url: "http://test/rspc",
-				fetch: async (_url, init) => {
-					const body = JSON.parse(init?.body ?? "null") as { name: string };
-					if (!body.name) {
-						return jsonResponse(
-							{ type: "error", error: { code: "EmptyName" } },
-							422,
-						);
-					}
-					return jsonResponse({
-						type: "ok",
-						data: { id: 9, name: body.name },
-					});
-				},
-			}),
+		const client = testClient(async (_url, init) => {
+			const body = JSON.parse(init?.body ?? "null") as { name: string };
+			if (!body.name) {
+				return jsonResponse(
+					{ type: "error", error: { code: "EmptyName" } },
+					422,
+				);
+			}
+			return jsonResponse({
+				type: "ok",
+				data: { id: 9, name: body.name },
+			});
 		});
 
 		const rspc = createTanstackQueryUtils(client);
@@ -356,12 +338,9 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 	});
 
 	it("isolates keys with custom baseKey and guards against Promise/coercion traps", async () => {
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({
-				url: "http://test/rspc",
-				fetch: async () => jsonResponse({ type: "ok", data: "ok" }),
-			}),
-		});
+		const client = testClient(async () =>
+			jsonResponse({ type: "ok", data: "ok" }),
+		);
 
 		const tenantA = createTanstackQueryUtils(client, { baseKey: ["tenant-a"] });
 		const tenantB = createTanstackQueryUtils(client, { baseKey: ["tenant-b"] });
@@ -460,9 +439,7 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 			});
 		};
 
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({ url: "http://test/rspc", fetch: fetchMock }),
-		});
+		const client = testClient(fetchMock);
 		const rspc = createTanstackQueryUtils(client);
 		const queryClient = new QueryClient({
 			defaultOptions: { queries: { retry: false } },
@@ -1041,23 +1018,34 @@ function useCtxTypeChecks(
 }
 
 describe("server-directed invalidation", () => {
+	function reply(data: unknown, invalidations: Invalidation[]): FetchLike {
+		return async () => jsonResponse({ type: "ok", data, invalidations });
+	}
+
+	async function checkInvalidation(
+		cache: QueryClient,
+		stale: (readonly unknown[])[],
+		fresh: (readonly unknown[])[],
+		mutate: () => Promise<unknown>,
+	) {
+		for (const key of [...stale, ...fresh]) cache.setQueryData(key, "seed");
+		await mutate();
+		for (const key of stale)
+			expect(cache.getQueryState(key)?.isInvalidated).toBe(true);
+		for (const key of fresh)
+			expect(cache.getQueryState(key)?.isInvalidated).toBe(false);
+	}
+
 	it("distinguishes unit, exact and whole-query inputs, base keys and stream kinds", async () => {
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({
-				url: "/rspc",
-				fetch: async () =>
-					jsonResponse({
-						type: "ok",
-						data: true,
-						invalidations: [
-							{ path: ["anyInput"], input: null },
-							{ path: ["users", "get"], input: { id: 1 } },
-							{ path: ["users", "list"] },
-							{ path: ["events", "ticks"] },
-						],
-					}),
-			}),
-		});
+		const client = testClient(
+			reply(true, [
+				{ path: ["anyInput"], input: null },
+				{ path: ["users", "get"], input: { id: 1 } },
+				{ path: ["users", "list"] },
+				{ path: ["events", "ticks"] },
+			]),
+			"/rspc",
+		);
 		const cache = new QueryClient();
 		const rspc = createTanstackQueryUtils(client, { baseKey: ["test", 1] });
 		const list = { limit: 1, cursor: null };
@@ -1076,17 +1064,11 @@ describe("server-directed invalidation", () => {
 			createTanstackQueryUtils(client).users.list.queryKey({ input: list }),
 			["test", 1, "users", "list", "descendant", { type: "query" }],
 		];
-		for (const key of [...stale, ...fresh])
-			cache.setQueryData(key as readonly unknown[], "seed");
-		const observer = new MutationObserver(
-			cache,
-			rspc.users.reset.mutationOptions(),
+		await checkInvalidation(cache, stale, fresh, () =>
+			new MutationObserver(cache, rspc.users.reset.mutationOptions()).mutate(
+				undefined,
+			),
 		);
-		await observer.mutate(undefined);
-		for (const key of stale)
-			expect(cache.getQueryState(key)?.isInvalidated).toBe(true);
-		for (const key of fresh)
-			expect(cache.getQueryState(key)?.isInvalidated).toBe(false);
 	});
 
 	it("matches public and same-user queries and skips missing or different identities", async () => {
@@ -1094,16 +1076,11 @@ describe("server-directed invalidation", () => {
 			contextHeaders: testContextHeaders,
 			transport: httpTransport({
 				url: "/rspc",
-				fetch: async () =>
-					jsonResponse({
-						type: "ok",
-						data: "saved",
-						invalidations: [
-							{ path: ["publicInfo"] },
-							{ path: ["ctx", "feed"] },
-							{ path: ["ctx", "profile"] },
-						],
-					}),
+				fetch: reply("saved", [
+					{ path: ["publicInfo"] },
+					{ path: ["ctx", "feed"] },
+					{ path: ["ctx", "profile"] },
+				]),
 			}),
 		});
 		const cache = new QueryClient();
@@ -1122,39 +1099,30 @@ describe("server-directed invalidation", () => {
 				context: { auth, tenant: contextHeader("tenant", "org_1") },
 			}),
 		];
-		for (const key of [...stale, ...fresh])
-			cache.setQueryData(key as readonly unknown[], "seed");
-		await new MutationObserver(cache, rspc.ctx.ping.mutationOptions()).mutate({
-			context: { auth },
-		});
-		for (const key of stale)
-			expect(cache.getQueryState(key)?.isInvalidated).toBe(true);
-		for (const key of fresh)
-			expect(cache.getQueryState(key)?.isInvalidated).toBe(false);
+		await checkInvalidation(cache, stale, fresh, () =>
+			new MutationObserver(cache, rspc.ctx.ping.mutationOptions()).mutate({
+				context: { auth },
+			}),
+		);
 	});
 
 	it("replaces an in-flight initial read before onSuccess", async () => {
 		const first = Promise.withResolvers<Response>();
 		const started = Promise.withResolvers<void>();
 		let reads = 0;
-		const client = createClient<TestProcedures>({
-			transport: httpTransport({
-				url: "/rspc",
-				fetch: async (url) => {
-					if (url.endsWith("/users.reset"))
-						return jsonResponse({
-							type: "ok",
-							data: true,
-							invalidations: [{ path: ["version"] }],
-						});
-					if (++reads === 1) {
-						started.resolve();
-						return first.promise;
-					}
-					return jsonResponse({ type: "ok", data: "new" });
-				},
-			}),
-		});
+		const client = testClient(async (url) => {
+			if (url.endsWith("/users.reset"))
+				return jsonResponse({
+					type: "ok",
+					data: true,
+					invalidations: [{ path: ["version"] }],
+				});
+			if (++reads === 1) {
+				started.resolve();
+				return first.promise;
+			}
+			return jsonResponse({ type: "ok", data: "new" });
+		}, "/rspc");
 		const cache = new QueryClient();
 		const rspc = createTanstackQueryUtils(client);
 		const opts = rspc.version.queryOptions();

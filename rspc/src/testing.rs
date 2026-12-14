@@ -191,132 +191,95 @@ impl<TCtx> TestCaller<TCtx> {
     }
 
     /// Execute a `query` procedure with typed JSON-roundtripped input, output, and domain error.
-    pub async fn query<TInput, TOutput, TError>(
+    pub async fn query<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
         key: &str,
-        input: &TInput,
-    ) -> Result<TOutput, TestError<TError>>
-    where
-        TInput: Serialize,
-        TOutput: DeserializeOwned,
-        TError: DeserializeOwned,
-    {
+        input: &I,
+    ) -> Result<O, TestError<E>> {
         self.call_unary(ctx, ProcedureKind::Query, key, input, &[])
             .await
     }
 
     /// Execute a `query` procedure with explicit HTTP headers (for testing [`crate::ContextHeader`]).
-    pub async fn query_with_headers<TInput, TOutput, TError>(
+    pub async fn query_with_headers<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
         key: &str,
-        input: &TInput,
+        input: &I,
         headers: &[(&str, &str)],
-    ) -> Result<TOutput, TestError<TError>>
-    where
-        TInput: Serialize,
-        TOutput: DeserializeOwned,
-        TError: DeserializeOwned,
-    {
+    ) -> Result<O, TestError<E>> {
         self.call_unary(ctx, ProcedureKind::Query, key, input, headers)
             .await
     }
 
     /// Execute a `mutation` procedure with typed JSON-roundtripped input, output, and domain error.
-    pub async fn mutation<TInput, TOutput, TError>(
+    pub async fn mutation<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
         key: &str,
-        input: &TInput,
-    ) -> Result<TOutput, TestError<TError>>
-    where
-        TInput: Serialize,
-        TOutput: DeserializeOwned,
-        TError: DeserializeOwned,
-    {
+        input: &I,
+    ) -> Result<O, TestError<E>> {
         self.call_unary(ctx, ProcedureKind::Mutation, key, input, &[])
             .await
     }
 
     /// Execute a `mutation` procedure with explicit HTTP headers (for testing [`crate::ContextHeader`]).
-    pub async fn mutation_with_headers<TInput, TOutput, TError>(
+    pub async fn mutation_with_headers<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
         key: &str,
-        input: &TInput,
+        input: &I,
         headers: &[(&str, &str)],
-    ) -> Result<TOutput, TestError<TError>>
-    where
-        TInput: Serialize,
-        TOutput: DeserializeOwned,
-        TError: DeserializeOwned,
-    {
+    ) -> Result<O, TestError<E>> {
         self.call_unary(ctx, ProcedureKind::Mutation, key, input, headers)
             .await
     }
 
     /// Execute a `subscription` procedure and collect every `ok` item until clean end-of-stream
     /// or the first terminal error.
-    pub async fn subscription<TInput, TOutput, TError>(
+    pub async fn subscription<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
         key: &str,
-        input: &TInput,
-    ) -> Result<Vec<TOutput>, TestError<TError>>
-    where
-        TInput: Serialize,
-        TOutput: DeserializeOwned,
-        TError: DeserializeOwned,
-    {
+        input: &I,
+    ) -> Result<Vec<O>, TestError<E>> {
         self.subscription_with_headers(ctx, key, input, &[]).await
     }
 
     /// Execute a `subscription` procedure with explicit HTTP headers.
-    pub async fn subscription_with_headers<TInput, TOutput, TError>(
+    pub async fn subscription_with_headers<
+        I: Serialize,
+        O: DeserializeOwned,
+        E: DeserializeOwned,
+    >(
         &self,
         ctx: TCtx,
         key: &str,
-        input: &TInput,
+        input: &I,
         headers: &[(&str, &str)],
-    ) -> Result<Vec<TOutput>, TestError<TError>>
-    where
-        TInput: Serialize,
-        TOutput: DeserializeOwned,
-        TError: DeserializeOwned,
-    {
+    ) -> Result<Vec<O>, TestError<E>> {
         let mut stream = self.start_call(ctx, ProcedureKind::Subscription, key, input, headers)?;
         let mut items = Vec::new();
         while let Some(item) = stream.next().await {
-            match item {
-                Ok(out) => {
-                    let bytes = serialize_output_checked(out)?;
-                    let parsed: TOutput = serde_json::from_slice(&bytes).map_err(|err| {
-                        TestError::Internal(format!(
-                            "failed to deserialize subscription item into test output type: {err}"
-                        ))
-                    })?;
-                    items.push(parsed);
-                }
-                Err(err) => return Err(map_procedure_error(err)),
-            }
+            let bytes = serialize_output_checked(item.map_err(map_procedure_error)?)?;
+            items.push(serde_json::from_slice(&bytes).map_err(|err| {
+                TestError::Internal(format!(
+                    "failed to deserialize subscription item into test output type: {err}"
+                ))
+            })?);
         }
         Ok(items)
     }
 
-    async fn call_unary<TInput, TOutput, TError>(
+    async fn call_unary<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
         expected_kind: ProcedureKind,
         key: &str,
-        input: &TInput,
+        input: &I,
         headers: &[(&str, &str)],
-    ) -> Result<TOutput, TestError<TError>>
-    where
-        TInput: Serialize,
-        TOutput: DeserializeOwned,
-        TError: DeserializeOwned,
-    {
+    ) -> Result<O, TestError<E>> {
         let stream = self.start_call(ctx, expected_kind, key, input, headers)?;
         Self::finish_unary(stream).await
     }

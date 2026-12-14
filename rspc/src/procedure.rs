@@ -26,7 +26,7 @@ pub use meta::ProcedureMeta;
 pub use resolver_input::ResolverInput;
 pub use resolver_output::ResolverOutput;
 
-use std::{borrow::Cow, marker::PhantomData, panic::Location, sync::Arc, time::Duration};
+use std::{marker::PhantomData, panic::Location, sync::Arc, time::Duration};
 
 use futures_util::{FutureExt, TryStreamExt};
 
@@ -35,6 +35,8 @@ use specta::{datatype::DataType, Type};
 use rspc_procedure::{ConcurrencyLimit, ConcurrencyLimiter, ContextHeaderSpec, ProcedurePolicy};
 
 use crate::{Error, Extension, ProcedureKind, State};
+
+pub(crate) type SetupHook = Box<dyn FnOnce(&mut State, ProcedureMeta)>;
 
 #[derive(Clone)]
 pub(crate) struct ProcedureType {
@@ -58,8 +60,7 @@ pub struct Procedure<
     E = std::convert::Infallible,
     K = crate::reference::QueryKind,
 > {
-    pub(crate) build:
-        Box<dyn FnOnce(Vec<Box<dyn FnOnce(&mut State, ProcedureMeta)>>) -> ErasedProcedure<TCtx>>,
+    pub(crate) build: Box<dyn FnOnce(Vec<SetupHook>) -> ErasedProcedure<TCtx>>,
     pub(crate) phantom: PhantomData<(TInput, TResult, E, K)>,
 }
 
@@ -80,29 +81,16 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
         let location = *Location::caller();
         ProcedureBuilder {
             build: Box::new(move |kind, setup, context_headers, mw_error_fns, handler| {
-                let specs: Vec<ContextHeaderSpec> =
-                    context_headers.iter().map(|c| c.spec.clone()).collect();
-                let specs_for_type = specs.clone();
                 ErasedProcedure {
                     kind,
                     factory: None,
                     invalidates: false,
-                    setup: setup
-                        .into_iter()
-                        .map(|setup| {
-                            let v: erased::ProcedureSetupFn =
-                                Box::new(move |state: &mut State, key: Cow<'static, str>| {
-                                    let meta =
-                                        ProcedureMeta::new(key, kind, Arc::new(State::default()));
-                                    setup(state, meta);
-                                });
-                            v
-                        })
-                        .collect::<Vec<_>>(),
+                    setup,
                     location,
                     policy: ProcedurePolicy::default(),
-                    context_headers: specs,
-                    inner: Box::new(move |key, state, types, invalidates| {
+                    context_headers,
+                    inner: Box::new(move |key, state, types, invalidates, context_headers| {
+                        let specs = context_headers.iter().map(|c| c.spec.clone()).collect();
                         let meta = ProcedureMeta::new(key, kind, state);
                         let middleware_errors: Vec<DataType> =
                             mw_error_fns.into_iter().filter_map(|f| f(types)).collect();
@@ -137,7 +125,7 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                                 input: TInput::data_type(types),
                                 output: TOutput::data_type(types),
                                 error: <TError as Type>::definition(types),
-                                context_headers: specs_for_type,
+                                context_headers: specs,
                                 middleware_errors,
                             },
                         )
@@ -149,11 +137,26 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
     }
 }
 
-impl<TCtx, TInput, TOutput, E, K> Procedure<TCtx, TInput, TOutput, E, K> {
-    pub fn with(self, mw: Extension<TCtx, TInput, TOutput>) -> Self
-    where
-        TCtx: 'static,
-    {
+fn check_timeout(duration: Option<Duration>) {
+    assert!(
+        duration != Some(Duration::ZERO),
+        "procedure timeout must be greater than zero"
+    );
+}
+
+fn mutation_limit(limit: Option<usize>) -> ConcurrencyLimit {
+    let Some(cap) = limit else {
+        return ConcurrencyLimit::Unlimited;
+    };
+    assert!(
+        cap > 0,
+        "max_concurrent_mutations must be greater than zero"
+    );
+    ConcurrencyLimit::Limited(Arc::new(ConcurrencyLimiter::new(cap)))
+}
+
+impl<TCtx: 'static, TInput, TOutput, E, K> Procedure<TCtx, TInput, TOutput, E, K> {
+    pub fn with(self, mw: Extension<TCtx, TInput, TOutput>) -> Self {
         Procedure {
             build: Box::new(move |setups| {
                 let mut all_setups = mw.setup;
@@ -172,16 +175,8 @@ impl<TCtx, TInput, TOutput, E, K> Procedure<TCtx, TInput, TOutput, E, K> {
     /// # Panics
     ///
     /// Panics if `duration` is `Some(Duration::ZERO)`.
-    pub fn timeout(self, duration: Option<Duration>) -> Self
-    where
-        TCtx: 'static,
-    {
-        if let Some(dur) = duration {
-            assert!(
-                !dur.is_zero(),
-                "procedure timeout must be greater than zero"
-            );
-        }
+    pub fn timeout(self, duration: Option<Duration>) -> Self {
+        check_timeout(duration);
         self.with_policy(move |policy| policy.timeout = Some(duration))
     }
 
@@ -194,10 +189,7 @@ impl<TCtx, TInput, TOutput, E, K> Procedure<TCtx, TInput, TOutput, E, K> {
     /// # Panics
     ///
     /// Panics if `bytes` is `Some(0)`.
-    pub fn response_limit(self, bytes: Option<usize>) -> Self
-    where
-        TCtx: 'static,
-    {
+    pub fn response_limit(self, bytes: Option<usize>) -> Self {
         if let Some(limit) = bytes {
             assert!(limit > 0, "response_limit must be greater than zero");
         }
@@ -208,10 +200,7 @@ impl<TCtx, TInput, TOutput, E, K> Procedure<TCtx, TInput, TOutput, E, K> {
     /// client disconnects before the response is sent (`PROTOCOL.md` CANCEL-01, LIM-04).
     ///
     /// Overrides router-level and endpoint-level settings.
-    pub fn supervise_mutations(self, enabled: bool) -> Self
-    where
-        TCtx: 'static,
-    {
+    pub fn supervise_mutations(self, enabled: bool) -> Self {
         self.with_policy(move |policy| policy.supervise_mutations = Some(enabled))
     }
 
@@ -224,27 +213,12 @@ impl<TCtx, TInput, TOutput, E, K> Procedure<TCtx, TInput, TOutput, E, K> {
     /// # Panics
     ///
     /// Panics if `limit` is `Some(0)`.
-    pub fn max_concurrent_mutations(self, limit: Option<usize>) -> Self
-    where
-        TCtx: 'static,
-    {
-        let concurrency_limit = match limit {
-            Some(cap) => {
-                assert!(
-                    cap > 0,
-                    "max_concurrent_mutations must be greater than zero"
-                );
-                ConcurrencyLimit::Limited(Arc::new(ConcurrencyLimiter::new(cap)))
-            }
-            None => ConcurrencyLimit::Unlimited,
-        };
+    pub fn max_concurrent_mutations(self, limit: Option<usize>) -> Self {
+        let concurrency_limit = mutation_limit(limit);
         self.with_policy(move |policy| policy.max_concurrent_mutations = concurrency_limit)
     }
 
-    fn with_policy(self, update: impl FnOnce(&mut ProcedurePolicy) + 'static) -> Self
-    where
-        TCtx: 'static,
-    {
+    fn with_policy(self, update: impl FnOnce(&mut ProcedurePolicy) + 'static) -> Self {
         Procedure {
             build: Box::new(move |setups| {
                 let mut erased = (self.build)(setups);

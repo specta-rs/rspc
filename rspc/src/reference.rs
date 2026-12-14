@@ -1,6 +1,7 @@
 //! Typed, router-independent descriptions of operations and their inputs.
 use std::{
     any::{type_name, TypeId},
+    borrow::Cow,
     collections::HashMap,
     marker::PhantomData,
 };
@@ -22,12 +23,7 @@ mod sealed {
     pub trait Definition {}
     pub trait Unary {}
     pub trait Factory {}
-    impl<F, P> Factory for F
-    where
-        F: Fn() -> P,
-        P: super::Definition,
-    {
-    }
+    impl<F: Fn() -> P, P: super::Definition> Factory for F {}
 }
 
 /// The signature exposed to callers, before input and after output middleware.
@@ -152,11 +148,7 @@ pub trait ProcedureExt: sealed::Factory + Sized + 'static {
 }
 
 #[diagnostic::do_not_recommend]
-impl<F, P> ProcedureExt for F
-where
-    F: Fn() -> P + 'static,
-    P: Definition,
-{
+impl<F: Fn() -> P + 'static, P: Definition> ProcedureExt for F {
     type Procedure = P;
 
     fn build_definition(&self) -> P {
@@ -166,7 +158,7 @@ where
 
 pub(crate) struct Target {
     pub location: std::panic::Location<'static>,
-    pub key: String,
+    pub key: Cow<'static, str>,
     pub path: Vec<String>,
 }
 pub(crate) type Targets = HashMap<TypeId, Target>;
@@ -178,6 +170,6 @@ impl<P> ProcedureRef<P> {
 
     /// Resolve against this router after nesting and merging. Returns None if unregistered.
     pub fn key(self, state: &State) -> Option<&str> {
-        self.target(state).map(|target| target.key.as_str())
+        self.target(state).map(|target| target.key.as_ref())
     }
 }

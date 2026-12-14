@@ -290,13 +290,13 @@ impl<TCtx> Router<TCtx> {
             if let Some((id, location)) = proc.factory {
                 let target = crate::reference::Target {
                     location,
-                    key: full_key.to_string(),
+                    key: full_key.clone(),
                     path: key.iter().map(ToString::to_string).collect(),
                 };
                 if let Some(previous) = targets.insert(id, target) {
                     self.errors.push(RouterBuildError::DuplicateFactory {
                         path: key.clone(),
-                        other: previous.key,
+                        other: previous.key.into_owned(),
                         original: previous.location,
                         duplicate: location,
                     });
@@ -336,7 +336,8 @@ impl<TCtx> Router<TCtx> {
         {
             let full_key = get_flattened_name(key);
             for setup in p.setup.drain(..) {
-                setup(&mut state, full_key.clone());
+                let meta = crate::ProcedureMeta::new(full_key.clone(), p.kind, Arc::default());
+                setup(&mut state, meta);
             }
         }
         let state = Arc::new(state);
@@ -353,6 +354,7 @@ impl<TCtx> Router<TCtx> {
                     state.clone(),
                     &mut self.types,
                     p.invalidates,
+                    p.context_headers,
                 );
                 let procedure = procedure.with_policy(policy);
 
@@ -477,7 +479,7 @@ fn validate_router_context_headers<TCtx>(
         };
         let mut seen_in_chain = HashSet::new();
         for ctx in &proc.context_headers {
-            let (key, header) = (ctx.key, ctx.header);
+            let (key, header) = (ctx.spec.key, ctx.spec.header);
             if !is_valid_context_key(key) {
                 invalid(format!(
                     "context header key '{key}' must be a valid non-reserved TypeScript identifier"

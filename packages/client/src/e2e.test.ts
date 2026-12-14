@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
 	type AppError,
 	type AuthError,
@@ -39,20 +39,14 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
 		const client = createClient<E2eProcedures>({
 			transport: httpTransport({ url: server.url }),
 		});
-		const batches: unknown[] = [];
-		const options = {
-			onInvalidate: (hints: unknown) => {
-				batches.push(hints);
-			},
-		};
-		await expect(
-			client.users.create.mutate({ name: "Ada" }, options),
-		).resolves.toEqual({ id: 7, name: "Ada" });
-		await expect(
-			client.users.create.mutate({ name: "" }, options),
-		).rejects.toMatchObject({ kind: "domain" });
-		expect(batches).toEqual([
-			[{ path: ["users", "get"], input: 7 }, { path: ["users", "list"] }],
+		const onInvalidate = vi.fn();
+		const create = (name: string) =>
+			client.users.create.mutate({ name }, { onInvalidate });
+		await expect(create("Ada")).resolves.toEqual({ id: 7, name: "Ada" });
+		await expect(create("")).rejects.toMatchObject({ kind: "domain" });
+		expect(onInvalidate).toHaveBeenCalledExactlyOnceWith([
+			{ path: ["users", "get"], input: 7 },
+			{ path: ["users", "list"] },
 		]);
 	});
 
