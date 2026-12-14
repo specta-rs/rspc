@@ -40,6 +40,9 @@ pub(crate) type SetupHook = Box<dyn FnOnce(&mut State, ProcedureMeta)>;
 
 #[derive(Clone)]
 pub(crate) struct ProcedureType {
+    pub(crate) single_flight: bool,
+    #[cfg(feature = "typescript")]
+    pub(crate) invalidates: bool,
     pub(crate) kind: ProcedureKind,
     pub(crate) input: DataType,
     pub(crate) output: DataType,
@@ -120,6 +123,9 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                                 },
                             ),
                             ProcedureType {
+                                single_flight: false,
+                                #[cfg(feature = "typescript")]
+                                invalidates,
                                 kind,
                                 location,
                                 input: TInput::data_type(types),
@@ -178,6 +184,11 @@ impl<TCtx: 'static, TInput, TOutput, E, K> Procedure<TCtx, TInput, TOutput, E, K
     pub fn timeout(self, duration: Option<Duration>) -> Self {
         check_timeout(duration);
         self.with_policy(move |policy| policy.timeout = Some(duration))
+    }
+
+    /// Override the router's single-flight policy for this procedure.
+    pub fn single_flight(self, enabled: bool) -> Self {
+        self.with_policy(move |policy| policy.single_flight = Some(enabled))
     }
 
     /// Configure a per-procedure maximum serialized response or SSE frame payload size in bytes

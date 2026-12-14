@@ -3,11 +3,14 @@ import type {
 	HasProcedureContext,
 	inferProcedureContext,
 	inferProcedureMiddlewareError,
-	MutationCallOptions,
+	MutationResult,
 	Procedure,
 	ProcedureKind,
 	Procedures,
+	RefreshRequest,
 	RouterContextKeys,
+	SingleFlight,
+	SingleFlightOptions,
 	SubscriptionOptions,
 	Transport,
 	Unsubscribable,
@@ -47,10 +50,7 @@ type Resolver<P extends Procedure, Options, Result> =
 
 type UnaryResolver<P extends Procedure> = Resolver<
 	P,
-	Omit<
-		P["kind"] extends "mutation" ? MutationCallOptions : CallOptions,
-		"context" | "contextHeaders"
-	>,
+	Omit<CallOptions, "context" | "contextHeaders">,
 	Promise<P["output"]>
 >;
 
@@ -67,11 +67,41 @@ type SubscriptionResolver<P extends Procedure> = Resolver<
 	Unsubscribable
 >;
 
+declare const descriptor: unique symbol;
+type Context<P extends Procedure> =
+	HasProcedureContext<P> extends true ? inferProcedureContext<P> : unknown;
+
+/** Pass the object returned by this client's .at() directly to .execute(). */
+export type QueryRequest<Output, C = unknown> = RefreshRequest & {
+	readonly [descriptor]: (context: C) => Output;
+};
+
+type Execute<P extends Procedure> = <
+	const R extends readonly QueryRequest<unknown, Context<P>>[] = [],
+>(
+	input: P["input"],
+	options: Omit<CallOptions, "context" | "contextHeaders"> &
+		SingleFlightOptions & {
+			refresh?: R;
+		} & (HasProcedureContext<P> extends true
+			? { context: Context<P> }
+			: { context?: never }),
+) => Promise<
+	Omit<MutationResult<P["output"]>, "refreshed"> & {
+		refreshed: {
+			[K in keyof R]: ReturnType<R[K][typeof descriptor]> | undefined;
+		};
+	}
+>;
+
 export type ProcedureProxyMethods<P extends Procedure> =
 	P["kind"] extends "query"
-		? { query: UnaryResolver<P> }
+		? {
+				query: UnaryResolver<P>;
+				at: (input: P["input"]) => QueryRequest<P["output"], Context<P>>;
+			}
 		: P["kind"] extends "mutation"
-			? { mutate: UnaryResolver<P> }
+			? { mutate: UnaryResolver<P>; execute: Execute<P> }
 			: P["kind"] extends "subscription"
 				? { subscribe: SubscriptionResolver<P> }
 				: never;
@@ -86,9 +116,10 @@ type ClientProceduresProxy<P extends Procedures> = {
 
 export type Client<P extends Procedures> = ClientProceduresProxy<P>;
 
-export type ClientOptions<P extends Procedures = Procedures> = [
-	RouterContextKeys<P>,
-] extends [never]
+export type ClientOptions<P extends Procedures = Procedures> = {
+	/** Generated server eligibility metadata. Automatic refreshes require adapter opt-in. */
+	singleFlight?: SingleFlight;
+} & ([RouterContextKeys<P>] extends [never]
 	? {
 			transport: Transport;
 			contextHeaders?: Readonly<Record<string, string>> | undefined;
@@ -100,7 +131,7 @@ export type ClientOptions<P extends Procedures = Procedures> = [
 			 * Import `contextHeaders` from your generated bindings file.
 			 */
 			contextHeaders: Readonly<Record<RouterContextKeys<P>, string>>;
-		};
+		});
 
 interface ProxyCallbackOptions {
 	path: readonly string[];
@@ -111,6 +142,8 @@ type ProxyCallback = (opts: ProxyCallbackOptions) => unknown;
 
 const clientMethodMap = {
 	query: "query",
+	at: "at",
+	execute: "execute",
 	mutate: "mutation",
 	subscribe: "subscription",
 } as const;
@@ -167,26 +200,80 @@ export function createProceduresProxy<T>(
 	}) as T;
 }
 
+/** Per-client state shared by cache adapters, including sibling adapter instances. */
+const runtime = Symbol.for("@rspc/client.runtime");
+export interface ClientRuntime {
+	mutation: Transport["mutation"];
+	singleFlight: SingleFlight | undefined;
+	writes: WeakMap<object, { generation: number; active: number }>;
+}
+export function clientRuntime(client: object): ClientRuntime {
+	const state = (client as { [runtime]?: ClientRuntime })[runtime];
+	if (!state) {
+		throw new TypeError(
+			"Expected a client from createClient(). Client wrappers must forward symbol properties.",
+		);
+	}
+	return state;
+}
+
 export function createClient<P extends Procedures>(
 	options: ClientOptions<P>,
 ): Client<P> {
 	const { transport, contextHeaders } = options;
+	// Object spread preserves the type brand even if the caller changes the path.
+	const descriptors = new WeakSet<RefreshRequest>();
 
-	return createProceduresProxy<Client<P>>(({ args, path }) => {
-		const methodKey = path[path.length - 1];
-		if (!isClientMethod(methodKey) || path.length < 2) {
+	const state: ClientRuntime = {
+		mutation: (path, input, opts) =>
+			transport.mutation(
+				path,
+				input,
+				contextHeaders !== undefined ? { ...opts, contextHeaders } : opts,
+			),
+		singleFlight: options.singleFlight,
+		writes: new WeakMap(),
+	};
+	const proxy = createProceduresProxy<Client<P>>(({ args, path }) => {
+		const method = path[path.length - 1];
+		if (!isClientMethod(method) || path.length < 2) {
 			throw new Error(`Invalid rspc client call at path "${path.join(".")}"`);
 		}
-		const transportMethod = clientMethodMap[methodKey];
-		const procedurePath = path.slice(0, -1).join(".");
-		const [input, opts] = args as [unknown, CallOptions | undefined];
-		const forwardedOpts =
+		const target = path.slice(0, -1);
+		const [input, opts] = args as [
+			unknown,
+			(CallOptions & { refresh?: readonly RefreshRequest[] }) | undefined,
+		];
+		if (method === "at") {
+			const request = Object.freeze({ path: Object.freeze(target), input });
+			descriptors.add(request);
+			return request;
+		}
+		if (method === "execute") {
+			const refresh = opts?.refresh ?? [];
+			const size = refresh.length;
+			if (refresh.some((request) => !descriptors.has(request))) {
+				throw new TypeError(
+					"Pass .at() results from this rspc client directly to refresh",
+				);
+			}
+			return state.mutation(target, input, opts).then((result) => {
+				const slots = new Array(size).fill(undefined);
+				for (const { index, data } of result.refreshed) slots[index] = data;
+				return { ...result, refreshed: slots };
+			});
+		}
+		if (method === "mutate")
+			return state.mutation(target, input, opts).then((result) => result.data);
+		const forwarded =
 			contextHeaders !== undefined ? { ...opts, contextHeaders } : opts;
-		return (transport[transportMethod] as any)(
-			procedurePath,
-			input,
-			forwardedOpts,
-		);
+		if (method === "query") return transport.query(target, input, forwarded);
+		return transport.subscription(target, input, forwarded);
+	});
+	return new Proxy(proxy, {
+		get(target, key) {
+			return key === runtime ? state : Reflect.get(target, key);
+		},
 	});
 }
 

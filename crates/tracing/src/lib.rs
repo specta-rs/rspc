@@ -148,6 +148,7 @@ impl CallObserver for TracingObserver {
             CallOutcome::Ok => {
                 info!(
                     trace_id = event.trace_id,
+                    parent_trace_id = event.parent_trace_id,
                     procedure = %event.key,
                     kind = %kind,
                     http_status = event.http_status,
@@ -166,6 +167,7 @@ impl CallObserver for TracingObserver {
             | CallOutcome::Cancelled => {
                 warn!(
                     trace_id = event.trace_id,
+                    parent_trace_id = event.parent_trace_id,
                     procedure = %event.key,
                     kind = %kind,
                     http_status = event.http_status,
@@ -178,6 +180,7 @@ impl CallObserver for TracingObserver {
             CallOutcome::Internal => {
                 error!(
                     trace_id = event.trace_id,
+                    parent_trace_id = event.parent_trace_id,
                     procedure = %event.key,
                     kind = %kind,
                     http_status = event.http_status,

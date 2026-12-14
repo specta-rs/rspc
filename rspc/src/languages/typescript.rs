@@ -225,6 +225,7 @@ impl Typescript {
             let mut out = render_types_block(&mut fw)?;
             out += &format!("export type {{ Procedures }} from './{stem}_t';");
             render_context_headers(&mut out, &context_headers);
+            render_single_flight(&mut out, &procedures, !context_headers.is_empty());
 
             let mut source_map = SourceMap::default();
             let mut d_ts_file = construct_file(&header);
@@ -294,6 +295,7 @@ impl Typescript {
             out += &render_types_block(&mut fw)?;
             generate_bindings(&mut out, &fw, &procedures, |_| {})?;
             render_context_headers(&mut out, &context_headers);
+            render_single_flight(&mut out, &procedures, !context_headers.is_empty());
             Ok(Cow::Owned(out))
         })
     }
@@ -840,6 +842,62 @@ fn collect_context_headers(tree: &ProcedureTree, out: &mut BTreeMap<&'static str
             }
         }
     }
+}
+
+fn render_single_flight(out: &mut String, tree: &ProcedureTree, headers: bool) {
+    fn collect<'a>(
+        tree: &'a ProcedureTree,
+        path: &mut Vec<&'a str>,
+        queries: &mut Vec<Vec<&'a str>>,
+        mutations: &mut Vec<Vec<&'a str>>,
+        non_invalidating: &mut Vec<Vec<&'a str>>,
+    ) {
+        for (key, node) in tree {
+            path.push(key);
+            match node {
+                TypesOrType::Types(children) => {
+                    collect(children, path, queries, mutations, non_invalidating)
+                }
+                TypesOrType::Type(ty) if ty.kind == ProcedureKind::Mutation && !ty.invalidates => {
+                    non_invalidating.push(path.clone());
+                }
+                TypesOrType::Type(ty) if ty.single_flight => match ty.kind {
+                    ProcedureKind::Query => queries.push(path.clone()),
+                    ProcedureKind::Mutation => mutations.push(path.clone()),
+                    ProcedureKind::Subscription => {}
+                },
+                TypesOrType::Type(_) => {}
+            }
+            path.pop();
+        }
+    }
+    let (mut queries, mut mutations, mut non_invalidating) = (Vec::new(), Vec::new(), Vec::new());
+    collect(
+        tree,
+        &mut Vec::new(),
+        &mut queries,
+        &mut mutations,
+        &mut non_invalidating,
+    );
+    if queries.is_empty() && mutations.is_empty() {
+        return;
+    }
+    *out += "\n\nexport const rpc = {\n";
+    if headers {
+        *out += "\tcontextHeaders,\n";
+    }
+    *out += &format!(
+        "\tsingleFlight: {{ queries: {}, mutations: {}",
+        serde_json::json!(queries),
+        serde_json::json!(mutations)
+    );
+    if !non_invalidating.is_empty() {
+        *out += &format!(
+            ", nonInvalidatingMutations: {}",
+            serde_json::json!(non_invalidating)
+        );
+    }
+    *out += " },\n} as const;";
 }
 
 fn render_context_headers(

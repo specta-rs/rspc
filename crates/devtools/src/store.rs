@@ -299,6 +299,7 @@ impl CallObserver for DevtoolsStore {
         let duration_ms = event.duration.as_secs_f64() * 1000.0;
         let entry = TraceEntry {
             trace_id: event.trace_id,
+            parent_trace_id: event.parent_trace_id,
             key: event.key.to_string(),
             kind: kind_str(event.kind).to_string(),
             http_status: event.http_status,

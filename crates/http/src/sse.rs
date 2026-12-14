@@ -120,7 +120,7 @@ impl SseFramer {
                         &OkEnvelope {
                             kind: "ok",
                             data,
-                            invalidations: Vec::new(),
+                            invalidations: &[],
                         },
                         self.max_frame_bytes,
                     )

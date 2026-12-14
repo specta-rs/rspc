@@ -220,7 +220,7 @@ fn schema_conversion_covers_structs_enums_tags_generics_recursive_collision_poli
     let (_procedures, handle) = Devtools::new(procedures, &types).mount();
     let schema = handle.schema();
 
-    assert_eq!(schema.protocol, "rspc-http-v1");
+    assert_eq!(schema.protocol, "rspc-http-v2");
     assert_eq!(schema.procedure_count, 8);
     assert_eq!(schema.procedures.len(), 8);
 
@@ -384,6 +384,7 @@ fn trace_store_redacts_secrets_enforces_ring_buffer_computes_percentiles_and_fil
 
     // Self-traces for `~rspc.devtools.*` must be ignored.
     observer.on_call(CallEvent {
+        parent_trace_id: None,
         trace_id: 999,
         key: DEVTOOLS_TRACES_KEY.into(),
         kind: ProcedureKind::Query,
@@ -452,6 +453,7 @@ fn trace_store_redacts_secrets_enforces_ring_buffer_computes_percentiles_and_fil
             ),
         };
         observer.on_call(CallEvent {
+            parent_trace_id: None,
             trace_id,
             key: key.into(),
             kind: ProcedureKind::Query,
@@ -569,6 +571,7 @@ fn trace_store_redacts_secrets_enforces_ring_buffer_computes_percentiles_and_fil
     let obs_p = handle_p.observer();
     for i in 0..10u64 {
         obs_p.on_call(CallEvent {
+            parent_trace_id: None,
             trace_id: i + 1,
             key: "users.get".into(),
             kind: ProcedureKind::Query,
@@ -583,6 +586,7 @@ fn trace_store_redacts_secrets_enforces_ring_buffer_computes_percentiles_and_fil
     }
     for ms in 1..=100u64 {
         obs_p.on_call(CallEvent {
+            parent_trace_id: None,
             trace_id: ms + 10,
             key: "users.get".into(),
             kind: ProcedureKind::Query,
@@ -645,6 +649,7 @@ fn mounted_devtools_procedures_work_via_test_caller() {
     let caller = TestCaller::from_procedures(procedures);
 
     handle.observer().on_call(CallEvent {
+        parent_trace_id: None,
         trace_id: 7,
         key: "users.get".into(),
         kind: ProcedureKind::Query,
@@ -800,6 +805,7 @@ mod axum_integration {
 
         // 2. Client calls `auth.login` with password -> 200 OK + X-Rspc-Trace-Id.
         let login_body = r#"{"username":"alice","password":"super_secret_password"}"#;
+        let login_body = format!(r#"{{"input":{login_body}}}"#);
         let login_req = format!(
             "POST /rspc/auth.login HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{login_body}",
             login_body.len()
@@ -815,6 +821,7 @@ mod axum_integration {
 
         // 3. Query `~rspc.devtools.traces` by `boom_trace_id` -> exact caught panic + Rust file:line!
         let trace_filter = format!(r#"{{"trace_id":{boom_trace_id}}}"#);
+        let trace_filter = format!(r#"{{"input":{trace_filter}}}"#);
         let trace_req = format!(
             "POST /rspc/{DEVTOOLS_TRACES_KEY} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{trace_filter}",
             trace_filter.len()
@@ -837,6 +844,7 @@ mod axum_integration {
 
         // 4. Query `~rspc.devtools.traces` by `login_trace_id` -> password & token are REDACTED!
         let login_filter = format!(r#"{{"trace_id":{login_trace_id}}}"#);
+        let login_filter = format!(r#"{{"input":{login_filter}}}"#);
         let login_trace_req = format!(
             "POST /rspc/{DEVTOOLS_TRACES_KEY} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{login_filter}",
             login_filter.len()

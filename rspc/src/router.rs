@@ -20,6 +20,7 @@ use crate::{procedure::ErasedProcedure, types::TypesOrType, ProcedureKind, State
 struct RouterPolicy {
     timeout: Option<Option<Duration>>,
     response_limit: Option<Option<usize>>,
+    single_flight: Option<bool>,
     supervise_mutations: Option<bool>,
     max_concurrent_mutations: Option<Option<usize>>,
 }
@@ -34,6 +35,7 @@ impl RouterPolicy {
         ProcedurePolicy {
             timeout: self.timeout,
             response_limit: self.response_limit,
+            single_flight: self.single_flight,
             supervise_mutations: self.supervise_mutations,
             max_concurrent_mutations,
         }
@@ -169,6 +171,14 @@ impl<TCtx> Router<TCtx> {
     /// nested/merged router default << procedure setting.
     pub fn supervise_mutations(mut self, enabled: bool) -> Self {
         self.policy.supervise_mutations = Some(enabled);
+        self
+    }
+
+    /// Allow queries and invalidating mutations in this router to share a response.
+    /// Enable only when reads see committed writes and procedure middleware performs
+    /// all authorization. Exclude writes that change credentials or their claims.
+    pub fn single_flight(mut self, enabled: bool) -> Self {
+        self.policy.single_flight = Some(enabled);
         self
     }
 
@@ -348,14 +358,20 @@ impl<TCtx> Router<TCtx> {
             .into_iter()
             .map(|(mut key, p)| {
                 let full_key = get_flattened_name(&key);
-                let policy = p.policy;
-                let (procedure, ty) = (p.inner)(
+                let mut policy = p.policy;
+                if !(p.kind == ProcedureKind::Query
+                    || (p.kind == ProcedureKind::Mutation && p.invalidates))
+                {
+                    policy.single_flight = None;
+                }
+                let (procedure, mut ty) = (p.inner)(
                     full_key.clone(),
                     state.clone(),
                     &mut self.types,
                     p.invalidates,
                     p.context_headers,
                 );
+                ty.single_flight = policy.single_flight == Some(true);
                 let procedure = procedure.with_policy(policy);
 
                 let mut current = &mut procedure_types;

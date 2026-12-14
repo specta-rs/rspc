@@ -218,7 +218,7 @@ fn in_02_to_06_get_query_post_headers_and_body_reader_sans_io() {
         "/rspc/users.create",
         &[
             ("Content-Type", "APPLICATION/JSON ; charset=utf-8"),
-            ("Content-Length", "33"),
+            ("Content-Length", "8225"),
         ],
     );
     let HeadDecision::Respond(resp) = evaluate_head("/rspc", &parts, &procs, 32) else {
@@ -227,19 +227,19 @@ fn in_02_to_06_get_query_post_headers_and_body_reader_sans_io() {
     assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(parse_json(&resp)["code"], "PayloadTooLarge");
 
-    // BodyReader: streaming chunks, exact limit, limit+1, empty -> null, invalid JSON, fail_io
-    let mut reader = BodyReader::new(9);
-    assert_eq!(reader.limit(), 9);
-    reader.push(b"{\"a\":").unwrap();
-    reader.push(b"123}").unwrap();
-    assert_eq!(reader.finish().unwrap(), r#"{"a":123}"#);
+    // BodyReader: streaming chunks, exact limit, limit+1, empty rejected, invalid JSON, fail_io
+    let mut reader = BodyReader::new(19);
+    assert_eq!(reader.limit(), 19);
+    reader.push(b"{\"input\":{\"a\":").unwrap();
+    reader.push(b"123}}").unwrap();
+    assert_eq!(reader.finish().unwrap().input, r#"{"a":123}"#);
 
     let mut overflow = BodyReader::new(8);
     overflow.push(b"12345678").unwrap();
     let err = overflow.push(b"9").unwrap_err();
     assert_eq!(err.status(), StatusCode::PAYLOAD_TOO_LARGE);
 
-    assert_eq!(BodyReader::new(8).finish().unwrap(), "null");
+    assert!(BodyReader::new(8).finish().is_err());
 
     let mut ws = BodyReader::new(8);
     ws.push(b"   ").unwrap();
@@ -265,6 +265,7 @@ fn res_01_02_and_env_06_unary_collector_state_machine() {
     let UnaryStep::Respond {
         response,
         log_error,
+        ..
     } = c.on_next(None)
     else {
         panic!("expected Respond");
@@ -278,6 +279,7 @@ fn res_01_02_and_env_06_unary_collector_state_machine() {
     let UnaryStep::Respond {
         response,
         log_error,
+        ..
     } = c.on_next(None)
     else {
         panic!("expected Respond");
@@ -296,6 +298,7 @@ fn res_01_02_and_env_06_unary_collector_state_machine() {
     let UnaryStep::Respond {
         response,
         log_error,
+        ..
     } = c.on_next(Some(Ok(DynOutput::new_serialize(&mut v2))))
     else {
         panic!("expected Respond");
@@ -312,6 +315,7 @@ fn res_01_02_and_env_06_unary_collector_state_machine() {
     let UnaryStep::Respond {
         response,
         log_error,
+        ..
     } = c.on_next(Some(Err(err)))
     else {
         panic!("expected Respond");
@@ -338,6 +342,7 @@ fn res_01_02_and_env_06_unary_collector_state_machine() {
         let UnaryStep::Respond {
             response,
             log_error,
+            ..
         } = c.on_next(item)
         else {
             panic!("expected Respond");
@@ -568,6 +573,7 @@ fn lim_02_unary_and_immediate_response_limits() {
     let UnaryStep::Respond {
         response,
         log_error,
+        ..
     } = exact.on_next(None)
     else {
         panic!("expected Respond");
@@ -583,6 +589,7 @@ fn lim_02_unary_and_immediate_response_limits() {
     let UnaryStep::Respond {
         response,
         log_error,
+        ..
     } = too_small.on_next(Some(Ok(DynOutput::new_serialize(&mut val))))
     else {
         panic!("expected immediate 500 Respond when limit is exceeded");
@@ -609,6 +616,7 @@ fn lim_02_unary_and_immediate_response_limits() {
     let UnaryStep::Respond {
         response,
         log_error,
+        ..
     } = exact_err.on_next(Some(Err(err)))
     else {
         panic!("expected Respond");
@@ -624,6 +632,7 @@ fn lim_02_unary_and_immediate_response_limits() {
     let UnaryStep::Respond {
         response,
         log_error,
+        ..
     } = over_err.on_next(Some(Err(err)))
     else {
         panic!("expected Respond");
@@ -751,11 +760,11 @@ fn mutation_coverage_edge_cases_in_request_and_bounded_serializer() {
         "/rspc/users.create",
         &[
             ("Content-Type", "application/json"),
-            ("Content-Length", "32"),
+            ("Content-Length", "8224"),
         ],
     );
     match evaluate_head("/rspc", &parts, &procs, 32) {
-        HeadDecision::ReadBody { body, .. } => assert_eq!(body.limit(), 32),
+        HeadDecision::ReadBody { body, .. } => assert_eq!(body.limit(), 32 + 8192),
         _ => panic!("expected ReadBody for exact Content-Length == limit"),
     }
 
@@ -787,6 +796,7 @@ fn mutation_coverage_edge_cases_in_request_and_bounded_serializer() {
     let UnaryStep::Respond {
         response,
         log_error,
+        ..
     } = c.on_next(Some(Ok(DynOutput::new_serialize(&mut fail_ser))))
     else {
         panic!("expected Respond");
@@ -912,6 +922,7 @@ fn ctx_03_04_05_and_middleware_error_sans_io() {
     let UnaryStep::Respond {
         response,
         log_error,
+        ..
     } = collector.on_next(Some(Err(mw_err)))
     else {
         panic!("expected Respond");
@@ -992,4 +1003,87 @@ fn mutation_hints_include_explicit_null_and_obey_the_final_envelope_limit() {
     let exceeded = collect(Some(size - 1));
     assert_eq!(exceeded.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(parse_json(&exceeded).get("invalidations").is_none());
+}
+
+#[test]
+fn sfm_04_reserves_base_bytes_and_counts_only_complete_entries() {
+    use rspc_http::{RefreshBudget, DEFAULT_REFRESH_OUTPUT_LIMIT};
+
+    let base = br#"{"type":"ok","data":1,"invalidations":[{"path":["q"]}]}"#;
+    let read = Response::new(br#"{"type":"ok","data":null}"#.to_vec());
+    let mut response = Response::new(base.to_vec());
+    let mut budget = RefreshBudget::new(base.len(), None, DEFAULT_REFRESH_OUTPUT_LIMIT);
+    assert_eq!(budget.remaining(), DEFAULT_REFRESH_OUTPUT_LIMIT);
+    assert!(budget.append(&mut response, &read, 31));
+    let first = response.body().len();
+    assert_eq!(
+        budget.remaining(),
+        DEFAULT_REFRESH_OUTPUT_LIMIT - (first - base.len())
+    );
+    assert!(budget.append(&mut response, &read, 0));
+    assert_eq!(
+        budget.remaining(),
+        DEFAULT_REFRESH_OUTPUT_LIMIT - (response.body().len() - base.len())
+    );
+    assert_eq!(
+        parse_json(&response)["refreshed"],
+        json!([{"index":31,"data":null},{"index":0,"data":null}])
+    );
+    for limit in [first - 1, first] {
+        let mut response = Response::new(base.to_vec());
+        let mut budget = RefreshBudget::new(base.len(), Some(limit), DEFAULT_REFRESH_OUTPUT_LIMIT);
+        assert_eq!(budget.append(&mut response, &read, 31), limit == first);
+        if limit < first {
+            assert_eq!(response.body(), base);
+        } else {
+            assert_eq!(budget.remaining(), 0);
+        }
+    }
+}
+
+#[test]
+fn sfm_02_matching_preserves_exact_input_shapes() {
+    use rspc_procedure::{Invalidation, ProcedurePolicy};
+    let mut procedures = sample_procedures();
+    procedures.insert(
+        "write".into(),
+        Procedure::new(ProcedureKind::Mutation, |_, _| noop_stream()).with_policy(
+            ProcedurePolicy {
+                single_flight: Some(true),
+                ..Default::default()
+            },
+        ),
+    );
+    let parts = req_parts(
+        Method::POST,
+        "/rpc/write",
+        &[("content-type", "application/json")],
+    );
+    let HeadDecision::ReadBody { mut body, .. } =
+        evaluate_head("/rpc", &parts, &procedures, DEFAULT_BODY_LIMIT)
+    else {
+        panic!("expected body")
+    };
+    body.push(
+        br#"{"input":null,"refresh":[
+        {"path":["list"],"input":{"limit":null,"done":false}},
+        {"path":["list"],"input":{"done":false}},
+        {"path":["list"],"input":{"done":false,"limit":null}}
+    ]}"#,
+    )
+    .unwrap();
+    let post = body.finish().unwrap();
+    let matches = |input| {
+        rspc_http::matching_candidates(
+            &post.candidates,
+            &[Invalidation {
+                path: vec!["list".into()],
+                input,
+            }],
+        )
+        .map(|c| c.index)
+        .collect::<Vec<_>>()
+    };
+    assert_eq!(matches(Some(json!({"done":false,"limit":null}))), [0]);
+    assert_eq!(matches(None), [0, 1]);
 }

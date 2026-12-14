@@ -69,6 +69,85 @@ TanStack mutation context skips this integration.
   Refetches use the query's own context header providers. A refresh error
   leaves the mutation successful.
 
+### Single-flight mutations
+
+Both sides opt in. Enable `.single_flight(true)` on the Rust router and
+pass the generated `rpc` metadata to `createClient`. The metadata describes
+eligible paths. Automatic offers stay off until you enable them on the
+adapter or React's `RspcProvider`.
+
+```ts
+const client = createClient<Procedures>({ transport, ...rpc });
+const api = createTanstackQueryUtils(client, {
+  singleFlight: { maxCandidates: 12, maxReads: 6, timeoutMs: 150 },
+});
+```
+
+Use `singleFlight: true` to accept the server defaults. Each client limit
+is optional and also works on the plain client's `.execute()` call with
+`refresh`. A zero value disables offers. Use non-negative safe integers.
+
+| Client option | What it controls |
+| --- | --- |
+| `maxCandidates` | How many inputs the client offers, newest data first in TanStack. The protocol allows up to 32 within 8 KiB. |
+| `maxReads` | How many eligible matches the server attempts after checking hints and removing duplicates. |
+| `timeoutMs` | How long to spend on all optional reads after the write, excluding the write and fallback refetches. |
+
+The server can configure its own limits. For example, with procedures
+enabled via `.single_flight(true)` on the Rust router, configure Axum as follows.
+
+```rust
+use rspc_axum::{Endpoint, SingleFlight};
+use std::time::Duration;
+
+let app = Endpoint::new(procedures, ctx)
+    .single_flight(
+        SingleFlight::new()
+            .max_reads(16)
+            .concurrency(4)
+            .max_concurrent_reads(48)
+            .timeout(Duration::from_millis(250))
+            .response_limit(512 * 1024),
+    )
+    .mount("/rspc");
+```
+
+With those settings the client sends up to 12 inputs. Axum attempts up
+to six matching reads in 150 ms. It runs up to four at once for this
+write and up to 48 across the endpoint. Client limits can only lower
+server limits. Axum defaults to 32 matches, two concurrent reads per
+write, 64 per endpoint, 100 ms total and 256 KiB of extra response data.
+The full response still has to fit the mutation's own byte limit.
+
+For example, a page might show ten queries. If completing a todo affects
+only the open list and one detail, Axum can return both with the save,
+even if they were last in the request. The limit applies after matching.
+Successful data updates the cache before `onSuccess`. TanStack refetches
+any other affected active queries as usual.
+
+Eligible inputs such as search terms can appear in an unrelated mutation's
+POST body and in any logs that record that body. Use `singleFlight: false`
+on `queryOptions` to exclude sensitive inputs or slow queries. If a read times out,
+TanStack can start it again as an ordinary refetch. You can also opt out
+on `createTanstackQueryUtils` or `mutationOptions`.
+The adapter skips method overrides, custom headers, static, inactive and
+pending queries. Empty `rspc: {}` and empty headers are fine. Overlapping
+writes and edits made while waiting trigger ordinary invalidation. The
+adapter exempts mutations explicitly listed as non-invalidating by the
+generated bindings. Opting out of SFM alone grants no exemption.
+
+For authenticated queries, create the `contextHeader(...)` provider once
+per signed-in scope and share it between the query and the mutation, as
+in the [Clerk example](../../examples/auth-clerk/web/src/App.tsx).
+Two providers with the same account ID can have different permissions.
+If you construct them separately, TanStack refetches with the query's
+own provider. Matching explicit `null` values also work.
+
+The server needs a repeatable zero-argument context factory. Each query
+runs its own middleware on the mutation request's headers. Disable the
+optimization for credential changes and reads from lagging replicas.
+See the [todo example](../../examples/invalidation) and [protocol](../../PROTOCOL.md#single-flight-mutations).
+
 ## Streamed Subscriptions (`streamedQueryOptions`)
 
 Subscriptions can stream Server-Sent Events straight into TanStack Query cache via `experimental_streamedQuery`:

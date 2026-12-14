@@ -9,6 +9,7 @@
 
 use std::{
     path::PathBuf,
+    sync::{Arc, Mutex},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -39,6 +40,20 @@ struct ClerkJwtClaims<'a> {
     o: Option<&'a Value>,
 }
 
+// Keep only call names and correlation IDs. Never retain input or token data.
+#[derive(Default)]
+struct Calls(Mutex<Vec<(String, u64, Option<u64>)>>);
+
+impl rspc::CallObserver for Calls {
+    fn on_call(&self, event: rspc::CallEvent) {
+        self.0.lock().unwrap().push((
+            event.key.into_owned(),
+            event.trace_id,
+            event.parent_trace_id,
+        ));
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let jwks_path = "/.well-known/jwks.json";
@@ -61,7 +76,16 @@ async fn main() {
         bios: Default::default(),
     };
 
-    let rpc_app = Endpoint::new(procedures, move || ctx.clone()).mount("/rspc");
+    let calls = Arc::new(Calls::default());
+    let rpc_app = Endpoint::new(procedures, move || ctx.clone())
+        .observer(calls.clone())
+        .mount("/rspc")
+        .route(
+            "/calls",
+            axum::routing::get(move || async move {
+                axum::Json(std::mem::take(&mut *calls.0.lock().unwrap()))
+            }),
+        );
 
     let rpc_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind rpc");
     let rpc_addr = rpc_listener.local_addr().expect("rpc addr");

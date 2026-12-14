@@ -1,6 +1,7 @@
 //! Rust client for [`rspc`].
 //!
-//! # This is really unstable you should be careful using it!
+//! Legacy experimental client. Its request and response formats are incompatible
+//! with the rspc 0.5 HTTP protocol, including single-flight mutations.
 #![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 #![doc(

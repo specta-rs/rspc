@@ -8,6 +8,9 @@ where
     TState: Send + Sync,
     TCtx: Send + 'static,
 {
+    /// Construct a fresh context for each optional read without replaying extractors.
+    const REBUILD: Option<fn(&Self) -> TCtx> = None;
+
     fn exec(&self, parts: Parts, state: &TState) -> impl Future<Output = Result<TCtx, ()>> + Send;
 }
 
@@ -19,6 +22,8 @@ where
     TState: Send + Sync,
     TCtx: Send + 'static,
 {
+    const REBUILD: Option<fn(&Self) -> TCtx> = Some(|factory| factory.clone()());
+
     async fn exec(&self, _: Parts, _: &TState) -> Result<TCtx, ()> {
         Ok(self.clone()())
     }

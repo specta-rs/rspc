@@ -70,19 +70,19 @@ export function createRspcContext<P extends Procedures>(): RspcContext<P> {
 	function RspcProvider({
 		client,
 		baseKey,
+		singleFlight,
 		children,
 	}: RspcProviderProps<P>): ReactElement {
 		const baseKeyHash = baseKey !== undefined ? hashKey(baseKey) : undefined;
-		// biome-ignore lint/correctness/useExhaustiveDependencies: baseKeyHash is the deterministic value hash of baseKey so inline array literals stay referentially stable.
+		const policyKey =
+			typeof singleFlight === "object" ? hashKey([singleFlight]) : singleFlight;
+		// biome-ignore lint/correctness/useExhaustiveDependencies: compare inline keys and read limits by value.
 		const value = useMemo<InternalRspcContextValue<P>>(
 			() => ({
 				client,
-				utils: createTanstackQueryUtils(
-					client,
-					baseKey !== undefined ? { baseKey } : undefined,
-				),
+				utils: createTanstackQueryUtils(client, { baseKey, singleFlight }),
 			}),
-			[client, baseKeyHash],
+			[client, baseKeyHash, policyKey],
 		);
 
 		return createElement(Context.Provider, { value }, children);

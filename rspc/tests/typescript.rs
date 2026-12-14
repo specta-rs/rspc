@@ -1014,3 +1014,67 @@ fn bigint_export_behaviors_and_system_time_and_date_wrappers() {
         "bigint map key should stay string:\n{as_bigint}"
     );
 }
+
+#[test]
+fn single_flight_exports_resolved_paths_in_every_layout() {
+    let child = Router::<()>::new()
+        .procedure(
+            "read.dot",
+            Procedure::builder::<String>().query(|_, _: ()| async { Ok(()) }),
+        )
+        .procedure(
+            "excluded",
+            Procedure::builder::<String>()
+                .query(|_, _: ()| async { Ok(()) })
+                .single_flight(false),
+        )
+        .procedure(
+            "plain",
+            Procedure::builder::<String>().mutation(|_, _: ()| async { Ok(()) }),
+        )
+        .procedure(
+            "excludedWrite",
+            Procedure::builder::<String>()
+                .mutation_with_invalidation(|_, _: (), _| async { Ok(()) })
+                .single_flight(false),
+        )
+        .procedure(
+            "write",
+            Procedure::builder::<String>()
+                .mutation_with_invalidation(|_, _: (), _| async { Ok(()) }),
+        );
+    let (procedures, types) = Router::new()
+        .single_flight(true)
+        .merge(Router::new().nest("group", child))
+        .build()
+        .unwrap();
+    assert_eq!(
+        procedures["group.excluded"].policy().single_flight,
+        Some(false)
+    );
+    assert_ne!(procedures["group.plain"].policy().single_flight, Some(true));
+    let manifest = r#"singleFlight: { queries: [["group","read.dot"]], mutations: [["group","write"]], nonInvalidatingMutations: [["group","plain"]] }"#;
+    for layout in [
+        Layout::FlatFile,
+        Layout::Namespaces,
+        Layout::ModulePrefixedName,
+    ] {
+        assert!(Typescript::default()
+            .layout(layout)
+            .export(&types)
+            .unwrap()
+            .contains(manifest));
+        let output = export_with_source_maps(&types, layout, "sfm");
+        assert!(output.bindings.contains(manifest));
+        assert!(!output.d_ts.contains("singleFlight"));
+    }
+    let dir = std::env::temp_dir().join(format!("rspc_sfm_files_{}", std::process::id()));
+    Typescript::default()
+        .layout(Layout::Files)
+        .export_to(&dir, &types)
+        .unwrap();
+    assert!(std::fs::read_to_string(dir.join("index.ts"))
+        .unwrap()
+        .contains(manifest));
+    std::fs::remove_dir_all(dir).unwrap();
+}

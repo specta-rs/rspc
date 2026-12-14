@@ -17,7 +17,7 @@ use crate::types::{
     SourceLocation,
 };
 
-const PROTOCOL_VERSION: &str = "rspc-http-v1";
+const PROTOCOL_VERSION: &str = "rspc-http-v2";
 
 /// Build a machine-readable Draft 2020-12 JSON Schema catalog for every procedure in `types`.
 ///

@@ -15,7 +15,9 @@ import type {
 	HeadersRecord,
 	HttpTransportOptions,
 	Invalidation,
-	MutationCallOptions,
+	MutationResult,
+	RefreshRequest,
+	SingleFlightOptions,
 	SubscriptionOptions,
 	Transport,
 	Unsubscribable,
@@ -23,9 +25,13 @@ import type {
 
 const DEFAULT_MAX_SSE_BUFFER_SIZE = 16 * 1024 * 1024;
 
-type UnaryEnvelope =
-	| { type: "ok"; data: unknown; invalidations?: unknown }
-	| RspcError<unknown, unknown>;
+type Success = {
+	type: "ok";
+	data: unknown;
+	invalidations?: unknown;
+	refreshed?: unknown;
+};
+type UnaryEnvelope = Success | RspcError<unknown, unknown>;
 type ParsedEnvelope = UnaryEnvelope | { type: "done" };
 
 function parseEnvelope(
@@ -72,6 +78,7 @@ function parseEnvelope(
 				type: "ok",
 				data: record.data,
 				invalidations: record.invalidations,
+				refreshed: record.refreshed,
 			};
 
 		case "error":
@@ -151,6 +158,131 @@ function serializeInput(input: unknown): string {
 			cause,
 		});
 	}
+}
+
+// Compare parsed JSON without depending on object member order.
+function equalJson(a: unknown, b: unknown): boolean {
+	if (a === b) return true;
+	if (
+		!a ||
+		!b ||
+		typeof a !== "object" ||
+		typeof b !== "object" ||
+		Array.isArray(a) !== Array.isArray(b)
+	)
+		return false;
+	const keys = Object.keys(a);
+	return (
+		keys.length === Object.keys(b).length &&
+		keys.every(
+			(k) =>
+				Object.hasOwn(b, k) && equalJson(Reflect.get(a, k), Reflect.get(b, k)),
+		)
+	);
+}
+
+type Offer = RefreshRequest & { slots: number[] };
+
+/** Validate read budgets before dispatch. A zero budget turns off all offers. */
+export function singleFlightEnabled(options: SingleFlightOptions): boolean {
+	for (const key of ["maxCandidates", "maxReads", "timeoutMs"] as const) {
+		const value = options[key];
+		if (value !== undefined && (!Number.isSafeInteger(value) || value < 0))
+			throw new RangeError(`${key} must be a non-negative safe integer`);
+	}
+	return (
+		options.maxCandidates !== 0 &&
+		options.maxReads !== 0 &&
+		options.timeoutMs !== 0
+	);
+}
+
+function prepareOffers(
+	requests: readonly RefreshRequest[],
+	available: number,
+	options: SingleFlightOptions,
+) {
+	if (!singleFlightEnabled(options)) return undefined;
+	const { maxReads, maxCandidates = 32, timeoutMs } = options;
+	const limit =
+		(maxReads === undefined ? "" : `,"maxReads":${maxReads}`) +
+		(timeoutMs === undefined ? "" : `,"timeoutMs":${timeoutMs}`);
+	const count = Math.min(32, maxCandidates);
+	const offers: Offer[] = [];
+	const items: string[] = [];
+	let remaining =
+		Math.min(8192, available) - ',"refresh":[]'.length - limit.length;
+	if (remaining > 0) {
+		const encoder = new TextEncoder();
+		requests.forEach(({ path, input }, slot) => {
+			try {
+				const raw = JSON.stringify(input ?? null);
+				if (raw === undefined || raw.length > 8192) return;
+				const value: unknown = JSON.parse(raw);
+				const same = offers.find(
+					(o) => equalJson(o.path, path) && equalJson(o.input, value),
+				);
+				if (same) {
+					same.slots.push(slot);
+					return;
+				}
+				if (offers.length >= count) return;
+				const item = `{"path":${JSON.stringify(path)},"input":${raw}}`;
+				const bytes = encoder.encode(item).length + (items.length ? 1 : 0);
+				if (bytes > remaining) return;
+				remaining -= bytes;
+				items.push(item);
+				offers.push({ path, input: value, slots: [slot] });
+			} catch {
+				// Optional, unserializable inputs cannot fail the write.
+			}
+		});
+	}
+	return {
+		offers,
+		field: items.length ? `,"refresh":[${items.join(",")}]${limit}` : "",
+	};
+}
+
+function mutationResult(envelope: Success, offers?: Offer[]): MutationResult {
+	const hints = envelope.invalidations;
+	const invalidations = Array.isArray(hints)
+		? hints.filter(isInvalidation)
+		: [];
+	if (
+		hints !== undefined &&
+		(!Array.isArray(hints) || invalidations.length !== hints.length)
+	) {
+		reportCallbackError(
+			new RspcTransportError("invalid rspc invalidation hints"),
+		);
+	}
+	const refreshed: { index: number; data: unknown }[] = [];
+	if (offers?.length && Array.isArray(envelope.refreshed)) {
+		const results = new Map<number, unknown>();
+		for (const entry of envelope.refreshed) {
+			const index = entry?.index;
+			if (!Number.isInteger(index) || index < 0 || index >= offers.length)
+				continue;
+			// A repeated index invalidates every copy, even if one lacked data.
+			results.set(index, results.has(index) ? undefined : entry.data);
+		}
+		for (const [index, data] of results) {
+			const offer = offers[index];
+			if (
+				!offer ||
+				data === undefined ||
+				!invalidations.some(
+					(h) =>
+						equalJson(h.path, offer.path) &&
+						(!Object.hasOwn(h, "input") || equalJson(h.input, offer.input)),
+				)
+			)
+				continue;
+			for (const slot of offer.slots) refreshed.push({ index: slot, data });
+		}
+	}
+	return { data: envelope.data, invalidations, refreshed };
 }
 
 function buildRequestUrl(
@@ -393,17 +525,17 @@ async function resolveHeadersAndContextOrAbort(
  * instead of rethrowing, which would crash the process.
  */
 function reportCallbackError(err: unknown): void {
-	const reporter = (globalThis as { reportError?: (error: unknown) => void })
-		.reportError;
-	if (typeof reporter === "function") {
-		reporter(err);
-	} else {
-		console.error("rspc: callback threw an error", err);
+	try {
+		const host = globalThis as { reportError?: (error: unknown) => void };
+		if (typeof host.reportError === "function") host.reportError(err);
+		else console.error("rspc: callback threw an error", err);
+	} catch {
+		// A broken reporter must never reject a confirmed write or a stream callback.
 	}
 }
 
 /**
- * Stateless, SSR-safe HTTP + SSE transport implementing PROTOCOL.md v1.
+ * Stateless, SSR-safe HTTP + SSE transport implementing PROTOCOL.md v2.
  *
  * Uses `fetch` + `ReadableStream` + `eventsource-parser` (never `EventSource`),
  * keeps no module-level mutable state, and looks up `globalThis.fetch` on each call.
@@ -428,14 +560,17 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 		input: unknown,
 		method: "GET" | "POST",
 		opts?: CallOptions,
-		onInvalidate?: MutationCallOptions["onInvalidate"],
-	): Promise<unknown> {
+		postBody?: string,
+	): Promise<Success> {
 		const signal = opts?.signal;
 		// PROTOCOL.md CLIENT-07: already-aborted signal rejects with its abort reason immediately.
 		throwIfAborted(signal);
 
 		const url = buildRequestUrl(base, path, method, input);
-		const body = method === "POST" ? serializeInput(input) : undefined;
+		const body =
+			method === "POST"
+				? (postBody ?? `{"input":${serializeInput(input)}}`)
+				: undefined;
 
 		let headers: Headers;
 		try {
@@ -504,21 +639,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 
 		const envelope = parseEnvelope(text, response.status, false);
 		if (envelope instanceof Error) throw envelope;
-		const hints = envelope.invalidations;
-		if (onInvalidate && hints !== undefined) {
-			// A committed write must never be retried because of a cache callback.
-			try {
-				if (!Array.isArray(hints) || !hints.every(isInvalidation)) {
-					throw new RspcTransportError("invalid rspc invalidation hints", {
-						status: response.status,
-					});
-				}
-				if (hints.length) await onInvalidate(hints);
-			} catch (error) {
-				reportCallbackError(error);
-			}
-		}
-		return envelope.data;
+		return envelope;
 	}
 
 	function executeSubscription(
@@ -605,7 +726,10 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 
 				try {
 					url = buildRequestUrl(base, path, method, input);
-					body = method === "POST" ? serializeInput(input) : undefined;
+					body =
+						method === "POST"
+							? `{"input":${serializeInput(input)}}`
+							: undefined;
 					headers = await resolveHeadersAndContextOrAbort(
 						options.headers,
 						opts,
@@ -857,17 +981,39 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 	return {
 		query(path, input, opts) {
 			return executeUnary(
-				path,
+				path.join("."),
 				input,
 				opts?.method ?? defaultQueryMethod,
 				opts,
-			);
+			).then((result) => result.data);
 		},
-		mutation(path, input, opts) {
-			return executeUnary(path, input, "POST", opts, opts?.onInvalidate);
+		async mutation(path, input, opts) {
+			throwIfAborted(opts?.signal);
+			const baseBody = `{"input":${serializeInput(input)}}`;
+			const prepared = opts?.refresh?.length
+				? prepareOffers(
+						opts.refresh,
+						options.maxRequestBytes === undefined
+							? 8192
+							: options.maxRequestBytes -
+									new TextEncoder().encode(baseBody).length,
+						opts,
+					)
+				: undefined;
+			const body = prepared?.field
+				? `${baseBody.slice(0, -1)}${prepared.field}}`
+				: baseBody;
+			const envelope = await executeUnary(
+				path.join("."),
+				input,
+				"POST",
+				opts,
+				body,
+			);
+			return mutationResult(envelope, prepared?.offers);
 		},
 		subscription(path, input, opts) {
-			return executeSubscription(path, input, opts);
+			return executeSubscription(path.join("."), input, opts);
 		},
 	};
 }

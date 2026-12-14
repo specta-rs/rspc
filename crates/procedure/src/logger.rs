@@ -58,6 +58,8 @@ impl CallOutcome {
 pub struct CallEvent {
     /// Monotonic identifier assigned by the transport for correlating responses and traces.
     pub trace_id: u64,
+    /// Originating mutation when this query was executed in its response.
+    pub parent_trace_id: Option<u64>,
     /// Full dot-joined procedure key (e.g. `"users.create"`).
     pub key: Cow<'static, str>,
     /// Procedure kind (`Query`, `Mutation`, or `Subscription`).

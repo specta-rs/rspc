@@ -23,7 +23,7 @@ use futures_util::stream;
 use rspc::{
     Error, Procedure, ProcedureError, ProcedureKind, ProcedureStream, ResolverError, Router,
 };
-use rspc_axum::Endpoint;
+use rspc_axum::{Endpoint, SingleFlight};
 use rspc_procedure::Procedure as LowLevelProcedure;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -193,6 +193,11 @@ async fn request(addr: SocketAddr, line: &str) -> RawResponse {
 }
 
 async fn post_json(addr: SocketAddr, path: &str, body: &str) -> RawResponse {
+    let body = format!(r#"{{"input":{body}}}"#);
+    post_envelope(addr, path, &body).await
+}
+
+async fn post_envelope(addr: SocketAddr, path: &str, body: &str) -> RawResponse {
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -677,10 +682,10 @@ async fn in_01_to_07_and_ord_01_02_inputs_csrf_limit_and_order() {
         );
     }
 
-    // IN-03 / IN-04: POST with uppercase Content-Type + charset and empty body = null
+    // IN-03 / IN-04: POST with uppercase Content-Type + charset and explicit null
     let res = send_raw(
         srv.addr,
-        "POST /rspc/users.get HTTP/1.1\r\nHost: localhost\r\nContent-Type: APPLICATION/JSON; charset=utf-8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        "POST /rspc/users.get HTTP/1.1\r\nHost: localhost\r\nContent-Type: APPLICATION/JSON; charset=utf-8\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"input\":null}",
     )
     .await;
     assert_eq!(res.status, 200);
@@ -944,7 +949,7 @@ async fn cancel_01_02_client_disconnect_drops_query_and_idle_subscription() {
     {
         let mut tcp = TcpStream::connect(srv.addr).await.unwrap();
         tcp.write_all(
-            b"POST /rspc/mutation.slow HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+            b"POST /rspc/mutation.slow HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"input\":null}",
         )
         .await
         .unwrap();
@@ -1052,7 +1057,7 @@ async fn audit_regressions_panicking_serialize_double_slash_utf8_chunked_and_roo
     // exact body-limit boundary (32 ok, 33 -> 413), and domain error before first SSE item.
     let res = send_raw(
         srv.addr,
-        "POST /rspc/sub.ticks HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json ; charset=utf-8\r\nContent-Length: 1\r\nConnection: close\r\n\r\n2",
+        "POST /rspc/sub.ticks HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json ; charset=utf-8\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"input\":2}",
     )
     .await;
     assert_eq!(res.status, 200);
@@ -1064,14 +1069,14 @@ async fn audit_regressions_panicking_serialize_double_slash_utf8_chunked_and_roo
 
     let res = send_raw(
         srv.addr,
-        "POST /rspc/users.get HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+        "POST /rspc/users.get HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Type: text/plain\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"input\":null}",
     )
     .await;
     assert_eq!(res.status, 415);
     assert_eq!(res.json()["code"], "UnsupportedMediaType");
 
     // Body limit boundary: exactly 32 bytes passes, 33 bytes fails with 413
-    let exact_32 = format!(r#"{{"msg":"{}"}}"#, "a".repeat(22));
+    let exact_32 = format!(r#"{{"input":{{"msg":"{}"}}}}"#, "a".repeat(12));
     assert_eq!(exact_32.len(), 32);
     let req_32 = format!(
         "POST /rspc/users.get HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 32\r\nConnection: close\r\n\r\n{exact_32}"
@@ -1079,7 +1084,7 @@ async fn audit_regressions_panicking_serialize_double_slash_utf8_chunked_and_roo
     let res = send_raw(srv.addr, &req_32).await;
     assert_eq!(res.status, 200);
 
-    let exact_33 = format!(r#"{{"msg":"{}"}}"#, "a".repeat(23));
+    let exact_33 = format!(r#"{{"input":{{"msg":"{}"}}}}"#, "a".repeat(13));
     assert_eq!(exact_33.len(), 33);
     let req_33 = format!(
         "POST /rspc/users.get HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 33\r\nConnection: close\r\n\r\n{exact_33}"
@@ -1467,7 +1472,7 @@ async fn cancel_01_lim_03_supervised_mutations_finish_after_disconnect_and_enfor
     {
         let mut tcp = TcpStream::connect(addr).await.unwrap();
         tcp.write_all(
-            b"POST /rspc/mutation.gated HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+            b"POST /rspc/mutation.gated HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"input\":null}",
         )
         .await
         .unwrap();
@@ -1767,7 +1772,7 @@ async fn multi_level_precedence_endpoint_root_nested_merged_and_procedure() {
     {
         let mut tcp = TcpStream::connect(addr).await.unwrap();
         tcp.write_all(
-            b"POST /rspc/root_slow_mut HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+            b"POST /rspc/root_slow_mut HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"input\":null}",
         )
         .await
         .unwrap();
@@ -1785,7 +1790,7 @@ async fn multi_level_precedence_endpoint_root_nested_merged_and_procedure() {
     {
         let mut tcp = TcpStream::connect(addr).await.unwrap();
         tcp.write_all(
-            b"POST /rspc/billing.charge HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+            b"POST /rspc/billing.charge HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"input\":null}",
         )
         .await
         .unwrap();
@@ -1812,7 +1817,7 @@ async fn multi_level_precedence_endpoint_root_nested_merged_and_procedure() {
     {
         let mut tcp = TcpStream::connect(addr).await.unwrap();
         tcp.write_all(
-            b"POST /rspc/billing.preview HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnull",
+            b"POST /rspc/billing.preview HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"input\":null}",
         )
         .await
         .unwrap();
@@ -2238,7 +2243,7 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
     assert_eq!(ctx_fn_calls.load(Ordering::SeqCst), 0);
 
     // POST body smuggling ignored too; POST gets `private, no-store` and no `Vary`.
-    let body = r#"{"authorization":"Bearer alice"}"#;
+    let body = r#"{"input":{"authorization":"Bearer alice"}}"#;
     let req = format!(
         "POST /rspc/ctx.update HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
@@ -2358,4 +2363,405 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
     assert!(events.iter().any(|e| e.key == "ctx.stream"
         && e.outcome == CallOutcome::MiddlewareError
         && e.http_status == Some(200)));
+}
+
+mod single_flight {
+    use super::*;
+    use rspc::{Mutation, ProcedureExt, Query};
+
+    #[derive(Default)]
+    struct State {
+        calls: AtomicUsize,
+        reads: AtomicUsize,
+        started: Notify,
+    }
+
+    struct Root(Arc<State>);
+
+    fn read() -> Query<Root, u32, String, String> {
+        Procedure::builder::<String>()
+            .query(|Root(state), id| async move {
+                state.reads.fetch_add(1, Ordering::SeqCst);
+                match id {
+                    1 => Err("denied".to_owned()),
+                    2 => panic!("read failed"),
+                    3 => Ok("x".repeat(4096)),
+                    4 => {
+                        state.started.notify_one();
+                        std::future::pending().await
+                    }
+                    _ => Ok(format!("result {id}")),
+                }
+            })
+            .response_limit(Some(512))
+    }
+
+    fn write() -> Mutation<Root, u32, u32, String> {
+        Procedure::builder::<String>().mutation_with_invalidation(|_, id, changes| async move {
+            changes.invalidate_all(read.reference()).unwrap();
+            if id == 0 {
+                return Err("failed write".into());
+            }
+            Ok(id)
+        })
+    }
+
+    fn router() -> Router<Root> {
+        Router::new()
+            .single_flight(true)
+            .register("read.list", read)
+            .register("write", write)
+    }
+
+    fn root(state: &Arc<State>) -> Root {
+        state.calls.fetch_add(1, Ordering::SeqCst);
+        Root(state.clone())
+    }
+
+    fn offer(id: u32) -> Value {
+        json!({"path":["read.list"],"input":id})
+    }
+
+    #[tokio::test]
+    async fn ambiguous_candidates_are_ignored_and_do_not_consume_read_slots() {
+        let state = Arc::new(State::default());
+        let factory = state.clone();
+        let (procedures, _) = router().build().unwrap();
+        let addr = serve(Endpoint::new(procedures, move || root(&factory)).mount("/rpc")).await;
+        let post = r#"{"input":5,"refresh":[
+          {"path":["read.list"],"input":{"k":1,"k":2}},
+          {"path":["read.list"],"input":9007199254740993},
+          {"path":["read.list"],"input":0.1234567890123456789},
+          {"path":["read.list"],"input":5},{"path":["read.list"],"input":6},
+          {"path":["read.list"],"input":7},{"path":["read.list"],"input":8},
+          {"path":["read.list"],"input":9}
+        ]}"#;
+        let res = post_envelope(addr, "/rpc/write", post).await;
+        assert_eq!(res.json()["refreshed"].as_array().unwrap().len(), 5);
+        assert_eq!(state.calls.load(Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test]
+    async fn both_sides_opt_in_and_the_lower_read_limit_wins_after_matching() {
+        for (enabled, hard, soft, expected) in [
+            (true, 8, Some(2), 2),
+            (true, 6, Some(20), 6),
+            (true, 6, None, 6),
+            (true, 0, Some(2), 0),
+            (true, 8, Some(0), 0),
+            (false, 8, Some(2), 0),
+        ] {
+            let state = Arc::new(State::default());
+            let factory = state.clone();
+            let (procedures, _) = Router::new()
+                .single_flight(enabled)
+                .register("read.list", read)
+                .register("write", write)
+                .build()
+                .unwrap();
+            let addr = serve(
+                Endpoint::new(procedures, move || root(&factory))
+                    .single_flight(SingleFlight::new().max_reads(hard))
+                    .body_limit(11) // {"input":1} exactly fills the base allowance, even with SFM off.
+                    .mount("/rpc"),
+            )
+            .await;
+            let mut offers = vec![json!({"path":["other"],"input":5}), offer(5), offer(5)];
+            offers.extend((6..=12).map(offer));
+            let mut post = json!({"input":1, "refresh":offers});
+            if let Some(soft) = soft {
+                post["maxReads"] = json!(soft);
+            }
+            let res = post_envelope(addr, "/rpc/write", &post.to_string()).await;
+            assert_eq!(res.status, 200);
+            let body = res.json();
+            assert_eq!(body["invalidations"], json!([{"path":["read.list"]}]));
+            assert_eq!(state.reads.load(Ordering::SeqCst), expected);
+            if expected == 0 {
+                assert!(body.get("refreshed").is_none());
+            } else {
+                let items = body["refreshed"].as_array().unwrap();
+                assert_eq!(items.len(), expected);
+                assert!(items.contains(&json!({"index":1,"data":"result 5"})));
+                assert!(items.contains(&json!({"index":3,"data":"result 6"})));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn refresh_deadlines_and_parallelism_bound_only_optional_work() {
+        // A pending first read blocks the second only at concurrency one.
+        for (parallel, server_ms, client_ms, reads) in [
+            (1, 30_000, 50, 1),
+            (2, 50, 30_000, 2),
+            (2, 0, 100, 0),
+            (2, 100, 0, 0),
+        ] {
+            let state = Arc::new(State::default());
+            let factory = state.clone();
+            let (procedures, _) = router().build().unwrap();
+            let limits = SingleFlight::new()
+                .concurrency(parallel)
+                .timeout(Duration::from_millis(server_ms));
+            let addr = serve(
+                Endpoint::new(procedures, move || root(&factory))
+                    .single_flight(limits)
+                    .mount("/rpc"),
+            )
+            .await;
+            let post = json!({"input":1, "refresh":[offer(4), offer(5)], "timeoutMs":client_ms});
+            let res = tokio::time::timeout(
+                Duration::from_secs(2),
+                post_envelope(addr, "/rpc/write", &post.to_string()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(res.status, 200);
+            assert_eq!(state.reads.load(Ordering::SeqCst), reads);
+            let body = res.json();
+            assert_eq!(body["invalidations"], json!([{"path":["read.list"]}]));
+            if reads == 2 {
+                assert_eq!(body["refreshed"], json!([{"index":1,"data":"result 5"}]));
+            } else {
+                assert!(body.get("refreshed").is_none());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn optional_byte_limit_excludes_framing_overflow_without_losing_hints() {
+        let state = Arc::new(State::default());
+        let (procedures, _) = router().build().unwrap();
+        let post = json!({"input":1, "refresh":[offer(5),offer(6)]}).to_string();
+        let first = r#","refreshed":[{"index":0,"data":"result 5"}]"#.len();
+        for limit in [0, first - 1, first] {
+            let factory = state.clone();
+            let addr = serve(
+                Endpoint::new(&procedures, move || root(&factory))
+                    .single_flight(SingleFlight::new().response_limit(limit).concurrency(1))
+                    .mount("/rpc"),
+            )
+            .await;
+            let res = post_envelope(addr, "/rpc/write", &post).await;
+            assert_eq!(res.status, 200);
+            let body = res.json();
+            assert_eq!(body["invalidations"], json!([{"path":["read.list"]}]));
+            if limit == first {
+                assert_eq!(body["refreshed"], json!([{"index":0,"data":"result 5"}]));
+            } else {
+                assert!(body.get("refreshed").is_none());
+            }
+            if limit == 0 {
+                assert_eq!(state.reads.load(Ordering::SeqCst), 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn filters_before_capping_and_preserves_wire_indices_and_base_limits() {
+        let state = Arc::new(State::default());
+        let factory = state.clone();
+        let (procedures, _) = router().build().unwrap();
+        let addr = serve(
+            Endpoint::new(procedures, move || root(&factory))
+                .body_limit(11)
+                .mount("/rpc"),
+        )
+        .await;
+        for bad in [
+            "",
+            "1",
+            "{}",
+            "[]",
+            r#"{"input":0,"input":1}"#,
+            r#"{"input":1,"refresh":null}"#,
+            r#"{"input":1,"maxReads":1}"#,
+            r#"{"input":1,"refresh":[],"maxReads":null}"#,
+            r#"{"input":1,"refresh":[],"maxReads":1.5}"#,
+            r#"{"input":1,"refresh":[],"maxReads":-1}"#,
+            r#"{"input":1,"refresh":[],"maxReads":1,"maxReads":2}"#,
+            r#"{"input":1,"timeoutMs":1}"#,
+            r#"{"input":1,"refresh":[],"timeoutMs":null}"#,
+            r#"{"input":1,"refresh":[],"timeoutMs":-1}"#,
+            r#"{"input":1,"refresh":[],"timeoutMs":1.5}"#,
+            r#"{"input":1,"refresh":[],"timeoutMs":1,"timeoutMs":1}"#,
+        ] {
+            assert_eq!(post_envelope(addr, "/rpc/write", bad).await.status, 400);
+        }
+        let refresh = json!([null,{"path":["read","list"],"input":7},{"path":["read.list"]}, {"path":["write"],"input":1},offer(5),offer(5),offer(6)]);
+        let post = |input| {
+            json!({"input":input,"refresh":refresh,"maxReads":2,"timeoutMs":500}).to_string()
+        };
+        assert_eq!(
+            post_envelope(addr, "/rpc/write", &post(10)).await.status,
+            413
+        );
+        assert_eq!(state.calls.load(Ordering::SeqCst), 0);
+        let error = post_envelope(addr, "/rpc/write", &post(0)).await;
+        assert_eq!(error.status, 422);
+        assert_eq!(state.reads.load(Ordering::SeqCst), 0);
+        let res = post_envelope(addr, "/rpc/write", &post(1)).await;
+        assert_eq!(res.status, 200);
+        assert_eq!(res.header("cache-control"), Some("private, no-store"));
+        assert_eq!(
+            res.header("content-length")
+                .unwrap()
+                .parse::<usize>()
+                .unwrap(),
+            res.body.len()
+        );
+        let body = res.json();
+        assert_eq!(body["invalidations"], json!([{"path":["read.list"]}]));
+        let results = body["refreshed"].as_array().unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results.contains(&json!({"index":4,"data":"result 5"})));
+        assert!(results.contains(&json!({"index":6,"data":"result 6"})));
+        assert_eq!(state.calls.load(Ordering::SeqCst), 4);
+        assert_eq!(state.reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn failed_optional_reads_never_replace_a_write() {
+        let state = Arc::new(State::default());
+        let factory = state.clone();
+        let (procedures, _) = router().build().unwrap();
+        let addr = serve(Endpoint::new(&procedures, move || root(&factory)).mount("/rpc")).await;
+        for bad in [1, 2, 3, 4] {
+            let post = json!({"input":1,"refresh":[offer(bad),offer(5)]});
+            let res = post_envelope(addr, "/rpc/write", &post.to_string()).await;
+            assert_eq!(res.status, 200);
+            assert_eq!(
+                res.json(),
+                json!({"type":"ok","data":1,"invalidations":[{"path":["read.list"]}],"refreshed":[{"index":1,"data":"result 5"}]})
+            );
+        }
+        let base = post_json(addr, "/rpc/write", "1").await;
+        let factory = state.clone();
+        let tight = serve(
+            Endpoint::new(&procedures, move || root(&factory))
+                .response_limit(Some(base.body.len()))
+                .mount("/rpc"),
+        )
+        .await;
+        let extractor =
+            serve(Endpoint::new(&procedures, move |_: Parts| root(&state)).mount("/rpc")).await;
+        let post = json!({"input":1,"refresh":[offer(5)]}).to_string();
+        for server in [tight, extractor] {
+            assert_eq!(
+                post_envelope(server, "/rpc/write", &post).await.body,
+                base.body
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_reads_release_write_permits_and_stop_on_shutdown() {
+        let state = Arc::new(State::default());
+        let factory = state.clone();
+        let (procedures, _) = router().build().unwrap();
+        let (app, shutdown) = Endpoint::new(procedures, move || root(&factory))
+            .supervise_mutations(true)
+            .max_concurrent_mutations(Some(1))
+            .mount_with_shutdown("/rpc");
+        let addr = serve(app).await;
+        let task = tokio::spawn(async move {
+            post_envelope(
+                addr,
+                "/rpc/write",
+                &json!({"input":1,"refresh":[offer(4)]}).to_string(),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), state.started.notified())
+            .await
+            .unwrap();
+        assert_eq!(shutdown.in_flight_mutations(), 0);
+        assert_eq!(post_json(addr, "/rpc/write", "2").await.status, 200);
+        shutdown.shutdown().await;
+        let res = task.await.unwrap();
+        assert_eq!(res.status, 200);
+        assert!(res.json().get("refreshed").is_none());
+    }
+}
+
+#[tokio::test]
+async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
+    use rspc::{middleware::Layer, ContextHeader, ContextHeaderError, ProcedureExt};
+
+    struct Account(String);
+    impl ContextHeader for Account {
+        const KEY: &'static str = "account";
+        const HEADER: &'static str = "x-account";
+        fn parse(value: &str) -> Result<Self, ContextHeaderError> {
+            Ok(Self(value.to_owned()))
+        }
+    }
+
+    type Checks = Arc<AtomicUsize>;
+    fn protected() -> rspc::Query<Checks, (), String, String> {
+        Procedure::builder::<String>()
+            .with(Layer::<Checks, String, Account, String>::map(
+                |checks, account| async move {
+                    checks.fetch_add(1, Ordering::SeqCst);
+                    if account.0 == "writer" {
+                        return Err("cannot read".to_string());
+                    }
+                    Ok(account.0)
+                },
+            ))
+            .query(|name, _: ()| async move { Ok(name) })
+    }
+
+    let (procedures, _) = Router::<Checks>::new()
+        .single_flight(true)
+        .register("protected", protected)
+        .procedure(
+            "write",
+            Procedure::builder::<String>()
+                .with(Layer::<Checks, (), Account, String>::map(
+                    |checks, _| async move {
+                        checks.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    },
+                ))
+                .mutation_with_invalidation(|_, _: (), changes| async move {
+                    changes.invalidate(protected.at(())).unwrap();
+                    Ok(())
+                }),
+        )
+        .procedure(
+            "unscoped",
+            Procedure::builder::<String>().mutation_with_invalidation(
+                |_, _: (), changes| async move {
+                    changes.invalidate(protected.at(())).unwrap();
+                    Ok(())
+                },
+            ),
+        )
+        .build()
+        .unwrap();
+    let checks = Checks::default();
+    let counter = checks.clone();
+    let addr = serve(Endpoint::new(procedures, move || counter.clone()).mount("/rpc")).await;
+    for (path, user, expected) in [
+        ("write", "writer", false),
+        ("write", "reader", true),
+        ("unscoped", "reader", false),
+    ] {
+        let body = r#"{"input":null,"refresh":[{"path":["protected"],"input":{}},{"path":["protected"],"input":null}]}"#;
+        let req = format!("POST /rpc/{path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Account: {user}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
+        let res = send_raw(addr, &req).await;
+        assert_eq!(res.status, 200);
+        let body = res.json();
+        assert_eq!(
+            body["invalidations"],
+            json!([{"path":["protected"],"input":null}])
+        );
+        if expected {
+            assert_eq!(body["refreshed"], json!([{"index":1,"data":"reader"}]));
+        } else {
+            assert!(body.get("refreshed").is_none());
+        }
+    }
+    assert_eq!(checks.load(Ordering::SeqCst), 4);
 }

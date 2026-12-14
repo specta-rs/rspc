@@ -117,6 +117,8 @@ pub struct ProcedurePolicy {
     /// Supervised mutation mode (`PROTOCOL.md` CANCEL-01):
     /// `None` = inherit, `Some(true)` = supervised, `Some(false)` = cancel on disconnect.
     pub supervise_mutations: Option<bool>,
+    /// Allow this query or invalidating mutation to participate in single-flight reads.
+    pub single_flight: Option<bool>,
     /// Concurrent mutation cap (`PROTOCOL.md` LIM-03).
     pub max_concurrent_mutations: ConcurrencyLimit,
 }
@@ -125,6 +127,7 @@ impl ProcedurePolicy {
     /// Fill any unset fields in `self` from `fallback`, preserving all explicit settings in `self`.
     pub fn or_else_from(&self, fallback: &Self) -> Self {
         Self {
+            single_flight: self.single_flight.or(fallback.single_flight),
             timeout: self.timeout.or(fallback.timeout),
             response_limit: self.response_limit.or(fallback.response_limit),
             supervise_mutations: self.supervise_mutations.or(fallback.supervise_mutations),
@@ -357,6 +360,7 @@ mod tests {
         let outer = ProcedurePolicy {
             timeout: Some(Some(Duration::from_secs(30))),
             response_limit: Some(Some(1024)),
+            single_flight: Some(true),
             supervise_mutations: Some(true),
             max_concurrent_mutations: ConcurrencyLimit::Limited(Arc::clone(&outer_limiter)),
         };
@@ -364,6 +368,7 @@ mod tests {
         let opt_out = ProcedurePolicy {
             timeout: Some(None),
             response_limit: Some(None),
+            single_flight: Some(false),
             supervise_mutations: Some(false),
             max_concurrent_mutations: ConcurrencyLimit::Unlimited,
         };
