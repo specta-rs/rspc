@@ -25,7 +25,10 @@ import {
 	useSuspenseQuery,
 } from "@tanstack/react-query";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
-import { createTanstackQueryUtils } from "./index";
+import {
+	type CreateTanstackQueryUtilsOptions,
+	createTanstackQueryUtils,
+} from "./index";
 
 type AppError =
 	{ code: "NotFound"; detail: { id: number } } | { code: "EmptyName" };
@@ -1156,6 +1159,12 @@ describe("server-directed invalidation", () => {
 	});
 });
 
+function freshCache() {
+	return new QueryClient({
+		defaultOptions: { queries: { staleTime: Infinity } },
+	});
+}
+
 describe("single-flight cache reconciliation", () => {
 	const singleFlight = {
 		queries: [["version"]],
@@ -1170,14 +1179,17 @@ describe("single-flight cache reconciliation", () => {
 			refreshed: [{ index: 0, data: value }],
 		});
 
-	function setup() {
+	function setup(
+		options: CreateTanstackQueryUtilsOptions = { singleFlight: true },
+		metadata = true,
+	) {
 		const writes: {
 			body: { refresh?: unknown[] };
 			finish: (value: Response) => void;
 		}[] = [];
 		let reads = 0;
 		const client = createClient<TestProcedures>({
-			singleFlight,
+			...(metadata ? { singleFlight } : {}),
 			transport: httpTransport({
 				url: "/rpc",
 				fetch: async (_, init) => {
@@ -1189,10 +1201,8 @@ describe("single-flight cache reconciliation", () => {
 				},
 			}),
 		});
-		const api = createTanstackQueryUtils(client, { singleFlight: true });
-		const cache = new QueryClient({
-			defaultOptions: { queries: { staleTime: Infinity } },
-		});
+		const api = createTanstackQueryUtils(client, options);
+		const cache = freshCache();
 		const query = api.version.queryOptions();
 		const key = query.queryKey;
 		cache.setQueryData(key, "initial");
@@ -1200,9 +1210,9 @@ describe("single-flight cache reconciliation", () => {
 		const write = (disabled = false) =>
 			new MutationObserver(
 				cache,
-				createTanstackQueryUtils(client, {
-					singleFlight: true,
-				}).users.reset.mutationOptions(disabled ? { singleFlight: false } : {}),
+				createTanstackQueryUtils(client, options).users.reset.mutationOptions(
+					disabled ? { singleFlight: false } : {},
+				),
 			).mutate();
 		const subscribe = () =>
 			new MutationObserver(
@@ -1222,32 +1232,14 @@ describe("single-flight cache reconciliation", () => {
 			[false, true, false],
 			[true, { maxReads: 1 }, true],
 		] as const) {
-			const posts: unknown[] = [];
-			const client = createClient<TestProcedures>({
-				...(metadata ? { singleFlight } : {}),
-				transport: httpTransport({
-					url: "/rpc",
-					fetch: async (_, init) => {
-						if (init?.method === "GET")
-							return jsonResponse({ type: "ok", data: "refetch" });
-						posts.push(JSON.parse(String(init?.body)));
-						return reply("inline");
-					},
-				}),
-			});
-			const api = createTanstackQueryUtils(client, { singleFlight: policy });
-			const cache = new QueryClient({
-				defaultOptions: { queries: { staleTime: Infinity } },
-			});
-			const query = api.version.queryOptions();
-			cache.setQueryData(query.queryKey, "old");
-			const stop = new QueryObserver(cache, query).subscribe(() => {});
+			const { writes, cache, key, stop, write } = setup(
+				{ singleFlight: policy },
+				metadata,
+			);
 			try {
-				await new MutationObserver(
-					cache,
-					api.users.reset.mutationOptions(),
-				).mutate();
-				expect(posts).toEqual([
+				const pending = write();
+				await vi.waitFor(() => expect(writes).toHaveLength(1), { interval: 1 });
+				expect(writes[0]!.body).toEqual(
 					inline
 						? {
 								input: null,
@@ -1255,10 +1247,11 @@ describe("single-flight cache reconciliation", () => {
 								maxReads: 1,
 							}
 						: { input: null },
-				]);
-				expect(cache.getQueryData(query.queryKey)).toBe(
-					inline ? "inline" : "refetch",
 				);
+				writes[0]!.finish(reply("inline"));
+				await pending;
+				expect(writes).toHaveLength(1);
+				expect(cache.getQueryData(key)).toBe(inline ? "inline" : "refetch-1");
 			} finally {
 				stop();
 				cache.clear();
@@ -1321,9 +1314,7 @@ describe("single-flight cache reconciliation", () => {
 		const api = createTanstackQueryUtils(client, {
 			singleFlight: { maxCandidates: 2, maxReads: 1, timeoutMs: 40 },
 		});
-		const cache = new QueryClient({
-			defaultOptions: { queries: { staleTime: Infinity } },
-		});
+		const cache = freshCache();
 		const stops = [1, 2, 3].map((id) => {
 			const q = api.users.get.queryOptions({
 				input: { id },
@@ -1430,9 +1421,7 @@ describe("single-flight cache reconciliation", () => {
 			});
 		const client = make();
 		const api = createTanstackQueryUtils(client, { singleFlight: true });
-		const cache = new QueryClient({
-			defaultOptions: { queries: { staleTime: Infinity } },
-		});
+		const cache = freshCache();
 		const makeAuth = () =>
 			contextHeader("auth", { id: "same", value: () => "token" });
 		const auth = makeAuth();
@@ -1545,9 +1534,7 @@ it("keeps the final server value after shuffled commits, replies and delayed ref
 		}),
 	});
 	const api = createTanstackQueryUtils(client, { singleFlight: true });
-	const cache = new QueryClient({
-		defaultOptions: { queries: { staleTime: Infinity } },
-	});
+	const cache = freshCache();
 	const options = api.version.queryOptions();
 	await cache.fetchQuery(options);
 	const stop = new QueryObserver(cache, options).subscribe(() => {});
@@ -1594,9 +1581,7 @@ it("applies a partial family response to the original entry only, then awaits th
 		}),
 	});
 	const api = createTanstackQueryUtils(client, { singleFlight: true });
-	const cache = new QueryClient({
-		defaultOptions: { queries: { staleTime: Infinity } },
-	});
+	const cache = freshCache();
 	const mount = (id: number) => {
 		const q = api.users.get.queryOptions({
 			input: { id },

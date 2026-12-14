@@ -3,6 +3,7 @@ import type {
 	HasProcedureContext,
 	inferProcedureContext,
 	inferProcedureMiddlewareError,
+	MutationCallOptions,
 	MutationResult,
 	Procedure,
 	ProcedureKind,
@@ -117,15 +118,14 @@ type ClientProceduresProxy<P extends Procedures> = {
 export type Client<P extends Procedures> = ClientProceduresProxy<P>;
 
 export type ClientOptions<P extends Procedures = Procedures> = {
+	transport: Transport;
 	/** Generated server eligibility metadata. Automatic refreshes require adapter opt-in. */
 	singleFlight?: SingleFlight;
 } & ([RouterContextKeys<P>] extends [never]
 	? {
-			transport: Transport;
 			contextHeaders?: Readonly<Record<string, string>> | undefined;
 		}
 	: {
-			transport: Transport;
 			/**
 			 * Mapping from context header key to HTTP header name.
 			 * Import `contextHeaders` from your generated bindings file.
@@ -240,10 +240,7 @@ export function createClient<P extends Procedures>(
 			throw new Error(`Invalid rspc client call at path "${path.join(".")}"`);
 		}
 		const target = path.slice(0, -1);
-		const [input, opts] = args as [
-			unknown,
-			(CallOptions & { refresh?: readonly RefreshRequest[] }) | undefined,
-		];
+		const [input, opts] = args as [unknown, MutationCallOptions?];
 		if (method === "at") {
 			const request = Object.freeze({ path: Object.freeze(target), input });
 			descriptors.add(request);

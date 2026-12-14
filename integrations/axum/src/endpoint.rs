@@ -743,17 +743,14 @@ where
                     }
                 }
             }
-            match reader.finish() {
-                Ok(post) => (
-                    procedure,
-                    Cow::Owned(post.input),
-                    post.candidates,
-                    config
-                        .single_flight
-                        .for_request(post.max_reads, post.timeout_ms),
-                ),
+            let post = match reader.finish() {
+                Ok(post) => post,
                 Err(resp) => return reject_body(resp),
-            }
+            };
+            let limits = config
+                .single_flight
+                .for_request(post.max_reads, post.timeout_ms);
+            (procedure, Cow::Owned(post.input), post.candidates, limits)
         }
     };
 
@@ -796,24 +793,18 @@ where
     .await;
     let response = match response {
         CallResponse::Json(mut response, hints) => {
-            if let Some((rebuild, headers)) = refresh.filter(|_| !hints.is_empty()) {
-                if AssertUnwindSafe(refresh_queries(
+            if let Some(source) = refresh.filter(|_| !hints.is_empty()) {
+                let matches = rspc_http::matching_candidates(&candidates, &hints);
+                let reads = refresh_queries(
                     &config,
                     procedure,
-                    RefreshPlan {
-                        candidates: &candidates,
-                        hints: &hints,
-                        limits,
-                    },
-                    rebuild,
-                    &headers,
+                    matches,
+                    limits,
+                    &source,
                     trace_id,
                     &mut response,
-                ))
-                .catch_unwind()
-                .await
-                .is_err()
-                {
+                );
+                if AssertUnwindSafe(reads).catch_unwind().await.is_err() {
                     tracing::error!("single-flight processing panicked");
                 }
             }
@@ -825,19 +816,13 @@ where
     attach_trace_id(response, trace_id, config.expose_trace_id_header)
 }
 
-struct RefreshPlan<'a> {
-    candidates: &'a [rspc_http::Candidate],
-    hints: &'a [rspc_procedure::Invalidation],
-    limits: SingleFlight,
-}
-
 /// Reuse ordinary call admission and authorization after the write has completed.
-async fn refresh_queries<TCtx, TCtxFn>(
+async fn refresh_queries<'a, TCtx, TCtxFn>(
     config: &EndpointConfig<TCtx, TCtxFn>,
     procedure: &Procedure<TCtx>,
-    plan: RefreshPlan<'_>,
-    rebuild: fn(&TCtxFn) -> TCtx,
-    headers: &axum::http::HeaderMap,
+    candidates: impl Iterator<Item = &'a rspc_http::Candidate>,
+    limits: SingleFlight,
+    (rebuild, headers): &(fn(&TCtxFn) -> TCtx, axum::http::HeaderMap),
     trace_id: Option<u64>,
     response: &mut Response<Vec<u8>>,
 ) {
@@ -847,12 +832,12 @@ async fn refresh_queries<TCtx, TCtxFn>(
             .policy()
             .response_limit
             .unwrap_or(config.response_limit),
-        plan.limits.response_limit,
+        limits.response_limit,
     );
     let mut shutdown = config.shutdown.subscribe();
-    let deadline = tokio::time::Instant::now() + plan.limits.timeout;
+    let deadline = tokio::time::Instant::now() + limits.timeout;
     let mut reads = FuturesUnordered::new();
-    let mut matches = rspc_http::matching_candidates(plan.candidates, plan.hints)
+    let mut matches = candidates
         .filter_map(|candidate| {
             let (key, target) = config
                 .procedures
@@ -870,14 +855,14 @@ async fn refresh_queries<TCtx, TCtxFn>(
             }
             Some((candidate, key, target))
         })
-        .take(plan.limits.max_reads);
+        .take(limits.max_reads);
     // The supervised write has finished and released both guards. Dropping
     // the HTTP handler now only cancels the optional query futures.
     while budget.remaining() > 0
         && !config.shutdown.is_shutting_down()
         && tokio::time::Instant::now() < deadline
     {
-        while reads.len() < plan.limits.concurrency {
+        while reads.len() < limits.concurrency {
             let Some((candidate, key, target)) = matches.next() else {
                 break;
             };
@@ -943,6 +928,16 @@ async fn refresh_queries<TCtx, TCtxFn>(
 enum CallResponse {
     Json(Response<Vec<u8>>, Vec<rspc_procedure::Invalidation>),
     Subscription(Response<Body>),
+}
+
+fn context_failure(
+    recorder: Option<CallRecorder>,
+    message: impl FnOnce() -> String,
+) -> CallResponse {
+    if let Some(rec) = recorder {
+        rec.finish(Some(500), CallOutcome::Internal, None, Some(message()));
+    }
+    CallResponse::Json(internal_error_response(), Vec::new())
 }
 
 fn unavailable(recorder: Option<CallRecorder>) -> CallResponse {
@@ -1046,28 +1041,14 @@ where
         Ok(Ok(ctx)) => ctx,
         Ok(Err(())) => {
             tracing::error!("context construction failed");
-            if let Some(rec) = recorder {
-                rec.finish(
-                    Some(500),
-                    CallOutcome::Internal,
-                    None,
-                    Some("context construction failed".to_string()),
-                );
-            }
-            return CallResponse::Json(internal_error_response(), Vec::new());
+            return context_failure(recorder, || "context construction failed".into());
         }
         Err(payload) => {
             let panic = format_panic(payload.as_ref());
             tracing::error!(panic = %panic, "context construction panicked");
-            if let Some(rec) = recorder {
-                rec.finish(
-                    Some(500),
-                    CallOutcome::Internal,
-                    None,
-                    Some(format!("context construction panicked: {panic}")),
-                );
-            }
-            return CallResponse::Json(internal_error_response(), Vec::new());
+            return context_failure(recorder, || {
+                format!("context construction panicked: {panic}")
+            });
         }
     };
 

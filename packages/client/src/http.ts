@@ -15,6 +15,7 @@ import type {
 	HeadersRecord,
 	HttpTransportOptions,
 	Invalidation,
+	MutationCallOptions,
 	MutationResult,
 	RefreshRequest,
 	SingleFlightOptions,
@@ -149,15 +150,18 @@ function splitBaseUrl(url: string): { path: string; query: string } {
 	return { path: path.replace(/\/+$/, ""), query };
 }
 
-function serializeInput(input: unknown): string {
+function serializeInput(input: unknown): string | undefined {
 	try {
-		const serialized = JSON.stringify(input ?? null);
-		return serialized === undefined ? "null" : serialized;
+		return JSON.stringify(input);
 	} catch (cause) {
 		throw new RspcTransportError("failed to serialize rspc input to JSON", {
 			cause,
 		});
 	}
+}
+
+function postEnvelope(input: unknown): string {
+	return `{"input":${serializeInput(input ?? null) ?? "null"}}`;
 }
 
 // Compare parsed JSON without depending on object member order.
@@ -185,25 +189,27 @@ type Offer = RefreshRequest & { slots: number[] };
 
 /** Validate read budgets before dispatch. A zero budget turns off all offers. */
 export function singleFlightEnabled(options: SingleFlightOptions): boolean {
+	let enabled = true;
 	for (const key of ["maxCandidates", "maxReads", "timeoutMs"] as const) {
 		const value = options[key];
+		if (value === 0) enabled = false;
 		if (value !== undefined && (!Number.isSafeInteger(value) || value < 0))
 			throw new RangeError(`${key} must be a non-negative safe integer`);
 	}
-	return (
-		options.maxCandidates !== 0 &&
-		options.maxReads !== 0 &&
-		options.timeoutMs !== 0
-	);
+	return enabled;
 }
 
 function prepareOffers(
-	requests: readonly RefreshRequest[],
-	available: number,
-	options: SingleFlightOptions,
+	body: string,
+	options: MutationCallOptions | undefined,
+	transport: HttpTransportOptions,
 ) {
-	if (!singleFlightEnabled(options)) return undefined;
-	const { maxReads, maxCandidates = 32, timeoutMs } = options;
+	if (!options?.refresh?.length || !singleFlightEnabled(options)) return;
+	const maxBytes = transport.maxRequestBytes;
+	const { refresh, maxReads, maxCandidates = 32, timeoutMs } = options;
+	const encoder = new TextEncoder();
+	const available =
+		maxBytes === undefined ? 8192 : maxBytes - encoder.encode(body).length;
 	const limit =
 		(maxReads === undefined ? "" : `,"maxReads":${maxReads}`) +
 		(timeoutMs === undefined ? "" : `,"timeoutMs":${timeoutMs}`);
@@ -212,35 +218,34 @@ function prepareOffers(
 	const items: string[] = [];
 	let remaining =
 		Math.min(8192, available) - ',"refresh":[]'.length - limit.length;
-	if (remaining > 0) {
-		const encoder = new TextEncoder();
-		requests.forEach(({ path, input }, slot) => {
-			try {
-				const raw = JSON.stringify(input ?? null);
-				if (raw === undefined || raw.length > 8192) return;
-				const value: unknown = JSON.parse(raw);
-				const same = offers.find(
-					(o) => equalJson(o.path, path) && equalJson(o.input, value),
-				);
-				if (same) {
-					same.slots.push(slot);
-					return;
-				}
-				if (offers.length >= count) return;
-				const item = `{"path":${JSON.stringify(path)},"input":${raw}}`;
-				const bytes = encoder.encode(item).length + (items.length ? 1 : 0);
-				if (bytes > remaining) return;
-				remaining -= bytes;
-				items.push(item);
-				offers.push({ path, input: value, slots: [slot] });
-			} catch {
-				// Optional, unserializable inputs cannot fail the write.
+	if (!(remaining > 0)) return;
+	refresh.forEach(({ path, input }, slot) => {
+		try {
+			const raw = JSON.stringify(input ?? null);
+			if (raw === undefined || raw.length > 8192) return;
+			const value: unknown = JSON.parse(raw);
+			const same = offers.find(
+				(o) => equalJson(o.path, path) && equalJson(o.input, value),
+			);
+			if (same) {
+				same.slots.push(slot);
+				return;
 			}
-		});
-	}
+			if (offers.length >= count) return;
+			const item = `{"path":${JSON.stringify(path)},"input":${raw}}`;
+			const bytes = encoder.encode(item).length + (items.length ? 1 : 0);
+			if (bytes > remaining) return;
+			remaining -= bytes;
+			items.push(item);
+			offers.push({ path, input: value, slots: [slot] });
+		} catch {
+			// Optional, unserializable inputs cannot fail the write.
+		}
+	});
+	if (!items.length) return;
 	return {
 		offers,
-		field: items.length ? `,"refresh":[${items.join(",")}]${limit}` : "",
+		body: `${body.slice(0, -1)},"refresh":[${items.join(",")}]${limit}}`,
 	};
 }
 
@@ -300,25 +305,12 @@ function buildRequestUrl(
 		});
 	}
 	const endpoint = `${base.path}/${encodedPath}`;
-	if (method === "POST" || input === null || input === undefined) {
-		return base.query.length > 0 ? `${endpoint}?${base.query}` : endpoint;
-	}
-	let serialized: string | undefined;
-	try {
-		serialized = JSON.stringify(input);
-	} catch (cause) {
-		throw new RspcTransportError("failed to serialize rspc input to JSON", {
-			cause,
-		});
-	}
-	if (serialized === undefined) {
-		return base.query.length > 0 ? `${endpoint}?${base.query}` : endpoint;
-	}
-	const inputParam = `input=${encodeURIComponent(serialized)}`;
+	const url = base.query ? `${endpoint}?${base.query}` : endpoint;
+	if (method === "POST" || input === null || input === undefined) return url;
+	const serialized = serializeInput(input);
+	if (serialized === undefined) return url;
 	// Keep any query string from the configured base URL; input goes last.
-	return base.query.length > 0
-		? `${endpoint}?${base.query}&${inputParam}`
-		: `${endpoint}?${inputParam}`;
+	return `${url}${base.query ? "&" : "?"}input=${encodeURIComponent(serialized)}`;
 }
 
 function applyHeadersRecord(
@@ -568,9 +560,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 
 		const url = buildRequestUrl(base, path, method, input);
 		const body =
-			method === "POST"
-				? (postBody ?? `{"input":${serializeInput(input)}}`)
-				: undefined;
+			method === "POST" ? (postBody ?? postEnvelope(input)) : undefined;
 
 		let headers: Headers;
 		try {
@@ -726,10 +716,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 
 				try {
 					url = buildRequestUrl(base, path, method, input);
-					body =
-						method === "POST"
-							? `{"input":${serializeInput(input)}}`
-							: undefined;
+					body = method === "POST" ? postEnvelope(input) : undefined;
 					headers = await resolveHeadersAndContextOrAbort(
 						options.headers,
 						opts,
@@ -989,26 +976,14 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 		},
 		async mutation(path, input, opts) {
 			throwIfAborted(opts?.signal);
-			const baseBody = `{"input":${serializeInput(input)}}`;
-			const prepared = opts?.refresh?.length
-				? prepareOffers(
-						opts.refresh,
-						options.maxRequestBytes === undefined
-							? 8192
-							: options.maxRequestBytes -
-									new TextEncoder().encode(baseBody).length,
-						opts,
-					)
-				: undefined;
-			const body = prepared?.field
-				? `${baseBody.slice(0, -1)}${prepared.field}}`
-				: baseBody;
+			const baseBody = postEnvelope(input);
+			const prepared = prepareOffers(baseBody, opts, options);
 			const envelope = await executeUnary(
 				path.join("."),
 				input,
 				"POST",
 				opts,
-				body,
+				prepared?.body ?? baseBody,
 			);
 			return mutationResult(envelope, prepared?.offers);
 		},
