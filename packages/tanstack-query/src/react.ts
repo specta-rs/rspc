@@ -146,9 +146,9 @@ export function useSubscription<P extends Procedure>(
 	// The utils proxy is a new object on every access, so read it through a ref.
 	// Update it on commit so a discarded concurrent render can't leave its callbacks behind.
 	// Insertion effects run before the effect below, so a new stream sees this render's options.
-	const latest = useRef({ proc, opts });
+	const latest = useRef({ proc, opts, hash, client });
 	useInsertionEffect(() => {
-		latest.current = { proc, opts };
+		latest.current = { proc, opts, hash, client };
 	});
 
 	const [stored, setStored] = useState<TaggedSubscriptionState>({
@@ -165,7 +165,13 @@ export function useSubscription<P extends Procedure>(
 		}
 		return runSubscription(
 			latest.current.proc,
-			() => (latest.current.opts ?? {}) as SubscribeOptions,
+			() => {
+				// A commit for a new input lands before this effect's cleanup closes the old
+				// stream. Don't hand the old stream's events to the new render's callbacks.
+				const current = latest.current;
+				if (current.hash !== hash || current.client !== client) return {};
+				return (current.opts ?? {}) as SubscribeOptions;
+			},
 			(state) => setStored({ hash, client, state }),
 		);
 	}, [hash, client]);

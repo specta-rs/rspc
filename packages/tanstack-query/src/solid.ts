@@ -67,8 +67,11 @@ export function createSubscription<P extends Procedure>(
 			setStored({ hash: null, client: undefined, state: IDLE_STATE });
 			return;
 		}
-		return runSubscription(proc, latest, (state) =>
-			setStored({ hash: current, client: undefined, state }),
+		// Once the options move to another stream, this one's events get no callbacks.
+		return runSubscription(
+			proc,
+			() => (untrack(hash) === current ? latest() : {}),
+			(state) => setStored({ hash: current, client: undefined, state }),
 		);
 	});
 
