@@ -774,7 +774,28 @@ export type SubscribeArgs<P extends Procedure> = CallArgs<
 	| SkipToken
 >;
 
+/** Diagnostic codes may gain new values. Counts refer to adapter entries before wire packing. */
+export interface SingleFlightDiagnostic {
+	reason:
+		| "disabled"
+		| "missing-manifest"
+		| "not-eligible"
+		| "call-overrides"
+		| "overlapping-write"
+		| "no-eligible-query"
+		| "no-hints"
+		| "no-results"
+		| "stale-entry"
+		| "applied"
+		| "cache-error";
+	candidates: number;
+	received: number;
+	applied: number;
+}
+
 export interface CreateTanstackQueryUtilsOptions {
+	/** Observe one redacted decision per successful TanStack mutation. */
+	onSingleFlight?: ((event: SingleFlightDiagnostic) => void) | undefined;
 	/** Opt into automatic refreshes for eligible queries. maxReads limits matches per write. */
 	singleFlight?: boolean | SingleFlightOptions | undefined;
 	/**

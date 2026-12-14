@@ -816,6 +816,18 @@ where
                 if AssertUnwindSafe(reads).catch_unwind().await.is_err() {
                     tracing::error!("single-flight processing panicked");
                 }
+            } else if !candidates.is_empty() {
+                let reason = if hints.is_empty() {
+                    "no-hints"
+                } else if limits.max_reads == 0
+                    || limits.timeout.is_zero()
+                    || limits.response_limit == 0
+                {
+                    "disabled-budget"
+                } else {
+                    "context-unavailable"
+                };
+                refresh_diagnostic(trace_id, None, reason);
             }
             apply_context_headers(response.headers_mut(), &method, procedure.context_headers());
             response.map(Body::from)
@@ -823,6 +835,11 @@ where
         CallResponse::Subscription(response) => response,
     };
     attach_trace_id(response, trace_id, config.expose_trace_id_header)
+}
+
+// Keep the event schema independent of application data and request metadata.
+fn refresh_diagnostic(trace_id: Option<u64>, index: Option<usize>, reason: &'static str) {
+    tracing::debug!(target: "rspc::single_flight", trace_id, index, reason, "single-flight read");
 }
 
 /// Reuse ordinary call admission and authorization after the write has completed.
@@ -846,25 +863,44 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
     let mut shutdown = config.shutdown.subscribe();
     let deadline = tokio::time::Instant::now() + limits.timeout;
     let mut reads = FuturesUnordered::new();
+    let mut candidates = candidates.peekable();
+    if candidates.peek().is_none() {
+        refresh_diagnostic(trace_id, None, "no-match");
+        return;
+    }
     let mut matches = candidates
         .filter_map(|candidate| {
-            let (key, target) = config
+            let Some((key, target)) = config
                 .procedures
-                .get_key_value(candidate.path.join(".").as_str())?;
-            if target.kind() != ProcedureKind::Query
-                || target.policy().single_flight != Some(true)
-                || !target.context_headers().iter().all(|q| {
-                    procedure
-                        .context_headers()
-                        .iter()
-                        .any(|m| m.spec.key == q.spec.key)
-                })
+                .get_key_value(candidate.path.join(".").as_str())
+            else {
+                refresh_diagnostic(trace_id, Some(candidate.index), "unknown-query");
+                return None;
+            };
+            if target.kind() != ProcedureKind::Query || target.policy().single_flight != Some(true)
             {
+                refresh_diagnostic(trace_id, Some(candidate.index), "query-disabled");
+                return None;
+            }
+            if !target.context_headers().iter().all(|q| {
+                procedure
+                    .context_headers()
+                    .iter()
+                    .any(|m| m.spec.key == q.spec.key)
+            }) {
+                refresh_diagnostic(trace_id, Some(candidate.index), "context-mismatch");
                 return None;
             }
             Some((candidate, key, target))
         })
-        .take(limits.max_reads);
+        .enumerate()
+        .take_while(|(position, (candidate, _, _))| {
+            if *position < limits.max_reads {
+                return true;
+            }
+            refresh_diagnostic(trace_id, Some(candidate.index), "read-limit");
+            false
+        });
     // The supervised write has finished and released both guards. Dropping
     // the HTTP handler now only cancels the optional query futures.
     while budget.remaining() > 0
@@ -872,11 +908,11 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
         && tokio::time::Instant::now() < deadline
     {
         while reads.len() < limits.concurrency {
-            let Some((candidate, key, target)) = matches.next() else {
+            let Some((_, (candidate, key, target))) = matches.next() else {
                 break;
             };
             let Some(permit) = config.refresh_limiter.try_acquire() else {
-                tracing::debug!(%key, "skipping single-flight query at capacity");
+                refresh_diagnostic(trace_id, Some(candidate.index), "capacity");
                 continue;
             };
 
@@ -920,16 +956,29 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
             _ = shutdown.changed() => break,
             _ = tokio::time::sleep_until(deadline) => break,
             next = reads.next() => match next {
-                None => break,
+                None => return,
                 Some(Ok((index, CallResponse::Json(read, _)))) => {
-                    if !budget.append(response, &read, index) {
-                        tracing::debug!(index, "omitting single-flight result");
-                    }
+                    let reason = if budget.append(response, &read, index) {
+                        "included"
+                    } else if read.status().is_success() {
+                        "response-limit"
+                    } else {
+                        "read-failed"
+                    };
+                    refresh_diagnostic(trace_id, Some(index), reason);
                 }
-                Some(_) => tracing::warn!("single-flight query failed"),
+                Some(_) => tracing::warn!(target: "rspc::single_flight", trace_id, reason = "read-failed", "single-flight query failed"),
             }
         }
     }
+    let reason = if budget.remaining() == 0 {
+        "response-limit"
+    } else if config.shutdown.is_shutting_down() {
+        "shutdown"
+    } else {
+        "deadline"
+    };
+    refresh_diagnostic(trace_id, None, reason);
 }
 
 /// Keep unary bytes available until the request driver commits the HTTP response.
