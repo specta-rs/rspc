@@ -1,4 +1,4 @@
-# rspc HTTP + SSE protocol, version 1
+# rspc HTTP + SSE protocol, version 2
 
 This document specifies the protocol between an rspc server (`rspc-axum`) and an
 rspc client (`@rspc/client`). Each rule has an ID. Tests reference the ID of
@@ -8,7 +8,9 @@ This document uses ASD-STE100 Simplified Technical English. The keywords
 `MUST`, `MUST NOT`, `SHOULD`, and `MAY` have the meanings in RFC 2119.
 
 This protocol has no version exchange on the wire. The client and the server
-use the same protocol version.
+use the same protocol version. Upgrade both together. Version 2 changes all
+POST bodies, including queries and subscriptions. GET and SSE are unchanged.
+Clients MUST NOT retry a write to detect the server version.
 
 ## 1. Terms
 
@@ -73,14 +75,20 @@ These technical names and technical verbs have fixed meanings in this document:
   sends status `415` with code `UnsupportedMediaType`. This check applies even
   when the body is empty. This check is a CSRF guard. An HTML form cannot send
   `application/json`, and a cross-origin `fetch` causes a CORS preflight.
-- **IN-04** On `POST`, the server reads the input from the request body. If the
-  body length is zero, the server uses `null`. The server does not use the
-  query string.
+- **IN-04** On `POST`, the body MUST be a JSON object with exactly one
+  `input` field, including `{"input":null}` for unit. A mutation MAY also have
+  one `refresh` array with optional sibling fields `maxReads` and `timeoutMs` (SFM-01).
+  Empty bodies, duplicate or unknown envelope fields and other shapes give
+  `400 BadInput` before application code runs.
+  Preserve the original JSON of `input` for typed deserialization. Ignore
+  the query string.
 - **IN-05** The default body limit is 2 MiB (2,097,152 bytes). You can change
   this limit. If a body is larger than the limit, the server sends status `413`
   with code `PayloadTooLarge`. If `Content-Length` is larger than the limit,
   the server rejects the request and does not read the body. The server MUST
-  NOT buffer more bytes than the limit.
+  NOT buffer more bytes than the limit. For every mutation the initial
+  limit includes the separate SFM-01 allowance, even when SFM is disabled.
+  Check the base limit again after decoding the envelope.
 - **IN-06** Non-empty input MUST be UTF-8 text that contains one JSON value
   (RFC 8259). The server permits optional whitespace before or after the value. If not,
   the server sends status `400` with code `BadInput`. Input that contains only
@@ -109,7 +117,7 @@ These technical names and technical verbs have fixed meanings in this document:
   | `done`             | `{"type":"done"}`                             | SSE only: the stream ended normally.       |
 
 - **ENV-02** The server sends only the keys shown in ENV-01 and the optional
-  `invalidations` field permitted by INV-01. The `data` and `error` keys MUST
+  `invalidations` (INV-01) and `refreshed` (SFM-04) fields. The `data` and `error` keys MUST
   be present even when their value is `null`.
 - **ENV-03** `<E>` is the serialized domain error value of the procedure. `<M>`
   is the serialized error value of a middleware layer. The server MUST NOT
@@ -151,13 +159,13 @@ These technical names and technical verbs have fixed meanings in this document:
 
 - **RES-01** For a query or a mutation, the server sends one JSON response. The
   response includes `Content-Type: application/json`, `Cache-Control: no-store`
-  (or `Cache-Control: private, no-store` per CTX-05), and one envelope in the
+  (or `Cache-Control: private, no-store` per CTX-05 or SFM-04), and one envelope in the
   body. The HTTP status is `200` for `ok`, `422` for `error`, `400`–`499`
   (default `422`) for `middleware_error`, and the ENV-04 status for `failure`.
   The server completes serialization of the full body before it sends the
   status.
 - **RES-02** A query or a mutation MUST produce one item. A query or a mutation
-  does not support `rspc::Stream` in version 1.
+  does not support `rspc::Stream` in version 2.
   - If the first item is a domain error or middleware error, the server sends
     the error response immediately and drops the procedure.
   - If the first item is a value, the server polls the stream one more time. If
@@ -190,6 +198,67 @@ These technical names and technical verbs have fixed meanings in this document:
   permission to read data. Each refetch is a new query with its own context.
   A malformed hint or a failed refresh MUST NOT turn a successful mutation
   into an error or cause the client to retry the mutation.
+
+### Single-flight mutations
+
+A client can offer query inputs with a mutation. The server MAY return
+successful query data in the same response.
+
+```json
+{"input":1,"refresh":[{"path":["todos","list"],"input":false}],"maxReads":1,"timeoutMs":75}
+```
+
+```json
+{"type":"ok","data":null,"invalidations":[{"path":["todos","list"]}],"refreshed":[{"index":0,"data":[]}]}
+```
+
+- **SFM-01** The client opts in by sending `refresh`. Each offer has a
+  segmented path (INV-02) and an explicit `input`. Credentials stay in HTTP
+  headers. Only a mutation with `refresh` MAY include `maxReads` (maximum
+  matching reads to attempt) and `timeoutMs` (total optional read time in
+  milliseconds after the write). Both are optional unsigned 64-bit JSON
+  integers. Omission leaves the server limit in force. Zero disables reads.
+  Invalid framing gives `400 BadInput` before dispatch.
+  The array, optional integers and their field markers (`,"refresh":`,
+  `,"maxReads":`, `,"timeoutMs":`) together MUST fit in 8192 UTF-8 bytes.
+  Excess data gives `413 PayloadTooLarge`. All other bytes count against
+  IN-05. A server with SFM disabled MUST ignore well-formed offers within
+  this allowance. Inspect only the first 32 offers. Skip invalid entries
+  and preserve their positions. The TS client's `maxCandidates` limits
+  what it offers locally and never appears on the wire.
+- **SFM-02** Run reads only after a successful mutation passes RES-02, its
+  response including hints fits LIM-02, and mutation permits and supervision
+  have ended. Both procedures MUST opt in. Require an INV-02 match on all
+  path segments and, for exact hints, the JSON input. Object member order
+  has no effect. Missing members and explicit nulls differ. Skip ambiguous
+  inputs and use only the first index of identical offers.
+- **SFM-03** Each read MUST be a query with a fresh context. Require every
+  declared query header key, including optional keys, to be declared by the
+  mutation. Parse the query's headers from this request and run the query's
+  middleware, input checks and limits. Skip reads if the context cannot be
+  rebuilt. After matching, deduplication and eligibility checks, attempt
+  reads in offer order up to the smaller of the endpoint limit and the
+  client's `maxReads`. Apply the shorter of the server deadline and
+  `timeoutMs` to the whole read phase. Axum defaults to 32 matches, two
+  reads concurrently per mutation, 64 shared slots per endpoint and 100 ms
+  total after the write. Configure these with `Endpoint::single_flight`.
+  Skip work when full or shutting down. Disconnect cancels the reads.
+- **SFM-04** Keep every hint. Only an `ok` mutation MAY carry `refreshed`.
+  Each item contains the zero-based offer `index` and successful query
+  `data`, which can be null. Order has no meaning. Omit empty arrays.
+  Use `Cache-Control: private, no-store` when including reads. Additional
+  bytes including framing MUST fit both the configured optional response
+  limit (Axum default 256 KiB) and the space left under LIM-02. A failed,
+  denied, cancelled or oversized read MUST NOT change the mutation outcome
+  or remove other successful reads.
+- **SFM-05** Results belong only to the original reply. Never replay a
+  write or resume its reads. Ignore malformed, duplicate, out-of-range or
+  unhinted results. Cache adapters MUST apply data only to the same unchanged
+  entry and identity. On conflicting writes or intervening cache updates,
+  discard the result. The TanStack adapter tracks overlapping writes unless
+  generated metadata explicitly identifies a non-invalidating mutation.
+  Always honor received hints even if metadata is stale. Apply INV-03 to
+  every match that did not receive data.
 
 ## 6. Subscription responses (SSE)
 
@@ -275,10 +344,12 @@ These technical names and technical verbs have fixed meanings in this document:
   `GET`, include every declared context header name in `Vary`. Active
   SSE responses keep `Cache-Control: no-cache, no-transform` (SSE-01).
 - **CTX-06** A client MUST resolve transport headers and all non-null context
-  header values concurrently (`Promise.all`) on every call, passing the call's
+  header values concurrently (`Promise.all`) once per HTTP request, passing the call's
   `AbortSignal` to each `value({ signal })` callback. The client MUST strip
   every header name declared in `contextHeaders` from static and per-call
-  `headers` before applying per-call context headers.
+  `headers` before applying per-call context headers. Each inline query
+  checks authorization again with the received values. A follow-up HTTP
+  fetch resolves its providers again.
 - **CTX-07** If a context header `value()` callback throws or rejects on a
   unary call, the client rethrows that error unchanged (or the abort reason if
   aborted). If `value()` resolves to a non-string or empty string, the client
@@ -323,7 +394,8 @@ These technical names and technical verbs have fixed meanings in this document:
   or `undefined`, the client does not include the `input` parameter. If not,
   the URL ends with `?input=` + `encodeURIComponent(JSON.stringify(input))`. On
   `POST`, the client sends `Content-Type: application/json` and the body
-  `JSON.stringify(input ?? null)`.
+  `{"input":…}` (IN-04), serializing the value with
+  `JSON.stringify(input ?? null)`. Mutations can include SFM-01 offers.
 - **CLIENT-02** Subscriptions MUST use `fetch` and read the response
   `ReadableStream` through an SSE parser (`eventsource-parser`). The client
   MUST NOT use `EventSource`.
@@ -366,13 +438,13 @@ These technical names and technical verbs have fixed meanings in this document:
   custom `fetch` function. By default, the client reads `globalThis.fetch` on
   each call.
 
-## 11. Non-goals in version 1
+## 11. Non-goals in version 2
 
-Version 1 does not include these features:
+Version 2 excludes the following features.
 
 - **NG-01** WebSockets.
 - **NG-02** Tauri IPC.
-- **NG-03** More than one call in one request (batch or multiplex requests).
+- **NG-03** Independent batch or multiplex requests. SFM reads depend on one write.
 - **NG-04** `Last-Event-ID`, resumable streams, and automatic SSE reconnect.
 - **NG-05** Multipart requests and file uploads.
 - **NG-06** Compatibility with the `rspc-legacy` JSON-RPC protocol.
@@ -393,7 +465,7 @@ POST /rspc/users.create        Content-Type: text/plain
 415  application/json
 {"type":"failure","code":"UnsupportedMediaType","message":"content-type must be application/json"}
 
-POST /rspc/users.create        Content-Type: application/json        {"name":""}
+POST /rspc/users.create        Content-Type: application/json        {"input":{"name":""}}
 422  application/json
 {"type":"error","error":{"code":"NameEmpty"}}
 

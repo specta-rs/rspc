@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import {
 	type ContextHeaderValue,
 	contextHeader,
@@ -25,6 +25,7 @@ type Route<Kind, Input, Output> = {
 };
 
 type TestProcedures = {
+	search: Route<"query", string, string>;
 	version: Route<"query", null, string>;
 	"space key": Route<"query", null, string>;
 	users: {
@@ -154,13 +155,13 @@ describe("CLIENT-01: URL construction, methods, inputs, headers", () => {
 			url: "/rspc/users.create",
 			method: "POST",
 			ct: "application/json",
-			body: '{"name":"Ada"}',
+			body: '{"input":{"name":"Ada"}}',
 		});
 		expect(calls[1]).toEqual({
 			url: "/rspc/version",
 			method: "POST",
 			ct: "application/json",
-			body: "null",
+			body: '{"input":null}',
 		});
 	});
 
@@ -244,6 +245,7 @@ describe("CLIENT-04 / CLIENT-05 / CLIENT-06: Error discrimination and envelope v
 		const badBodies: Array<{ body: string; status: number }> = [
 			{ body: "<html>502 Bad Gateway</html>", status: 502 },
 			{ body: "null", status: 200 },
+			{ body: '{"input":null}', status: 200 },
 			{ body: "[]", status: 200 },
 			{ body: '{"type":"ok"}', status: 200 },
 			{ body: '{"type":"error"}', status: 422 },
@@ -1278,27 +1280,278 @@ describe("ContextHeader & RspcMiddlewareError (CTX-06, CTX-07, ENV-01)", () => {
 	});
 });
 
-it("reports invalidation callback failures and malformed hints without rejecting the write", async () => {
+it("reports malformed hints without rejecting the write", async () => {
 	const report = vi.fn();
 	vi.stubGlobal("reportError", report);
 	try {
-		const failure = new Error("local cache unavailable");
-		const onInvalidate = vi.fn(async () => {
-			throw failure;
-		});
-		const body = { type: "ok", data: 42, invalidations: [{ path: ["items"] }] };
 		const transport = httpTransport({
 			url: "/rspc",
-			fetch: async () => new Response(JSON.stringify(body)),
+			fetch: async () =>
+				jsonResponse({
+					type: "ok",
+					data: 42,
+					invalidations: [{ path: [] }, { path: ["items"] }],
+				}),
 		});
-		const save = () => transport.mutation("save", null, { onInvalidate });
-		await expect(save()).resolves.toBe(42);
-		expect(report).toHaveBeenCalledWith(failure);
-		body.invalidations = [{ path: [] }];
-		await expect(save()).resolves.toBe(42);
-		expect(report).toHaveBeenCalledTimes(2);
-		expect(onInvalidate).toHaveBeenCalledTimes(1);
+		await expect(transport.mutation(["save"], null)).resolves.toEqual({
+			data: 42,
+			invalidations: [{ path: ["items"] }],
+			refreshed: [],
+		});
+		expect(report).toHaveBeenCalledOnce();
 	} finally {
 		vi.unstubAllGlobals();
 	}
+});
+
+it("keeps a confirmed write when error reporting itself throws", async () => {
+	const fail = () => {
+		throw new Error("reporting failed");
+	};
+	const log = vi.spyOn(console, "error").mockImplementation(fail);
+	try {
+		const transport = httpTransport({
+			url: "/rspc",
+			fetch: async () =>
+				jsonResponse({
+					type: "ok",
+					data: 42,
+					invalidations: [null, { path: ["items"] }],
+				}),
+		});
+		for (const reporter of [fail, undefined]) {
+			vi.stubGlobal("reportError", reporter);
+			await expect(transport.mutation(["save"], null)).resolves.toEqual({
+				data: 42,
+				invalidations: [{ path: ["items"] }],
+				refreshed: [],
+			});
+		}
+		expect(log).toHaveBeenCalled();
+	} finally {
+		log.mockRestore();
+		vi.unstubAllGlobals();
+	}
+});
+
+describe("single-flight mutations", () => {
+	it("budgets maxReads with the offers and preserves positions after matching", async () => {
+		const input = { name: "Ada" };
+		const refresh = [
+			{ path: ["search"], input: "💡" },
+			{ path: ["version"], input: null },
+		];
+		const exact = JSON.stringify({ input, refresh, maxReads: 1 });
+		const bodies: unknown[] = [];
+		const client = testClient({
+			maxRequestBytes: new TextEncoder().encode(exact).length,
+			fetch: async (_, init) => {
+				bodies.push(JSON.parse(String(init?.body)));
+				return jsonResponse({
+					type: "ok",
+					data: { id: 1, name: "Ada" },
+					invalidations: [{ path: ["version"] }],
+					refreshed: [{ index: 1, data: "v2" }],
+				});
+			},
+		});
+		const queries = [client.search.at("💡"), client.version.at(null)] as const;
+		const execute = (maxReads: number) =>
+			client.users.create.execute(input, { refresh: queries, maxReads });
+		expect((await execute(1)).refreshed).toStrictEqual([undefined, "v2"]);
+		expect((await execute(0)).refreshed).toStrictEqual([undefined, undefined]);
+		expect((await execute(10)).refreshed).toStrictEqual([undefined, undefined]);
+		for (const invalid of [-1, 0.1, NaN, Infinity]) {
+			await expect(execute(invalid)).rejects.toThrow(/maxReads/);
+		}
+		expect(bodies).toEqual([
+			{ input, refresh, maxReads: 1 },
+			{ input },
+			{ input, refresh: refresh.slice(0, 1), maxReads: 10 },
+		]);
+	});
+
+	it("caps distinct offers locally, budgets the deadline and retains duplicate slots", async () => {
+		const bodies: unknown[] = [];
+		const input = { name: "Ada" };
+		const query = { path: ["version"], input: null };
+		const exact = JSON.stringify({ input, refresh: [query], timeoutMs: 99 });
+		const client = testClient({
+			maxRequestBytes: new TextEncoder().encode(exact).length,
+			fetch: async (_, init) => {
+				bodies.push(JSON.parse(String(init?.body)));
+				return jsonResponse({
+					type: "ok",
+					data: { id: 1, name: "Ada" },
+					invalidations: [{ path: ["version"] }],
+					refreshed: [{ index: 0, data: "v2" }],
+				});
+			},
+		});
+		const version = client.version.at(null);
+		const refresh = [version, client.search.at("private"), version] as const;
+		const execute = (maxCandidates: number, timeoutMs: number) =>
+			client.users.create.execute(input, { refresh, maxCandidates, timeoutMs });
+		expect((await execute(1, 99)).refreshed).toStrictEqual([
+			"v2",
+			undefined,
+			"v2",
+		]);
+		for (const [count, timeout] of [
+			[0, 99],
+			[1, 0],
+			[1, 100],
+		] as const) {
+			expect((await execute(count, timeout)).refreshed).toStrictEqual([
+				undefined,
+				undefined,
+				undefined,
+			]);
+		}
+		await expect(execute(1, -1)).rejects.toThrow(/timeoutMs/);
+		await expect(execute(0.1, 10)).rejects.toThrow(/maxCandidates/);
+		expect(bodies).toEqual([
+			{ input, refresh: [query], timeoutMs: 99 },
+			{ input },
+			{ input },
+			{ input },
+		]);
+	});
+
+	it("preserves tuple positions, skips oversized inputs and coalesces identical requests", async () => {
+		const client = testClient({
+			fetch: async (_, init) => {
+				expect(JSON.parse(String(init?.body))).toEqual({
+					input: { name: "Ada" },
+					refresh: [
+						{ path: ["version"], input: null },
+						{ path: ["users", "get"], input: { id: 1 } },
+					],
+				});
+				return jsonResponse({
+					type: "ok",
+					data: { id: 1, name: "Ada" },
+					invalidations: [
+						{ path: ["users", "get"], input: { id: 1 } },
+						{ path: ["version"] },
+					],
+					refreshed: [
+						{ index: 1, data: null },
+						{ index: 0, data: "v2" },
+					],
+				});
+			},
+		});
+		const query = client.users.get.at({ id: 1 });
+		const result = await client.users.create.execute(
+			{ name: "Ada" },
+			{
+				refresh: [
+					client.search.at("💡".repeat(3000)),
+					client.version.at(null),
+					query,
+					query,
+				],
+			},
+		);
+		expectTypeOf(result.refreshed[1]).toEqualTypeOf<string | undefined>();
+		expectTypeOf(result.refreshed[2]).toEqualTypeOf<
+			{ id: number; name: string } | null | undefined
+		>();
+		expect(result.refreshed).toStrictEqual([undefined, "v2", null, null]);
+		expect(result.data).toEqual({ id: 1, name: "Ada" });
+	});
+
+	it("ignores malformed, duplicate and unhinted results without losing good slots", async () => {
+		const client = testClient({
+			fetch: async () =>
+				jsonResponse({
+					type: "ok",
+					data: { id: 1, name: "Ada" },
+					invalidations: [
+						{ path: ["version"] },
+						{ path: ["users", "get"], input: { id: 1 } },
+					],
+					refreshed: [
+						null,
+						{ index: 0, data: "stale" },
+						{ index: 0 },
+						{ index: "1", data: "invalid" },
+						{ index: 1, data: null },
+						{ index: 2, data: {} },
+						{ index: 3, data: "missing hint" },
+						{ index: 4, data: "out of range" },
+					],
+				}),
+		});
+		const result = await client.users.create.execute(
+			{ name: "Ada" },
+			{
+				refresh: [
+					client.version.at(null),
+					client.users.get.at({ id: 1 }),
+					client.users.get.at({ id: 2 }),
+					client["space key"].at(null),
+				],
+			},
+		);
+		expect(result.refreshed).toStrictEqual([
+			undefined,
+			null,
+			undefined,
+			undefined,
+		]);
+		expect(result.invalidations).toHaveLength(2);
+	});
+
+	it("rejects a copied descriptor whose path no longer matches its output type", () => {
+		const fetch = vi.fn(async () => jsonResponse({ type: "ok", data: null }));
+		const client = testClient({ fetch });
+		const copy = {
+			...client.version.at(null),
+			path: ["users", "get"],
+			input: { id: 1 },
+		};
+		expect(() =>
+			client.users.create.execute({ name: "Ada" }, { refresh: [copy] }),
+		).toThrow(/this rspc client/);
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
+	it("rejects foreign descriptors before dispatch and checks the query context", () => {
+		const fetch = vi.fn();
+		const a = testClient({ fetch });
+		const b = testClient({ fetch });
+		expect(() =>
+			a.users.create.execute(
+				{ name: "Ada" },
+				{ refresh: [b.version.at(null)] },
+			),
+		).toThrow(/this rspc client/);
+		expect(fetch).not.toHaveBeenCalled();
+		function types() {
+			const c = contextClient({ fetch });
+			const context = { auth: contextHeader("auth", "user") };
+			void c.update.execute(
+				{ name: "Ada" },
+				// @ts-expect-error the mutation lacks the tenant key
+				{ context, refresh: [c.profile.at(null)] },
+			);
+			void c.update.execute(
+				{ name: "Ada" },
+				// @ts-expect-error the mutation requires context
+				{ refresh: [c.publicPing.at(null)] },
+			);
+			// @ts-expect-error only queries have descriptors
+			a.users.create.at({ name: "Ada" });
+			// @ts-expect-error wrong external input
+			a.users.get.at(1);
+			void a.users.create.execute(
+				{ name: "Ada" },
+				// @ts-expect-error unbranded descriptor
+				{ refresh: [{ path: ["version"], input: null }] },
+			);
+		}
+		expect(typeof types).toBe("function");
+	});
 });

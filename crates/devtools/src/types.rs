@@ -88,6 +88,8 @@ pub struct DevtoolsSchema {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TraceEntry {
     pub trace_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_trace_id: Option<u64>,
     pub key: String,
     pub kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]

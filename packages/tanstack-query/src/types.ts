@@ -6,6 +6,7 @@ import type {
 	Procedure,
 	Procedures,
 	RspcError,
+	SingleFlightOptions,
 	SubscriptionOptions,
 	Unsubscribable,
 } from "@rspc/client";
@@ -41,6 +42,8 @@ export type RspcCallOptions = Omit<
 >;
 
 export interface RspcOptionExtension {
+	/** Disable automatic single-flight reads while retaining ordinary invalidation. */
+	singleFlight?: false | undefined;
 	/** Optional rspc transport overrides (`headers`, `method`) for this call. */
 	rspc?: RspcCallOptions | undefined;
 }
@@ -763,6 +766,8 @@ export type SubscribeArgs<P extends Procedure> = CallArgs<
 >;
 
 export interface CreateTanstackQueryUtilsOptions {
+	/** Opt into automatic refreshes for eligible queries. maxReads limits matches per write. */
+	singleFlight?: boolean | SingleFlightOptions | undefined;
 	/**
 	 * Leading key segments prepended to every generated key.
 	 * Defaults to `["rspc"]` so root `pathFilter()` only matches rspc queries

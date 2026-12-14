@@ -25,7 +25,7 @@ use axum::{
     Router,
 };
 use futures_core::Stream;
-use futures_util::FutureExt;
+use futures_util::{stream::FuturesUnordered, FutureExt, StreamExt};
 use http_body_util::BodyExt;
 use rspc_http::{
     apply_context_headers, apply_sse_headers, context_header_error_response, evaluate_head,
@@ -34,8 +34,9 @@ use rspc_http::{
     HeadDecision, HeaderMapLookup, SseFramer, UnaryCollector, UnaryStep,
 };
 use rspc_procedure::{
-    CallEvent, CallObserver, CallOutcome, ConcurrencyLimit, ConcurrencyLimiter, ProcedureKind,
-    ProcedureStream, Procedures,
+    CallEvent, CallObserver, CallOutcome, ConcurrencyLimit, ConcurrencyLimiter,
+    ContextHeaderFailure, ParsedContextHeaders, Procedure, ProcedureKind, ProcedureStream,
+    Procedures,
 };
 use tokio::sync::{oneshot, watch, Notify};
 
@@ -187,6 +188,7 @@ impl Drop for InFlightMutationGuard {
 struct CallRecorder {
     observer: Arc<dyn CallObserver>,
     trace_id: u64,
+    parent_trace_id: Option<u64>,
     key: Cow<'static, str>,
     kind: ProcedureKind,
     started_at: Instant,
@@ -216,6 +218,7 @@ impl CallRecorder {
         self.finished = true;
         let event = CallEvent {
             trace_id: self.trace_id,
+            parent_trace_id: self.parent_trace_id,
             key: self.key.clone(),
             kind: self.kind,
             http_status,
@@ -321,6 +324,81 @@ enum EndpointMutationLimiter {
     DefaultForSupervised(Arc<ConcurrencyLimiter>),
 }
 
+/// Resource limits for opted-in single-flight mutations. These settings never
+/// enable a procedure or request a read on behalf of a client.
+#[derive(Clone, Copy, Debug)]
+pub struct SingleFlight {
+    max_reads: usize,
+    concurrency: usize,
+    max_concurrent_reads: usize,
+    timeout: Duration,
+    response_limit: usize,
+}
+
+impl Default for SingleFlight {
+    fn default() -> Self {
+        Self {
+            max_reads: rspc_http::MAX_REFRESH_CANDIDATES,
+            concurrency: 2,
+            max_concurrent_reads: 64,
+            timeout: Duration::from_millis(100),
+            response_limit: rspc_http::DEFAULT_REFRESH_OUTPUT_LIMIT,
+        }
+    }
+}
+
+impl SingleFlight {
+    fn for_request(mut self, max_reads: usize, timeout_ms: Option<u64>) -> Self {
+        self.max_reads = self.max_reads.min(max_reads);
+        if let Some(ms) = timeout_ms {
+            self.timeout = self.timeout.min(Duration::from_millis(ms));
+        }
+        self
+    }
+
+    /// Start with the default limits.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Maximum matches per write (default 32). Zero disables inline reads.
+    pub fn max_reads(mut self, count: usize) -> Self {
+        self.max_reads = count;
+        self
+    }
+
+    /// Parallel reads per write (default 2). Panics if zero.
+    pub fn concurrency(mut self, count: usize) -> Self {
+        assert!(count > 0, "single-flight concurrency must be positive");
+        self.concurrency = count;
+        self
+    }
+
+    /// Parallel reads shared by this endpoint (default 64). Panics if zero.
+    pub fn max_concurrent_reads(mut self, count: usize) -> Self {
+        assert!(
+            count > 0,
+            "single-flight endpoint concurrency must be positive"
+        );
+        self.max_concurrent_reads = count;
+        self
+    }
+
+    /// Total time for optional reads after the write (default 100 ms).
+    /// The client may shorten this. Zero disables inline reads.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Maximum additional bytes including framing (default 256 KiB).
+    /// The mutation response limit still applies. Zero disables inline reads.
+    pub fn response_limit(mut self, bytes: usize) -> Self {
+        self.response_limit = bytes;
+        self
+    }
+}
+
 /// Configurable builder for an Axum router serving rspc procedures over HTTP + SSE.
 pub struct Endpoint<TCtx, TCtxFn, TCtxFnMarker, S> {
     procedures: Procedures<TCtx>,
@@ -331,6 +409,7 @@ pub struct Endpoint<TCtx, TCtxFn, TCtxFnMarker, S> {
     timeout: Option<Duration>,
     supervise_mutations: bool,
     max_concurrent_mutations: Option<Option<usize>>,
+    single_flight: SingleFlight,
     observer: Option<Arc<dyn CallObserver>>,
     expose_trace_id_header: bool,
     phantom: PhantomData<fn() -> (TCtxFnMarker, S)>,
@@ -346,6 +425,8 @@ struct EndpointConfig<TCtx, TCtxFn> {
     timeout: Option<Duration>,
     supervise_mutations: bool,
     mutation_limiter: EndpointMutationLimiter,
+    refresh_limiter: Arc<ConcurrencyLimiter>,
+    single_flight: SingleFlight,
     shutdown: Arc<ShutdownState>,
     observer: Option<Arc<dyn CallObserver>>,
     expose_trace_id_header: bool,
@@ -389,6 +470,7 @@ where
             timeout: None,
             supervise_mutations: false,
             max_concurrent_mutations: None,
+            single_flight: SingleFlight::default(),
             observer: None,
             expose_trace_id_header: false,
             phantom: PhantomData,
@@ -478,6 +560,12 @@ where
         self
     }
 
+    /// Configure budgets shared by eligible procedures on this endpoint.
+    pub fn single_flight(mut self, limits: SingleFlight) -> Self {
+        self.single_flight = limits;
+        self
+    }
+
     /// Attach a transport-level [`CallObserver`] (such as `rspc-tracing::TracingObserver` or
     /// `rspc-devtools::DevtoolsHandle::observer`) to receive structured telemetry for every
     /// matched procedure call, including timeouts, saturation rejections, cancellations, and
@@ -535,6 +623,10 @@ where
             timeout: self.timeout,
             supervise_mutations: self.supervise_mutations,
             mutation_limiter,
+            refresh_limiter: Arc::new(ConcurrencyLimiter::new(
+                self.single_flight.max_concurrent_reads,
+            )),
+            single_flight: self.single_flight,
             shutdown,
             observer: self.observer,
             expose_trace_id_header: self.expose_trace_id_header,
@@ -611,7 +703,7 @@ where
     let method = parts.method.clone();
 
     // ORD-01 steps 1 to 5 (pure sans-I/O check via rspc-http; runs no application code).
-    let (procedure, raw_json) = match evaluate_head(
+    let (procedure, raw_json, candidates, limits) = match evaluate_head(
         &config.prefix,
         &parts,
         &config.procedures,
@@ -628,7 +720,7 @@ where
         HeadDecision::Ready {
             procedure,
             raw_json,
-        } => (procedure, raw_json),
+        } => (procedure, raw_json, Vec::new(), config.single_flight),
         HeadDecision::ReadBody {
             procedure,
             body: mut reader,
@@ -652,34 +744,29 @@ where
                 }
             }
             match reader.finish() {
-                Ok(raw_json) => (procedure, raw_json),
+                Ok(post) => (
+                    procedure,
+                    Cow::Owned(post.input),
+                    post.candidates,
+                    config
+                        .single_flight
+                        .for_request(post.max_reads, post.timeout_ms),
+                ),
                 Err(resp) => return reject_body(resp),
             }
         }
     };
 
-    let kind = procedure.kind();
-    let context_headers = procedure.context_headers();
     let trace_id = config.alloc_trace_id();
-    let expose_trace_id = config.expose_trace_id_header;
-    let finish_json = |mut resp: Response<Body>| {
-        apply_context_headers(resp.headers_mut(), &method, context_headers);
-        attach_trace_id(resp, trace_id, expose_trace_id)
-    };
-    let unavailable = |recorder: Option<CallRecorder>| {
-        if let Some(rec) = recorder {
-            rec.finish(Some(503), CallOutcome::Unavailable, None, None);
-        }
-        finish_json(unavailable_response().map(Body::from))
-    };
     let recorder = config.observer.as_ref().and_then(|observer| {
         let (key, _) =
             lookup_procedure_with_key(&config.prefix, parts.uri.path(), &config.procedures)?;
         Some(CallRecorder {
             observer: Arc::clone(observer),
             trace_id: trace_id.unwrap_or(0),
+            parent_trace_id: None,
             key: key.clone(),
-            kind,
+            kind: procedure.kind(),
             started_at,
             input_json: Some(truncate_utf8_preview(&raw_json)),
             items_emitted: 0,
@@ -687,6 +774,199 @@ where
         })
     });
 
+    // Parse the target's headers before the context factory consumes the request parts.
+    // Keep the factory lazy so admission and header failures run no extractors.
+    let refresh = TCtxFn::REBUILD
+        .filter(|_| {
+            limits.max_reads > 0
+                && !limits.timeout.is_zero()
+                && limits.response_limit > 0
+                && !candidates.is_empty()
+        })
+        .map(|rebuild| (rebuild, parts.headers.clone()));
+    let headers = procedure.parse_context_header(&HeaderMapLookup(&parts.headers));
+    let response = run_call(
+        &config,
+        procedure,
+        raw_json,
+        headers,
+        || config.ctx_fn.exec(parts, &state),
+        recorder,
+    )
+    .await;
+    let response = match response {
+        CallResponse::Json(mut response, hints) => {
+            if let Some((rebuild, headers)) = refresh.filter(|_| !hints.is_empty()) {
+                if AssertUnwindSafe(refresh_queries(
+                    &config,
+                    procedure,
+                    RefreshPlan {
+                        candidates: &candidates,
+                        hints: &hints,
+                        limits,
+                    },
+                    rebuild,
+                    &headers,
+                    trace_id,
+                    &mut response,
+                ))
+                .catch_unwind()
+                .await
+                .is_err()
+                {
+                    tracing::error!("single-flight processing panicked");
+                }
+            }
+            apply_context_headers(response.headers_mut(), &method, procedure.context_headers());
+            response.map(Body::from)
+        }
+        CallResponse::Subscription(response) => response,
+    };
+    attach_trace_id(response, trace_id, config.expose_trace_id_header)
+}
+
+struct RefreshPlan<'a> {
+    candidates: &'a [rspc_http::Candidate],
+    hints: &'a [rspc_procedure::Invalidation],
+    limits: SingleFlight,
+}
+
+/// Reuse ordinary call admission and authorization after the write has completed.
+async fn refresh_queries<TCtx, TCtxFn>(
+    config: &EndpointConfig<TCtx, TCtxFn>,
+    procedure: &Procedure<TCtx>,
+    plan: RefreshPlan<'_>,
+    rebuild: fn(&TCtxFn) -> TCtx,
+    headers: &axum::http::HeaderMap,
+    trace_id: Option<u64>,
+    response: &mut Response<Vec<u8>>,
+) {
+    let mut budget = rspc_http::RefreshBudget::new(
+        response.body().len(),
+        procedure
+            .policy()
+            .response_limit
+            .unwrap_or(config.response_limit),
+        plan.limits.response_limit,
+    );
+    let mut shutdown = config.shutdown.subscribe();
+    let deadline = tokio::time::Instant::now() + plan.limits.timeout;
+    let mut reads = FuturesUnordered::new();
+    let mut matches = rspc_http::matching_candidates(plan.candidates, plan.hints)
+        .filter_map(|candidate| {
+            let (key, target) = config
+                .procedures
+                .get_key_value(candidate.path.join(".").as_str())?;
+            if target.kind() != ProcedureKind::Query
+                || target.policy().single_flight != Some(true)
+                || !target.context_headers().iter().all(|q| {
+                    procedure
+                        .context_headers()
+                        .iter()
+                        .any(|m| m.spec.key == q.spec.key)
+                })
+            {
+                return None;
+            }
+            Some((candidate, key, target))
+        })
+        .take(plan.limits.max_reads);
+    // The supervised write has finished and released both guards. Dropping
+    // the HTTP handler now only cancels the optional query futures.
+    while budget.remaining() > 0
+        && !config.shutdown.is_shutting_down()
+        && tokio::time::Instant::now() < deadline
+    {
+        while reads.len() < plan.limits.concurrency {
+            let Some((candidate, key, target)) = matches.next() else {
+                break;
+            };
+            let Some(permit) = config.refresh_limiter.try_acquire() else {
+                tracing::debug!(%key, "skipping single-flight query at capacity");
+                continue;
+            };
+
+            let limit = target
+                .policy()
+                .response_limit
+                .unwrap_or(config.response_limit)
+                .unwrap_or(usize::MAX)
+                .min(budget.remaining());
+            reads.push(
+                AssertUnwindSafe(async move {
+                    let _permit = permit;
+                    let target = target.clone().with_response_limit(Some(limit));
+                    let recorder = config.observer.as_ref().map(|observer| CallRecorder {
+                        observer: Arc::clone(observer),
+                        trace_id: config.alloc_trace_id().unwrap_or(0),
+                        parent_trace_id: trace_id,
+                        key: key.clone(),
+                        kind: ProcedureKind::Query,
+                        started_at: Instant::now(),
+                        input_json: Some(truncate_utf8_preview(&candidate.input)),
+                        items_emitted: 0,
+                        finished: false,
+                    });
+                    let outcome = run_call(
+                        config,
+                        &target,
+                        Cow::Borrowed(&candidate.input),
+                        target.parse_context_header(&HeaderMapLookup(headers)),
+                        || std::future::ready(Ok(rebuild(&config.ctx_fn))),
+                        recorder,
+                    )
+                    .await;
+                    (candidate.index, outcome)
+                })
+                .catch_unwind(),
+            );
+        }
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => break,
+            _ = tokio::time::sleep_until(deadline) => break,
+            next = reads.next() => match next {
+                None => break,
+                Some(Ok((index, CallResponse::Json(read, _)))) => {
+                    if !budget.append(response, &read, index) {
+                        tracing::debug!(index, "omitting single-flight result");
+                    }
+                }
+                Some(_) => tracing::warn!("single-flight query failed"),
+            }
+        }
+    }
+}
+
+/// Keep unary bytes available until the request driver commits the HTTP response.
+/// Subscription setup failures also use JSON, before the SSE stream starts.
+enum CallResponse {
+    Json(Response<Vec<u8>>, Vec<rspc_procedure::Invalidation>),
+    Subscription(Response<Body>),
+}
+
+fn unavailable(recorder: Option<CallRecorder>) -> CallResponse {
+    if let Some(rec) = recorder {
+        rec.finish(Some(503), CallOutcome::Unavailable, None, None);
+    }
+    CallResponse::Json(unavailable_response(), Vec::new())
+}
+
+/// Execute one resolved procedure. The caller owns routing and HTTP response headers.
+/// Parse headers with this target's parser. Context construction must start inside
+/// `build_context` so it runs after admission and inside the panic boundary.
+async fn run_call<TCtx, TCtxFn, Fut>(
+    config: &EndpointConfig<TCtx, TCtxFn>,
+    procedure: &Procedure<TCtx>,
+    raw_json: Cow<'_, str>,
+    headers: Result<ParsedContextHeaders, ContextHeaderFailure>,
+    build_context: impl FnOnce() -> Fut,
+    recorder: Option<CallRecorder>,
+) -> CallResponse
+where
+    Fut: Future<Output = Result<TCtx, ()>>,
+{
+    let kind = procedure.kind();
     let policy = procedure.policy();
     let effective_timeout = policy.timeout.unwrap_or(config.timeout);
     let effective_response_limit = policy.response_limit.unwrap_or(config.response_limit);
@@ -695,10 +975,8 @@ where
             .supervise_mutations
             .unwrap_or(config.supervise_mutations);
 
-    // CTX-03: parse declared context headers before mutation permits and ctx_fn.
-    let parsed_context_headers = match procedure
-        .parse_context_header(&HeaderMapLookup(&parts.headers))
-    {
+    // CTX-03: reject invalid headers before acquiring permits or polling the context.
+    let parsed_context_headers = match headers {
         Ok(parsed) => parsed,
         Err(failure) => {
             let (mut resp, mut log_err) = context_header_error_response(failure);
@@ -723,7 +1001,7 @@ where
                 };
                 rec.finish(Some(status.as_u16()), outcome, out_preview, log_err);
             }
-            return finish_json(resp.map(Body::from));
+            return CallResponse::Json(resp, Vec::new());
         }
     };
 
@@ -760,8 +1038,8 @@ where
         None
     };
 
-    // ORD-01 step 6 / ORD-03: context build, catching both sync and async panics.
-    let ctx = match AssertUnwindSafe(async { config.ctx_fn.exec(parts, &state).await })
+    // ORD-01 step 7 / ORD-03: catch both synchronous and asynchronous factory panics.
+    let ctx = match AssertUnwindSafe(async { build_context().await })
         .catch_unwind()
         .await
     {
@@ -776,22 +1054,24 @@ where
                     Some("context construction failed".to_string()),
                 );
             }
-            return finish_json(internal_error_response().map(Body::from));
+            return CallResponse::Json(internal_error_response(), Vec::new());
         }
         Err(payload) => {
-            let msg = format!(
-                "context construction panicked: {}",
-                format_panic(payload.as_ref())
-            );
-            tracing::error!(panic = %format_panic(payload.as_ref()), "context construction panicked");
+            let panic = format_panic(payload.as_ref());
+            tracing::error!(panic = %panic, "context construction panicked");
             if let Some(rec) = recorder {
-                rec.finish(Some(500), CallOutcome::Internal, None, Some(msg));
+                rec.finish(
+                    Some(500),
+                    CallOutcome::Internal,
+                    None,
+                    Some(format!("context construction panicked: {panic}")),
+                );
             }
-            return finish_json(internal_error_response().map(Body::from));
+            return CallResponse::Json(internal_error_response(), Vec::new());
         }
     };
 
-    // ORD-01 step 7 / IN-07: deserialize directly from the validated JSON text and drop input
+    // ORD-01 step 8 / IN-07: deserialize directly from the validated JSON text and drop input
     // immediately so slow calls do not retain up to `body_limit` bytes in memory.
     let mut stream = {
         let mut deserializer = serde_json::Deserializer::from_str(&raw_json);
@@ -803,55 +1083,44 @@ where
         let (resp, log_err) = handle_immediate_error_with_limit(err, effective_response_limit);
         record_json_response(recorder, &resp, log_err);
         drop_procedure_stream(stream);
-        return finish_json(resp.map(Body::from));
+        return CallResponse::Json(resp, Vec::new());
     }
 
-    // ORD-01 step 8: supervised mutations already hold their shutdown guard.
+    // ORD-01 step 9: supervised mutations already hold their shutdown guard.
     if in_flight_guard.is_none() && config.shutdown.is_shutting_down() {
         drop_procedure_stream(stream);
         return unavailable(recorder);
     }
-    match (kind, in_flight_guard) {
-        (ProcedureKind::Mutation, Some(guard)) => {
-            let (tx, rx) = oneshot::channel();
-            tokio::spawn(async move {
-                let resp = run_unary(
-                    stream,
-                    effective_response_limit,
-                    effective_timeout,
-                    recorder,
-                )
-                .await;
-                drop(mutation_permit);
-                drop(guard);
-                let _ = tx.send(resp);
-            });
-            let resp = rx
-                .await
-                .unwrap_or_else(|_| internal_error_response().map(Body::from));
-            finish_json(resp)
-        }
-        (ProcedureKind::Query | ProcedureKind::Mutation, _) => {
-            let resp = run_unary(
-                stream,
-                effective_response_limit,
-                effective_timeout,
-                recorder,
-            )
-            .await;
+    if kind == ProcedureKind::Subscription {
+        return CallResponse::Subscription(handle_subscription(
+            stream,
+            config.keep_alive,
+            effective_response_limit,
+            config.shutdown.subscribe(),
+            recorder,
+        ));
+    }
+
+    let unary = run_unary(
+        stream,
+        effective_response_limit,
+        effective_timeout,
+        recorder,
+    );
+    if let Some(guard) = in_flight_guard {
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let response = unary.await;
             drop(mutation_permit);
-            finish_json(resp)
-        }
-        (ProcedureKind::Subscription, _) => {
-            let resp = handle_subscription(
-                stream,
-                config.keep_alive,
-                effective_response_limit,
-                config.shutdown.subscribe(),
-                recorder,
-            );
-            attach_trace_id(resp, trace_id, expose_trace_id)
-        }
+            drop(guard);
+            let _ = tx.send(response);
+        });
+        rx.await
+            .unwrap_or_else(|_| CallResponse::Json(internal_error_response(), Vec::new()))
+    } else {
+        let response = unary.await;
+        drop(mutation_permit);
+        response
     }
 }
 
@@ -860,7 +1129,7 @@ async fn run_unary(
     response_limit: Option<usize>,
     timeout: Option<Duration>,
     mut recorder: Option<CallRecorder>,
-) -> Response<Body> {
+) -> CallResponse {
     let mut collector = UnaryCollector::with_response_limit(response_limit)
         .with_invalidations(stream.take_invalidations());
     let deadline = timeout.map(|dur| tokio::time::Instant::now() + dur);
@@ -873,7 +1142,7 @@ async fn run_unary(
                     if let Some(rec) = recorder.take() {
                         rec.finish(Some(504), CallOutcome::Timeout, None, None);
                     }
-                    return timeout_response().map(Body::from);
+                    return CallResponse::Json(timeout_response(), Vec::new());
                 }
             },
             None => stream.next().await,
@@ -882,13 +1151,14 @@ async fn run_unary(
             UnaryStep::PollEnd => continue,
             UnaryStep::Respond {
                 response,
+                invalidations,
                 log_error,
             } => {
                 // ORD-03 / CANCEL-01: drop the procedure promptly, but contain a panic from an
                 // application `Drop` impl so the decided response is still sent.
                 drop_procedure_stream(stream);
                 record_json_response(recorder.take(), &response, log_error);
-                return response.map(Body::from);
+                return CallResponse::Json(response, invalidations);
             }
         }
     }
@@ -1055,6 +1325,132 @@ mod tests {
         fn drop(&mut self) {
             panic!("TOP_SECRET_DISCONNECT_DROP_PANIC");
         }
+    }
+
+    #[tokio::test]
+    async fn saturated_refresh_pool_skips_work_and_disconnect_releases_read_permits() {
+        use rspc::ProcedureExt;
+
+        fn wait() -> rspc::Query<(), (), (), String> {
+            rspc::Procedure::builder::<String>()
+                .query(|(), _: ()| async { std::future::pending().await })
+        }
+        let (procedures, _) = rspc::Router::new()
+            .single_flight(true)
+            .register("wait", wait)
+            .procedure(
+                "write",
+                rspc::Procedure::builder::<String>().mutation_with_invalidation(
+                    |(), _: (), changes| async move {
+                        changes.invalidate(wait.at(())).unwrap();
+                        Ok(())
+                    },
+                ),
+            )
+            .build()
+            .unwrap();
+        let (config, _) = Endpoint::<_, _, _, ()>::new(procedures, || ())
+            .supervise_mutations(false)
+            .single_flight(SingleFlight::new().max_concurrent_reads(1))
+            .build_config("/rpc");
+        assert_eq!(config.refresh_limiter.limit(), 1);
+        let request = || {
+            Request::post("/rpc/write")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"input":null,"refresh":[{"path":["wait"],"input":null}]}"#,
+                ))
+                .unwrap()
+        };
+        let permits: Vec<_> = (0..config.refresh_limiter.limit())
+            .map(|_| config.refresh_limiter.try_acquire().unwrap())
+            .collect();
+        let response = handle_request(request(), (), config.clone())
+            .now_or_never()
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            body.as_ref(),
+            br#"{"type":"ok","data":null,"invalidations":[{"path":["wait"],"input":null}]}"#
+        );
+        drop(permits);
+
+        let mut pending = Box::pin(handle_request(request(), (), config.clone()));
+        assert!(pending.as_mut().now_or_never().is_none());
+        assert_eq!(config.refresh_limiter.active(), 1);
+        drop(pending);
+        assert_eq!(config.refresh_limiter.active(), 0);
+    }
+
+    #[tokio::test]
+    async fn resolved_calls_build_independent_contexts_and_release_mutation_guards() {
+        use rspc::{middleware::Layer, ContextHeader, ContextHeaderError};
+
+        struct Root(usize);
+        struct Tenant(String);
+        impl ContextHeader for Tenant {
+            const KEY: &'static str = "tenant";
+            const HEADER: &'static str = "x-tenant";
+
+            fn parse(value: &str) -> Result<Self, ContextHeaderError> {
+                Ok(Self(value.to_owned()))
+            }
+        }
+
+        let (procedures, _) = rspc::Router::<Root>::new()
+            .procedure(
+                "write",
+                rspc::Procedure::builder::<String>()
+                    .mutation(|_: Root, _: ()| async move { Ok(()) }),
+            )
+            .procedure(
+                "read",
+                rspc::Procedure::builder::<String>()
+                    .with(Layer::<Root, String, Tenant, Infallible>::map(
+                        |ctx, tenant| async move { Ok(format!("{}-{}", tenant.0, ctx.0)) },
+                    ))
+                    .query(|name, _: ()| async move { Ok(name) }),
+            )
+            .build()
+            .unwrap();
+        let next = Arc::new(AtomicUsize::new(0));
+        let (config, shutdown) = Endpoint::<_, _, _, ()>::new(procedures, move || {
+            Root(next.fetch_add(1, Ordering::Relaxed))
+        })
+        .supervise_mutations(true)
+        .max_concurrent_mutations(Some(1))
+        .build_config("");
+
+        // No HTTP request or URI. Each target must use its own context and header chain.
+        let call = async |key: &str, headers: &axum::http::HeaderMap| {
+            let procedure = config.procedures.get(key).unwrap();
+            let response = run_call(
+                &config,
+                procedure,
+                Cow::Borrowed("null"),
+                procedure.parse_context_header(&HeaderMapLookup(headers)),
+                || std::future::ready(Ok((config.ctx_fn)())),
+                None,
+            )
+            .await;
+            let CallResponse::Json(response, _) = response else {
+                panic!("expected unary response")
+            };
+            response
+        };
+        let mut headers = axum::http::HeaderMap::new();
+        let write = call("write", &headers).await;
+        assert_eq!(write.status(), StatusCode::OK);
+        assert_eq!(shutdown.in_flight_mutations(), 0);
+        assert_eq!(config.mutation_limiter_for(true).unwrap().active(), 0);
+        assert_eq!(
+            call("read", &headers).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        headers.insert("x-tenant", HeaderValue::from_static("acme"));
+        let read = call("read", &headers).await;
+        assert_eq!(read.body(), br#"{"type":"ok","data":"acme-1"}"#);
     }
 
     #[test]

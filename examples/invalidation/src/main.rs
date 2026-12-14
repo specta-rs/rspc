@@ -1,7 +1,7 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use rspc::{Mutation, Procedure, ProcedureExt, Query, Router};
-use rspc_axum::Endpoint;
+use rspc_axum::{Endpoint, SingleFlight};
 use tokio::{net::TcpListener, sync::RwLock};
 
 #[derive(Clone, serde::Serialize, specta::Type)]
@@ -59,6 +59,7 @@ fn complete() -> Mutation<Todos, u32, (), String> {
 #[tokio::main]
 async fn main() {
     let router = Router::new()
+        .single_flight(true)
         .register("get", get)
         .register("list", list)
         .register("complete", complete);
@@ -71,7 +72,13 @@ async fn main() {
         Todo { id: 1, done: false },
         Todo { id: 2, done: false },
     ]));
-    let app = Endpoint::new(procedures, move || todos.clone()).mount("/rspc");
+    let app = Endpoint::new(procedures, move || todos.clone())
+        .single_flight(
+            SingleFlight::new()
+                .max_reads(2)
+                .timeout(Duration::from_millis(250)),
+        )
+        .mount("/rspc");
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     println!("http://{}/rspc", listener.local_addr().unwrap());
     axum::serve(listener, app).await.unwrap();

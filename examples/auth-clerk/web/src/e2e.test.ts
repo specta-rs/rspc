@@ -4,8 +4,12 @@ import {
 	RspcFrameworkError,
 	RspcMiddlewareError,
 } from "@rspc/client";
-import { MutationObserver, QueryClient } from "@tanstack/react-query";
-import { describe, expect, it } from "vitest";
+import {
+	MutationObserver,
+	QueryClient,
+	QueryObserver,
+} from "@tanstack/react-query";
+import { describe, expect, it, vi } from "vitest";
 import { setupRustServer } from "../../../../packages/client/test/rust-server";
 import type { AppError, ClerkAuthError } from "./bindings";
 import { clerkAuthContext } from "./clerk-auth";
@@ -117,16 +121,40 @@ describe("E2E: Clerk RS256 JWKS + ContextHeader + TanStack Query", () => {
 			queryClient,
 			rspc.me.updateBio.mutationOptions(),
 		);
+		const watch = (context: typeof alice) =>
+			new QueryObserver(
+				queryClient,
+				rspc.me.profile.queryOptions({ context, staleTime: Infinity }),
+			).subscribe(() => {});
+		const stopAlice = watch(alice);
+		const stopBob = watch(bob);
+		const calls = async () =>
+			(await fetch(new URL("/calls", harness.url))).json();
+		await calls();
+		const before = tokenCalls;
+		const requests = vi.spyOn(globalThis, "fetch");
 		const updated = await updateBio.mutate({
 			input: "Building with rspc + Clerk",
 			context: alice,
 		});
+		expect(requests).toHaveBeenCalledOnce();
+		expect(requests.mock.calls[0]?.[1]?.method).toBe("POST");
+		requests.mockRestore();
+		expect(tokenCalls - before).toBe(1);
+		const trace = await calls();
+		expect(trace).toEqual([
+			["me.updateBio", expect.any(Number), null],
+			["me.profile", expect.any(Number), trace[0][1]],
+		]);
+		stopAlice();
+		stopBob();
 		expect(updated.bio).toBe("Building with rspc + Clerk");
 		const profileState = (context: typeof alice) =>
 			queryClient.getQueryState(rspc.me.profile.queryKey({ context }));
-		expect(profileState(alice)?.isInvalidated).toBe(true);
+		expect(profileState(alice)?.isInvalidated).toBe(false);
 		expect(profileState(bob)?.isInvalidated).toBe(false);
-		expect((await fetchProfile(alice)).bio).toBe(updated.bio);
+		expect(profileState(alice)?.data).toEqual(updated);
+		expect(profileState(bob)?.data).toEqual(bobProfile);
 
 		const domain = await rejection(
 			updateBio.mutate({ input: "x".repeat(200), context: alice }),

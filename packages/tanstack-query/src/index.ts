@@ -1,9 +1,10 @@
 import {
 	type Client,
 	type ContextHeaderValue,
+	clientRuntime,
 	extractContextIds,
-	type Invalidation,
 	type Procedures,
+	singleFlightEnabled,
 	traverseClient,
 } from "@rspc/client";
 import {
@@ -13,7 +14,7 @@ import {
 	type QueryFunctionContext,
 	type SkipToken,
 } from "@tanstack/query-core";
-import { invalidateQueries } from "./invalidation";
+import { executeMutation, markQuery } from "./invalidation";
 import {
 	buildInfiniteQueryKey,
 	buildMutationKey,
@@ -166,6 +167,22 @@ function subscriptionToAsyncIterable<T>(
 	};
 }
 
+// Empty options and empty header collections do not change the request.
+function hasOverrides(opts?: RspcCallOptions) {
+	if (opts?.method !== undefined) return true;
+	const headers = opts?.headers;
+	if (!headers) return false;
+	if (Array.isArray(headers)) return headers.length > 0;
+	if (typeof headers.forEach === "function") {
+		let present = false;
+		headers.forEach(() => {
+			present = true;
+		});
+		return present;
+	}
+	return Object.keys(headers).length > 0;
+}
+
 /**
  * Create framework-agnostic TanStack Query v5 option builders (`queryOptions`,
  * `infiniteQueryOptions`, `mutationOptions`, `streamedQueryOptions`, `queryKey`,
@@ -178,6 +195,27 @@ export function createTanstackQueryUtils<P extends Procedures>(
 	client: Client<P>,
 	options?: CreateTanstackQueryUtilsOptions,
 ): TanstackQueryUtils<P> {
+	const runtime = clientRuntime(client);
+	const policy = options?.singleFlight;
+	const { maxReads, maxCandidates, timeoutMs } =
+		typeof policy === "object" ? policy : {};
+	const limits = { maxReads, maxCandidates, timeoutMs };
+	const enabled =
+		policy === true ||
+		maxReads !== undefined ||
+		maxCandidates !== undefined ||
+		timeoutMs !== undefined;
+	const manifest =
+		enabled && singleFlightEnabled(limits) ? runtime.singleFlight : undefined;
+	const includes = (
+		paths: readonly (readonly string[])[] | undefined,
+		path: readonly string[],
+	) =>
+		!!paths?.some(
+			(parts) =>
+				parts.length === path.length &&
+				parts.every((part, i) => part === path[i]),
+		);
 	const baseKey =
 		options?.baseKey !== undefined
 			? [...options.baseKey]
@@ -289,27 +327,31 @@ export function createTanstackQueryUtils<P extends Procedures>(
 						`infiniteQueryOptions at "${path.join(".")}" requires an options object`,
 					);
 				}
-				const { input, rspc, context, ...rest } = opts ?? {};
+				const { input, rspc, context, singleFlight, ...rest } = opts ?? {};
 				const buildInput = input as (pageParam: unknown) => unknown;
 				const initialInput = infinite
 					? buildInput(rest.initialPageParam)
 					: input;
 				const ids = extractContextIds(context);
-				return {
-					...rest,
-					queryKey: buildKey(baseKey, path, initialInput, false, ids),
-					queryFn: (ctx: QueryFunctionContext) => {
-						const signal = ctx.signal;
-						const page = infinite ? ctx.pageParam : undefined;
-						const proc = traverseClient(client, path) as QueryMethod;
-						return proc.query(
-							infinite ? buildInput(page) : input,
-							context !== undefined
-								? { ...rspc, context, signal }
-								: { ...rspc, signal },
-						);
-					},
+				const queryKey = buildKey(baseKey, path, initialInput, false, ids);
+				const queryFn = (ctx: QueryFunctionContext) => {
+					const proc = traverseClient(client, path) as QueryMethod;
+					return proc.query(
+						infinite ? buildInput(ctx.pageParam) : input,
+						context !== undefined
+							? { ...rspc, context, signal: ctx.signal }
+							: { ...rspc, signal: ctx.signal },
+					);
 				};
+				if (
+					!infinite &&
+					singleFlight !== false &&
+					includes(manifest?.queries, path) &&
+					!hasOverrides(rspc)
+				) {
+					markQuery(queryFn, { runtime, key: queryKey, context, path });
+				}
+				return { ...rest, queryKey, queryFn };
 			}
 
 			case "mutationKey":
@@ -320,8 +362,17 @@ export function createTanstackQueryUtils<P extends Procedures>(
 				const {
 					rspc: rspcOpts,
 					context: _ignoredContext,
+					singleFlight,
 					...rest
 				} = opts ?? {};
+				const offer =
+					singleFlight !== false &&
+					includes(manifest?.mutations, path) &&
+					!hasOverrides(rspcOpts);
+				const nonInvalidating = includes(
+					runtime.singleFlight?.nonInvalidatingMutations,
+					path,
+				);
 				return {
 					...rest,
 					mutationKey: buildMutationKey(baseKey, path),
@@ -329,20 +380,33 @@ export function createTanstackQueryUtils<P extends Procedures>(
 						variables?: CallFields,
 						mutation?: MutationFunctionContext,
 					) => {
-						const proc = traverseClient(client, path) as {
-							mutate: (input: unknown, callOpts?: unknown) => Promise<unknown>;
-						};
 						const input = variables?.input;
 						const context = variables?.context;
 						const callOpts =
 							context !== undefined ? { ...rspcOpts, context } : rspcOpts;
-						if (!mutation) return proc.mutate(input, callOpts);
-						const ids = extractContextIds(context);
-						return proc.mutate(input, {
-							...callOpts,
-							onInvalidate: (hints: readonly Invalidation[]) =>
-								invalidateQueries(mutation.client, baseKey, ids, hints),
-						});
+						if (!mutation)
+							return runtime
+								.mutation(path, input, callOpts)
+								.then((result) => result.data);
+						return executeMutation(
+							runtime,
+							mutation.client,
+							baseKey,
+							context,
+							offer
+								? limits
+								: nonInvalidating
+									? "nonInvalidating"
+									: "invalidate",
+							(refresh) =>
+								runtime.mutation(
+									path,
+									input,
+									refresh.length
+										? { ...callOpts, ...limits, refresh }
+										: callOpts,
+								),
+						);
 					},
 				};
 			}

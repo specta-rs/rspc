@@ -427,13 +427,17 @@ function executeSubscription(
 export function tauriTransport(): Transport {
 	return {
 		query(path, input, opts) {
-			return executeUnary(path, input, opts);
+			return executeUnary(path.join("."), input, opts);
 		},
-		mutation(path, input, opts) {
-			return executeUnary(path, input, opts);
+		async mutation(path, input, opts) {
+			return {
+				data: await executeUnary(path.join("."), input, opts),
+				invalidations: [],
+				refreshed: [],
+			};
 		},
 		subscription(path, input, opts) {
-			return executeSubscription(path, input, opts);
+			return executeSubscription(path.join("."), input, opts);
 		},
 	};
 }

@@ -33,12 +33,12 @@ const PAYLOAD_TOO_LARGE_JSON: &str =
     r#"{"type":"failure","code":"PayloadTooLarge","message":"request body too large"}"#;
 
 #[derive(Serialize)]
-pub(crate) struct OkEnvelope<T: Serialize> {
+pub(crate) struct OkEnvelope<'a, T: Serialize> {
     #[serde(rename = "type")]
     pub(crate) kind: &'static str,
     pub(crate) data: T,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub(crate) invalidations: Vec<rspc_procedure::Invalidation>,
+    #[serde(skip_serializing_if = "<[rspc_procedure::Invalidation]>::is_empty")]
+    pub(crate) invalidations: &'a [rspc_procedure::Invalidation],
 }
 
 #[derive(Serialize)]
@@ -298,6 +298,8 @@ pub enum UnaryStep {
     /// `response`.
     Respond {
         response: Response<Vec<u8>>,
+        /// The exact hints serialized into a confirmed success, empty on all failures.
+        invalidations: Vec<rspc_procedure::Invalidation>,
         /// Populated for `500 Internal` responses so the driver can log the cause (`ENV-06`).
         log_error: Option<String>,
     },
@@ -309,6 +311,7 @@ pub enum UnaryStep {
 #[derive(Debug, Default)]
 pub struct UnaryCollector {
     first_ok: Option<Vec<u8>>,
+    hints: Vec<rspc_procedure::Invalidation>,
     invalidations: Option<rspc_procedure::Invalidations>,
     max_response_bytes: Option<usize>,
 }
@@ -323,6 +326,7 @@ impl UnaryCollector {
     pub fn with_response_limit(max_response_bytes: Option<usize>) -> Self {
         Self {
             first_ok: None,
+            hints: Vec::new(),
             invalidations: None,
             max_response_bytes,
         }
@@ -340,9 +344,11 @@ impl UnaryCollector {
             return match item {
                 None => UnaryStep::Respond {
                     response: json_response(false, StatusCode::OK, None, first_bytes),
+                    invalidations: std::mem::take(&mut self.hints),
                     log_error: None,
                 },
                 Some(_) => UnaryStep::Respond {
+                    invalidations: Vec::new(),
                     response: internal_error_response(),
                     log_error: Some("query or mutation yielded more than one item".to_string()),
                 },
@@ -351,6 +357,7 @@ impl UnaryCollector {
 
         match item {
             None => UnaryStep::Respond {
+                invalidations: Vec::new(),
                 response: internal_error_response(),
                 log_error: Some("query or mutation yielded zero items".to_string()),
             },
@@ -358,6 +365,7 @@ impl UnaryCollector {
                 let (response, log_error) =
                     procedure_error_response(err, self.max_response_bytes, "procedure failed");
                 UnaryStep::Respond {
+                    invalidations: Vec::new(),
                     response,
                     log_error,
                 }
@@ -365,19 +373,21 @@ impl UnaryCollector {
             Some(Ok(out)) => {
                 let Some(ser) = out.as_serialize() else {
                     return UnaryStep::Respond {
+                        invalidations: Vec::new(),
                         response: internal_error_response(),
                         log_error: Some("procedure yielded non-serializable output".to_string()),
                     };
                 };
+                self.hints = self
+                    .invalidations
+                    .take()
+                    .map(|queue| queue.take())
+                    .unwrap_or_default();
                 match serialize_vec_checked(
                     &OkEnvelope {
                         kind: "ok",
                         data: ser,
-                        invalidations: self
-                            .invalidations
-                            .take()
-                            .map(|queue| queue.take())
-                            .unwrap_or_default(),
+                        invalidations: &self.hints,
                     },
                     self.max_response_bytes,
                 ) {
@@ -386,6 +396,7 @@ impl UnaryCollector {
                         UnaryStep::PollEnd
                     }
                     Err(reason) => UnaryStep::Respond {
+                        invalidations: Vec::new(),
                         response: internal_error_response(),
                         log_error: Some(format!("failed to serialize procedure output: {reason}")),
                     },
@@ -488,5 +499,80 @@ pub fn format_procedure_error(err: &ProcedureError) -> String {
             format!("panic: {}", format_panic(payload.as_ref()))
         }
         other => format!("{other:?}"),
+    }
+}
+
+/// Default aggregate optional output cap, including framing, independent of LIM-02.
+pub const DEFAULT_REFRESH_OUTPUT_LIMIT: usize = 256 * 1024;
+
+pub struct RefreshBudget {
+    remaining: usize,
+    first: bool,
+}
+
+impl RefreshBudget {
+    pub fn new(base_bytes: usize, limit: Option<usize>, refresh_limit: usize) -> Self {
+        Self {
+            remaining: limit
+                .unwrap_or(usize::MAX)
+                .saturating_sub(base_bytes)
+                .min(refresh_limit),
+            first: true,
+        }
+    }
+
+    pub fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    /// Append a complete successful query to a confirmed mutation. Never reserialize
+    /// the base or partially extend it when a result cannot fit.
+    pub fn append(
+        &mut self,
+        base: &mut Response<Vec<u8>>,
+        read: &Response<Vec<u8>>,
+        index: usize,
+    ) -> bool {
+        #[derive(serde::Deserialize)]
+        struct Success<'a> {
+            #[serde(rename = "type")]
+            kind: &'a str,
+            #[serde(borrow)]
+            data: &'a serde_json::value::RawValue,
+        }
+        if read.status() != StatusCode::OK || base.status() != StatusCode::OK {
+            return false;
+        }
+        let Ok(result) = serde_json::from_slice::<Success>(read.body()) else {
+            return false;
+        };
+        if result.kind != "ok" {
+            return false;
+        }
+        let first = self.first;
+        if !base.body().ends_with(if first { b"}" } else { b"]}" }) {
+            return false;
+        }
+        let prefix = if first { r#","refreshed":["# } else { "," };
+        let entry = format!(r#"{prefix}{{"index":{index},"data":"#);
+        let extra = entry.len() + result.data.get().len() + 1 + usize::from(first);
+        if extra > self.remaining {
+            return false;
+        }
+        self.first = false;
+        self.remaining -= extra;
+        let bytes = base.body_mut();
+        bytes.truncate(bytes.len() - if first { 1 } else { 2 });
+        bytes.extend_from_slice(entry.as_bytes());
+        bytes.extend_from_slice(result.data.get().as_bytes());
+        bytes.extend_from_slice(b"}]}");
+        let len = bytes.len();
+        base.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+        base.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(JSON_PRIVATE_CACHE_CONTROL),
+        );
+        true
     }
 }

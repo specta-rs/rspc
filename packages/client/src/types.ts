@@ -67,9 +67,35 @@ export interface Invalidation {
 	readonly input?: unknown;
 }
 
-export interface MutationCallOptions extends CallOptions {
-	/** Called once for a successful mutation carrying invalidation hints (INV-01). */
-	onInvalidate?: (hints: readonly Invalidation[]) => void | Promise<void>;
+export interface RefreshRequest {
+	readonly path: readonly string[];
+	readonly input: unknown;
+}
+
+export interface SingleFlightOptions {
+	/** Maximum distinct query inputs sent to the server (protocol ceiling 32). */
+	maxCandidates?: number | undefined;
+	/** Total optional read time after the write. Cannot extend the server deadline. */
+	timeoutMs?: number | undefined;
+	/** Request at most this many matching reads. Zero skips all offers. */
+	maxReads?: number | undefined;
+}
+
+export interface MutationCallOptions extends CallOptions, SingleFlightOptions {
+	refresh?: readonly RefreshRequest[];
+}
+
+export interface MutationResult<T = unknown> {
+	readonly data: T;
+	readonly invalidations: readonly Invalidation[];
+	readonly refreshed: readonly { index: number; data: unknown }[];
+}
+
+export interface SingleFlight {
+	readonly queries: readonly (readonly string[])[];
+	readonly mutations: readonly (readonly string[])[];
+	/** Only explicit entries may bypass overlap tracking. */
+	readonly nonInvalidatingMutations?: readonly (readonly string[])[];
 }
 
 export interface SubscriptionObserver<
@@ -88,20 +114,26 @@ export interface SubscriptionOptions<TValue, TError, TMiddlewareError = never>
 		CallOptions {}
 
 export interface Transport {
-	query(path: string, input: unknown, opts?: CallOptions): Promise<unknown>;
+	query(
+		path: readonly string[],
+		input: unknown,
+		opts?: CallOptions,
+	): Promise<unknown>;
 	mutation(
-		path: string,
+		path: readonly string[],
 		input: unknown,
 		opts?: MutationCallOptions,
-	): Promise<unknown>;
+	): Promise<MutationResult>;
 	subscription(
-		path: string,
+		path: readonly string[],
 		input: unknown,
 		opts?: SubscriptionOptions<unknown, unknown, unknown>,
 	): Unsubscribable;
 }
 
 export interface HttpTransportOptions {
+	/** Trim optional offers to a known intermediary limit, in UTF-8 bytes. */
+	maxRequestBytes?: number;
 	/** Base URL where the rspc endpoint is mounted, e.g. "/rspc" or "https://api.example.com/rspc". */
 	url: string;
 	/** Custom fetch implementation. Defaults to `globalThis.fetch`, looked up on each call (CLIENT-11). */

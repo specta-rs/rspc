@@ -164,18 +164,43 @@ changes.invalidate_all(list.reference()).map_err(|e| e.to_string())?;
 
 | Target | What happens in the [todo example](examples/invalidation) |
 | --- | --- |
-| `get.at(id)` | The active detail for todo 1 refetches immediately. Todo 2 stays fresh. |
+| `get.at(id)` | The response includes the active detail for todo 1. Todo 2 stays fresh. |
 | `list.reference()` | Both inactive lists become stale. Each refreshes on its next read. |
 
 The [TanStack Query adapter](packages/tanstack-query/README.md#mutation-invalidation)
-applies these hints automatically. With the plain client, pass an
-`onInvalidate` callback to handle them yourself.
+applies these hints automatically. To include active queries in the same
+HTTP response, enable `.single_flight(true)` on the Rust router and opt in
+on the adapter. The generated `rpc` metadata alone leaves this off.
 
 ```ts
-await client.todos.complete.mutate(1, {
-  onInvalidate: (hints) => console.log(hints),
-});
+import { rpc, type Procedures } from "./bindings";
+
+const client = createClient<Procedures>({ transport: httpTransport({ url: "/rspc" }), ...rpc });
+const api = createTanstackQueryUtils(client, { singleFlight: { maxReads: 6 } });
 ```
+
+Use `singleFlight: true` to accept server defaults. In Axum, configure
+`Endpoint::single_flight` with `rspc_axum::SingleFlight`. Clients can send
+fewer inputs with `maxCandidates`, request fewer matching reads with
+`maxReads` or shorten the read deadline with `timeoutMs`. Remaining matches
+still refetch. See the [limits and examples](packages/tanstack-query/README.md#single-flight-mutations).
+
+A plain client opts in per call through `.execute()` with `refresh`. The usual
+`.mutate()` returns the declared output alone.
+
+```ts
+const { data, invalidations, refreshed } = await client.todos.complete.execute(1, {
+  refresh: [client.todos.get.at(1), client.todos.list.at(false)],
+  maxReads: 1,
+});
+// refreshed[0] is Todo | undefined. Missing results fall back to the hints.
+```
+
+Enable this only where the write commits before returning and each query
+authorizes its own read. Axum requires a zero-argument context factory for
+inline reads. Request extractors still work with ordinary invalidation.
+Deploy the server and client together because [HTTP v2](PROTOCOL.md)
+wraps every POST input, including POST queries and subscriptions.
 
 Rust checks `get.at(id)` against the query's input type without running the
 query. Both invalidation methods return a `Result` because a target might be

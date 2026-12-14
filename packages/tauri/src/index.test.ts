@@ -57,7 +57,7 @@ function subscribe() {
 	const errors: unknown[] = [];
 	const data: unknown[] = [];
 
-	const sub = tauriTransport().subscription("users.live", null, {
+	const sub = tauriTransport().subscription(["users", "live"], null, {
 		onStarted: () => {
 			events.push("started");
 		},
@@ -141,7 +141,7 @@ describe("tauriTransport unary calls", () => {
 
 		const outcome = await Promise.race([
 			tauriTransport()
-				.query("missing", null)
+				.query(["missing"], null)
 				.then(
 					() => "resolved",
 					(err) => err,
@@ -158,7 +158,7 @@ describe("tauriTransport unary calls", () => {
 		invokeMock.mockResolvedValue({ type: "started" });
 		invokeMock.mockReturnValueOnce(start.promise);
 
-		const result = tauriTransport().query("version", null);
+		const result = tauriTransport().query(["version"], null);
 		const channel = channels.at(-1);
 		channel?.onmessage({ code: 200, value: "0.5.0" });
 		start.resolve({ type: "started" });

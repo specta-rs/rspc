@@ -114,6 +114,7 @@ pub fn build_router() -> Router<AppCtx> {
     );
 
     let me = Router::<AppCtx>::new()
+        .single_flight(true)
         .register("profile", profile)
         .procedure(
             "updateBio",

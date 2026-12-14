@@ -11,7 +11,7 @@ mod endpoint;
 mod extractors;
 
 pub use endpoint::{
-    endpoint, Endpoint, ShutdownHandle, DEFAULT_BODY_LIMIT, DEFAULT_KEEP_ALIVE,
+    endpoint, Endpoint, ShutdownHandle, SingleFlight, DEFAULT_BODY_LIMIT, DEFAULT_KEEP_ALIVE,
     DEFAULT_MAX_CONCURRENT_MUTATIONS, DEFAULT_RESPONSE_LIMIT,
 };
 pub use extractors::TCtxFunc;

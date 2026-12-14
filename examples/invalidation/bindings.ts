@@ -12,3 +12,7 @@ export type Procedures = {
 		list: { kind: "query", input: boolean, output: Todo[], error: string },
 	},
 }
+
+export const rpc = {
+	singleFlight: { queries: [["todos","get"],["todos","list"]], mutations: [["todos","complete"]] },
+} as const;

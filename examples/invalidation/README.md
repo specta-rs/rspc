@@ -18,8 +18,20 @@ It keeps the first todo active with a `QueryObserver` and calls
 
 | Rust target | What the client observes |
 | --- | --- |
-| `get.at(1)` | Todo 1 refetches immediately. Todo 2 stays fresh. |
+| `get.at(1)` | The mutation response includes the updated todo 1. Todo 2 stays fresh. |
 | `list.reference()` | Both the open and completed lists become stale. On the next read, todo 1 has moved from open to completed. |
+
+The second write runs with only the open list mounted. The response carries
+that filtered list. The completed list and second detail become stale.
+Each write takes exactly one POST. Rust enables the procedures with
+`.single_flight(true)` and gives Axum a budget of two matching reads
+in 250 ms via `SingleFlight`. The adapter offers up to eight candidates
+and requests at most one matching read in 150 ms.
+
+Finally, the plain client requests four queries when completing todo 2
+again. The server skips the unrelated detail for todo 1 before counting
+reads. Asking for one returns one. Asking for eight returns two, the
+server limit. Both responses still contain both invalidation hints.
 
 The server regenerates `bindings.ts` at startup. After changing a procedure,
 rerun the test and run `pnpm --filter @rspc/examples-invalidation typecheck`.

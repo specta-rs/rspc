@@ -73,6 +73,16 @@ function jsonResponse(body: unknown, status = 200): Response {
 }
 
 describe("@rspc/tanstack-query runtime behavior", () => {
+	it("explains when a wrapper hides the rspc client runtime", () => {
+		const wrapped = new Proxy(testClient(vi.fn()), {
+			get: (target, key) =>
+				typeof key === "symbol" ? undefined : Reflect.get(target, key),
+		});
+		expect(() => createTanstackQueryUtils(wrapped)).toThrow(
+			/createClient.*symbol/,
+		);
+	});
+
 	it("fetches, caches, tags, and invalidates queries hierarchically without affecting unrelated queries (I6)", async () => {
 		let getCalls = 0;
 		const fetchMock: FetchLike = async (url) => {
@@ -305,7 +315,7 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 
 	it("executes mutationOptions and propagates typed RspcError", async () => {
 		const client = testClient(async (_url, init) => {
-			const body = JSON.parse(init?.body ?? "null") as { name: string };
+			const body = JSON.parse(init?.body ?? "null").input as { name: string };
 			if (!body.name) {
 				return jsonResponse(
 					{ type: "error", error: { code: "EmptyName" } },
@@ -710,7 +720,7 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
 				});
 			}
 			if (url.includes("/ctx.update")) {
-				const body = JSON.parse(String(init?.body)) as { name: string };
+				const body = JSON.parse(String(init?.body)).input as { name: string };
 				return jsonResponse({
 					type: "ok",
 					data: `${auth}:${body.name}`,
@@ -725,7 +735,7 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
 			if (url.includes("/publicEchoEnvelope")) {
 				return jsonResponse({
 					type: "ok",
-					data: JSON.parse(String(init?.body)),
+					data: JSON.parse(String(init?.body)).input,
 				});
 			}
 			return jsonResponse({ type: "ok", data: "public" });
@@ -1144,4 +1154,479 @@ describe("server-directed invalidation", () => {
 			cache.clear();
 		}
 	});
+});
+
+describe("single-flight cache reconciliation", () => {
+	const singleFlight = {
+		queries: [["version"]],
+		mutations: [["users", "reset"]],
+		nonInvalidatingMutations: [["newsletter", "subscribe"]],
+	};
+	const reply = (value: string) =>
+		jsonResponse({
+			type: "ok",
+			data: true,
+			invalidations: [{ path: ["version"] }],
+			refreshed: [{ index: 0, data: value }],
+		});
+
+	function setup() {
+		const writes: {
+			body: { refresh?: unknown[] };
+			finish: (value: Response) => void;
+		}[] = [];
+		let reads = 0;
+		const client = createClient<TestProcedures>({
+			singleFlight,
+			transport: httpTransport({
+				url: "/rpc",
+				fetch: async (_, init) => {
+					if (init?.method === "GET")
+						return jsonResponse({ type: "ok", data: `refetch-${++reads}` });
+					return new Promise<Response>((finish) =>
+						writes.push({ body: JSON.parse(String(init?.body)), finish }),
+					);
+				},
+			}),
+		});
+		const api = createTanstackQueryUtils(client, { singleFlight: true });
+		const cache = new QueryClient({
+			defaultOptions: { queries: { staleTime: Infinity } },
+		});
+		const query = api.version.queryOptions();
+		const key = query.queryKey;
+		cache.setQueryData(key, "initial");
+		const stop = new QueryObserver(cache, query).subscribe(() => {});
+		const write = (disabled = false) =>
+			new MutationObserver(
+				cache,
+				createTanstackQueryUtils(client, {
+					singleFlight: true,
+				}).users.reset.mutationOptions(disabled ? { singleFlight: false } : {}),
+			).mutate();
+		const subscribe = () =>
+			new MutationObserver(
+				cache,
+				api.newsletter.subscribe.mutationOptions(),
+			).mutate({ input: { email: "user@example.org" } });
+		return { writes, cache, key, stop, write, subscribe };
+	}
+
+	it("requires both manifest and adapter consent and keeps ordinary refetches", async () => {
+		for (const [metadata, policy, inline] of [
+			[true, undefined, false],
+			[true, false, false],
+			[true, { maxReads: 0 }, false],
+			[true, { maxCandidates: 0 }, false],
+			[true, { timeoutMs: 0 }, false],
+			[false, true, false],
+			[true, { maxReads: 1 }, true],
+		] as const) {
+			const posts: unknown[] = [];
+			const client = createClient<TestProcedures>({
+				...(metadata ? { singleFlight } : {}),
+				transport: httpTransport({
+					url: "/rpc",
+					fetch: async (_, init) => {
+						if (init?.method === "GET")
+							return jsonResponse({ type: "ok", data: "refetch" });
+						posts.push(JSON.parse(String(init?.body)));
+						return reply("inline");
+					},
+				}),
+			});
+			const api = createTanstackQueryUtils(client, { singleFlight: policy });
+			const cache = new QueryClient({
+				defaultOptions: { queries: { staleTime: Infinity } },
+			});
+			const query = api.version.queryOptions();
+			cache.setQueryData(query.queryKey, "old");
+			const stop = new QueryObserver(cache, query).subscribe(() => {});
+			try {
+				await new MutationObserver(
+					cache,
+					api.users.reset.mutationOptions(),
+				).mutate();
+				expect(posts).toEqual([
+					inline
+						? {
+								input: null,
+								refresh: [{ path: ["version"], input: null }],
+								maxReads: 1,
+							}
+						: { input: null },
+				]);
+				expect(cache.getQueryData(query.queryKey)).toBe(
+					inline ? "inline" : "refetch",
+				);
+			} finally {
+				stop();
+				cache.clear();
+			}
+		}
+	});
+
+	it("keeps automatic reads during confirmed non-invalidating writes in either order", async () => {
+		for (const first of [true, false]) {
+			const { writes, cache, key, stop, write, subscribe } = setup();
+			try {
+				const one = first ? subscribe() : write();
+				await vi.waitFor(() => expect(writes).toHaveLength(1));
+				const two = first ? write() : subscribe();
+				await vi.waitFor(() => expect(writes).toHaveLength(2));
+				const save = writes[first ? 1 : 0]!;
+				const other = writes[first ? 0 : 1]!;
+				expect(other.body.refresh).toBeUndefined();
+				expect(save.body.refresh).toEqual([{ path: ["version"], input: null }]);
+				other.finish(jsonResponse({ type: "ok", data: true }));
+				save.finish(reply("inline"));
+				await Promise.all([one, two]);
+				expect(cache.getQueryData(key)).toBe("inline");
+			} finally {
+				stop();
+				cache.clear();
+			}
+		}
+	});
+
+	it("honors unexpected hints even if bindings classified a mutation as non-invalidating", async () => {
+		const { writes, cache, key, stop, subscribe } = setup();
+		try {
+			const other = subscribe();
+			await vi.waitFor(() => expect(writes).toHaveLength(1));
+			writes[0]!.finish(reply("unrequested"));
+			await other;
+			expect(cache.getQueryData(key)).toBe("refetch-1");
+		} finally {
+			stop();
+			cache.clear();
+		}
+	});
+
+	it("limits offered inputs separately from matches and permits empty call options", async () => {
+		const bodies: unknown[] = [];
+		const client = createClient<TestProcedures>({
+			singleFlight: {
+				queries: [["users", "get"]],
+				mutations: [["users", "reset"]],
+			},
+			transport: httpTransport({
+				url: "/rpc",
+				fetch: async (_, init) => {
+					bodies.push(JSON.parse(String(init?.body)));
+					return jsonResponse({ type: "ok", data: true });
+				},
+			}),
+		});
+		const api = createTanstackQueryUtils(client, {
+			singleFlight: { maxCandidates: 2, maxReads: 1, timeoutMs: 40 },
+		});
+		const cache = new QueryClient({
+			defaultOptions: { queries: { staleTime: Infinity } },
+		});
+		const stops = [1, 2, 3].map((id) => {
+			const q = api.users.get.queryOptions({
+				input: { id },
+				rspc: id === 2 ? {} : { headers: {} },
+			});
+			cache.setQueryData(
+				q.queryKey,
+				{ id, name: "Ada" },
+				{ updatedAt: 100 + id },
+			);
+			return new QueryObserver(cache, q).subscribe(() => {});
+		});
+		try {
+			for (const rspc of [
+				{},
+				{ headers: new Headers() },
+				{ headers: { "x-role": "other" } },
+			]) {
+				await new MutationObserver(
+					cache,
+					api.users.reset.mutationOptions({ rspc }),
+				).mutate();
+			}
+			const post = {
+				input: null,
+				maxReads: 1,
+				timeoutMs: 40,
+				refresh: [3, 2].map((id) => ({
+					path: ["users", "get"],
+					input: { id },
+				})),
+			};
+			expect(bodies).toEqual([post, post, { input: null }]);
+		} finally {
+			for (const stop of stops) stop();
+			cache.clear();
+		}
+	});
+
+	it("discards both responses when writes overlap across adapters, including ordinary writes", async () => {
+		for (const order of [
+			[0, 1],
+			[1, 0],
+		] as const) {
+			const { writes, cache, key, stop, write } = setup();
+			const pending = [write(), write(true)];
+			await vi.waitFor(() => expect(writes).toHaveLength(2));
+			expect(writes[0]?.body.refresh).toEqual([
+				{ path: ["version"], input: null },
+			]);
+			expect(writes[1]?.body.refresh).toBeUndefined();
+			for (const i of order) {
+				writes[i]?.finish(reply("obsolete"));
+				await pending[i];
+			}
+			expect(cache.getQueryData(key)).toBe("refetch-2");
+			stop();
+			cache.clear();
+		}
+	});
+
+	it("never overwrites an intervening edit or resurrects an evicted query", async () => {
+		for (const remove of [false, true]) {
+			const { writes, cache, key, stop, write } = setup();
+			const pending = write();
+			await vi.waitFor(() => expect(writes).toHaveLength(1));
+			const seen: unknown[] = [];
+			const unsubscribe = cache
+				.getQueryCache()
+				.subscribe((event) => seen.push(event.query.state.data));
+			if (remove) cache.removeQueries({ queryKey: key });
+			else cache.setQueryData(key, "optimistic");
+			writes[0]?.finish(reply("obsolete"));
+			await expect(pending).resolves.toBe(true);
+			expect(seen).not.toContain("obsolete");
+			expect(cache.getQueryData(key)).toBe(remove ? undefined : "refetch-1");
+			unsubscribe();
+			stop();
+			cache.clear();
+		}
+	});
+
+	it("uses provider identity, query ownership and opt-outs when offering reads", async () => {
+		const offers: unknown[] = [];
+		const transport = httpTransport({
+			url: "/rpc",
+			fetch: async (_, init) => {
+				if (init?.method === "POST")
+					offers.push(JSON.parse(String(init.body)).refresh);
+				return jsonResponse({ type: "ok", data: "ok" });
+			},
+		});
+		const make = () =>
+			createClient<ContextTestProcedures>({
+				transport,
+				contextHeaders: testContextHeaders,
+				singleFlight: {
+					queries: [
+						["ctx", "feed"],
+						["ctx", "profile"],
+					],
+					mutations: [["ctx", "ping"]],
+				},
+			});
+		const client = make();
+		const api = createTanstackQueryUtils(client, { singleFlight: true });
+		const cache = new QueryClient({
+			defaultOptions: { queries: { staleTime: Infinity } },
+		});
+		const makeAuth = () =>
+			contextHeader("auth", { id: "same", value: () => "token" });
+		const auth = makeAuth();
+		const feed = { input: { cursor: null }, context: { auth } };
+		const mount = async (
+			options: ReturnType<typeof api.ctx.feed.queryOptions>,
+		) => {
+			const stop = new QueryObserver(cache, options).subscribe(() => {});
+			await cache.fetchQuery(options);
+			return stop;
+		};
+		const ping = (provider = auth, disabled = false) =>
+			new MutationObserver(
+				cache,
+				createTanstackQueryUtils(client, {
+					singleFlight: !disabled,
+				}).ctx.ping.mutationOptions(),
+			).mutate({ context: { auth: provider } });
+		const stop = await mount(api.ctx.feed.queryOptions(feed));
+		await ping();
+		await ping(makeAuth());
+		await ping(auth, true);
+		stop();
+		for (const options of [
+			api.ctx.feed.queryOptions({ ...feed, singleFlight: false }),
+			api.ctx.feed.queryOptions({
+				...feed,
+				rspc: { headers: { "x-role": "other" } },
+			}),
+			createTanstackQueryUtils(make(), {
+				singleFlight: true,
+			}).ctx.feed.queryOptions(feed),
+		]) {
+			const unmount = await mount(options);
+			await ping();
+			unmount();
+		}
+		expect(offers).toEqual([
+			[{ path: ["ctx", "feed"], input: { cursor: null } }],
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+			undefined,
+		]);
+		cache.clear();
+	});
+
+	it("recovers from cache failures without rejecting or retrying the mutation", async () => {
+		const { writes, cache, key, stop, write } = setup();
+		cache.setMutationDefaults([], { retry: 1, retryDelay: 0 });
+		const report = vi.fn(() => {
+			throw Error("reporting failed");
+		});
+		vi.stubGlobal("reportError", report);
+		try {
+			const query = cache.getQueryCache().find({ queryKey: key });
+			if (!query) throw Error("missing query");
+			vi.spyOn(query, "setData").mockImplementationOnce(() => {
+				throw Error("cache error");
+			});
+			const pending = write();
+			await vi.waitFor(() => expect(writes).toHaveLength(1));
+			writes[0]?.finish(reply("inline"));
+			await vi.waitFor(() =>
+				expect(writes.length > 1 || cache.isMutating() === 0).toBe(true),
+			);
+			expect(writes).toHaveLength(1);
+			await expect(pending).resolves.toBe(true);
+			expect(report).toHaveBeenCalledOnce();
+			expect(cache.getQueryData(key)).toBe("refetch-1");
+		} finally {
+			vi.unstubAllGlobals();
+			stop();
+			cache.clear();
+		}
+	});
+});
+
+it("keeps the final server value after shuffled commits, replies and delayed refetches", async () => {
+	let seed = 41;
+	async function jitter() {
+		seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+		await new Promise((resolve) => setTimeout(resolve, seed % 5));
+	}
+	let server = "initial";
+	const client = createClient<TestProcedures>({
+		singleFlight: { queries: [["version"]], mutations: [["users", "create"]] },
+		transport: httpTransport({
+			url: "/rpc",
+			fetch: async (_, init) => {
+				await jitter();
+				if (init?.method === "GET") {
+					const data = server;
+					await jitter();
+					return jsonResponse({ type: "ok", data });
+				}
+				const { input, refresh } = JSON.parse(String(init?.body));
+				server = input.name;
+				await jitter();
+				const data = server;
+				await jitter();
+				return jsonResponse({
+					type: "ok",
+					data: { id: 1, name: input.name },
+					invalidations: [{ path: ["version"] }],
+					refreshed: refresh ? [{ index: 0, data }] : [],
+				});
+			},
+		}),
+	});
+	const api = createTanstackQueryUtils(client, { singleFlight: true });
+	const cache = new QueryClient({
+		defaultOptions: { queries: { staleTime: Infinity } },
+	});
+	const options = api.version.queryOptions();
+	await cache.fetchQuery(options);
+	const stop = new QueryObserver(cache, options).subscribe(() => {});
+	try {
+		for (let round = 0; round < 20; round++) {
+			await Promise.all(
+				[0, 1, 2].map(async (id) => {
+					await jitter();
+					await new MutationObserver(
+						cache,
+						api.users.create.mutationOptions(),
+					).mutate({ input: { name: `${round}-${id}` } });
+				}),
+			);
+			expect(cache.getQueryData(options.queryKey)).toBe(server);
+		}
+	} finally {
+		stop();
+		cache.clear();
+	}
+});
+
+it("applies a partial family response to the original entry only, then awaits the new observer's refetch", async () => {
+	let post!: (response: Response) => void;
+	const gets: number[] = [];
+	const client = createClient<TestProcedures>({
+		singleFlight: {
+			queries: [["users", "get"]],
+			mutations: [["users", "reset"]],
+		},
+		transport: httpTransport({
+			url: "/rpc",
+			fetch: async (target, init) => {
+				if (init?.method === "POST")
+					return new Promise<Response>((resolve) => {
+						post = resolve;
+					});
+				const { id } = JSON.parse(
+					new URL(target, "http://local").searchParams.get("input")!,
+				);
+				gets.push(id);
+				return jsonResponse({ type: "ok", data: { id, name: "fetched" } });
+			},
+		}),
+	});
+	const api = createTanstackQueryUtils(client, { singleFlight: true });
+	const cache = new QueryClient({
+		defaultOptions: { queries: { staleTime: Infinity } },
+	});
+	const mount = (id: number) => {
+		const q = api.users.get.queryOptions({
+			input: { id },
+			select: (user) => user.name,
+		});
+		cache.setQueryData(q.queryKey, { id, name: "before" });
+		return new QueryObserver(cache, q).subscribe(() => {});
+	};
+	const stopFirst = mount(1);
+	const pending = new MutationObserver(
+		cache,
+		api.users.reset.mutationOptions(),
+	).mutate();
+	await vi.waitFor(() => expect(post).toBeTypeOf("function"));
+	const stopSecond = mount(2);
+	post(
+		jsonResponse({
+			type: "ok",
+			data: true,
+			invalidations: [{ path: ["users", "get"] }],
+			refreshed: [{ index: 0, data: { id: 1, name: "inline" } }],
+		}),
+	);
+	await pending;
+	expect(gets).toEqual([2]);
+	for (const id of [1, 2])
+		expect(
+			cache.getQueryData(api.users.get.queryKey({ input: { id } })),
+		).toEqual({ id, name: id === 1 ? "inline" : "fetched" });
+	stopSecond();
+	stopFirst();
+	cache.clear();
 });

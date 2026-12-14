@@ -23,7 +23,7 @@ futures-core = { workspace = true }
 futures-util = { workspace = true, features = ["std"] }
 http-body-util = "0.1"
 serde_json = { workspace = true, features = ["std"] }
-tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
+tokio = { version = "1", default-features = false, features = ["macros", "rt", "sync", "time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]

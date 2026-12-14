@@ -2,7 +2,8 @@ use std::borrow::Cow;
 
 use http::{header, request::Parts, HeaderMap, Method, Response};
 use rspc_procedure::{HeaderLookup, HeaderLookupResult, Procedure, ProcedureKind, Procedures};
-use serde::de::IgnoredAny;
+use serde::{de::IgnoredAny, Deserialize};
+use serde_json::value::RawValue;
 
 /// Sans-I/O [`HeaderLookup`] adapter over an [`http::HeaderMap`] (`PROTOCOL.md` CTX-03).
 pub struct HeaderMapLookup<'a>(pub &'a HeaderMap);
@@ -50,6 +51,9 @@ pub enum HeadDecision<'a, TCtx> {
 #[derive(Debug)]
 pub struct BodyReader {
     limit: usize,
+    base_limit: usize,
+    mutation: bool,
+    single_flight: bool,
     buf: Vec<u8>,
 }
 
@@ -58,6 +62,9 @@ impl BodyReader {
     pub fn new(limit: usize) -> Self {
         Self {
             limit,
+            base_limit: limit,
+            mutation: false,
+            single_flight: false,
             buf: Vec::new(),
         }
     }
@@ -84,21 +91,197 @@ impl BodyReader {
         bad_input_response("failed reading request body")
     }
 
-    /// Validate the buffered bytes once EOF is reached (`IN-04`, `IN-06`).
-    ///
-    /// A zero-length body becomes `"null"`. Otherwise, the bytes must be UTF-8 text containing
-    /// exactly one JSON value (validated with `IgnoredAny` to avoid pre-auth AST heap
-    /// amplification).
-    pub fn finish(self) -> Result<Cow<'static, str>, Response<Vec<u8>>> {
-        if self.buf.is_empty() {
-            return Ok(Cow::Borrowed("null"));
+    /// Decode the POST envelope without normalizing the procedure's input.
+    pub fn finish(self) -> Result<Post, Response<Vec<u8>>> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Envelope<'a> {
+            #[serde(borrow)]
+            input: &'a RawValue,
+            #[serde(default, borrow, deserialize_with = "present")]
+            refresh: Option<&'a RawValue>,
+            #[serde(default, borrow, rename = "maxReads", deserialize_with = "present")]
+            max_reads: Option<&'a RawValue>,
+            #[serde(default, borrow, rename = "timeoutMs", deserialize_with = "present")]
+            timeout_ms: Option<&'a RawValue>,
         }
-        let text = String::from_utf8(self.buf)
-            .map_err(|e| bad_input_response(&format!("invalid UTF-8 in input: {e}")))?;
-        serde_json::from_str::<IgnoredAny>(&text)
-            .map_err(|e| bad_input_response(&e.to_string()))?;
-        Ok(Cow::Owned(text))
+        fn present<'de, D: serde::Deserializer<'de>>(
+            d: D,
+        ) -> Result<Option<&'de RawValue>, D::Error> {
+            <&RawValue>::deserialize(d).map(Some)
+        }
+        let bad = || bad_input_response("invalid POST envelope");
+        let text = std::str::from_utf8(&self.buf).map_err(|_| bad())?;
+        if !text.trim_start().starts_with('{') {
+            return Err(bad());
+        }
+        let envelope: Envelope = serde_json::from_str(text).map_err(|_| bad())?;
+        let mut limit_bytes = 0;
+        let mut limit = |field: Option<&RawValue>, prefix: &str| -> Result<Option<u64>, _> {
+            let Some(raw) = field else { return Ok(None) };
+            if envelope.refresh.is_none() {
+                return Err(bad());
+            }
+            limit_bytes += prefix.len() + raw.get().len();
+            serde_json::from_str(raw.get()).map(Some).map_err(|_| bad())
+        };
+        let max_reads = limit(envelope.max_reads, r#","maxReads":"#)?
+            .unwrap_or(u64::MAX)
+            .min(MAX_REFRESH_CANDIDATES as u64) as usize;
+        let timeout_ms = limit(envelope.timeout_ms, r#","timeoutMs":"#)?;
+        let mut candidates = Vec::new();
+        let extra = if let Some(raw) = envelope.refresh {
+            if !self.mutation || !raw.get().starts_with('[') {
+                return Err(bad());
+            }
+            let bytes = raw.get().len() + r#","refresh":"#.len() + limit_bytes;
+            if bytes > MAX_REFRESH_BYTES {
+                return Err(payload_too_large_response());
+            }
+            if self.single_flight && max_reads > 0 && timeout_ms != Some(0) {
+                let items: Vec<&RawValue> = serde_json::from_str(raw.get()).map_err(|_| bad())?;
+                candidates = items
+                    .into_iter()
+                    .take(MAX_REFRESH_CANDIDATES)
+                    .enumerate()
+                    .filter_map(|(index, item)| Candidate::parse(index, item.get()))
+                    .collect();
+            }
+            bytes
+        } else {
+            0
+        };
+        if text.len().saturating_sub(extra) > self.base_limit {
+            return Err(payload_too_large_response());
+        }
+        Ok(Post {
+            input: envelope.input.get().to_owned(),
+            candidates,
+            max_reads,
+            timeout_ms,
+        })
     }
+}
+
+const MAX_REFRESH_BYTES: usize = 8192;
+
+/// Maximum number of candidate positions inspected in one mutation (SFM-01).
+pub const MAX_REFRESH_CANDIDATES: usize = 32;
+
+#[derive(Debug)]
+pub struct Post {
+    pub input: String,
+    pub candidates: Vec<Candidate>,
+    /// Client budget for matching reads, bounded by the protocol's offer ceiling.
+    pub max_reads: usize,
+    /// Optional client deadline for all follow-up work after the write.
+    pub timeout_ms: Option<u64>,
+}
+
+#[derive(Debug)]
+pub struct Candidate {
+    pub index: usize,
+    pub path: Vec<String>,
+    pub input: String,
+    value: serde_json::Value,
+}
+
+impl Candidate {
+    fn parse(index: usize, text: &str) -> Option<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Descriptor<'a> {
+            path: Vec<String>,
+            #[serde(borrow)]
+            input: &'a RawValue,
+        }
+        if !text.starts_with('{') {
+            return None;
+        }
+        let Descriptor { path, input } = serde_json::from_str(text).ok()?;
+        if path.is_empty() || path.iter().any(String::is_empty) {
+            return None;
+        }
+        let input = input.get().to_owned();
+        let value = serde_json::from_str(&input).ok()?;
+        if !unambiguous(&input, &value) {
+            return None;
+        }
+        Some(Self {
+            index,
+            path,
+            input,
+            value,
+        })
+    }
+}
+
+// The JSON is already valid. A Value can silently collapse duplicate names
+// or round a number. Check the original tokens before trusting it for matching.
+fn unambiguous(raw: &str, value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+
+    fn members(value: &Value) -> usize {
+        match value {
+            Value::Object(map) => map.len() + map.values().map(members).sum::<usize>(),
+            Value::Array(items) => items.iter().map(members).sum(),
+            _ => 0,
+        }
+    }
+
+    let mut count = 0;
+    let mut bytes = raw.bytes().enumerate().peekable();
+    while let Some((start, byte)) = bytes.next() {
+        match byte {
+            b'"' => {
+                while let Some((_, c)) = bytes.next() {
+                    match c {
+                        b'\\' => {
+                            bytes.next();
+                        }
+                        b'"' => break,
+                        _ => {}
+                    }
+                }
+            }
+            b':' => count += 1,
+            b'-' | b'0'..=b'9' => {
+                while bytes
+                    .next_if(|(_, c)| matches!(c, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'))
+                    .is_some()
+                {}
+                let end = bytes.peek().map_or(raw.len(), |(i, _)| *i);
+                let token = &raw[start..end];
+                let Ok(n) = token.parse::<serde_json::Number>() else {
+                    return false;
+                };
+                if n.to_string() != token
+                    || n.as_f64()
+                        .is_some_and(|v| v.abs() >= 9_007_199_254_740_992.0)
+                {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    count == members(value)
+}
+
+/// Match on segmented paths before flattening and preserve the original wire indices.
+pub fn matching_candidates<'a>(
+    candidates: &'a [Candidate],
+    hints: &'a [rspc_procedure::Invalidation],
+) -> impl Iterator<Item = &'a Candidate> {
+    candidates.iter().enumerate().filter_map(move |(i, c)| {
+        let matches = hints
+            .iter()
+            .any(|h| h.path == c.path && h.input.as_ref().is_none_or(|v| *v == c.value));
+        let duplicate = candidates[..i]
+            .iter()
+            .any(|prev| prev.path == c.path && prev.value == c.value);
+        (matches && !duplicate).then_some(c)
+    })
 }
 
 /// Normalize a mount prefix to either `""` (for `"/"` or `""`) or `"/segment..."` with no
@@ -191,13 +374,27 @@ pub fn evaluate_head<'a, TCtx>(
             }
 
             // ORD-01 step 4 / IN-05: reject Content-Length above limit without reading the body.
-            if let Some(resp) = content_length_rejection(&parts.headers, body_limit) {
+            let mutation = kind == ProcedureKind::Mutation;
+            let single_flight = mutation && procedure.policy().single_flight == Some(true);
+            // Older bindings may still offer reads after the server opts out.
+            // Charge the base envelope independently when decoding it.
+            let limit = if mutation {
+                body_limit.saturating_add(MAX_REFRESH_BYTES)
+            } else {
+                body_limit
+            };
+            if let Some(resp) = content_length_rejection(&parts.headers, limit) {
                 return HeadDecision::Respond(resp);
             }
 
             HeadDecision::ReadBody {
                 procedure,
-                body: BodyReader::new(body_limit),
+                body: BodyReader {
+                    mutation,
+                    single_flight,
+                    base_limit: body_limit,
+                    ..BodyReader::new(limit)
+                },
             }
         }
         _ => HeadDecision::Respond(method_not_allowed_response(is_head, kind)),

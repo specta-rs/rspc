@@ -63,3 +63,8 @@ export type Procedures = {
 export const contextHeaders = {
 	clerkAuth: "authorization",
 } as const;
+
+export const rpc = {
+	contextHeaders,
+	singleFlight: { queries: [["me","profile"]], mutations: [["me","updateBio"]] },
+} as const;
