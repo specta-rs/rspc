@@ -101,3 +101,20 @@ jobs:
           pnpm --filter @rspc/examples-invalidation test:e2e
           pnpm --filter @rspc/examples-invalidation typecheck
           git diff --exit-code -- examples/invalidation/bindings.ts
+
+      - name: Verify request-scoped Next.js rendering and subscriptions
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+        run: |
+          pnpm install --frozen-lockfile --filter @rspc/examples-nextjs...
+          pnpm --filter @rspc/examples-nextjs typecheck
+          pnpm --filter @rspc/examples-nextjs build
+          cargo build -p example-axum --example nextjs
+          target/debug/examples/nextjs &
+          api=$!
+          (cd examples/nextjs && exec node node_modules/next/dist/bin/next start -H 127.0.0.1 -p 3001) &
+          web=$!
+          trap 'kill "$api" "$web"' EXIT
+          curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:3001/ >/dev/null
+          node examples/nextjs/verify.mjs
+          git diff --exit-code -- examples/nextjs/src/rspc/bindings.ts
