@@ -88,11 +88,14 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                     kind,
                     factory: None,
                     invalidates: false,
+                    families: Vec::new(),
                     setup,
                     location,
                     policy: ProcedurePolicy::default(),
                     context_headers,
                     inner: Box::new(move |key, state, types, invalidates, context_headers| {
+                        #[cfg(feature = "typescript")]
+                        let has_hints = invalidates.is_some();
                         let specs = context_headers.iter().map(|c| c.spec.clone()).collect();
                         let meta = ProcedureMeta::new(key, kind, state);
                         let middleware_errors: Vec<DataType> =
@@ -108,8 +111,13 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                                         Err(err) => return err.into(),
                                     };
                                     let mut call_meta = meta.clone();
-                                    let changes =
-                                        invalidates.then(rspc_procedure::Invalidations::default);
+                                    let changes = invalidates.as_ref().map(|families| {
+                                        let hints = rspc_procedure::Invalidations::default();
+                                        for hint in families {
+                                            hints.push(hint.clone());
+                                        }
+                                        hints
+                                    });
                                     call_meta.invalidations = changes.clone();
                                     TOutput::into_procedure_stream(
                                         handler(ctx, input, call_meta, parsed_context_headers)
@@ -125,7 +133,7 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                             ProcedureType {
                                 single_flight: false,
                                 #[cfg(feature = "typescript")]
-                                invalidates,
+                                invalidates: has_hints,
                                 kind,
                                 location,
                                 input: TInput::data_type(types),
@@ -244,5 +252,33 @@ impl<TCtx: 'static, TInput, TOutput, E, K> Procedure<TCtx, TInput, TOutput, E, K
 impl<C, I, O, E, K> From<Procedure<C, I, O, E, K>> for ErasedProcedure<C> {
     fn from(procedure: Procedure<C, I, O, E, K>) -> Self {
         (procedure.build)(Default::default())
+    }
+}
+
+impl<C: 'static, I, O, E> crate::Mutation<C, I, O, E> {
+    /// Invalidate every input of a named query on success. Chain for more targets.
+    /// The router resolves and validates the factory after nesting and merging.
+    /// Use [`crate::Invalidator`] for conditional or exact-input hints.
+    ///
+    /// ```compile_fail
+    /// fn edit() -> rspc::Mutation<(), (), (), String> { todo!() }
+    /// let _ = edit().invalidates_all(edit);
+    /// ```
+    #[track_caller]
+    pub fn invalidates_all<A, B, F>(
+        self,
+        query: impl crate::ProcedureExt<Procedure = crate::Query<C, A, B, F>>,
+    ) -> Self {
+        let target = query.reference();
+        let declaration = (target.id, target.name, *Location::caller());
+        Self {
+            build: Box::new(move |setups| {
+                let mut erased = (self.build)(setups);
+                erased.invalidates = true;
+                erased.families.push(declaration);
+                erased
+            }),
+            phantom: PhantomData,
+        }
     }
 }
