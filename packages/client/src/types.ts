@@ -62,6 +62,17 @@ export interface CallOptions {
 	contextHeaders?: Readonly<Record<string, string>> | undefined;
 }
 
+/** An absent input selects every input. An explicit null selects only the unit input. */
+export interface Invalidation {
+	readonly path: readonly string[];
+	readonly input?: unknown;
+}
+
+export interface MutationCallOptions extends CallOptions {
+	/** Called once for a successful mutation carrying invalidation hints (INV-01). */
+	onInvalidate?: (hints: readonly Invalidation[]) => void | Promise<void>;
+}
+
 export interface SubscriptionObserver<
 	TValue,
 	TError,
@@ -79,7 +90,11 @@ export interface SubscriptionOptions<TValue, TError, TMiddlewareError = never>
 
 export interface Transport {
 	query(path: string, input: unknown, opts?: CallOptions): Promise<unknown>;
-	mutation(path: string, input: unknown, opts?: CallOptions): Promise<unknown>;
+	mutation(
+		path: string,
+		input: unknown,
+		opts?: MutationCallOptions,
+	): Promise<unknown>;
 	subscription(
 		path: string,
 		input: unknown,

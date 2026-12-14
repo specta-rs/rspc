@@ -60,13 +60,8 @@ export function ClerkDashboard({ auth }: { auth: ClerkAuthLike }) {
 	);
 
 	// Mutations take `{ input, context }` at call time so clicking never captures a stale user.
-	const updateBio = useMutation(
-		rspc.me.updateBio.mutationOptions({
-			onSuccess: () => {
-				void queryClient.invalidateQueries(rspc.me.profile.pathFilter());
-			},
-		}),
-	);
+	// The server invalidates this viewer's profile after a successful edit.
+	const updateBio = useMutation(rspc.me.updateBio.mutationOptions());
 
 	const onSaveBio = () => {
 		if (!requiredContext) return;

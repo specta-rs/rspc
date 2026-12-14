@@ -108,8 +108,9 @@ These technical names and technical verbs have fixed meanings in this document:
   | `failure`          | `{"type":"failure","code":<C>,"message":<S>}` | The framework could not complete the call. |
   | `done`             | `{"type":"done"}`                             | SSE only: the stream ended normally.       |
 
-- **ENV-02** The server sends only the keys shown in ENV-01. The `data` and
-  `error` keys MUST be present even when their value is `null`.
+- **ENV-02** The server sends only the keys shown in ENV-01 and the optional
+  `invalidations` field permitted by INV-01. The `data` and `error` keys MUST
+  be present even when their value is `null`.
 - **ENV-03** `<E>` is the serialized domain error value of the procedure. `<M>`
   is the serialized error value of a middleware layer. The server MUST NOT
   create an `error` or `middleware_error` envelope by itself.
@@ -167,6 +168,28 @@ These technical names and technical verbs have fixed meanings in this document:
   the RES-01 format. This applies to every kind, which includes subscriptions.
   A domain error or middleware error produced before execution starts uses the
   RES-01 format.
+
+### Mutation invalidation
+
+- **INV-01** Only a successful mutation MAY include `invalidations` in its
+  `ok` envelope. Omit the field when there are no hints. The hints count
+  towards the response limit (LIM-02). They apply only to the calling client.
+
+  ```json
+  {"type":"ok","data":{"id":7},"invalidations":[{"path":["users","get"],"input":7},{"path":["users","list"]}]}
+  ```
+
+- **INV-02** Each entry identifies one query. Its `path` is a nonempty array
+  of nonempty router segments in order. A literal dot stays in its segment.
+  An `input` value selects that exact JSON input, including `null`. Without
+  `input`, the entry selects all inputs for that query. The server MUST NOT
+  send credentials or context headers in a hint. It SHOULD combine duplicate
+  entries and omit exact inputs covered by a whole-query entry.
+- **INV-03** Clients MAY ignore hints. A client that uses them MUST restrict
+  them to the calling API and matching cache identities. A hint grants no
+  permission to read data. Each refetch is a new query with its own context.
+  A malformed hint or a failed refresh MUST NOT turn a successful mutation
+  into an error or cause the client to retry the mutation.
 
 ## 6. Subscription responses (SSE)
 

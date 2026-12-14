@@ -54,7 +54,7 @@
 	},
 	"peerDependencies": {
 		"@rspc/client": "workspace:^",
-		"@tanstack/query-core": "^5.80.0",
+		"@tanstack/query-core": "^5.90.1",
 		"react": ">=18.0.0"
 	},
 	"peerDependenciesMeta": {

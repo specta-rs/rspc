@@ -51,10 +51,16 @@ pub(crate) struct ProcedureType {
 ///
 /// A [`Procedure`] is built from a [`ProcedureBuilder`] and holds the type information along with the logic to execute the operation.
 ///
-pub struct Procedure<TCtx, TInput, TResult> {
+pub struct Procedure<
+    TCtx,
+    TInput,
+    TResult,
+    E = std::convert::Infallible,
+    K = crate::reference::QueryKind,
+> {
     pub(crate) build:
         Box<dyn FnOnce(Vec<Box<dyn FnOnce(&mut State, ProcedureMeta)>>) -> ErasedProcedure<TCtx>>,
-    pub(crate) phantom: PhantomData<(TInput, TResult)>,
+    pub(crate) phantom: PhantomData<(TInput, TResult, E, K)>,
 }
 
 // TODO: `Debug`, `PartialEq`, `Eq`, `Hash`
@@ -79,6 +85,8 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                 let specs_for_type = specs.clone();
                 ErasedProcedure {
                     kind,
+                    factory: None,
+                    invalidates: false,
                     setup: setup
                         .into_iter()
                         .map(|setup| {
@@ -94,7 +102,7 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                     location,
                     policy: ProcedurePolicy::default(),
                     context_headers: specs,
-                    inner: Box::new(move |key, state, types| {
+                    inner: Box::new(move |key, state, types, invalidates| {
                         let meta = ProcedureMeta::new(key, kind, state);
                         let middleware_errors: Vec<DataType> =
                             mw_error_fns.into_iter().filter_map(|f| f(types)).collect();
@@ -108,14 +116,19 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                                         Ok(input) => input,
                                         Err(err) => return err.into(),
                                     };
+                                    let mut call_meta = meta.clone();
+                                    let changes =
+                                        invalidates.then(rspc_procedure::Invalidations::default);
+                                    call_meta.invalidations = changes.clone();
                                     TOutput::into_procedure_stream(
-                                        handler(ctx, input, meta.clone(), parsed_context_headers)
+                                        handler(ctx, input, call_meta, parsed_context_headers)
                                             .into_stream()
                                             .map_ok(|v| v.into_stream())
                                             .map_err(|err| err.into_procedure_error())
                                             .try_flatten()
                                             .into_stream(),
                                     )
+                                    .with_invalidations(changes)
                                 },
                             ),
                             ProcedureType {
@@ -134,7 +147,9 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
             phantom: PhantomData,
         }
     }
+}
 
+impl<TCtx, TInput, TOutput, E, K> Procedure<TCtx, TInput, TOutput, E, K> {
     pub fn with(self, mw: Extension<TCtx, TInput, TOutput>) -> Self
     where
         TCtx: 'static,
@@ -241,8 +256,8 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
     }
 }
 
-impl<TCtx, TInput, TResult> Into<ErasedProcedure<TCtx>> for Procedure<TCtx, TInput, TResult> {
-    fn into(self) -> ErasedProcedure<TCtx> {
-        (self.build)(Default::default())
+impl<C, I, O, E, K> From<Procedure<C, I, O, E, K>> for ErasedProcedure<C> {
+    fn from(procedure: Procedure<C, I, O, E, K>) -> Self {
+        (procedure.build)(Default::default())
     }
 }

@@ -1278,3 +1278,38 @@ describe("ContextHeader & RspcMiddlewareError (CTX-06, CTX-07, ENV-01)", () => {
 		expect(typeof _typeChecks).toBe("function");
 	});
 });
+
+it("reports invalidation callback failures and malformed hints without rejecting the write", async () => {
+	const report = vi.fn();
+	vi.stubGlobal("reportError", report);
+	try {
+		const failure = new Error("local cache unavailable");
+		const onInvalidate = vi.fn(async () => {
+			throw failure;
+		});
+		let hints: unknown = [{ path: ["items"] }];
+		const transport = httpTransport({
+			url: "/rspc",
+			fetch: async () =>
+				new Response(
+					JSON.stringify({
+						type: "ok",
+						data: 42,
+						invalidations: hints,
+					}),
+				),
+		});
+		await expect(
+			transport.mutation("save", null, { onInvalidate }),
+		).resolves.toBe(42);
+		expect(report).toHaveBeenCalledWith(failure);
+		hints = [{ path: [] }];
+		await expect(
+			transport.mutation("save", null, { onInvalidate }),
+		).resolves.toBe(42);
+		expect(report).toHaveBeenCalledTimes(2);
+		expect(onInvalidate).toHaveBeenCalledTimes(1);
+	} finally {
+		vi.unstubAllGlobals();
+	}
+});

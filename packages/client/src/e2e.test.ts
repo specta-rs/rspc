@@ -35,6 +35,27 @@ async function expectStreamDropped(
 }
 
 describe("E2E: @rspc/client against real rspc-axum server", () => {
+	it("delivers mutation hints once and discards queued hints on failure", async () => {
+		const client = createClient<E2eProcedures>({
+			transport: httpTransport({ url: server.url }),
+		});
+		const batches: unknown[] = [];
+		const options = {
+			onInvalidate: (hints: unknown) => {
+				batches.push(hints);
+			},
+		};
+		await expect(
+			client.users.create.mutate({ name: "Ada" }, options),
+		).resolves.toEqual({ id: 7, name: "Ada" });
+		await expect(
+			client.users.create.mutate({ name: "" }, options),
+		).rejects.toMatchObject({ kind: "domain" });
+		expect(batches).toEqual([
+			[{ path: ["users", "get"], input: 7 }, { path: ["users", "list"] }],
+		]);
+	});
+
 	it("executes GET/POST queries, percent-encoded keys, async headers, and mutations", async () => {
 		const client = createClient<E2eProcedures>({
 			transport: httpTransport({

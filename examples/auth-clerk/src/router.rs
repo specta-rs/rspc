@@ -6,7 +6,7 @@ use std::{
 };
 
 use futures_util::stream;
-use rspc::{Error, Procedure, ProcedureError, ResolverError, Router, Types};
+use rspc::{Error, Procedure, ProcedureError, ProcedureExt, ResolverError, Router, Types};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
@@ -69,6 +69,23 @@ pub struct OrgMembersResponse {
     pub members: Vec<String>,
 }
 
+fn profile() -> rspc::Query<AppCtx, (), Profile, AppError> {
+    Procedure::builder::<AppError>()
+        .with(require_clerk_auth())
+        .query(|ctx: AuthedCtx, _: ()| async move {
+            let bio = ctx
+                .bios
+                .read()
+                .ok()
+                .and_then(|map| map.get(&ctx.user.user_id).cloned())
+                .unwrap_or_else(|| "No bio yet".to_string());
+            Ok(Profile {
+                user: ctx.user,
+                bio,
+            })
+        })
+}
+
 pub fn build_router() -> Router<AppCtx> {
     let public = Router::<AppCtx>::new().procedure(
         "health",
@@ -97,34 +114,21 @@ pub fn build_router() -> Router<AppCtx> {
     );
 
     let me = Router::<AppCtx>::new()
-        .procedure(
-            "profile",
-            Procedure::builder::<AppError>()
-                .with(require_clerk_auth())
-                .query(|ctx: AuthedCtx, _: ()| async move {
-                    let bio = ctx
-                        .bios
-                        .read()
-                        .ok()
-                        .and_then(|map| map.get(&ctx.user.user_id).cloned())
-                        .unwrap_or_else(|| "No bio yet".to_string());
-                    Ok(Profile {
-                        user: ctx.user,
-                        bio,
-                    })
-                }),
-        )
+        .register("profile", profile)
         .procedure(
             "updateBio",
             Procedure::builder::<AppError>()
                 .with(require_clerk_auth())
-                .mutation(|ctx: AuthedCtx, bio: String| async move {
+                .mutation_with_invalidation(|ctx: AuthedCtx, bio: String, changes| async move {
                     const MAX_LEN: usize = 160;
                     if bio.len() > MAX_LEN {
                         return Err(AppError::BioTooLong {
                             max: MAX_LEN as u32,
                         });
                     }
+                    changes
+                        .invalidate(profile.at(()))
+                        .expect("profile is registered and unit always serializes");
                     if let Ok(mut map) = ctx.bios.write() {
                         map.insert(ctx.user.user_id.clone(), bio.clone());
                     }

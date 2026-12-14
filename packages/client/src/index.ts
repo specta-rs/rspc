@@ -3,6 +3,7 @@ import type {
 	HasProcedureContext,
 	inferProcedureContext,
 	inferProcedureMiddlewareError,
+	MutationCallOptions,
 	Procedure,
 	ProcedureKind,
 	Procedures,
@@ -46,7 +47,10 @@ type Resolver<P extends Procedure, Options, Result> =
 
 type UnaryResolver<P extends Procedure> = Resolver<
 	P,
-	Omit<CallOptions, "context" | "contextHeaders">,
+	Omit<
+		P["kind"] extends "mutation" ? MutationCallOptions : CallOptions,
+		"context" | "contextHeaders"
+	>,
 	Promise<P["output"]>
 >;
 

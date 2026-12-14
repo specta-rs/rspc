@@ -59,6 +59,7 @@ export type E2eProcedures = {
 	missing: Route<"query", null, null>;
 	users: {
 		get: Route<"query", number, User>;
+		list: Route<"query", number, User[]>;
 		create: Route<"mutation", { name: string }, User>;
 	};
 	events: {

@@ -29,7 +29,7 @@ override:
 {
 	"pnpm": {
 		"overrides": {
-			"@tanstack/query-core": "^5.80.0"
+			"@tanstack/query-core": "^5.90.1"
 		}
 	}
 }
@@ -47,6 +47,27 @@ const utils = createTanstackQueryUtils(client);
 
 useQuery(utils.post.byId.queryOptions({ input: { id: 1 } }));
 ```
+
+## Mutation invalidation
+
+Use `useMutation(utils.post.update.mutationOptions())` as usual. With
+`@tanstack/query-core` 5.90.1 or later in v5, the mutation supplies its
+`QueryClient` to rspc. The HTTP transport delivers the server's invalidation
+hints before your `onSuccess` runs. Calling `mutationFn` directly without the
+TanStack mutation context skips this integration.
+
+- An exact hint selects an ordinary query by its full path and JSON input.
+  A whole-query hint includes all ordinary and infinite variants at that path.
+  Neither affects descendants, skipped queries or streams.
+- Only entries under the same `baseKey` qualify. Use distinct base keys for
+  different APIs sharing a cache. Public queries are shared. Each context ID
+  on a scoped query must be present and equal on the mutation. For example,
+  a mutation carrying only `auth` skips a query scoped by both `auth` and
+  `tenant`, even when `tenant` is explicitly `null`.
+- rspc cancels matching pending reads, marks matches stale and waits for
+  TanStack to refetch eligible active queries. Inactive entries stay stale.
+  Refetches use the query's own context header providers. A refresh error
+  leaves the mutation successful.
 
 ## Streamed Subscriptions (`streamedQueryOptions`)
 

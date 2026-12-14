@@ -21,11 +21,13 @@ enum Inner {
 #[must_use = "`ProcedureStream` does nothing unless polled"]
 pub struct ProcedureStream {
     inner: Inner,
+    invalidations: Option<crate::Invalidations>,
 }
 
 impl From<ProcedureError> for ProcedureStream {
     fn from(err: ProcedureError) -> Self {
         Self {
+            invalidations: None,
             inner: Inner::Value(Some(err)),
         }
     }
@@ -46,6 +48,17 @@ fn serialize_item<T: Serialize + Send + Sync>(
 }
 
 impl ProcedureStream {
+    /// Attach the optional mutation-local queue to its response stream.
+    pub fn with_invalidations(mut self, changes: Option<crate::Invalidations>) -> Self {
+        self.invalidations = changes;
+        self
+    }
+
+    /// Take the queue before polling and inspect it only after a successful mutation.
+    pub fn take_invalidations(&mut self) -> Option<crate::Invalidations> {
+        self.invalidations.take()
+    }
+
     /// Wrap a stream of serializable items.
     pub fn from_stream<T, S>(s: S) -> Self
     where
@@ -108,6 +121,7 @@ impl ProcedureStream {
         T: Send + Sync + 'static,
     {
         Self {
+            invalidations: None,
             inner: Inner::Dyn(Box::pin(GenericDynReturnValue {
                 inner: s,
                 poll: |s, cx| s.poll_next(cx),
@@ -134,6 +148,7 @@ impl ProcedureStream {
         }
 
         Self {
+            invalidations: None,
             inner: Inner::Dyn(Box::pin(GenericDynReturnValue {
                 inner: Repr { inner: Some(f) },
                 poll: |f, cx| {
@@ -180,6 +195,7 @@ impl ProcedureStream {
         }
 
         Self {
+            invalidations: None,
             inner: Inner::Dyn(Box::pin(GenericDynReturnValue {
                 inner: Repr::<F, S>::Future { inner: f },
                 poll: |mut f, cx| loop {

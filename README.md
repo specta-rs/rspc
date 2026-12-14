@@ -28,7 +28,7 @@ rspc exposes Rust queries, mutations, and Server-Sent Event (SSE) subscriptions 
 
 ```rust
 use std::{convert::Infallible, time::Duration};
-use rspc::{Procedure, ResolverError, Router};
+use rspc::{Procedure, ProcedureExt, Query, ResolverError, Router};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
@@ -37,7 +37,7 @@ struct Ctx {
     user_id: Option<u32>,
 }
 
-#[derive(Debug, Serialize, Type)]
+#[derive(Debug, Deserialize, Serialize, Type)]
 #[serde(tag = "code", content = "detail")]
 enum AppError {
     NotFound { id: u32 },
@@ -49,7 +49,7 @@ impl rspc::Error for AppError {
     }
 }
 
-#[derive(Serialize, Type)]
+#[derive(Deserialize, Serialize, Type)]
 struct User {
     id: u32,
     name: String,
@@ -60,22 +60,28 @@ struct CreateUser {
     name: String,
 }
 
+fn get_user() -> Query<Ctx, u32, User, AppError> {
+    Procedure::builder::<AppError>().query(|_ctx, id: u32| async move {
+        if id == 0 {
+            return Err(AppError::NotFound { id });
+        }
+        Ok(User { id, name: format!("user-{id}") })
+    })
+}
+
 fn build_router() -> Router<Ctx> {
     let users = Router::<Ctx>::new()
-        .procedure(
-            "get",
-            Procedure::builder::<AppError>().query(|_ctx, id: u32| async move {
-                if id == 0 {
-                    return Err(AppError::NotFound { id });
-                }
-                Ok(User { id, name: format!("user-{id}") })
-            }),
-        )
+        .register("get", get_user)
         .procedure(
             "create",
-            Procedure::builder::<AppError>().mutation(|_ctx, input: CreateUser| async move {
-                Ok(User { id: 1, name: input.name })
-            }),
+            Procedure::builder::<AppError>().mutation_with_invalidation(
+                |_ctx, input: CreateUser, changes| async move {
+                    let user = User { id: 1, name: input.name };
+                    changes.invalidate(get_user.at(user.id))
+                        .expect("get_user is registered and u32 always serializes");
+                    Ok(user)
+                },
+            ),
         );
 
     Router::<Ctx>::new()
@@ -141,8 +147,47 @@ For React and Next.js App Router SSR / RSC usage, see [`packages/tanstack-query/
 
 ```rust
 let caller = rspc::TestCaller::new(build_router())?;
-let user: User = caller.query::<_, User, AppError>(Ctx::default(), "users.get", &42).await?;
+let user = caller.call(Ctx::default(), get_user.at(42)).await?;
 ```
+
+## Typed references and mutation invalidation
+
+Use `.register("get", get_user)` to give a named factory a path. You can still
+use `.procedure` for inline definitions. Register each factory once per router,
+including nested routers. Give intentional aliases separate factory functions.
+The return types `Query<Ctx, Input, Output, Error>`, `Mutation` and
+`Subscription` preserve the kind and domain error. For subscriptions the
+output type is one item.
+
+`get_user.at(42)` describes a call without running it. Rust checks the public
+input before middleware. A mutation can use different middleware and a
+different handler context from its target. Both share the router's root
+context. A refetch runs the query's own middleware.
+
+- `changes.invalidate(get_user.at(42))` selects one input. Use `.at(())` for a unit input.
+- `changes.invalidate_all(get_user.reference())` selects every input, including
+  infinite queries. Prefer this form for paginated data or if Serde defaults,
+  aliases or custom serializers can change the input's JSON shape.
+
+Queue hints before returning success. Both methods return a `Result` so you can
+handle an unregistered factory or a serialization failure before committing a
+write. Exact inputs require `Serialize` and appear in the response. Keep secrets
+out of them. Only successful mutations send hints. Delivery depends on the
+caller receiving the response.
+
+[The TanStack adapter](packages/tanstack-query/README.md#mutation-invalidation)
+applies hints automatically. With the HTTP client, pass a per-call callback.
+Its return value does not change the mutation result.
+
+```ts
+const created = await client.users.create.mutate(
+  { name: "Ada" },
+  { onInvalidate: (hints) => console.log(hints) },
+);
+```
+
+See the [Clerk example](examples/auth-clerk/src/router.rs) for a profile edit
+that invalidates the signed-in user's profile.
 
 ## Features
 

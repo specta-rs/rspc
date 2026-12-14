@@ -110,6 +110,8 @@ describe("E2E: Clerk RS256 JWKS + ContextHeader + TanStack Query", () => {
 		expect(aliceProfile2.user.session_id).toBe("sess_alice_2");
 		expect(tokenCalls).toBeGreaterThanOrEqual(3);
 
+		await fetchProfile(bob);
+
 		// 4. Mutation with `{ input, context }` + distinct domain error (`BioTooLong`).
 		const updateBio = new MutationObserver(
 			queryClient,
@@ -120,6 +122,11 @@ describe("E2E: Clerk RS256 JWKS + ContextHeader + TanStack Query", () => {
 			context: alice,
 		});
 		expect(updated.bio).toBe("Building with rspc + Clerk");
+		const profileState = (context: typeof alice) =>
+			queryClient.getQueryState(rspc.me.profile.queryKey({ context }));
+		expect(profileState(alice)?.isInvalidated).toBe(true);
+		expect(profileState(bob)?.isInvalidated).toBe(false);
+		expect((await fetchProfile(alice)).bio).toBe(updated.bio);
 
 		const domain = await rejection(
 			updateBio.mutate({ input: "x".repeat(200), context: alice }),
@@ -127,6 +134,7 @@ describe("E2E: Clerk RS256 JWKS + ContextHeader + TanStack Query", () => {
 			"bio > 160 chars must fail with domain error",
 		);
 		expect(domain.error).toEqual({ code: "BioTooLong", detail: { max: 160 } });
+		expect(profileState(alice)?.isInvalidated).toBe(false);
 
 		// 5. Composable org layer: missing org -> 403 OrganizationRequired; with org -> 200 OK.
 		const missingOrg = await rejection(

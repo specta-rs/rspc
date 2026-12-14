@@ -37,6 +37,8 @@ pub(crate) struct OkEnvelope<T: Serialize> {
     #[serde(rename = "type")]
     pub(crate) kind: &'static str,
     pub(crate) data: T,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) invalidations: Vec<rspc_procedure::Invalidation>,
 }
 
 #[derive(Serialize)]
@@ -307,6 +309,7 @@ pub enum UnaryStep {
 #[derive(Debug, Default)]
 pub struct UnaryCollector {
     first_ok: Option<Vec<u8>>,
+    invalidations: Option<rspc_procedure::Invalidations>,
     max_response_bytes: Option<usize>,
 }
 
@@ -320,8 +323,15 @@ impl UnaryCollector {
     pub fn with_response_limit(max_response_bytes: Option<usize>) -> Self {
         Self {
             first_ok: None,
+            invalidations: None,
             max_response_bytes,
         }
+    }
+
+    /// Install the mutation's request-local hints. Their bytes count against LIM-02.
+    pub fn with_invalidations(mut self, hints: Option<rspc_procedure::Invalidations>) -> Self {
+        self.invalidations = hints;
+        self
     }
 
     /// Advance the `RES-02` state machine with the next output from `ProcedureStream::next()`.
@@ -363,6 +373,11 @@ impl UnaryCollector {
                     &OkEnvelope {
                         kind: "ok",
                         data: ser,
+                        invalidations: self
+                            .invalidations
+                            .take()
+                            .map(|queue| queue.take())
+                            .unwrap_or_default(),
                     },
                     self.max_response_bytes,
                 ) {
