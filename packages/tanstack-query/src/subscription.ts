@@ -34,6 +34,7 @@ export const IDLE_STATE: SubscriptionState<never, never> = Object.freeze({
  */
 export interface TaggedSubscriptionState {
 	hash: string | null;
+	client: unknown;
 	state: SubscriptionState<unknown, unknown>;
 }
 
@@ -44,15 +45,16 @@ const CONNECTING_STATE: SubscriptionState<never, never> = Object.freeze({
 });
 
 /**
- * The state to render for `hash`. If `stored` came from another subscription
- * (the input changed or `skipToken` was passed and the effect hasn't run yet),
- * report a fresh state instead of the previous stream's data.
+ * The state to render for `hash` on `client`. If `stored` came from another
+ * subscription (the input or client changed, or `skipToken` was passed, and the
+ * effect hasn't run yet), report a fresh state instead of the previous stream's data.
  */
 export function stateForHash(
 	stored: TaggedSubscriptionState,
 	hash: string | null,
+	client: unknown,
 ): SubscriptionState<unknown, unknown> {
-	if (stored.hash === hash) return stored.state;
+	if (stored.hash === hash && stored.client === client) return stored.state;
 	return hash === null ? IDLE_STATE : CONNECTING_STATE;
 }
 
@@ -69,8 +71,17 @@ export type SubscribeOptions = Callbacks & {
 	[key: string]: unknown;
 };
 
+/**
+ * Reads the `@rspc/client` instance behind a utils proxy. `Symbol.for` keeps it
+ * the same symbol across the separately bundled entry points.
+ */
+export const UTILS_CLIENT: unique symbol = Symbol.for(
+	"@rspc/tanstack-query/client",
+);
+
 /** The parts of a subscription procedure's utils the hooks use. */
 export interface SubscribableUtils {
+	readonly [UTILS_CLIENT]?: unknown;
 	subscribe(opts: SubscribeOptions): Unsubscribable;
 	subscriptionKey(opts: { input?: unknown; context?: unknown }): unknown;
 }
@@ -140,8 +151,11 @@ export function runSubscription(
 	update({});
 
 	// The handlers below replace the caller's callbacks, which are read fresh per event.
+	// `signal` isn't part of the hook types. Drop it so an abort can't close the
+	// stream without a state change.
+	const { signal: _signal, ...callOptions } = getOptions();
 	const sub = procedure.subscribe({
-		...getOptions(),
+		...callOptions,
 		onStarted() {
 			if (closed) return;
 			update({ status: "active" });

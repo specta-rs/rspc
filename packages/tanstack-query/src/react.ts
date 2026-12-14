@@ -21,6 +21,7 @@ import {
 	stateForHash,
 	subscriptionHash,
 	type TaggedSubscriptionState,
+	UTILS_CLIENT,
 } from "./subscription";
 import type {
 	CreateTanstackQueryUtilsOptions,
@@ -125,9 +126,9 @@ export function createRspcContext<P extends Procedures>(): RspcContext<P> {
  * pings.data; // latest value
  * ```
  *
- * Pass `skipToken` to stay disconnected. The hook resubscribes when the input or
- * context IDs change and closes the stream on unmount. Callbacks always see the
- * latest render without resubscribing.
+ * Pass `skipToken` to stay disconnected. The hook resubscribes when the input,
+ * the context IDs or the client changes and closes the stream on unmount.
+ * Callbacks always see the latest render without resubscribing.
  */
 export function useSubscription<P extends Procedure>(
 	procedure: SubscriptionProcedureUtils<P>,
@@ -136,6 +137,8 @@ export function useSubscription<P extends Procedure>(
 	const opts = args[0] as SubscribeOptions | symbol | undefined;
 	const proc = procedure as unknown as SubscribableUtils;
 	const hash = subscriptionHash(proc, opts as SubscribeOptions | undefined);
+	// The hash doesn't cover the client, so a new client in <RspcProvider> reopens the stream too.
+	const client = proc[UTILS_CLIENT];
 
 	// The utils proxy is a new object on every access, so read it through a ref.
 	const latest = useRef({ proc, opts });
@@ -143,24 +146,25 @@ export function useSubscription<P extends Procedure>(
 
 	const [stored, setStored] = useState<TaggedSubscriptionState>({
 		hash: null,
+		client,
 		state: IDLE_STATE,
 	});
 
-	// `hash` captures the input and context IDs; everything else is read through `latest`.
+	// `hash` and `client` identify the stream; everything else is read through `latest`.
 	useEffect(() => {
 		if (hash === null) {
-			setStored({ hash: null, state: IDLE_STATE });
+			setStored({ hash: null, client, state: IDLE_STATE });
 			return;
 		}
 		return runSubscription(
 			latest.current.proc,
 			() => (latest.current.opts ?? {}) as SubscribeOptions,
-			(state) => setStored({ hash, state }),
+			(state) => setStored({ hash, client, state }),
 		);
-	}, [hash]);
+	}, [hash, client]);
 
-	// Until the effect runs for a new hash, `stored` still holds the old stream's state.
-	return stateForHash(stored, hash) as SubscriptionState<
+	// Until the effect runs for a new stream, `stored` still holds the old stream's state.
+	return stateForHash(stored, hash, client) as SubscriptionState<
 		ProcedureTypes<P>["output"],
 		ProcedureTypes<P>["error"]
 	>;

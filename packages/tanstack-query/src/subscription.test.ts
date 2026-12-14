@@ -14,6 +14,7 @@ import {
 	type SubscriptionState,
 	stateForHash,
 	subscriptionHash,
+	UTILS_CLIENT,
 } from "./subscription";
 import type { inferError, inferInput, inferOutput } from "./types";
 
@@ -167,6 +168,18 @@ describe("runSubscription", () => {
 		expect(second).toEqual([1]);
 	});
 
+	it("ignores a signal so only the hook can close the stream", async () => {
+		const utils = utilsFor(sseFetch().fetch);
+		const states: SubscriptionState<unknown, unknown>[] = [];
+		runSubscription(
+			utils.ticks as unknown as SubscribableUtils,
+			() => ({ input: 2, signal: AbortSignal.abort() }),
+			(s) => states.push(s),
+		);
+		await waitFor(() => states.at(-1)?.status === "complete");
+		expect(states.at(-1)?.data).toBe(1);
+	});
+
 	it("reports a throwing callback and keeps the stream open", async () => {
 		const utils = utilsFor(sseFetch().fetch);
 		const reported: unknown[] = [];
@@ -200,6 +213,22 @@ describe("runSubscription", () => {
 	});
 });
 
+describe("utils client identity", () => {
+	it("exposes the client behind every utils proxy", () => {
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({ url: "http://test/rspc" }),
+		});
+		const utils = createTanstackQueryUtils(client);
+		const proc = utils.ticks as unknown as SubscribableUtils;
+		expect(proc[UTILS_CLIENT]).toBe(client);
+		expect(
+			(createTanstackQueryUtils(client).ticks as unknown as SubscribableUtils)[
+				UTILS_CLIENT
+			],
+		).toBe(client);
+	});
+});
+
 describe("subscriptionHash", () => {
 	it("is null for skipToken and follows the input", () => {
 		const utils = utilsFor(sseFetch().fetch);
@@ -220,21 +249,35 @@ describe("stateForHash", () => {
 		data: 7,
 		error: undefined,
 	};
+	const client = {};
+	const connecting = {
+		status: "connecting",
+		data: undefined,
+		error: undefined,
+	};
 
 	it("returns the stored state for the same subscription", () => {
-		expect(stateForHash({ hash: "a", state: active }, "a")).toBe(active);
+		expect(
+			stateForHash({ hash: "a", client, state: active }, "a", client),
+		).toBe(active);
 	});
 
 	it("hides the previous stream's data when the input changes", () => {
-		expect(stateForHash({ hash: "a", state: active }, "b")).toEqual({
-			status: "connecting",
-			data: undefined,
-			error: undefined,
-		});
+		expect(
+			stateForHash({ hash: "a", client, state: active }, "b", client),
+		).toEqual(connecting);
+	});
+
+	it("hides the previous stream's data when the client changes", () => {
+		expect(stateForHash({ hash: "a", client, state: active }, "a", {})).toEqual(
+			connecting,
+		);
 	});
 
 	it("reports idle as soon as skipToken is passed", () => {
-		expect(stateForHash({ hash: "a", state: active }, null)).toEqual({
+		expect(
+			stateForHash({ hash: "a", client, state: active }, null, client),
+		).toEqual({
 			status: "idle",
 			data: undefined,
 			error: undefined,
@@ -269,6 +312,9 @@ describe("types", () => {
 		() => useSubscription(utils.ticks, skipToken);
 		// @ts-expect-error input must be a number
 		() => useSubscription(utils.ticks, { input: "nope" });
+		const signal = AbortSignal.abort();
+		// @ts-expect-error the hooks close the stream themselves
+		() => useSubscription(utils.ticks, { input: 1, signal });
 		// @ts-expect-error only subscriptions are accepted
 		() => useSubscription(utils.version, {});
 	});

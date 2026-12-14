@@ -22,7 +22,7 @@ import {
 	buildStreamedQueryKey,
 	buildSubscriptionKey,
 } from "./keys";
-import { isSkipToken } from "./subscription";
+import { isSkipToken, UTILS_CLIENT } from "./subscription";
 import type {
 	CreateTanstackQueryUtilsOptions,
 	RspcCallOptions,
@@ -191,6 +191,7 @@ export function createTanstackQueryUtils<P extends Procedures>(
 			get(_, key) {
 				if (typeof key !== "string") {
 					if (key === Symbol.toStringTag) return "rspcTanstackQueryUtils";
+					if (key === UTILS_CLIENT) return client;
 					return undefined;
 				}
 				if (key === "then" || key === "toJSON") {

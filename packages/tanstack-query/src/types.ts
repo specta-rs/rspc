@@ -747,9 +747,19 @@ export type inferOutput<T extends AnyProcedureUtils> = T["~types"]["output"];
 /** The `RspcError` a procedure's queries, mutations and subscriptions reject with. */
 export type inferError<T extends AnyProcedureUtils> = T["~types"]["error"];
 
-/** Arguments for `subscribe`, `useSubscription` and `createSubscription`. */
-export type SubscribeArgs<P extends Procedure> = Parameters<
-	SubscriptionUtils<P>["subscribe"]
+/**
+ * Arguments for `useSubscription` and `createSubscription`. The same as
+ * `subscribe` without `signal`: the hooks close the stream on unmount or
+ * `skipToken`, and an external abort would leave their status stale.
+ */
+export type SubscribeArgs<P extends Procedure> = CallArgs<
+	P,
+	| (Omit<
+			SubscriptionOptions<P["output"], P["error"], ProcMiddlewareError<P>>,
+			"context" | "contextHeaders" | "signal"
+	  > &
+			CallFields<P>)
+	| SkipToken
 >;
 
 export interface CreateTanstackQueryUtilsOptions {
