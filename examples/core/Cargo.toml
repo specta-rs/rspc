@@ -16,8 +16,8 @@ serde = { workspace = true, features = ["derive"] }
 specta = { workspace = true, features = ["derive"] }
 tracing = { workspace = true }
 async-stream = "0.3.6"
-thiserror = "2.0.11"
-validator = { version = "0.20.0", features = ["derive"] }
-anyhow = "1.0.95"
+thiserror = "2.0.21"
+validator = { version = "0.21.0", features = ["derive"] }
+anyhow = "1.0.105"
 futures.workspace = true
-tokio = { version = "1.43.0", features = ["time"] }
+tokio = { version = "1.54.2", features = ["time"] }

@@ -16,7 +16,7 @@ use std::{
 
 use cookie::Cookie;
 use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
-use rspc::ProcedureError;
+use rspc::{ProcedureError, ResolverError};
 use serde::{de::DeserializeOwned, ser::SerializeStruct, Serialize};
 use specta::{
     datatype::{DataType, Enum, Field, Struct, Variant},
@@ -83,6 +83,15 @@ impl<S: Serialize + DeserializeOwned> Zer<S> {
 
         let resp_cookies = ResponseCookie::default();
 
+        // `jsonwebtoken` rejects an empty secret. That's a server misconfiguration, so report a 500.
+        let invalid_secret = |err: jsonwebtoken::errors::Error| {
+            ProcedureError::Resolver(
+                ResolverError::new("rspc-zer: invalid secret", Some(err)).with_status(500),
+            )
+        };
+        let key = EncodingKey::from_secret(secret).map_err(invalid_secret)?;
+        let key2 = DecodingKey::from_secret(secret).map_err(invalid_secret)?;
+
         // TODO: Being the `ResolverError` makes this not typesafe. We probally need a separate variant.
         // return Err(ProcedureError::Resolver(ResolverError::new(
         //     "zer says bruh",
@@ -92,8 +101,8 @@ impl<S: Serialize + DeserializeOwned> Zer<S> {
         Ok((
             Self {
                 cookie_name: cookie_name.into(),
-                key: EncodingKey::from_secret(secret),
-                key2: DecodingKey::from_secret(secret),
+                key,
+                key2,
                 cookies,
                 resp_cookies: resp_cookies.clone(),
                 phantom: PhantomData,

@@ -9,8 +9,8 @@ rspc = { path = "../../rspc" }
 serde = { workspace = true }
 specta = { workspace = true }
 serde_json = { workspace = true }
-jsonwebtoken = { version = "10.3.0", default-features = false }
-cookie = { version = "0.18.1", features = ["percent-encode"] }
+jsonwebtoken = { version = "12.0.0", default-features = false }
+cookie = { version = "0.18.4", features = ["percent-encode"] }
 
 [dev-dependencies]
 rspc = { path = "../../rspc", features = ["typescript"] }

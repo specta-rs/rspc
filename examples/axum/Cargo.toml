@@ -11,12 +11,12 @@ rspc-devtools = { path = "../../crates/devtools" }
 rspc-zer = { version = "0.0.0", path = "../../crates/zer" }
 example-core = { path = "../core" }
 
-tokio = { version = "1.43.0", features = ["full"] }
-axum = { version = "0.8.1", features = ["multipart"] }
-tower-http = { version = "0.6.2", default-features = false, features = [
+tokio = { version = "1.54.2", features = ["full"] }
+axum = { version = "0.8.9", features = ["multipart"] }
+tower-http = { version = "0.7.1", default-features = false, features = [
     "cors",
 ] }
 futures = "0.3"
-serde_json = "1.0.138"
-streamunordered = "0.5.4"
+serde_json = "1.0.157"
+streamunordered = "0.5.6"
 serde.workspace = true
