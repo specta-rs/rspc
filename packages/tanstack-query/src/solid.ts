@@ -1,11 +1,5 @@
 import type { Procedure } from "@rspc/client";
-import {
-	createEffect,
-	createMemo,
-	createSignal,
-	onCleanup,
-	untrack,
-} from "solid-js";
+import { createEffect, createMemo, createSignal, untrack } from "solid-js";
 import {
 	IDLE_STATE,
 	runSubscription,
@@ -66,18 +60,16 @@ export function createSubscription<P extends Procedure>(
 		return typeof current === "object" ? current : {};
 	};
 
-	createEffect(() => {
-		const current = hash();
+	// The compute half tracks the hash; the apply half opens the stream and
+	// returns its cleanup, which runs before the next stream or on dispose.
+	createEffect(hash, (current) => {
 		if (current === null) {
 			setStored({ hash: null, client: undefined, state: IDLE_STATE });
 			return;
 		}
-		const stop = untrack(() =>
-			runSubscription(proc, latest, (state) =>
-				setStored({ hash: current, client: undefined, state }),
-			),
+		return runSubscription(proc, latest, (state) =>
+			setStored({ hash: current, client: undefined, state }),
 		);
-		onCleanup(stop);
 	});
 
 	// Until the effect opens the stream, report `connecting` rather than `idle`.

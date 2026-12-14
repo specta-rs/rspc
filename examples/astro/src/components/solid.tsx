@@ -1,4 +1,4 @@
-/** @jsxImportSource solid-js */
+/** @jsxImportSource @solidjs/web */
 
 import { createClient, httpTransport } from "@rspc/client";
 import {
@@ -9,8 +9,8 @@ import { createSubscription } from "@rspc/tanstack-query/solid";
 import {
 	QueryClient,
 	QueryClientProvider,
-	createMutation,
-	createQuery,
+	useMutation,
+	useQuery,
 	skipToken,
 	useQueryClient,
 } from "@tanstack/solid-query";
@@ -34,11 +34,11 @@ type Version = inferOutput<typeof utils.newstuff>;
 
 function Example() {
 	const queryClient = useQueryClient();
-	const version = createQuery(() => utils.newstuff.queryOptions());
-	const echo = createQuery(() =>
+	const version = useQuery(() => utils.newstuff.queryOptions());
+	const echo = useQuery(() =>
 		utils.sendMsg.queryOptions({ input: "Hello From SolidJS!" }),
 	);
-	const setMessage = createMutation(() => ({
+	const setMessage = useMutation(() => ({
 		...utils.setMessage.mutationOptions(),
 		onSuccess: () =>
 			queryClient.invalidateQueries({ queryKey: utils.sendMsg.pathKey() }),

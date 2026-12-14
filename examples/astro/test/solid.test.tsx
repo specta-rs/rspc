@@ -1,4 +1,4 @@
-/** @jsxImportSource solid-js */
+/** @jsxImportSource @solidjs/web */
 import {
 	type Client,
 	type RspcError,
@@ -13,8 +13,8 @@ import {
 import {
 	QueryClient,
 	QueryClientProvider,
-	createMutation,
-	createQuery,
+	useMutation,
+	useQuery,
 } from "@tanstack/solid-query";
 import type { Error as AppError, Procedures } from "../../bindings";
 
@@ -29,23 +29,23 @@ function assert<T>(t: T) {}
 // client
 assert<Client<Procedures>>(client);
 
-// createQuery
-const { data, error } = createQuery(() => utils.newstuff.queryOptions());
+// useQuery
+const { data, error } = useQuery(() => utils.newstuff.queryOptions());
 assert<string | undefined>(data);
 assert<RspcError<AppError> | null>(error);
 
-const { data: data2, error: error2 } = createQuery(() =>
+const { data: data2, error: error2 } = useQuery(() =>
 	utils.sendMsg.queryOptions({ input: "Hello!" }),
 );
 assert<string | undefined>(data2);
 assert<RspcError<AppError> | null>(error2);
 
-// createMutation
+// useMutation
 const {
 	mutate,
 	error: error3,
 	data: data3,
-} = createMutation(() => utils.setMessage.mutationOptions());
+} = useMutation(() => utils.setMessage.mutationOptions());
 mutate({ input: "Hello!" });
 assert<RspcError<AppError> | null>(error3);
 assert<string | undefined>(data3);
