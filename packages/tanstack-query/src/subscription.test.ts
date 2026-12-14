@@ -12,6 +12,7 @@ import {
 	runSubscription,
 	type SubscribableUtils,
 	type SubscriptionState,
+	stateForHash,
 	subscriptionHash,
 } from "./subscription";
 import type { inferError, inferInput, inferOutput } from "./types";
@@ -178,6 +179,34 @@ describe("subscriptionHash", () => {
 		expect(subscriptionHash(proc, { input: 1 })).not.toBe(
 			subscriptionHash(proc, { input: 2 }),
 		);
+	});
+});
+
+describe("stateForHash", () => {
+	const active: SubscriptionState<unknown, unknown> = {
+		status: "active",
+		data: 7,
+		error: undefined,
+	};
+
+	it("returns the stored state for the same subscription", () => {
+		expect(stateForHash({ hash: "a", state: active }, "a")).toBe(active);
+	});
+
+	it("hides the previous stream's data when the input changes", () => {
+		expect(stateForHash({ hash: "a", state: active }, "b")).toEqual({
+			status: "connecting",
+			data: undefined,
+			error: undefined,
+		});
+	});
+
+	it("reports idle as soon as skipToken is passed", () => {
+		expect(stateForHash({ hash: "a", state: active }, null)).toEqual({
+			status: "idle",
+			data: undefined,
+			error: undefined,
+		});
 	});
 });
 

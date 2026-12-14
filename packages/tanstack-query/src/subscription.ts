@@ -28,6 +28,34 @@ export const IDLE_STATE: SubscriptionState<never, never> = Object.freeze({
 	error: undefined,
 });
 
+/**
+ * State tagged with the subscription it came from, so a hook can tell when the
+ * stored state belongs to an earlier input.
+ */
+export interface TaggedSubscriptionState {
+	hash: string | null;
+	state: SubscriptionState<unknown, unknown>;
+}
+
+const CONNECTING_STATE: SubscriptionState<never, never> = Object.freeze({
+	status: "connecting",
+	data: undefined,
+	error: undefined,
+});
+
+/**
+ * The state to render for `hash`. If `stored` came from another subscription
+ * (the input changed or `skipToken` was passed and the effect hasn't run yet),
+ * report a fresh state instead of the previous stream's data.
+ */
+export function stateForHash(
+	stored: TaggedSubscriptionState,
+	hash: string | null,
+): SubscriptionState<unknown, unknown> {
+	if (stored.hash === hash) return stored.state;
+	return hash === null ? IDLE_STATE : CONNECTING_STATE;
+}
+
 type Callbacks = {
 	onStarted?: (() => void) | undefined;
 	onData?: ((value: unknown) => void) | undefined;

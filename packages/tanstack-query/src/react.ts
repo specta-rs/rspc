@@ -18,7 +18,9 @@ import {
 	type SubscribableUtils,
 	type SubscribeOptions,
 	type SubscriptionState,
+	stateForHash,
 	subscriptionHash,
+	type TaggedSubscriptionState,
 } from "./subscription";
 import type {
 	CreateTanstackQueryUtilsOptions,
@@ -139,23 +141,26 @@ export function useSubscription<P extends Procedure>(
 	const latest = useRef({ proc, opts });
 	latest.current = { proc, opts };
 
-	const [state, setState] =
-		useState<SubscriptionState<unknown, unknown>>(IDLE_STATE);
+	const [stored, setStored] = useState<TaggedSubscriptionState>({
+		hash: null,
+		state: IDLE_STATE,
+	});
 
 	// `hash` captures the input and context IDs; everything else is read through `latest`.
 	useEffect(() => {
 		if (hash === null) {
-			setState(IDLE_STATE);
+			setStored({ hash: null, state: IDLE_STATE });
 			return;
 		}
 		return runSubscription(
 			latest.current.proc,
 			() => (latest.current.opts ?? {}) as SubscribeOptions,
-			setState,
+			(state) => setStored({ hash, state }),
 		);
 	}, [hash]);
 
-	return state as SubscriptionState<
+	// Until the effect runs for a new hash, `stored` still holds the old stream's state.
+	return stateForHash(stored, hash) as SubscriptionState<
 		ProcedureTypes<P>["output"],
 		ProcedureTypes<P>["error"]
 	>;

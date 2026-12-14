@@ -25,7 +25,7 @@ const client = createClient<Procedures>({ transport });
 export const utils = createTanstackQueryUtils(client);
 
 function Example({ name }: { name: string }) {
-	const [rerenderProp, setRendererProp] = useState(Date.now().toString());
+	const [pingCount, setPingCount] = useState(10);
 	const { data: version } = useQuery(utils.newstuff.queryOptions());
 	const { data: cached } = useQuery(utils.cached.queryOptions());
 	const { data: echo } = useQuery(
@@ -50,9 +50,9 @@ function Example({ name }: { name: string }) {
 			<p>Echo response: {echo}</p>
 			<p>Error returned: {error?.message}</p>
 			<p>Cached query: {cached}</p>
-			<ExampleSubscription rerenderProp={rerenderProp} />
-			<button onClick={() => setRendererProp(Date.now().toString())}>
-				Rerender subscription
+			<ExampleSubscription count={pingCount} />
+			<button onClick={() => setPingCount((c) => c + 1)}>
+				Restart with {pingCount + 1} pings
 			</button>
 			<button onClick={() => mutate({ input: "Hello!" })} disabled={isPending}>
 				Send Msg!
@@ -61,18 +61,18 @@ function Example({ name }: { name: string }) {
 	);
 }
 
-function ExampleSubscription({ rerenderProp }: { rerenderProp: string }) {
+function ExampleSubscription({ count }: { count: number }) {
 	const [i, setI] = useState(0);
-	// Changing the input resubscribes. Unmounting closes the stream.
+	// Changing the input (`count`) resubscribes. Unmounting closes the stream.
 	const pings = useSubscription(utils.pings, {
-		input: 10,
+		input: count,
 		onData: () => setI((i) => i + 1),
 	});
 
 	return (
 		<p>
-			Pings received: {i} ({pings.status}, latest {pings.data ?? "none"}){" "}
-			{rerenderProp}
+			Pings received: {i} ({pings.status}, latest{" "}
+			{pings.data ?? "none"})
 		</p>
 	);
 }
