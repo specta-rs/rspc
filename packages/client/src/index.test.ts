@@ -1280,24 +1280,28 @@ describe("ContextHeader & RspcMiddlewareError (CTX-06, CTX-07, ENV-01)", () => {
 	});
 });
 
+async function expectMalformedHintIgnored(hint: unknown) {
+	const transport = httpTransport({
+		url: "/rspc",
+		fetch: async () =>
+			jsonResponse({
+				type: "ok",
+				data: 42,
+				invalidations: [hint, { path: ["items"] }],
+			}),
+	});
+	await expect(transport.mutation(["save"], null)).resolves.toEqual({
+		data: 42,
+		invalidations: [{ path: ["items"] }],
+		refreshed: [],
+	});
+}
+
 it("reports malformed hints without rejecting the write", async () => {
 	const report = vi.fn();
 	vi.stubGlobal("reportError", report);
 	try {
-		const transport = httpTransport({
-			url: "/rspc",
-			fetch: async () =>
-				jsonResponse({
-					type: "ok",
-					data: 42,
-					invalidations: [{ path: [] }, { path: ["items"] }],
-				}),
-		});
-		await expect(transport.mutation(["save"], null)).resolves.toEqual({
-			data: 42,
-			invalidations: [{ path: ["items"] }],
-			refreshed: [],
-		});
+		await expectMalformedHintIgnored({ path: [] });
 		expect(report).toHaveBeenCalledOnce();
 	} finally {
 		vi.unstubAllGlobals();
@@ -1310,22 +1314,9 @@ it("keeps a confirmed write when error reporting itself throws", async () => {
 	};
 	const log = vi.spyOn(console, "error").mockImplementation(fail);
 	try {
-		const transport = httpTransport({
-			url: "/rspc",
-			fetch: async () =>
-				jsonResponse({
-					type: "ok",
-					data: 42,
-					invalidations: [null, { path: ["items"] }],
-				}),
-		});
 		for (const reporter of [fail, undefined]) {
 			vi.stubGlobal("reportError", reporter);
-			await expect(transport.mutation(["save"], null)).resolves.toEqual({
-				data: 42,
-				invalidations: [{ path: ["items"] }],
-				refreshed: [],
-			});
+			await expectMalformedHintIgnored(null);
 		}
 		expect(log).toHaveBeenCalled();
 	} finally {
@@ -1335,26 +1326,31 @@ it("keeps a confirmed write when error reporting itself throws", async () => {
 });
 
 describe("single-flight mutations", () => {
-	it("budgets maxReads with the offers and preserves positions after matching", async () => {
-		const input = { name: "Ada" };
-		const refresh = [
-			{ path: ["search"], input: "💡" },
-			{ path: ["version"], input: null },
-		];
-		const exact = JSON.stringify({ input, refresh, maxReads: 1 });
+	const input = { name: "Ada" };
+	function budgetClient(envelope: unknown, index: number) {
 		const bodies: unknown[] = [];
 		const client = testClient({
-			maxRequestBytes: new TextEncoder().encode(exact).length,
+			maxRequestBytes: new TextEncoder().encode(JSON.stringify(envelope))
+				.length,
 			fetch: async (_, init) => {
 				bodies.push(JSON.parse(String(init?.body)));
 				return jsonResponse({
 					type: "ok",
 					data: { id: 1, name: "Ada" },
 					invalidations: [{ path: ["version"] }],
-					refreshed: [{ index: 1, data: "v2" }],
+					refreshed: [{ index, data: "v2" }],
 				});
 			},
 		});
+		return { bodies, client };
+	}
+
+	it("budgets maxReads with the offers and preserves positions after matching", async () => {
+		const refresh = [
+			{ path: ["search"], input: "💡" },
+			{ path: ["version"], input: null },
+		];
+		const { bodies, client } = budgetClient({ input, refresh, maxReads: 1 }, 1);
 		const queries = [client.search.at("💡"), client.version.at(null)] as const;
 		const execute = (maxReads: number) =>
 			client.users.create.execute(input, { refresh: queries, maxReads });
@@ -1372,22 +1368,11 @@ describe("single-flight mutations", () => {
 	});
 
 	it("caps distinct offers locally, budgets the deadline and retains duplicate slots", async () => {
-		const bodies: unknown[] = [];
-		const input = { name: "Ada" };
 		const query = { path: ["version"], input: null };
-		const exact = JSON.stringify({ input, refresh: [query], timeoutMs: 99 });
-		const client = testClient({
-			maxRequestBytes: new TextEncoder().encode(exact).length,
-			fetch: async (_, init) => {
-				bodies.push(JSON.parse(String(init?.body)));
-				return jsonResponse({
-					type: "ok",
-					data: { id: 1, name: "Ada" },
-					invalidations: [{ path: ["version"] }],
-					refreshed: [{ index: 0, data: "v2" }],
-				});
-			},
-		});
+		const { bodies, client } = budgetClient(
+			{ input, refresh: [query], timeoutMs: 99 },
+			0,
+		);
 		const version = client.version.at(null);
 		const refresh = [version, client.search.at("private"), version] as const;
 		const execute = (maxCandidates: number, timeoutMs: number) =>
@@ -1422,7 +1407,7 @@ describe("single-flight mutations", () => {
 		const client = testClient({
 			fetch: async (_, init) => {
 				expect(JSON.parse(String(init?.body))).toEqual({
-					input: { name: "Ada" },
+					input,
 					refresh: [
 						{ path: ["version"], input: null },
 						{ path: ["users", "get"], input: { id: 1 } },
@@ -1443,17 +1428,14 @@ describe("single-flight mutations", () => {
 			},
 		});
 		const query = client.users.get.at({ id: 1 });
-		const result = await client.users.create.execute(
-			{ name: "Ada" },
-			{
-				refresh: [
-					client.search.at("💡".repeat(3000)),
-					client.version.at(null),
-					query,
-					query,
-				],
-			},
-		);
+		const result = await client.users.create.execute(input, {
+			refresh: [
+				client.search.at("💡".repeat(3000)),
+				client.version.at(null),
+				query,
+				query,
+			],
+		});
 		expectTypeOf(result.refreshed[1]).toEqualTypeOf<string | undefined>();
 		expectTypeOf(result.refreshed[2]).toEqualTypeOf<
 			{ id: number; name: string } | null | undefined
@@ -1484,17 +1466,14 @@ describe("single-flight mutations", () => {
 					],
 				}),
 		});
-		const result = await client.users.create.execute(
-			{ name: "Ada" },
-			{
-				refresh: [
-					client.version.at(null),
-					client.users.get.at({ id: 1 }),
-					client.users.get.at({ id: 2 }),
-					client["space key"].at(null),
-				],
-			},
-		);
+		const result = await client.users.create.execute(input, {
+			refresh: [
+				client.version.at(null),
+				client.users.get.at({ id: 1 }),
+				client.users.get.at({ id: 2 }),
+				client["space key"].at(null),
+			],
+		});
 		expect(result.refreshed).toStrictEqual([
 			undefined,
 			null,
@@ -1513,7 +1492,7 @@ describe("single-flight mutations", () => {
 			input: { id: 1 },
 		};
 		expect(() =>
-			client.users.create.execute({ name: "Ada" }, { refresh: [copy] }),
+			client.users.create.execute(input, { refresh: [copy] }),
 		).toThrow(/this rspc client/);
 		expect(fetch).not.toHaveBeenCalled();
 	});
@@ -1523,31 +1502,28 @@ describe("single-flight mutations", () => {
 		const a = testClient({ fetch });
 		const b = testClient({ fetch });
 		expect(() =>
-			a.users.create.execute(
-				{ name: "Ada" },
-				{ refresh: [b.version.at(null)] },
-			),
+			a.users.create.execute(input, { refresh: [b.version.at(null)] }),
 		).toThrow(/this rspc client/);
 		expect(fetch).not.toHaveBeenCalled();
 		function types() {
 			const c = contextClient({ fetch });
 			const context = { auth: contextHeader("auth", "user") };
 			void c.update.execute(
-				{ name: "Ada" },
+				input,
 				// @ts-expect-error the mutation lacks the tenant key
 				{ context, refresh: [c.profile.at(null)] },
 			);
 			void c.update.execute(
-				{ name: "Ada" },
+				input,
 				// @ts-expect-error the mutation requires context
 				{ refresh: [c.publicPing.at(null)] },
 			);
 			// @ts-expect-error only queries have descriptors
-			a.users.create.at({ name: "Ada" });
+			a.users.create.at(input);
 			// @ts-expect-error wrong external input
 			a.users.get.at(1);
 			void a.users.create.execute(
-				{ name: "Ada" },
+				input,
 				// @ts-expect-error unbranded descriptor
 				{ refresh: [{ path: ["version"], input: null }] },
 			);

@@ -2406,11 +2406,28 @@ mod single_flight {
         })
     }
 
-    fn router() -> Router<Root> {
+    fn procedures(enabled: bool) -> rspc::Procedures<Root> {
         Router::new()
-            .single_flight(true)
+            .single_flight(enabled)
             .register("read.list", read)
             .register("write", write)
+            .build()
+            .unwrap()
+            .0
+    }
+
+    async fn server(
+        enabled: bool,
+        limits: SingleFlight,
+        body_limit: usize,
+    ) -> (SocketAddr, Arc<State>) {
+        let state = Arc::new(State::default());
+        let factory = state.clone();
+        let app = Endpoint::new(procedures(enabled), move || root(&factory))
+            .single_flight(limits)
+            .body_limit(body_limit)
+            .mount("/rpc");
+        (serve(app).await, state)
     }
 
     fn root(state: &Arc<State>) -> Root {
@@ -2424,10 +2441,7 @@ mod single_flight {
 
     #[tokio::test]
     async fn ambiguous_candidates_are_ignored_and_do_not_consume_read_slots() {
-        let state = Arc::new(State::default());
-        let factory = state.clone();
-        let (procedures, _) = router().build().unwrap();
-        let addr = serve(Endpoint::new(procedures, move || root(&factory)).mount("/rpc")).await;
+        let (addr, state) = server(true, SingleFlight::new(), rspc_axum::DEFAULT_BODY_LIMIT).await;
         let post = r#"{"input":5,"refresh":[
           {"path":["read.list"],"input":{"k":1,"k":2}},
           {"path":["read.list"],"input":9007199254740993},
@@ -2451,21 +2465,8 @@ mod single_flight {
             (true, 8, Some(0), 0),
             (false, 8, Some(2), 0),
         ] {
-            let state = Arc::new(State::default());
-            let factory = state.clone();
-            let (procedures, _) = Router::new()
-                .single_flight(enabled)
-                .register("read.list", read)
-                .register("write", write)
-                .build()
-                .unwrap();
-            let addr = serve(
-                Endpoint::new(procedures, move || root(&factory))
-                    .single_flight(SingleFlight::new().max_reads(hard))
-                    .body_limit(11) // {"input":1} exactly fills the base allowance, even with SFM off.
-                    .mount("/rpc"),
-            )
-            .await;
+            // {"input":1} exactly fills the base allowance, even with SFM off.
+            let (addr, state) = server(enabled, SingleFlight::new().max_reads(hard), 11).await;
             let mut offers = vec![json!({"path":["other"],"input":5}), offer(5), offer(5)];
             offers.extend((6..=12).map(offer));
             let mut post = json!({"input":1, "refresh":offers});
@@ -2497,18 +2498,10 @@ mod single_flight {
             (2, 0, 100, 0),
             (2, 100, 0, 0),
         ] {
-            let state = Arc::new(State::default());
-            let factory = state.clone();
-            let (procedures, _) = router().build().unwrap();
             let limits = SingleFlight::new()
                 .concurrency(parallel)
                 .timeout(Duration::from_millis(server_ms));
-            let addr = serve(
-                Endpoint::new(procedures, move || root(&factory))
-                    .single_flight(limits)
-                    .mount("/rpc"),
-            )
-            .await;
+            let (addr, state) = server(true, limits, rspc_axum::DEFAULT_BODY_LIMIT).await;
             let post = json!({"input":1, "refresh":[offer(4), offer(5)], "timeoutMs":client_ms});
             let res = tokio::time::timeout(
                 Duration::from_secs(2),
@@ -2530,18 +2523,11 @@ mod single_flight {
 
     #[tokio::test]
     async fn optional_byte_limit_excludes_framing_overflow_without_losing_hints() {
-        let state = Arc::new(State::default());
-        let (procedures, _) = router().build().unwrap();
         let post = json!({"input":1, "refresh":[offer(5),offer(6)]}).to_string();
         let first = r#","refreshed":[{"index":0,"data":"result 5"}]"#.len();
         for limit in [0, first - 1, first] {
-            let factory = state.clone();
-            let addr = serve(
-                Endpoint::new(&procedures, move || root(&factory))
-                    .single_flight(SingleFlight::new().response_limit(limit).concurrency(1))
-                    .mount("/rpc"),
-            )
-            .await;
+            let limits = SingleFlight::new().response_limit(limit).concurrency(1);
+            let (addr, state) = server(true, limits, rspc_axum::DEFAULT_BODY_LIMIT).await;
             let res = post_envelope(addr, "/rpc/write", &post).await;
             assert_eq!(res.status, 200);
             let body = res.json();
@@ -2559,15 +2545,7 @@ mod single_flight {
 
     #[tokio::test]
     async fn filters_before_capping_and_preserves_wire_indices_and_base_limits() {
-        let state = Arc::new(State::default());
-        let factory = state.clone();
-        let (procedures, _) = router().build().unwrap();
-        let addr = serve(
-            Endpoint::new(procedures, move || root(&factory))
-                .body_limit(11)
-                .mount("/rpc"),
-        )
-        .await;
+        let (addr, state) = server(true, SingleFlight::new(), 11).await;
         for bad in [
             "",
             "1",
@@ -2624,7 +2602,7 @@ mod single_flight {
     async fn failed_optional_reads_never_replace_a_write() {
         let state = Arc::new(State::default());
         let factory = state.clone();
-        let (procedures, _) = router().build().unwrap();
+        let procedures = procedures(true);
         let addr = serve(Endpoint::new(&procedures, move || root(&factory)).mount("/rpc")).await;
         for bad in [1, 2, 3, 4] {
             let post = json!({"input":1,"refresh":[offer(bad),offer(5)]});
@@ -2658,7 +2636,7 @@ mod single_flight {
     async fn stalled_reads_release_write_permits_and_stop_on_shutdown() {
         let state = Arc::new(State::default());
         let factory = state.clone();
-        let (procedures, _) = router().build().unwrap();
+        let procedures = procedures(true);
         let (app, shutdown) = Endpoint::new(procedures, move || root(&factory))
             .supervise_mutations(true)
             .max_concurrent_mutations(Some(1))

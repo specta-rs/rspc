@@ -3,8 +3,6 @@ import {
 	type ClientRuntime,
 	extractContextIds,
 	type Invalidation,
-	type MutationResult,
-	type RefreshRequest,
 	type SingleFlightOptions,
 } from "@rspc/client";
 import {
@@ -28,12 +26,10 @@ function hintPredicate(
 		const path = hashKey([...baseKey, ...hint.path]);
 		const inputs = targets.get(path) ?? new Set<string>();
 		if (inputs === "all") continue;
-		if (Object.hasOwn(hint, "input")) {
-			inputs.add(hashKey([hint.input]));
-			targets.set(path, inputs);
-		} else {
-			targets.set(path, "all");
-		}
+		targets.set(
+			path,
+			Object.hasOwn(hint, "input") ? inputs.add(hashKey([hint.input])) : "all",
+		);
 	}
 
 	return ({ queryKey }) => {
@@ -129,25 +125,30 @@ function snapshot(
 	context: Providers,
 	maxCandidates?: number,
 ) {
-	return client
-		.getQueryCache()
-		.getAll()
-		.filter((q) => eligible(q, runtime, baseKey, context))
-		.sort(
-			(a, b) =>
-				b.state.dataUpdatedAt - a.state.dataUpdatedAt ||
-				(a.queryHash < b.queryHash ? -1 : a.queryHash > b.queryHash ? 1 : 0),
-		)
-		.slice(0, maxCandidates)
-		.map((query) => {
-			const meta = query.queryKey.at(-1) as { input?: unknown };
-			const path = query.queryKey.slice(baseKey.length, -1) as string[];
-			return {
-				query,
-				state: query.state,
-				request: { path, input: meta.input ?? null },
-			};
-		});
+	try {
+		return client
+			.getQueryCache()
+			.getAll()
+			.filter((q) => eligible(q, runtime, baseKey, context))
+			.sort(
+				(a, b) =>
+					b.state.dataUpdatedAt - a.state.dataUpdatedAt ||
+					(a.queryHash < b.queryHash ? -1 : a.queryHash > b.queryHash ? 1 : 0),
+			)
+			.slice(0, maxCandidates)
+			.map((query) => {
+				const meta = query.queryKey.at(-1) as { input?: unknown };
+				const path = query.queryKey.slice(baseKey.length, -1) as string[];
+				return {
+					query,
+					state: query.state,
+					request: { path, input: meta.input ?? null },
+				};
+			});
+	} catch (err) {
+		report(err);
+		return [];
+	}
 }
 
 function report(error: unknown) {
@@ -165,38 +166,34 @@ export async function executeMutation(
 	runtime: ClientRuntime,
 	client: QueryClient,
 	baseKey: readonly unknown[],
-	context: Providers,
 	mode: SingleFlightOptions | "invalidate" | "nonInvalidating",
-	execute: (refresh: readonly RefreshRequest[]) => Promise<MutationResult>,
+	path: readonly string[],
+	input: unknown,
+	call?: CallOptions,
 ) {
-	const providers = context && { ...context };
+	const providers = call?.context && { ...call.context };
 	const ids = extractContextIds(providers);
 	const writes = runtime.writes.get(client) ?? { generation: 0, active: 0 };
 	runtime.writes.set(client, writes);
 	const tracked = mode !== "nonInvalidating";
-	const alone = tracked && writes.active === 0;
+	const offer = typeof mode === "object" && writes.active === 0;
 	if (tracked) {
 		writes.active++;
 		writes.generation++;
 	}
 	const generation = writes.generation;
 	try {
-		let entries: ReturnType<typeof snapshot> = [];
-		if (typeof mode === "object" && alone) {
-			try {
-				entries = snapshot(
-					client,
-					runtime,
-					baseKey,
-					providers,
-					mode.maxCandidates,
-				);
-			} catch (err) {
-				report(err);
-			}
-		}
-		const { data, invalidations, refreshed } = await execute(
-			entries.map((e) => e.request),
+		const entries = offer
+			? snapshot(client, runtime, baseKey, providers, mode.maxCandidates)
+			: [];
+		const opts =
+			offer && entries.length
+				? { ...call, ...mode, refresh: entries.map((e) => e.request) }
+				: call;
+		const { data, invalidations, refreshed } = await runtime.mutation(
+			path,
+			input,
+			opts,
 		);
 		if (!invalidations.length) return data;
 		// Stale bindings can miss a newly added invalidator. Honor its hints and
@@ -207,12 +204,7 @@ export async function executeMutation(
 			const applied = new Set<Query>();
 			for (const { index, data: value } of refreshed) {
 				const entry = entries[index];
-				if (
-					!entry ||
-					value === undefined ||
-					!alone ||
-					writes.generation !== generation
-				)
+				if (!entry || value === undefined || writes.generation !== generation)
 					continue;
 				try {
 					const { query, state } = entry;

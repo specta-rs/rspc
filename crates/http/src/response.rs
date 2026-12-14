@@ -325,10 +325,8 @@ impl UnaryCollector {
     /// in bytes (`PROTOCOL.md` LIM-02).
     pub fn with_response_limit(max_response_bytes: Option<usize>) -> Self {
         Self {
-            first_ok: None,
-            hints: Vec::new(),
-            invalidations: None,
             max_response_bytes,
+            ..Self::default()
         }
     }
 
@@ -340,6 +338,11 @@ impl UnaryCollector {
 
     /// Advance the `RES-02` state machine with the next output from `ProcedureStream::next()`.
     pub fn on_next(&mut self, item: Option<Result<DynOutput, ProcedureError>>) -> UnaryStep {
+        let internal = |message: String| UnaryStep::Respond {
+            response: internal_error_response(),
+            invalidations: Vec::new(),
+            log_error: Some(message),
+        };
         if let Some(first_bytes) = self.first_ok.take() {
             return match item {
                 None => UnaryStep::Respond {
@@ -347,61 +350,42 @@ impl UnaryCollector {
                     invalidations: std::mem::take(&mut self.hints),
                     log_error: None,
                 },
-                Some(_) => UnaryStep::Respond {
-                    invalidations: Vec::new(),
-                    response: internal_error_response(),
-                    log_error: Some("query or mutation yielded more than one item".to_string()),
-                },
+                Some(_) => internal("query or mutation yielded more than one item".into()),
             };
         }
 
-        match item {
-            None => UnaryStep::Respond {
-                invalidations: Vec::new(),
-                response: internal_error_response(),
-                log_error: Some("query or mutation yielded zero items".to_string()),
-            },
+        let out = match item {
+            None => return internal("query or mutation yielded zero items".into()),
             Some(Err(err)) => {
                 let (response, log_error) =
                     procedure_error_response(err, self.max_response_bytes, "procedure failed");
-                UnaryStep::Respond {
-                    invalidations: Vec::new(),
+                return UnaryStep::Respond {
                     response,
+                    invalidations: Vec::new(),
                     log_error,
-                }
-            }
-            Some(Ok(out)) => {
-                let Some(ser) = out.as_serialize() else {
-                    return UnaryStep::Respond {
-                        invalidations: Vec::new(),
-                        response: internal_error_response(),
-                        log_error: Some("procedure yielded non-serializable output".to_string()),
-                    };
                 };
-                self.hints = self
-                    .invalidations
-                    .take()
-                    .map(|queue| queue.take())
-                    .unwrap_or_default();
-                match serialize_vec_checked(
-                    &OkEnvelope {
-                        kind: "ok",
-                        data: ser,
-                        invalidations: &self.hints,
-                    },
-                    self.max_response_bytes,
-                ) {
-                    Ok(bytes) => {
-                        self.first_ok = Some(bytes);
-                        UnaryStep::PollEnd
-                    }
-                    Err(reason) => UnaryStep::Respond {
-                        invalidations: Vec::new(),
-                        response: internal_error_response(),
-                        log_error: Some(format!("failed to serialize procedure output: {reason}")),
-                    },
-                }
             }
+            Some(Ok(out)) => out,
+        };
+        let Some(data) = out.as_serialize() else {
+            return internal("procedure yielded non-serializable output".into());
+        };
+        self.hints = self
+            .invalidations
+            .take()
+            .map(|queue| queue.take())
+            .unwrap_or_default();
+        let envelope = OkEnvelope {
+            kind: "ok",
+            data,
+            invalidations: &self.hints,
+        };
+        match serialize_vec_checked(&envelope, self.max_response_bytes) {
+            Ok(bytes) => {
+                self.first_ok = Some(bytes);
+                UnaryStep::PollEnd
+            }
+            Err(reason) => internal(format!("failed to serialize procedure output: {reason}")),
         }
     }
 }

@@ -220,12 +220,11 @@ impl Typescript {
 
         let exporter = self.inner.clone().framework_runtime(move |mut fw| {
             let procedures = resolve_procedures(&selected, &fallback_procedures, bigint);
-            let mut context_headers = BTreeMap::new();
-            collect_context_headers(&procedures, &mut context_headers);
+            let mut metadata = RuntimeMetadata::default();
+            metadata.collect(&procedures, &mut Vec::new());
             let mut out = render_types_block(&mut fw)?;
             out += &format!("export type {{ Procedures }} from './{stem}_t';");
-            render_context_headers(&mut out, &context_headers);
-            render_single_flight(&mut out, &procedures, !context_headers.is_empty());
+            metadata.render(&mut out);
 
             let mut source_map = SourceMap::default();
             let mut d_ts_file = construct_file(&header);
@@ -247,7 +246,7 @@ impl Typescript {
                 })?;
             }
             let imports = render_imports(&fw, &referenced, &stem);
-            if !context_headers.is_empty() {
+            if !metadata.headers.is_empty() {
                 d_ts_file += "import type { ContextHeaderValue } from \"@rspc/client\";\n";
                 if imports.is_empty() {
                     d_ts_file.push('\n');
@@ -286,16 +285,15 @@ impl Typescript {
         let bigint = self.bigint;
         self.inner.clone().framework_runtime(move |mut fw| {
             let procedures = resolve_procedures(&selected, &fallback_procedures, bigint);
-            let mut context_headers = BTreeMap::new();
-            collect_context_headers(&procedures, &mut context_headers);
+            let mut metadata = RuntimeMetadata::default();
+            metadata.collect(&procedures, &mut Vec::new());
             let mut out = String::new();
-            if !context_headers.is_empty() {
+            if !metadata.headers.is_empty() {
                 out += "import type { ContextHeaderValue } from \"@rspc/client\";\n\n";
             }
             out += &render_types_block(&mut fw)?;
             generate_bindings(&mut out, &fw, &procedures, |_| {})?;
-            render_context_headers(&mut out, &context_headers);
-            render_single_flight(&mut out, &procedures, !context_headers.is_empty());
+            metadata.render(&mut out);
             Ok(Cow::Owned(out))
         })
     }
@@ -831,92 +829,71 @@ struct RenderedProcedure<'a> {
     middleware_errors: &'a [String],
 }
 
-fn collect_context_headers(tree: &ProcedureTree, out: &mut BTreeMap<&'static str, &'static str>) {
-    for item in tree.values() {
-        match item {
-            TypesOrType::Types(children) => collect_context_headers(children, out),
-            TypesOrType::Type(proc_ty) => {
-                for spec in &proc_ty.context_headers {
-                    out.insert(spec.key, spec.header);
-                }
-            }
-        }
-    }
+#[derive(Default)]
+struct RuntimeMetadata<'a> {
+    headers: BTreeMap<&'static str, &'static str>,
+    queries: Vec<Vec<&'a str>>,
+    mutations: Vec<Vec<&'a str>>,
+    non_invalidating: Vec<Vec<&'a str>>,
 }
 
-fn render_single_flight(out: &mut String, tree: &ProcedureTree, headers: bool) {
-    fn collect<'a>(
-        tree: &'a ProcedureTree,
-        path: &mut Vec<&'a str>,
-        queries: &mut Vec<Vec<&'a str>>,
-        mutations: &mut Vec<Vec<&'a str>>,
-        non_invalidating: &mut Vec<Vec<&'a str>>,
-    ) {
+impl<'a> RuntimeMetadata<'a> {
+    fn collect(&mut self, tree: &'a ProcedureTree, path: &mut Vec<&'a str>) {
         for (key, node) in tree {
             path.push(key);
             match node {
-                TypesOrType::Types(children) => {
-                    collect(children, path, queries, mutations, non_invalidating)
+                TypesOrType::Types(children) => self.collect(children, path),
+                TypesOrType::Type(ty) => {
+                    self.headers
+                        .extend(ty.context_headers.iter().map(|h| (h.key, h.header)));
+                    match ty.kind {
+                        ProcedureKind::Mutation if !ty.invalidates => {
+                            self.non_invalidating.push(path.clone())
+                        }
+                        ProcedureKind::Mutation if ty.single_flight => {
+                            self.mutations.push(path.clone())
+                        }
+                        ProcedureKind::Query if ty.single_flight => self.queries.push(path.clone()),
+                        _ => {}
+                    }
                 }
-                TypesOrType::Type(ty) if ty.kind == ProcedureKind::Mutation && !ty.invalidates => {
-                    non_invalidating.push(path.clone());
-                }
-                TypesOrType::Type(ty) if ty.single_flight => match ty.kind {
-                    ProcedureKind::Query => queries.push(path.clone()),
-                    ProcedureKind::Mutation => mutations.push(path.clone()),
-                    ProcedureKind::Subscription => {}
-                },
-                TypesOrType::Type(_) => {}
             }
             path.pop();
         }
     }
-    let (mut queries, mut mutations, mut non_invalidating) = (Vec::new(), Vec::new(), Vec::new());
-    collect(
-        tree,
-        &mut Vec::new(),
-        &mut queries,
-        &mut mutations,
-        &mut non_invalidating,
-    );
-    if queries.is_empty() && mutations.is_empty() {
-        return;
-    }
-    *out += "\n\nexport const rpc = {\n";
-    if headers {
-        *out += "\tcontextHeaders,\n";
-    }
-    *out += &format!(
-        "\tsingleFlight: {{ queries: {}, mutations: {}",
-        serde_json::json!(queries),
-        serde_json::json!(mutations)
-    );
-    if !non_invalidating.is_empty() {
-        *out += &format!(
-            ", nonInvalidatingMutations: {}",
-            serde_json::json!(non_invalidating)
-        );
-    }
-    *out += " },\n} as const;";
-}
 
-fn render_context_headers(
-    out: &mut String,
-    context_headers: &BTreeMap<&'static str, &'static str>,
-) {
-    if context_headers.is_empty() {
-        return;
+    fn render(&self, out: &mut String) {
+        if !self.headers.is_empty() {
+            *out += "\n\nexport const contextHeaders = {\n";
+            for (key, header) in &self.headers {
+                *out += "\t";
+                push_ts_property_key(out, key);
+                *out += ": ";
+                *out += &serde_json::to_string(header).unwrap_or_else(|_| format!("\"{header}\""));
+                *out += ",\n";
+            }
+            *out += "} as const;";
+        }
+        if self.queries.is_empty() && self.mutations.is_empty() {
+            return;
+        }
+        *out += "\n\nexport const rpc = {\n";
+        if !self.headers.is_empty() {
+            *out += "\tcontextHeaders,\n";
+        }
+        *out += &format!(
+            "\tsingleFlight: {{ queries: {}, mutations: {}",
+            json!(self.queries),
+            json!(self.mutations)
+        );
+        if !self.non_invalidating.is_empty() {
+            *out += &format!(
+                ", nonInvalidatingMutations: {}",
+                json!(self.non_invalidating)
+            );
+        }
+        *out += " },\n} as const;";
     }
-    *out += "\n\nexport const contextHeaders = {\n";
-    for (key, header) in context_headers {
-        *out += "\t";
-        push_ts_property_key(out, key);
-        *out += ": ";
-        let quoted = serde_json::to_string(header).unwrap_or_else(|_| format!("\"{header}\""));
-        *out += &quoted;
-        *out += ",\n";
-    }
-    *out += "} as const;";
 }
 
 fn generate_bindings(

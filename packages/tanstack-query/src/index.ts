@@ -365,14 +365,14 @@ export function createTanstackQueryUtils<P extends Procedures>(
 					singleFlight,
 					...rest
 				} = opts ?? {};
-				const offer =
+				const mode =
 					singleFlight !== false &&
 					includes(manifest?.mutations, path) &&
-					!hasOverrides(rspcOpts);
-				const nonInvalidating = includes(
-					runtime.singleFlight?.nonInvalidatingMutations,
-					path,
-				);
+					!hasOverrides(rspcOpts)
+						? limits
+						: includes(runtime.singleFlight?.nonInvalidatingMutations, path)
+							? "nonInvalidating"
+							: "invalidate";
 				return {
 					...rest,
 					mutationKey: buildMutationKey(baseKey, path),
@@ -380,32 +380,21 @@ export function createTanstackQueryUtils<P extends Procedures>(
 						variables?: CallFields,
 						mutation?: MutationFunctionContext,
 					) => {
-						const input = variables?.input;
-						const context = variables?.context;
-						const callOpts =
+						const { input, context } = variables ?? {};
+						const call =
 							context !== undefined ? { ...rspcOpts, context } : rspcOpts;
 						if (!mutation)
 							return runtime
-								.mutation(path, input, callOpts)
+								.mutation(path, input, call)
 								.then((result) => result.data);
 						return executeMutation(
 							runtime,
 							mutation.client,
 							baseKey,
-							context,
-							offer
-								? limits
-								: nonInvalidating
-									? "nonInvalidating"
-									: "invalidate",
-							(refresh) =>
-								runtime.mutation(
-									path,
-									input,
-									refresh.length
-										? { ...callOpts, ...limits, refresh }
-										: callOpts,
-								),
+							mode,
+							path,
+							input,
+							call,
 						);
 					},
 				};
