@@ -166,6 +166,38 @@ describe("runSubscription", () => {
 		expect(first).toEqual([0]);
 		expect(second).toEqual([1]);
 	});
+
+	it("reports a throwing callback and keeps the stream open", async () => {
+		const utils = utilsFor(sseFetch().fetch);
+		const reported: unknown[] = [];
+		const original = globalThis.reportError;
+		globalThis.reportError = (err) => reported.push(err);
+		try {
+			const states: SubscriptionState<unknown, unknown>[] = [];
+			const seen: unknown[] = [];
+			runSubscription(
+				utils.ticks as unknown as SubscribableUtils,
+				() => ({
+					input: 3,
+					onData: (v) => {
+						seen.push(v);
+						if (v === 0) throw new Error("callback failed");
+					},
+				}),
+				(s) => states.push(s),
+			);
+			await waitFor(() => states.at(-1)?.status === "complete");
+			expect(seen).toEqual([0, 1, 2]);
+			expect(states.at(-1)).toEqual({
+				status: "complete",
+				data: 2,
+				error: undefined,
+			});
+			expect(reported).toEqual([new Error("callback failed")]);
+		} finally {
+			globalThis.reportError = original;
+		}
+	});
 });
 
 describe("subscriptionHash", () => {

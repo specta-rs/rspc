@@ -96,9 +96,31 @@ export function subscriptionHash(
 }
 
 /**
+ * Report an error thrown by a caller's callback without letting it reach the
+ * transport. The transport closes the stream when a callback throws, but the
+ * state would still say `active`.
+ */
+function reportCallbackError(err: unknown): void {
+	const reporter = (globalThis as { reportError?: (error: unknown) => void })
+		.reportError;
+	if (typeof reporter === "function") reporter(err);
+	else console.error("rspc: subscription callback threw an error", err);
+}
+
+function call(fn: (() => void) | undefined): void {
+	if (!fn) return;
+	try {
+		fn();
+	} catch (err) {
+		reportCallbackError(err);
+	}
+}
+
+/**
  * Open a subscription and report each state change to `setState`.
  * `getOptions` is read on every event so callers can pass the latest callbacks
- * without resubscribing. Returns a function that closes the subscription.
+ * without resubscribing. A callback that throws is reported and the stream
+ * keeps running. Returns a function that closes the subscription.
  */
 export function runSubscription(
 	procedure: SubscribableUtils,
@@ -123,24 +145,26 @@ export function runSubscription(
 		onStarted() {
 			if (closed) return;
 			update({ status: "active" });
-			getOptions().onStarted?.();
+			call(getOptions().onStarted);
 		},
 		onData(value) {
 			if (closed) return;
 			update({ status: "active", data: value });
-			getOptions().onData?.(value);
+			const { onData } = getOptions();
+			call(onData && (() => onData(value)));
 		},
 		onError(err) {
 			if (closed) return;
 			closed = true;
 			update({ status: "error", error: err });
-			getOptions().onError?.(err);
+			const { onError } = getOptions();
+			call(onError && (() => onError(err)));
 		},
 		onComplete() {
 			if (closed) return;
 			closed = true;
 			update({ status: "complete" });
-			getOptions().onComplete?.();
+			call(getOptions().onComplete);
 		},
 	});
 
