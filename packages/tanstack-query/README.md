@@ -130,7 +130,9 @@ const pings = createSubscription(utils.pings, () =>
 
 Pass `skipToken` to stay disconnected. The stream reopens when the input or
 context IDs change, or when `useSubscription` is given a different client. It
-closes on unmount, or when the Solid owner is disposed. The hooks don't take a
+closes on unmount, or when the Solid owner is disposed. A stream that completed
+or errored isn't reopened automatically. To retry with the same input, pass
+`skipToken` and then the options again, or remount. The hooks don't take a
 `signal`; use `skipToken` or unmount to close the stream.
 Callbacks always see the latest values without reopening the stream. If a
 callback throws, the error is passed to `reportError` and the stream stays open. Read

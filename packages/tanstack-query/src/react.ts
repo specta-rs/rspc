@@ -128,7 +128,9 @@ export function createRspcContext<P extends Procedures>(): RspcContext<P> {
  * ```
  *
  * Pass `skipToken` to stay disconnected. The hook resubscribes when the input,
- * the context IDs or the client changes and closes the stream on unmount.
+ * the context IDs or the client changes and closes the stream on unmount. A
+ * stream that completed or errored stays closed until one of those changes,
+ * or `skipToken` is passed and then removed.
  * Callbacks always see the latest render without resubscribing.
  */
 export function useSubscription<P extends Procedure>(

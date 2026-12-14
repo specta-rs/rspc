@@ -34,8 +34,9 @@ export type { SubscriptionState, SubscriptionStatus } from "./subscription";
  *
  * `options` is tracked: return `skipToken` to disconnect, and the stream
  * reopens when the input or context IDs change. The stream closes when the
- * owner is disposed. The result's fields are reactive getters, so don't
- * destructure them.
+ * owner is disposed. A stream that completed or errored stays closed until the
+ * input or context IDs change, or `skipToken` is returned and then removed.
+ * The result's fields are reactive getters, so don't destructure them.
  */
 export function createSubscription<P extends Procedure>(
 	procedure: SubscriptionProcedureUtils<P>,
@@ -48,17 +49,22 @@ export function createSubscription<P extends Procedure>(
 		state: IDLE_STATE,
 	});
 
-	let latest: SubscribeOptions = {};
-
-	// A memo computes on creation, so the first render (and SSR, where effects
-	// don't run) already knows whether the stream is skipped. Equal hashes don't
-	// notify, so new options objects with the same identity don't resubscribe.
-	const hash = createMemo(() => {
-		const opts = options() as SubscribeOptions | symbol | undefined;
-		// Reset on `undefined` too, or the next stream would reuse the previous input.
-		latest = typeof opts === "object" ? opts : {};
-		return subscriptionHash(proc, opts as SubscribeOptions | undefined);
-	});
+	// Memos compute on creation, so the first render (and SSR, where effects
+	// don't run) already knows whether the stream is skipped.
+	const opts = createMemo(
+		() => options() as SubscribeOptions | symbol | undefined,
+	);
+	// Equal hashes don't notify, so new options objects with the same identity
+	// don't resubscribe.
+	const hash = createMemo(() =>
+		subscriptionHash(proc, opts() as SubscribeOptions | undefined),
+	);
+	// Read per event so callbacks see the latest options without resubscribing.
+	// `undefined` and `skipToken` read as `{}`, so no stale input carries over.
+	const latest = (): SubscribeOptions => {
+		const current = untrack(opts);
+		return typeof current === "object" ? current : {};
+	};
 
 	createEffect(() => {
 		const current = hash();
@@ -67,10 +73,8 @@ export function createSubscription<P extends Procedure>(
 			return;
 		}
 		const stop = untrack(() =>
-			runSubscription(
-				proc,
-				() => latest,
-				(state) => setStored({ hash: current, client: undefined, state }),
+			runSubscription(proc, latest, (state) =>
+				setStored({ hash: current, client: undefined, state }),
 			),
 		);
 		onCleanup(stop);
