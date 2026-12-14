@@ -59,7 +59,7 @@ async fn main() {
         projects: Default::default(),
     };
 
-    let rpc_app = Endpoint::new(procedures, move || ctx.clone()).mount("/rspc");
+    let rpc_app = Endpoint::new(procedures, move |()| ctx.clone()).mount("/rspc");
 
     let rpc_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind rpc");
     let rpc_addr = rpc_listener.local_addr().expect("rpc addr");

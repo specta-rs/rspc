@@ -71,16 +71,13 @@ A later read can see another writer's commit. There is no shared snapshot.
 
 ## Authentication
 
-The [zero-argument factory](../integrations/axum/src/extractors.rs) can build
-a new root context for each call. Axum extractors default to ordinary
-invalidation. For immutable request identity and shared service handles, opt
-into cloning the root context on the endpoint.
+Axum requires a cloneable root context. Use `|()| ctx.clone()` when no
+request data is needed. A factory with request extractors works the same way.
 
 ```rust
 Endpoint::new(procedures, |parts: axum::http::request::Parts| {
     AppContext::from_request(parts)
 })
-.clone_context_for_reads()
 .mount("/rpc")
 ```
 

@@ -126,7 +126,7 @@ context. Here each request gets a handle to the same in-memory list.
 
 ```rust
 let todos = Arc::new(RwLock::new(vec![Todo { id: 1, done: false }]));
-let app = rspc_axum::Endpoint::new(procedures, move || todos.clone())
+let app = rspc_axum::Endpoint::new(procedures, move |()| todos.clone())
     .mount("/rspc");
 ```
 
@@ -197,8 +197,8 @@ const { data, invalidations, refreshed } = await client.todos.complete.execute(1
 ```
 
 Enable this only where the write commits before returning and each query
-authorizes its own read. Axum supports zero-argument factories and explicit
-[request context snapshots](docs/execution-0.5.md#authentication) for extractors.
+authorizes its own read. Axum extracts a cloneable context once per request
+and gives each read a [fresh clone](docs/execution-0.5.md#authentication).
 Deploy the server and client together because [HTTP v2](PROTOCOL.md)
 wraps every POST input, including POST queries and subscriptions.
 

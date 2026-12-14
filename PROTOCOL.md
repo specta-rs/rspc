@@ -235,8 +235,9 @@ successful query data in the same response.
 - **SFM-03** Each read MUST be a query with a fresh context. Require every
   declared query header key, including optional keys, to be declared by the
   mutation. Parse the query's headers from this request and run the query's
-  middleware, input checks and limits. Skip reads if the context cannot be
-  rebuilt. After matching, deduplication and eligibility checks, attempt
+  middleware, input checks and limits. Axum extracts once per request and
+  clones the root context before mutation middleware runs. Each read gets
+  its own clone of that snapshot. Skip reads if cloning fails. After matching, deduplication and eligibility checks, attempt
   reads in offer order up to the smaller of the endpoint limit and the
   client's `maxReads`. Apply the shorter of the server deadline and
   `timeoutMs` to the whole read phase. Axum defaults to 32 matches, two

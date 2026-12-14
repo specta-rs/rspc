@@ -60,7 +60,7 @@ pub fn endpoint<TCtx, TCtxFnMarker, TCtxFn, S>(
 ) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
-    TCtx: Send + Sync + 'static,
+    TCtx: Clone + Send + Sync + 'static,
     TCtxFnMarker: Send + Sync + 'static,
     TCtxFn: TCtxFunc<TCtx, S, TCtxFnMarker>,
 {
@@ -403,7 +403,6 @@ impl SingleFlight {
 pub struct Endpoint<TCtx, TCtxFn, TCtxFnMarker, S> {
     procedures: Procedures<TCtx>,
     ctx_fn: TCtxFn,
-    clone_context: Option<fn(&TCtx) -> TCtx>,
     body_limit: usize,
     response_limit: Option<usize>,
     keep_alive: Duration,
@@ -420,7 +419,6 @@ struct EndpointConfig<TCtx, TCtxFn> {
     prefix: Arc<str>,
     procedures: Procedures<TCtx>,
     ctx_fn: TCtxFn,
-    clone_context: Option<fn(&TCtx) -> TCtx>,
     body_limit: usize,
     response_limit: Option<usize>,
     keep_alive: Duration,
@@ -458,15 +456,21 @@ impl<TCtx, TCtxFn> EndpointConfig<TCtx, TCtxFn> {
 impl<TCtx, TCtxFn, TCtxFnMarker, S> Endpoint<TCtx, TCtxFn, TCtxFnMarker, S>
 where
     S: Clone + Send + Sync + 'static,
-    TCtx: Send + Sync + 'static,
+    TCtx: Clone + Send + Sync + 'static,
     TCtxFnMarker: Send + Sync + 'static,
     TCtxFn: TCtxFunc<TCtx, S, TCtxFnMarker>,
 {
+    /// Extract the root context once per admitted request. Use `|()| ...` when
+    /// the factory needs no request data, or accept Axum request parts extractors.
+    ///
+    /// For single-flight mutations each read gets a clone of the pre-middleware
+    /// root and runs its own middleware. Only enable these reads for contexts
+    /// that can safely share services and immutable identity across calls.
+    /// Exclude credential changes, writable cookie jars and request transactions.
     pub fn new(procedures: impl Borrow<Procedures<TCtx>>, ctx_fn: TCtxFn) -> Self {
         Self {
             procedures: procedures.borrow().clone(),
             ctx_fn,
-            clone_context: None,
             body_limit: DEFAULT_BODY_LIMIT,
             response_limit: Some(DEFAULT_RESPONSE_LIMIT),
             keep_alive: DEFAULT_KEEP_ALIVE,
@@ -478,24 +482,6 @@ where
             expose_trace_id_header: false,
             phantom: PhantomData,
         }
-    }
-
-    /// Enable single-flight reads for contexts built with Axum extractors.
-    ///
-    /// Extract once, after admission, and clone the unmodified root context for
-    /// each read. Every query still runs its own middleware. Zero-argument
-    /// factories already run once per call and do not need this option.
-    ///
-    /// Only opt in if clones can safely be used concurrently after the write.
-    /// A shared connection pool and immutable identity are suitable. A mutable
-    /// cookie jar, request transaction or cached permission decision may not be.
-    /// Leave single-flight off on mutations that change the request identity.
-    pub fn clone_context_for_reads(mut self) -> Self
-    where
-        TCtx: Clone,
-    {
-        self.clone_context = Some(Clone::clone);
-        self
     }
 
     /// Configure the maximum accepted POST request body size in bytes (`PROTOCOL.md` IN-05).
@@ -638,7 +624,6 @@ where
             prefix: Arc::from(normalized_prefix),
             procedures: self.procedures,
             ctx_fn: self.ctx_fn,
-            clone_context: self.clone_context,
             body_limit: self.body_limit,
             response_limit: self.response_limit,
             keep_alive: self.keep_alive,
@@ -703,7 +688,7 @@ async fn handle_request<TCtx, TCtxFn, TCtxFnMarker, TState>(
     config: Arc<EndpointConfig<TCtx, TCtxFn>>,
 ) -> Response<Body>
 where
-    TCtx: Send + Sync + 'static,
+    TCtx: Clone + Send + Sync + 'static,
     TCtxFn: TCtxFunc<TCtx, TState, TCtxFnMarker>,
     TState: Send + Sync + 'static,
 {
@@ -795,8 +780,7 @@ where
 
     // Parse the target's headers before the context factory consumes the request parts.
     // Keep the factory lazy so admission and header failures run no extractors.
-    let mut refresh_headers = ((TCtxFn::REBUILD.is_some() || config.clone_context.is_some())
-        && limits.max_reads > 0
+    let refresh_headers = (limits.max_reads > 0
         && !limits.timeout.is_zero()
         && limits.response_limit > 0
         && !candidates.is_empty())
@@ -810,17 +794,12 @@ where
         headers,
         || async {
             let ctx = config.ctx_fn.exec(parts, &state).await?;
-            if refresh_headers.is_some() && TCtxFn::REBUILD.is_none() {
-                if let Some(clone) = config.clone_context {
-                    // A broken optional snapshot must not prevent the primary write.
-                    match std::panic::catch_unwind(AssertUnwindSafe(|| clone(&ctx))) {
-                        Ok(root) => snapshot = Some((root, clone)),
-                        Err(_) => {
-                            tracing::warn!(
-                                "skipping single-flight reads after a context clone panic"
-                            );
-                            refresh_headers = None;
-                        }
+            if let Some(headers) = refresh_headers {
+                // A failed optional snapshot must not prevent the primary write.
+                match std::panic::catch_unwind(AssertUnwindSafe(|| ctx.clone())) {
+                    Ok(root) => snapshot = Some((root, headers)),
+                    Err(_) => {
+                        tracing::warn!("skipping single-flight reads after a context clone panic")
                     }
                 }
             }
@@ -831,20 +810,14 @@ where
     .await;
     let response = match response {
         CallResponse::Json(mut response, hints) => {
-            if let Some(headers) = refresh_headers.filter(|_| !hints.is_empty()) {
-                let rebuild = || match &snapshot {
-                    Some((root, clone)) => Ok(clone(root)),
-                    None => TCtxFn::REBUILD
-                        .map(|factory| factory(&config.ctx_fn))
-                        .ok_or(()),
-                };
+            if let Some((root, headers)) = snapshot.filter(|_| !hints.is_empty()) {
                 let matches = rspc_http::matching_candidates(&candidates, &hints);
                 let reads = refresh_queries(
                     &config,
                     procedure,
                     matches,
                     limits,
-                    (&rebuild, &headers),
+                    (&root, &headers),
                     trace_id,
                     &mut response,
                 );
@@ -861,15 +834,12 @@ where
 }
 
 /// Reuse ordinary call admission and authorization after the write has completed.
-async fn refresh_queries<'a, TCtx, TCtxFn>(
+async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
     config: &EndpointConfig<TCtx, TCtxFn>,
     procedure: &Procedure<TCtx>,
     candidates: impl Iterator<Item = &'a rspc_http::Candidate>,
     limits: SingleFlight,
-    (rebuild, headers): (
-        &(impl Fn() -> Result<TCtx, ()> + Sync),
-        &axum::http::HeaderMap,
-    ),
+    (root, headers): (&TCtx, &axum::http::HeaderMap),
     trace_id: Option<u64>,
     response: &mut Response<Vec<u8>>,
 ) {
@@ -944,7 +914,7 @@ async fn refresh_queries<'a, TCtx, TCtxFn>(
                         &target,
                         Cow::Borrowed(&candidate.input),
                         target.parse_context_header(&HeaderMapLookup(headers)),
-                        || std::future::ready(rebuild()),
+                        || std::future::ready(Ok(root.clone())),
                         recorder,
                     )
                     .await;
@@ -1377,7 +1347,7 @@ mod tests {
             )
             .build()
             .unwrap();
-        let (config, _) = Endpoint::<_, _, _, ()>::new(procedures, || ())
+        let (config, _) = Endpoint::<_, _, _, ()>::new(procedures, |()| ())
             .supervise_mutations(false)
             .single_flight(SingleFlight::new().max_concurrent_reads(1))
             .build_config("/rpc");
@@ -1415,6 +1385,7 @@ mod tests {
     async fn resolved_calls_build_independent_contexts_and_release_mutation_guards() {
         use rspc::{middleware::Layer, ContextHeader, ContextHeaderError};
 
+        #[derive(Clone)]
         struct Root(usize);
         struct Tenant(String);
         impl ContextHeader for Tenant {
@@ -1443,7 +1414,7 @@ mod tests {
             .build()
             .unwrap();
         let next = Arc::new(AtomicUsize::new(0));
-        let (config, shutdown) = Endpoint::<_, _, _, ()>::new(procedures, move || {
+        let (config, shutdown) = Endpoint::<_, _, _, ()>::new(procedures, move |()| {
             Root(next.fetch_add(1, Ordering::Relaxed))
         })
         .supervise_mutations(true)
@@ -1458,7 +1429,7 @@ mod tests {
                 procedure,
                 Cow::Borrowed("null"),
                 procedure.parse_context_header(&HeaderMapLookup(headers)),
-                || std::future::ready(Ok((config.ctx_fn)())),
+                || std::future::ready(Ok((config.ctx_fn)(()))),
                 None,
             )
             .await;
@@ -1485,7 +1456,7 @@ mod tests {
     fn mutation_cap_defaults_depend_on_supervise_mutations() {
         let (procedures, _) = rspc::Router::<()>::new().build().unwrap();
 
-        let (cfg_default, _) = Endpoint::<(), _, _, ()>::new(&procedures, || {}).build_config("");
+        let (cfg_default, _) = Endpoint::<(), _, _, ()>::new(&procedures, |()| {}).build_config("");
         assert!(cfg_default.mutation_limiter_for(false).is_none());
         assert_eq!(
             cfg_default
@@ -1495,14 +1466,14 @@ mod tests {
             DEFAULT_MAX_CONCURRENT_MUTATIONS
         );
 
-        let (cfg_opt_out, _) = Endpoint::<(), _, _, ()>::new(&procedures, || {})
+        let (cfg_opt_out, _) = Endpoint::<(), _, _, ()>::new(&procedures, |()| {})
             .supervise_mutations(true)
             .max_concurrent_mutations(None)
             .build_config("");
         assert!(cfg_opt_out.mutation_limiter_for(true).is_none());
         assert!(cfg_opt_out.mutation_limiter_for(false).is_none());
 
-        let (cfg_explicit, _) = Endpoint::<(), _, _, ()>::new(&procedures, || {})
+        let (cfg_explicit, _) = Endpoint::<(), _, _, ()>::new(&procedures, |()| {})
             .max_concurrent_mutations(Some(4))
             .build_config("");
         assert_eq!(

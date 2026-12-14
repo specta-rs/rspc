@@ -48,7 +48,7 @@ async fn main() {
 
     let app = axum::Router::new()
         .route("/", get(|| async { "rspc + Clerk ContextHeader example" }))
-        .merge(Endpoint::new(procedures, move || ctx.clone()).mount("/rspc"))
+        .merge(Endpoint::new(procedures, move |()| ctx.clone()).mount("/rspc"))
         .layer(cors);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));

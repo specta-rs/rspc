@@ -1108,7 +1108,7 @@ async fn audit_regressions_panicking_serialize_double_slash_utf8_chunked_and_roo
         Procedure::builder::<AppError>().query(|_, _: ()| async move { Ok("pong") }),
     );
     let (root_procs, _) = root_router.build().unwrap();
-    let root_app = rspc_axum::endpoint("/", root_procs, || {});
+    let root_app = rspc_axum::endpoint("/", root_procs, |()| {});
     let root_addr = serve(root_app).await;
 
     let res = request(root_addr, "GET /ping").await;
@@ -1170,28 +1170,28 @@ async fn ord_03_panicking_drop_does_not_close_connection_or_lose_terminal_frame(
 #[should_panic(expected = "keep_alive interval must be greater than zero")]
 async fn sse_09_zero_keepalive_interval_is_rejected() {
     let (procedures, _) = Router::<()>::new().build().unwrap();
-    let _ = Endpoint::<(), _, _, ()>::new(procedures, || {}).keep_alive(Duration::ZERO);
+    let _ = Endpoint::<(), _, _, ()>::new(procedures, |()| {}).keep_alive(Duration::ZERO);
 }
 
 #[tokio::test]
 #[should_panic(expected = "timeout duration must be greater than zero")]
 async fn lim_01_zero_endpoint_timeout_is_rejected() {
     let (procedures, _) = Router::<()>::new().build().unwrap();
-    let _ = Endpoint::<(), _, _, ()>::new(procedures, || {}).timeout(Some(Duration::ZERO));
+    let _ = Endpoint::<(), _, _, ()>::new(procedures, |()| {}).timeout(Some(Duration::ZERO));
 }
 
 #[tokio::test]
 #[should_panic(expected = "response_limit must be greater than zero")]
 async fn lim_02_zero_response_limit_is_rejected() {
     let (procedures, _) = Router::<()>::new().build().unwrap();
-    let _ = Endpoint::<(), _, _, ()>::new(procedures, || {}).response_limit(Some(0));
+    let _ = Endpoint::<(), _, _, ()>::new(procedures, |()| {}).response_limit(Some(0));
 }
 
 #[tokio::test]
 #[should_panic(expected = "max_concurrent_mutations must be greater than zero")]
 async fn lim_03_zero_max_concurrent_mutations_is_rejected() {
     let (procedures, _) = Router::<()>::new().build().unwrap();
-    let _ = Endpoint::<(), _, _, ()>::new(procedures, || {}).max_concurrent_mutations(Some(0));
+    let _ = Endpoint::<(), _, _, ()>::new(procedures, |()| {}).max_concurrent_mutations(Some(0));
 }
 
 #[test]
@@ -1299,7 +1299,7 @@ async fn lim_01_endpoint_and_per_procedure_timeouts_drop_procedure_and_send_504(
         );
 
     let (procedures, _) = router.build().unwrap();
-    let app = Endpoint::new(procedures, || {})
+    let app = Endpoint::new(procedures, |()| {})
         .timeout(Some(Duration::from_millis(80)))
         .mount("/rspc");
 
@@ -1386,7 +1386,7 @@ async fn lim_02_response_and_sse_frame_limits_return_internal_without_leak() {
     );
 
     // `{"type":"ok","data":"SSSSSSSSSS"}` is 33 bytes; limit = 33 passes, 34 fails.
-    let app = Endpoint::new(procedures, || {})
+    let app = Endpoint::new(procedures, |()| {})
         .response_limit(Some(33))
         .mount("/rspc");
 
@@ -1459,7 +1459,7 @@ async fn cancel_01_lim_03_supervised_mutations_finish_after_disconnect_and_enfor
 
     let (procedures, _) = router.build().unwrap();
     let ctx_calls_c = ctx_calls.clone();
-    let (app, handle) = Endpoint::new(procedures, move || {
+    let (app, handle) = Endpoint::new(procedures, move |()| {
         ctx_calls_c.fetch_add(1, Ordering::SeqCst);
     })
     .supervise_mutations(true)
@@ -1573,7 +1573,7 @@ async fn lim_04_graceful_shutdown_rejects_new_calls_ends_sse_and_drains_supervis
         );
 
     let (procedures, _) = router.build().unwrap();
-    let (app, handle) = Endpoint::new(procedures, || {})
+    let (app, handle) = Endpoint::new(procedures, |()| {})
         .supervise_mutations(true)
         .keep_alive(Duration::from_secs(30))
         .mount_with_shutdown("/rspc");
@@ -1760,7 +1760,7 @@ async fn multi_level_precedence_endpoint_root_nested_merged_and_procedure() {
     let (procedures, _) = root.build().unwrap();
     // Endpoint sets supervise_mutations(true), which root's `false` overrides, and billing's
     // `true` overrides back!
-    let (app, handle) = Endpoint::new(procedures, || {})
+    let (app, handle) = Endpoint::new(procedures, |()| {})
         .supervise_mutations(true)
         .timeout(Some(Duration::from_millis(50)))
         .mount_with_shutdown("/rspc");
@@ -1960,7 +1960,7 @@ async fn observer_and_trace_id_header_cover_all_outcomes_and_panicking_observer(
     let (procs, _) = router.build().unwrap();
 
     // 1. Default Endpoint omits `X-Rspc-Trace-Id`, and a panicking observer never breaks HTTP!
-    let panic_app = Endpoint::new(&procs, || ())
+    let panic_app = Endpoint::new(&procs, |()| ())
         .observer(Arc::new(PanickingObserver))
         .mount("/rspc");
     let addr_p = serve(panic_app).await;
@@ -1974,7 +1974,7 @@ async fn observer_and_trace_id_header_cover_all_outcomes_and_panicking_observer(
 
     // 2. Full observer + `expose_trace_id_header(true)` covers all CallOutcome variants.
     let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
-    let app = Endpoint::new(&procs, || ())
+    let app = Endpoint::new(&procs, |()| ())
         .observer(Arc::clone(&observer) as Arc<dyn CallObserver>)
         .expose_trace_id_header(true)
         .keep_alive(Duration::from_millis(40))
@@ -2220,7 +2220,7 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
 
     let (procs, _) = router.build().unwrap();
     let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
-    let app = Endpoint::new(procs, move || {
+    let app = Endpoint::new(procs, move |()| {
         ctx_fn_calls_c.fetch_add(1, Ordering::SeqCst);
     })
     .observer(Arc::clone(&observer) as Arc<dyn CallObserver>)
@@ -2372,11 +2372,21 @@ mod single_flight {
     #[derive(Default)]
     struct State {
         calls: AtomicUsize,
+        clones: AtomicUsize,
+        fail_clone: AtomicUsize,
         reads: AtomicUsize,
         started: Notify,
     }
 
     struct Root(Arc<State>);
+
+    impl Clone for Root {
+        fn clone(&self) -> Self {
+            let count = self.0.clones.fetch_add(1, Ordering::SeqCst) + 1;
+            assert_ne!(count, self.0.fail_clone.load(Ordering::SeqCst));
+            Self(self.0.clone())
+        }
+    }
 
     fn read() -> Query<Root, u32, String, String> {
         Procedure::builder::<String>()
@@ -2423,7 +2433,7 @@ mod single_flight {
     ) -> (SocketAddr, Arc<State>) {
         let state = Arc::new(State::default());
         let factory = state.clone();
-        let app = Endpoint::new(procedures(enabled), move || root(&factory))
+        let app = Endpoint::new(procedures(enabled), move |()| root(&factory))
             .single_flight(limits)
             .body_limit(body_limit)
             .mount("/rpc");
@@ -2452,7 +2462,7 @@ mod single_flight {
         ]}"#;
         let res = post_envelope(addr, "/rpc/write", post).await;
         assert_eq!(res.json()["refreshed"].as_array().unwrap().len(), 5);
-        assert_eq!(state.calls.load(Ordering::SeqCst), 6);
+        assert_eq!(state.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -2477,7 +2487,13 @@ mod single_flight {
             assert_eq!(res.status, 200);
             let body = res.json();
             assert_eq!(body["invalidations"], json!([{"path":["read.list"]}]));
+            assert_eq!(state.calls.load(Ordering::SeqCst), 1);
             assert_eq!(state.reads.load(Ordering::SeqCst), expected);
+            // Snapshot only when both sides allow reads, then clone once per read.
+            assert_eq!(
+                state.clones.load(Ordering::SeqCst),
+                expected + usize::from(expected > 0)
+            );
             if expected == 0 {
                 assert!(body.get("refreshed").is_none());
             } else {
@@ -2594,8 +2610,25 @@ mod single_flight {
         assert_eq!(results.len(), 2);
         assert!(results.contains(&json!({"index":4,"data":"result 5"})));
         assert!(results.contains(&json!({"index":6,"data":"result 6"})));
-        assert_eq!(state.calls.load(Ordering::SeqCst), 4);
+        assert_eq!(state.calls.load(Ordering::SeqCst), 2);
         assert_eq!(state.reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn snapshot_and_read_clone_panics_preserve_the_write() {
+        for failed_clone in [1, 2] {
+            let (addr, state) =
+                server(true, SingleFlight::new(), rspc_axum::DEFAULT_BODY_LIMIT).await;
+            state.fail_clone.store(failed_clone, Ordering::SeqCst);
+            let base = post_json(addr, "/rpc/write", "1").await;
+            assert_eq!(state.clones.load(Ordering::SeqCst), 0);
+            let post = json!({"input":1,"refresh":[offer(5)]});
+            let res = post_envelope(addr, "/rpc/write", &post.to_string()).await;
+            assert_eq!(res.status, 200);
+            assert_eq!(res.body, base.body);
+            assert_eq!(state.clones.load(Ordering::SeqCst), failed_clone);
+            assert_eq!(state.reads.load(Ordering::SeqCst), 0);
+        }
     }
 
     #[tokio::test]
@@ -2603,7 +2636,7 @@ mod single_flight {
         let state = Arc::new(State::default());
         let factory = state.clone();
         let procedures = procedures(true);
-        let addr = serve(Endpoint::new(&procedures, move || root(&factory)).mount("/rpc")).await;
+        let addr = serve(Endpoint::new(&procedures, move |()| root(&factory)).mount("/rpc")).await;
         for bad in [1, 2, 3, 4] {
             let post = json!({"input":1,"refresh":[offer(bad),offer(5)]});
             let res = post_envelope(addr, "/rpc/write", &post.to_string()).await;
@@ -2616,20 +2649,16 @@ mod single_flight {
         let base = post_json(addr, "/rpc/write", "1").await;
         let factory = state.clone();
         let tight = serve(
-            Endpoint::new(&procedures, move || root(&factory))
+            Endpoint::new(&procedures, move |()| root(&factory))
                 .response_limit(Some(base.body.len()))
                 .mount("/rpc"),
         )
         .await;
-        let extractor =
-            serve(Endpoint::new(&procedures, move |_: Parts| root(&state)).mount("/rpc")).await;
         let post = json!({"input":1,"refresh":[offer(5)]}).to_string();
-        for server in [tight, extractor] {
-            assert_eq!(
-                post_envelope(server, "/rpc/write", &post).await.body,
-                base.body
-            );
-        }
+        assert_eq!(
+            post_envelope(tight, "/rpc/write", &post).await.body,
+            base.body
+        );
     }
 
     #[tokio::test]
@@ -2637,7 +2666,7 @@ mod single_flight {
         let state = Arc::new(State::default());
         let factory = state.clone();
         let procedures = procedures(true);
-        let (app, shutdown) = Endpoint::new(procedures, move || root(&factory))
+        let (app, shutdown) = Endpoint::new(procedures, move |()| root(&factory))
             .supervise_mutations(true)
             .max_concurrent_mutations(Some(1))
             .mount_with_shutdown("/rpc");
@@ -2720,7 +2749,7 @@ async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
         .unwrap();
     let checks = Checks::default();
     let counter = checks.clone();
-    let addr = serve(Endpoint::new(procedures, move || counter.clone()).mount("/rpc")).await;
+    let addr = serve(Endpoint::new(procedures, move |()| counter.clone()).mount("/rpc")).await;
     for (path, user, expected) in [
         ("write", "writer", false),
         ("write", "reader", true),
@@ -2798,7 +2827,6 @@ async fn extractor_snapshot_is_request_local_and_reads_reauthorize() {
             checks: seen.clone(),
         }
     })
-    .clone_context_for_reads()
     .supervise_mutations(true)
     .mount_with_shutdown("/rpc");
     let addr = serve(app).await;
