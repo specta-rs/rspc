@@ -7,4 +7,9 @@ export default defineConfig({
 	platform: "neutral",
 	dts: true,
 	sourcemap: true,
+	deps: {
+		// `eventsource-parser` is ESM-only, so the CJS build can't `require` it on Node < 22.12 or in Jest.
+		// Bundle it so both builds are self-contained.
+		onlyBundle: ["eventsource-parser"],
+	},
 });

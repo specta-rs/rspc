@@ -33,11 +33,9 @@
 		"typecheck": "tsc --noEmit",
 		"prepare": "tsdown"
 	},
-	"dependencies": {
-		"eventsource-parser": "^4.1.3"
-	},
 	"devDependencies": {
 		"@types/node": "^26.6.12",
+		"eventsource-parser": "^4.1.3",
 		"tsdown": "^0.23.10",
 		"typescript": "^7.0.2",
 		"vitest": "^5.1.2"

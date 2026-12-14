@@ -207,14 +207,13 @@ importers:
         version: 8.4.2(@types/node@26.6.12)(esbuild@0.28.2)(jiti@2.7.0)(terser@5.51.4)(yaml@2.9.1)
 
   packages/client:
-    dependencies:
-      eventsource-parser:
-        specifier: ^4.1.3
-        version: 4.1.3
     devDependencies:
       '@types/node':
         specifier: ^26.6.12
         version: 26.6.12
+      eventsource-parser:
+        specifier: ^4.1.3
+        version: 4.1.3
       tsdown:
         specifier: ^0.23.10
         version: 0.23.10(typescript@7.0.2)
