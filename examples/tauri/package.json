@@ -14,15 +14,15 @@
 	"dependencies": {
 		"@rspc/client": "workspace:*",
 		"@rspc/tauri": "workspace:*",
-		"@solidjs/web": "^2.0.0",
-		"@tauri-apps/api": "^2.12.5",
+		"@solidjs/web": "^2.0.5",
+		"@tauri-apps/api": "^2.13.0",
 		"@tauri-apps/plugin-shell": "^2.6.0",
-		"solid-js": "^2.0.0"
+		"solid-js": "^2.0.5"
 	},
 	"devDependencies": {
 		"@solidjs/vite-plugin": "^3.0.1",
-		"@tauri-apps/cli": "^2.12.5",
+		"@tauri-apps/cli": "^2.13.1",
 		"typescript": "^7.0.2",
-		"vite": "^8.3.8"
+		"vite": "^8.4.2"
 	}
 }

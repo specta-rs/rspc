@@ -17,7 +17,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
-reqwest = { version = "0.12.12", features = ["json"] }
+reqwest = { version = "0.13.5", features = ["json", "query"] }
 rspc-procedure = { version = "0.5.0-alpha.0", path = "../procedure" }
 serde = { workspace = true, features = ["derive"] } # TODO: Drop derive feature?
 serde_json = { workspace = true }

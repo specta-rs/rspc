@@ -17,7 +17,7 @@ specta = { workspace = true, features = ["derive", "std"] }
 specta-serde = { workspace = true }
 
 [dev-dependencies]
-axum = { version = "0.8.1", default-features = false, features = ["http1", "tokio"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 futures-executor = "0.3"
 futures-util = { workspace = true, features = ["std"] }
 rspc-axum = { version = "0.5.0-alpha.0", path = "../../integrations/axum" }

@@ -41,8 +41,7 @@ export const e2eContextHeaders = {
 } as const;
 
 export type AppError =
-	| { code: "EmptyName" }
-	| { code: "MidStream"; detail: { reason: string } };
+	{ code: "EmptyName" } | { code: "MidStream"; detail: { reason: string } };
 
 type User = { id: number; name: string };
 type Route<Kind, Input, Output> = {

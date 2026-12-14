@@ -10,13 +10,13 @@
 	"dependencies": {
 		"@rspc/client": "workspace:*",
 		"@rspc/tanstack-query": "workspace:*",
-		"@tanstack/react-query": "^5.107.1",
+		"@tanstack/react-query": "^5.108.7",
 		"react": "^19.3.1"
 	},
 	"devDependencies": {
-		"@types/node": "^26.6.6",
-		"@types/react": "^19.3.0",
-		"typescript": "^6.0.3",
-		"vitest": "^5.1.0"
+		"@types/node": "^26.6.12",
+		"@types/react": "^19.3.3",
+		"typescript": "^7.0.2",
+		"vitest": "^5.1.2"
 	}
 }

@@ -26,13 +26,15 @@
 		"node": ">=22.0.0"
 	},
 	"devDependencies": {
-		"turbo": "^2.11.11",
-		"@biomejs/biome": "^2.6.8"
+		"@biomejs/biome": "^2.6.11",
+		"turbo": "^2.11.14"
 	},
 	"packageManager": "pnpm@9.5.0",
 	"pnpm": {
 		"overrides": {
-			"@rollup/plugin-terser": "^1.0.2"
+			"@rollup/plugin-terser": "^1.0.2",
+			"css-what": "^8.1.0",
+			"@tanstack/solid-query>@tanstack/query-core": "^5.108.7"
 		}
 	}
 }

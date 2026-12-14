@@ -23,13 +23,14 @@ pub struct KeyPair {
 }
 
 fn generate_rsa_key(kid: &str) -> KeyPair {
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let private = RsaPrivateKey::new(&mut rng, 2048).expect("generate RSA-2048 key");
     let pem = private
         .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
         .expect("encode PKCS8 PEM");
-    let n = URL_SAFE_NO_PAD.encode(private.n().to_bytes_be());
-    let e = URL_SAFE_NO_PAD.encode(private.e().to_bytes_be());
+    // JWK integers are unsigned big-endian with no leading zero bytes (RFC 7518 §6.3.1).
+    let n = URL_SAFE_NO_PAD.encode(private.n().to_be_bytes_trimmed_vartime());
+    let e = URL_SAFE_NO_PAD.encode(private.e().to_be_bytes_trimmed_vartime());
     KeyPair {
         kid: kid.to_string(),
         encoding_key: EncodingKey::from_rsa_pem(pem.as_bytes()).expect("build EncodingKey"),

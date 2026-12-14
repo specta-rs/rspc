@@ -45,8 +45,7 @@ export type FetchLike = (
 ) => Promise<Response>;
 
 export type HeadersInput =
-	| HeadersRecord
-	| (() => HeadersRecord | Promise<HeadersRecord>);
+	HeadersRecord | (() => HeadersRecord | Promise<HeadersRecord>);
 
 export interface CallOptions {
 	signal?: AbortSignal | undefined;

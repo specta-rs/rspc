@@ -7,5 +7,5 @@
 		"jsx": "preserve",
 		"lib": ["ES2022", "DOM"]
 	},
-	"include": ["src"]
+	"include": ["src", "test"]
 }

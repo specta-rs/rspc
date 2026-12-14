@@ -28,8 +28,7 @@ import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { createTanstackQueryUtils } from "./index";
 
 type AppError =
-	| { code: "NotFound"; detail: { id: number } }
-	| { code: "EmptyName" };
+	{ code: "NotFound"; detail: { id: number } } | { code: "EmptyName" };
 
 type User = { id: number; name: string };
 type PostPage = { items: string[]; nextCursor: string | null };

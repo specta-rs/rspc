@@ -1,0 +1,321 @@
+import {
+	createClient,
+	type FetchLike,
+	httpTransport,
+	type RspcError,
+} from "@rspc/client";
+import { skipToken } from "@tanstack/query-core";
+import { describe, expect, expectTypeOf, it } from "vitest";
+import { createTanstackQueryUtils } from "./index";
+import { useSubscription } from "./react";
+import {
+	runSubscription,
+	type SubscribableUtils,
+	type SubscriptionState,
+	stateForHash,
+	subscriptionHash,
+	UTILS_CLIENT,
+} from "./subscription";
+import type { inferError, inferInput, inferOutput } from "./types";
+
+type AppError = { code: "Boom" };
+type Route<Kind, Input, Output> = {
+	kind: Kind;
+	input: Input;
+	output: Output;
+	error: AppError;
+};
+type TestProcedures = {
+	version: Route<"query", null, string>;
+	users: { create: Route<"mutation", { name: string }, { id: number }> };
+	ticks: Route<"subscription", number, number>;
+};
+
+/** SSE body sending `count` values, then an error frame (`fail`), nothing (`hold`) or `done`. */
+function sseFetch(opts: { fail?: boolean; hold?: boolean } = {}) {
+	const aborted: string[] = [];
+	const fetch: FetchLike = async (url, init) => {
+		const count = JSON.parse(
+			new URL(url, "http://test").searchParams.get("input")!,
+		) as number;
+		const enc = new TextEncoder();
+		const body = new ReadableStream({
+			start(controller) {
+				for (let i = 0; i < count; i++) {
+					controller.enqueue(enc.encode(`data: {"type":"ok","data":${i}}\n\n`));
+				}
+				if (opts.fail) {
+					controller.enqueue(
+						enc.encode('data: {"type":"error","error":{"code":"Boom"}}\n\n'),
+					);
+				}
+				if (!opts.fail && !opts.hold) {
+					controller.enqueue(enc.encode('data: {"type":"done"}\n\n'));
+				}
+				init?.signal?.addEventListener("abort", () => {
+					aborted.push(url);
+					try {
+						controller.close();
+					} catch {}
+				});
+				if (!opts.hold) controller.close();
+			},
+		});
+		return new Response(body, {
+			status: 200,
+			headers: { "Content-Type": "text/event-stream" },
+		});
+	};
+	return { fetch, aborted };
+}
+
+function utilsFor(fetch: FetchLike) {
+	return createTanstackQueryUtils(
+		createClient<TestProcedures>({
+			transport: httpTransport({ url: "http://test/rspc", fetch }),
+		}),
+	);
+}
+
+function waitFor(check: () => boolean) {
+	return new Promise<void>((resolve, reject) => {
+		const started = Date.now();
+		const tick = () => {
+			if (check()) return resolve();
+			if (Date.now() - started > 2000) return reject(new Error("timed out"));
+			setTimeout(tick, 5);
+		};
+		tick();
+	});
+}
+
+describe("runSubscription", () => {
+	it("moves from connecting to active to complete and keeps the last value", async () => {
+		const utils = utilsFor(sseFetch().fetch);
+		const states: SubscriptionState<unknown, unknown>[] = [];
+		const seen: unknown[] = [];
+		runSubscription(
+			utils.ticks as unknown as SubscribableUtils,
+			() => ({ input: 3, onData: (v) => seen.push(v) }),
+			(s) => states.push(s),
+		);
+		await waitFor(() => states.at(-1)?.status === "complete");
+		expect(states[0]).toEqual({
+			status: "connecting",
+			data: undefined,
+			error: undefined,
+		});
+		expect(states.at(-1)).toEqual({
+			status: "complete",
+			data: 2,
+			error: undefined,
+		});
+		expect(seen).toEqual([0, 1, 2]);
+	});
+
+	it("reports stream errors and stops", async () => {
+		const utils = utilsFor(sseFetch({ fail: true }).fetch);
+		const states: SubscriptionState<unknown, unknown>[] = [];
+		runSubscription(
+			utils.ticks as unknown as SubscribableUtils,
+			() => ({ input: 1 }),
+			(s) => states.push(s),
+		);
+		await waitFor(() => states.at(-1)?.status === "error");
+		const last = states.at(-1)!;
+		expect(last.data).toBe(0);
+		expect(last.error).toMatchObject({ error: { code: "Boom" } });
+	});
+
+	it("aborts the request when stopped and ignores later events", async () => {
+		const { fetch, aborted } = sseFetch({ hold: true });
+		const utils = utilsFor(fetch);
+		const states: SubscriptionState<unknown, unknown>[] = [];
+		const stop = runSubscription(
+			utils.ticks as unknown as SubscribableUtils,
+			() => ({ input: 1 }),
+			(s) => states.push(s),
+		);
+		await waitFor(() => states.at(-1)?.data === 0);
+		stop();
+		await waitFor(() => aborted.length === 1);
+		const count = states.length;
+		await new Promise((r) => setTimeout(r, 20));
+		expect(states.length).toBe(count);
+	});
+
+	it("reads the latest callbacks for each event", async () => {
+		const utils = utilsFor(sseFetch().fetch);
+		const first: unknown[] = [];
+		const second: unknown[] = [];
+		let opts = {
+			input: 2,
+			onData: (v: unknown) => {
+				first.push(v);
+				opts = { input: 2, onData: (w) => second.push(w) };
+			},
+		};
+		let done = false;
+		runSubscription(
+			utils.ticks as unknown as SubscribableUtils,
+			() => opts,
+			(s) => {
+				done = s.status === "complete";
+			},
+		);
+		await waitFor(() => done);
+		expect(first).toEqual([0]);
+		expect(second).toEqual([1]);
+	});
+
+	it("ignores a signal so only the hook can close the stream", async () => {
+		const utils = utilsFor(sseFetch().fetch);
+		const states: SubscriptionState<unknown, unknown>[] = [];
+		runSubscription(
+			utils.ticks as unknown as SubscribableUtils,
+			() => ({ input: 2, signal: AbortSignal.abort() }),
+			(s) => states.push(s),
+		);
+		await waitFor(() => states.at(-1)?.status === "complete");
+		expect(states.at(-1)?.data).toBe(1);
+	});
+
+	it("reports a throwing callback and keeps the stream open", async () => {
+		const utils = utilsFor(sseFetch().fetch);
+		const reported: unknown[] = [];
+		const original = globalThis.reportError;
+		globalThis.reportError = (err) => reported.push(err);
+		try {
+			const states: SubscriptionState<unknown, unknown>[] = [];
+			const seen: unknown[] = [];
+			runSubscription(
+				utils.ticks as unknown as SubscribableUtils,
+				() => ({
+					input: 3,
+					onData: (v) => {
+						seen.push(v);
+						if (v === 0) throw new Error("callback failed");
+					},
+				}),
+				(s) => states.push(s),
+			);
+			await waitFor(() => states.at(-1)?.status === "complete");
+			expect(seen).toEqual([0, 1, 2]);
+			expect(states.at(-1)).toEqual({
+				status: "complete",
+				data: 2,
+				error: undefined,
+			});
+			expect(reported).toEqual([new Error("callback failed")]);
+		} finally {
+			globalThis.reportError = original;
+		}
+	});
+});
+
+describe("utils client identity", () => {
+	it("exposes the client behind every utils proxy", () => {
+		const client = createClient<TestProcedures>({
+			transport: httpTransport({ url: "http://test/rspc" }),
+		});
+		const utils = createTanstackQueryUtils(client);
+		const proc = utils.ticks as unknown as SubscribableUtils;
+		expect(proc[UTILS_CLIENT]).toBe(client);
+		expect(
+			(createTanstackQueryUtils(client).ticks as unknown as SubscribableUtils)[
+				UTILS_CLIENT
+			],
+		).toBe(client);
+	});
+});
+
+describe("subscriptionHash", () => {
+	it("is null for skipToken and follows the input", () => {
+		const utils = utilsFor(sseFetch().fetch);
+		const proc = utils.ticks as unknown as SubscribableUtils;
+		expect(subscriptionHash(proc, skipToken)).toBeNull();
+		expect(subscriptionHash(proc, { input: 1 })).toBe(
+			subscriptionHash(proc, { input: 1, onData() {} }),
+		);
+		expect(subscriptionHash(proc, { input: 1 })).not.toBe(
+			subscriptionHash(proc, { input: 2 }),
+		);
+	});
+});
+
+describe("stateForHash", () => {
+	const active: SubscriptionState<unknown, unknown> = {
+		status: "active",
+		data: 7,
+		error: undefined,
+	};
+	const client = {};
+	const connecting = {
+		status: "connecting",
+		data: undefined,
+		error: undefined,
+	};
+
+	it("returns the stored state for the same subscription", () => {
+		expect(
+			stateForHash({ hash: "a", client, state: active }, "a", client),
+		).toBe(active);
+	});
+
+	it("hides the previous stream's data when the input changes", () => {
+		expect(
+			stateForHash({ hash: "a", client, state: active }, "b", client),
+		).toEqual(connecting);
+	});
+
+	it("hides the previous stream's data when the client changes", () => {
+		expect(stateForHash({ hash: "a", client, state: active }, "a", {})).toEqual(
+			connecting,
+		);
+	});
+
+	it("reports idle as soon as skipToken is passed", () => {
+		expect(
+			stateForHash({ hash: "a", client, state: active }, null, client),
+		).toEqual({
+			status: "idle",
+			data: undefined,
+			error: undefined,
+		});
+	});
+});
+
+describe("types", () => {
+	it("infers input, output and error from procedure utils", () => {
+		const utils = utilsFor(sseFetch().fetch);
+		expectTypeOf<inferInput<typeof utils.users.create>>().toEqualTypeOf<{
+			name: string;
+		}>();
+		expectTypeOf<inferOutput<typeof utils.version>>().toEqualTypeOf<string>();
+		expectTypeOf<inferOutput<typeof utils.ticks>>().toEqualTypeOf<number>();
+		expectTypeOf<inferError<typeof utils.version>>().toEqualTypeOf<
+			RspcError<AppError>
+		>();
+		// @ts-expect-error namespaces are not procedures
+		type _ = inferInput<typeof utils.users>;
+	});
+
+	it("types useSubscription from the procedure", () => {
+		const utils = utilsFor(sseFetch().fetch);
+		const use = () => useSubscription(utils.ticks, { input: 1 });
+		expectTypeOf<ReturnType<typeof use>["data"]>().toEqualTypeOf<
+			number | undefined
+		>();
+		expectTypeOf<ReturnType<typeof use>["error"]>().toEqualTypeOf<
+			RspcError<AppError> | undefined
+		>();
+		() => useSubscription(utils.ticks, skipToken);
+		// @ts-expect-error input must be a number
+		() => useSubscription(utils.ticks, { input: "nope" });
+		const signal = AbortSignal.abort();
+		// @ts-expect-error the hooks close the stream themselves
+		() => useSubscription(utils.ticks, { input: 1, signal });
+		// @ts-expect-error only subscriptions are accepted
+		() => useSubscription(utils.version, {});
+	});
+});

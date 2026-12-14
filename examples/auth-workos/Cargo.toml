@@ -5,17 +5,17 @@ edition = "2021"
 publish = false
 
 [dependencies]
-axum = "0.8.1"
-base64 = "0.22"
+axum = "0.8.9"
+base64 = "0.23"
 futures-util.workspace = true
-jsonwebtoken = { version = "10.4.0", features = ["rust_crypto", "use_pem"] }
-rand = "0.8.5"
-reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
-rsa = "0.9.6"
+jsonwebtoken = { version = "12.0.0", features = ["rust_crypto", "use_pem"] }
+rand = "0.10.5"
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "rustls"] }
+rsa = "0.10.0"
 rspc = { path = "../../rspc", features = ["typescript"] }
 rspc-axum = { path = "../../integrations/axum" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 specta = { workspace = true, features = ["derive"] }
-tokio = { version = "1.43.0", features = ["full"] }
-tower-http = { version = "0.6.2", default-features = false, features = ["cors"] }
+tokio = { version = "1.54.2", features = ["full"] }
+tower-http = { version = "0.7.1", default-features = false, features = ["cors"] }

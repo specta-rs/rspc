@@ -12,7 +12,6 @@ import {
 	type QueryFilters,
 	type QueryFunctionContext,
 	type SkipToken,
-	skipToken,
 } from "@tanstack/query-core";
 import { invalidateQueries } from "./invalidation";
 import {
@@ -23,6 +22,7 @@ import {
 	buildStreamedQueryKey,
 	buildSubscriptionKey,
 } from "./keys";
+import { isSkipToken, UTILS_CLIENT } from "./subscription";
 import type {
 	CreateTanstackQueryUtilsOptions,
 	RspcCallOptions,
@@ -166,12 +166,6 @@ function subscriptionToAsyncIterable<T>(
 	};
 }
 
-function isSkipToken(value: unknown): value is SkipToken {
-	// Recognise both the local `skipToken` and a `skipToken` symbol imported from
-	// another ESM/CJS copy of `@tanstack/query-core`.
-	return value === skipToken || typeof value === "symbol";
-}
-
 /**
  * Create framework-agnostic TanStack Query v5 option builders (`queryOptions`,
  * `infiniteQueryOptions`, `mutationOptions`, `streamedQueryOptions`, `queryKey`,
@@ -197,6 +191,7 @@ export function createTanstackQueryUtils<P extends Procedures>(
 			get(_, key) {
 				if (typeof key !== "string") {
 					if (key === Symbol.toStringTag) return "rspcTanstackQueryUtils";
+					if (key === UTILS_CLIENT) return client;
 					return undefined;
 				}
 				if (key === "then" || key === "toJSON") {

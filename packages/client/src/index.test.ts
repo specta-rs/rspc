@@ -15,8 +15,7 @@ import {
 } from "./index";
 
 type AppError =
-	| { code: "NotFound"; detail: { id: number } }
-	| { code: "EmptyName" };
+	{ code: "NotFound"; detail: { id: number } } | { code: "EmptyName" };
 
 type Route<Kind, Input, Output> = {
 	kind: Kind;

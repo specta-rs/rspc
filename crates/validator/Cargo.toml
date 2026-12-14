@@ -9,7 +9,7 @@ rspc = { path = "../../rspc" }
 serde = { workspace = true }
 specta = { workspace = true }
 specta-typescript = { workspace = true }
-validator = "0.20"
+validator = "0.21"
 
 [dev-dependencies]
 rspc = { path = "../../rspc", features = ["typescript"] }

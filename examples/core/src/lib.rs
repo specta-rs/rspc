@@ -152,6 +152,23 @@ pub fn mount() -> Router<Ctx> {
         //             Ok(())
         //         })
         // })
+        .procedure("setMessage", {
+            <BaseProcedure>::builder().mutation(|_, msg: String| async move {
+                println!("Frontend set the message to: {msg}");
+                Ok(msg)
+            })
+        })
+        .procedure("pings", {
+            // Emits `count` pings, one every 500ms, then ends.
+            <BaseProcedure>::builder().subscription(|_, count: u32| async move {
+                Ok(async_stream::stream! {
+                    for i in 0..count {
+                        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                        yield Ok(i);
+                    }
+                })
+            })
+        })
         .procedure("validator", {
             <BaseProcedure>::builder()
                 .with(rspc_validator::validate())

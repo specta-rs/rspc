@@ -6,6 +6,10 @@ import {
 } from "@rspc/client";
 import { createTanstackQueryUtils } from "@rspc/tanstack-query";
 import {
+	type SubscriptionStatus,
+	useSubscription,
+} from "@rspc/tanstack-query/react";
+import {
 	QueryClient,
 	QueryClientProvider,
 	useMutation,
@@ -36,22 +40,20 @@ assert<string | undefined>(data2);
 assert<RspcError<AppError> | null>(error2);
 
 // useMutation
-// The example router doesn't declare mutations, so build the mutation from the typed client.
-// With a mutation procedure you would write `useMutation(utils.sendMsg.mutationOptions())`.
-const { mutate, error: error3, data: data3 } = useMutation<
-	string,
-	RspcError<AppError>,
-	string
->({
-	mutationFn: (message: string) => client.sendMsg.query(message),
-});
-mutate("Hello!");
+const {
+	mutate,
+	error: error3,
+	data: data3,
+} = useMutation(utils.setMessage.mutationOptions());
+mutate({ input: "Hello!" });
 assert<RspcError<AppError> | null>(error3);
 assert<string | undefined>(data3);
 
 // useSubscription
-// The example router doesn't declare subscriptions. With a subscription procedure you would use
-// `utils.pings.subscribe(null, { onData, onError, onStarted })` inside a `useEffect`.
+const pings = useSubscription(utils.pings, { input: 5 });
+assert<number | undefined>(pings.data);
+assert<RspcError<AppError> | undefined>(pings.error);
+assert<SubscriptionStatus>(pings.status);
 
 // Provider
 const queryClient = new QueryClient();

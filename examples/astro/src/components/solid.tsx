@@ -1,18 +1,27 @@
-/** @jsxImportSource solid-js */
+/** @jsxImportSource @solidjs/web */
 
 import { createClient, httpTransport } from "@rspc/client";
-import { createTanstackQueryUtils } from "@rspc/tanstack-query";
+import {
+	createTanstackQueryUtils,
+	type inferOutput,
+} from "@rspc/tanstack-query";
+import { createSubscription } from "@rspc/tanstack-query/solid";
 import {
 	QueryClient,
 	QueryClientProvider,
-	createMutation,
-	createQuery,
+	useMutation,
+	useQuery,
+	skipToken,
+	useQueryClient,
 } from "@tanstack/solid-query";
+import { createSignal, Show } from "solid-js";
 
 // Export from Rust. Run `cargo run -p example-axum` to start server and export it!
 import type { Procedures } from "../../../bindings";
 
-const queryClient = new QueryClient();
+const queryClient = new QueryClient({
+	defaultOptions: { queries: { retry: false } },
+});
 
 const client = createClient<Procedures>({
 	transport: httpTransport({ url: "http://localhost:4000/rspc" }),
@@ -20,28 +29,47 @@ const client = createClient<Procedures>({
 
 const utils = createTanstackQueryUtils(client);
 
+// Types come straight from the utils, no need to reach into `Procedures`.
+type Version = inferOutput<typeof utils.newstuff>;
+
 function Example() {
-	const echo = createQuery(() =>
+	const queryClient = useQueryClient();
+	const version = useQuery(() => utils.newstuff.queryOptions());
+	const echo = useQuery(() =>
 		utils.sendMsg.queryOptions({ input: "Hello From SolidJS!" }),
 	);
-	// The example router doesn't declare any mutation procedures, so call the query directly.
-	// For a mutation procedure you would write:
-	//   const sendMsg = createMutation(() => utils.sendMsg.mutationOptions());
-	const sendMsg = createMutation(() => ({
-		mutationFn: (message: string) => client.sendMsg.query(message),
+	const setMessage = useMutation(() => ({
+		...utils.setMessage.mutationOptions(),
+		onSuccess: () =>
+			queryClient.invalidateQueries({ queryKey: utils.sendMsg.pathKey() }),
 	}));
+
+	const [listening, setListening] = createSignal(true);
+	const pings = createSubscription(utils.pings, () =>
+		listening() ? { input: 10, onData: (i) => console.log("ping", i) } : skipToken,
+	);
+
+	const label = (v: Version | undefined) => v ?? "loading";
 
 	return (
 		<div style="background-color: rgba(255, 105, 97, .5);">
 			<h1>SolidJS</h1>
-			<p>{echo.data}</p>
-			<button
-				onClick={() => sendMsg.mutate("Sending")}
-				disabled={sendMsg.isPending}
-			>
-				Send Msg!
+			<p>Using rspc version: {label(version.data)}</p>
+			<p>Echo response: {echo.data}</p>
+			<p>
+				Pings ({pings.status}): {pings.data ?? "none yet"}
+			</p>
+			<Show when={pings.error}>{(error) => <p>Error: {error().message}</p>}</Show>
+			<button onClick={() => setListening((l) => !l)}>
+				{listening() ? "Stop" : "Start"} pings
 			</button>
-			{/* TODO: Finish SolidJS example */}
+			<button
+				onClick={() => setMessage.mutate({ input: "Sent from SolidJS" })}
+				disabled={setMessage.isPending}
+			>
+				Set message
+			</button>
+			<Show when={setMessage.data}>{(data) => <p>Server got: {data()}</p>}</Show>
 		</div>
 	);
 }
