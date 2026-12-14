@@ -7,6 +7,7 @@ import {
 	type ReactNode,
 	useContext,
 	useEffect,
+	useInsertionEffect,
 	useMemo,
 	useRef,
 	useState,
@@ -141,8 +142,12 @@ export function useSubscription<P extends Procedure>(
 	const client = proc[UTILS_CLIENT];
 
 	// The utils proxy is a new object on every access, so read it through a ref.
+	// Update it on commit so a discarded concurrent render can't leave its callbacks behind.
+	// Insertion effects run before the effect below, so a new stream sees this render's options.
 	const latest = useRef({ proc, opts });
-	latest.current = { proc, opts };
+	useInsertionEffect(() => {
+		latest.current = { proc, opts };
+	});
 
 	const [stored, setStored] = useState<TaggedSubscriptionState>({
 		hash: null,
