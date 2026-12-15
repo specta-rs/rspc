@@ -125,28 +125,14 @@ even if they were last in the request. The limit applies after matching.
 Successful data updates the cache before `onSuccess`. TanStack refetches
 any other affected active queries as usual.
 
-To diagnose unexpected refetches, pass `onSingleFlight` alongside the policy.
-
-```ts
-const utils = createTanstackQueryUtils(client, {
-    singleFlight: true,
-    onSingleFlight: ({ reason, candidates, received, applied }) =>
-        console.debug(reason, { candidates, received, applied }),
-});
-```
-
-Each successful adapter write reports a summary. Candidates are counted
-before HTTP packing. A missing manifest usually means the client did not
-receive the generated metadata. `no-eligible-query` means the cache had no
-eligible observers. `stale-entry` means a returned value was unsafe to apply.
-For partial success compare the received and applied counts. These diagnostics
-omit paths, inputs, session identifiers and data. Avoid relying on reason
-codes for application logic.
-
-For `no-results`, enable the `rspc::single_flight=debug` target on the Axum
-server. Events include a reason, an optional trace ID and an optional candidate
-index. Look for `context-unavailable`, `no-match`, `read-limit`, `capacity`,
-`deadline` or `response-limit`. No diagnostics are added to responses.
+For an unexpected refetch, inspect the mutation POST in the browser's
+Network panel. If the query is missing from `refresh`, check the generated
+manifest, both sides' opt-ins and the client limits. If the query was
+offered, enable `rspc::single_flight=debug` in Axum's tracing filter.
+Events give a reason and, when available, a trace ID and an index into
+`refresh`. For example, `no-match` means no offer matched the write's
+hints. `included` means Axum returned a result in `refreshed`. The client
+can still discard it if the cache changed during the write.
 
 Eligible inputs such as search terms can appear in an unrelated mutation's
 POST body and in any logs that record that body. Use `singleFlight: false`
