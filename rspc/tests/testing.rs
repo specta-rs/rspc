@@ -237,6 +237,7 @@ fn test_caller_enforces_limits_and_releases_permits_on_cancellation() {
 #[test]
 fn subscription_guards_survive_setup_and_drop_once_on_end_error_or_cancel() {
     use rspc::middleware::Layer;
+    use rspc_protocol::{Call, Outcome};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -248,7 +249,6 @@ fn subscription_guards_survive_setup_and_drop_once_on_end_error_or_cancel() {
         }
     }
     let drops = Arc::new(AtomicUsize::new(0));
-    let guard = drops.clone();
     let (procedures, _) = Router::<()>::new()
         .procedure(
             "events",
@@ -261,7 +261,7 @@ fn subscription_guards_survive_setup_and_drop_once_on_end_error_or_cancel() {
             }),
         )
         .with(|| {
-            let guard = guard.clone();
+            let guard = drops.clone();
             Layer::<()>::around(move |ctx, _, _, next| {
                 let guard = Guard(guard.clone());
                 async move { Ok(next.exec(ctx).await?.hold(guard)) }
@@ -270,23 +270,12 @@ fn subscription_guards_survive_setup_and_drop_once_on_end_error_or_cancel() {
         .build()
         .unwrap();
     futures_executor::block_on(async {
-        for (i, end) in [
-            Some(rspc_protocol::Outcome::Done),
-            Some(rspc_protocol::Outcome::Domain),
-            None,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let stream = procedures
-                .get("events")
-                .unwrap()
-                .exec_with_deserializer((), serde_json::json!(i == 1));
-            let mut call = rspc_protocol::Call::new(stream, ProcedureKind::Subscription, None);
-            assert_eq!(
-                call.next_frame().await.unwrap().outcome,
-                rspc_protocol::Outcome::Ok
-            );
+        let endings = [Some(Outcome::Done), Some(Outcome::Domain), None];
+        let events = procedures.get("events").unwrap();
+        for (i, end) in endings.into_iter().enumerate() {
+            let stream = events.exec_with_deserializer((), serde_json::json!(i == 1));
+            let mut call = Call::new(stream, ProcedureKind::Subscription, None);
+            assert_eq!(call.next_frame().await.unwrap().outcome, Outcome::Ok);
             assert_eq!(drops.load(Ordering::SeqCst), i);
             if let Some(outcome) = end {
                 assert_eq!(call.next_frame().await.unwrap().outcome, outcome);

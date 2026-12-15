@@ -20,7 +20,7 @@ pub use memory::Memory;
 pub use state::CacheState;
 pub use store::Store;
 
-use rspc::middleware::{Layer, Transform};
+use rspc::middleware::{Layer, LayerOutput, Next, Transform};
 use store::Value;
 
 thread_local! {
@@ -39,36 +39,27 @@ where
     TResult: Clone + Send + Sync + 'static,
 {
     Layer::transform(
-        move |ctx: TCtx, input: TInput, next: rspc::middleware::Next<TCtx, TInput, TResult>| {
-            async move {
-                let meta = next.meta();
-                let cache = meta.state().get::<CacheState>().unwrap(); // TODO: Error handling
+        move |ctx, input, next: Next<TCtx, TInput, TResult>| async move {
+            let meta = next.meta();
+            let cache = meta.state().get::<CacheState>().unwrap(); // TODO: Error handling
+            let key = "todo"; // TODO: Key by input.
 
-                let key = "todo"; // TODO: Work this out properly
-                                  // TODO: Keyed to `TInput`
-
-                if let Some(value) = cache.store().get(key) {
-                    let value: &TResult = value.downcast_ref().unwrap(); // TODO: Error
-                    return Ok(rspc::middleware::LayerOutput::new(value.clone()));
-                }
-
-                let fut = next.exec(ctx, input);
-                let mut fut = pin!(fut);
-
-                let (ttl, result) =
-                    poll_fn(|cx| fut.as_mut().poll(cx).map(|v| (CACHE_TTL.get(), v))).await;
-
-                if let Some(ttl) = ttl {
-                    // TODO: Caching error responses?
-                    if let Ok(value) = &result {
-                        cache
-                            .store()
-                            .set(key, Value::new(value.value().clone()), ttl);
-                    };
-                }
-
-                result
+            if let Some(value) = cache.store().get(key) {
+                let value: &TResult = value.downcast_ref().unwrap(); // TODO: Error handling
+                return Ok(LayerOutput::new(value.clone()));
             }
+
+            let mut fut = pin!(next.exec(ctx, input));
+            let (ttl, result) =
+                poll_fn(|cx| fut.as_mut().poll(cx).map(|v| (CACHE_TTL.get(), v))).await;
+
+            // TODO: Caching error responses?
+            if let (Some(ttl), Ok(value)) = (ttl, &result) {
+                cache
+                    .store()
+                    .set(key, Value::new(value.value().clone()), ttl);
+            }
+            result
         },
     )
 }

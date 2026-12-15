@@ -1,16 +1,14 @@
 use std::{fmt, future::Future, marker::PhantomData, sync::Arc, time::Duration};
 
 use crate::{
-    middleware::{
-        CallHandler, DownstreamError, IntoMiddleware, LayerOutput, MiddlewareErrorTypeFn,
-    },
+    middleware::{CallHandler, DownstreamError, IntoMiddleware, LayerMeta, LayerOutput},
     Error, Procedure,
 };
 
-use super::{ErasedProcedure, ProcedureKind, ProcedureMeta, SetupHook};
+use super::{ErasedProcedure, ProcedureKind, ProcedureMeta};
 
 use futures_util::{FutureExt, Stream};
-use rspc_procedure::{RegisteredContextHeader, State};
+use rspc_procedure::State;
 
 /// Each layer can change the context, input and result seen by the next layer.
 /// The base types stay fixed for dispatch and generated bindings.
@@ -18,9 +16,7 @@ pub struct ProcedureBuilder<TError, TBaseCtx, TCtx, TBaseInput, TInput, TBaseRes
     pub(crate) build: Box<
         dyn FnOnce(
             ProcedureKind,
-            Vec<SetupHook>,
-            Vec<RegisteredContextHeader>,
-            Vec<MiddlewareErrorTypeFn>,
+            LayerMeta,
             CallHandler<TCtx, TInput, TResult>,
         ) -> ErasedProcedure<TBaseCtx>,
     >,
@@ -46,13 +42,17 @@ where
     TResult: 'static,
     TBaseResult: 'static,
 {
-    pub fn with<
-        M: IntoMiddleware<TError, TRootCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult>,
-    >(
+    pub fn with<M: IntoMiddleware<TCtx, TBaseInput, TInput, TBaseResult, TResult> + 'static>(
         self,
         mw: M,
     ) -> ProcedureBuilder<TError, TRootCtx, M::TNextCtx, TBaseInput, M::I, TBaseResult, M::R> {
-        mw.build(self)
+        ProcedureBuilder {
+            build: Box::new(move |kind, mut meta, next| {
+                let handler = mw.wrap(&mut meta, next);
+                (self.build)(kind, meta, handler)
+            }),
+            phantom: PhantomData,
+        }
     }
 
     /// Registers a hook which is run when the router is built, before this procedure is called.
@@ -65,11 +65,9 @@ where
     /// populated by the router's setup hooks.
     pub fn setup(self, func: impl FnOnce(&mut State, ProcedureMeta) + 'static) -> Self {
         Self {
-            build: Box::new(|ty, setups, context_headers, mw_errors, handler| {
-                let mut all_setups: Vec<SetupHook> = Vec::with_capacity(setups.len() + 1);
-                all_setups.push(Box::new(func));
-                all_setups.extend(setups);
-                (self.build)(ty, all_setups, context_headers, mw_errors, handler)
+            build: Box::new(|ty, mut meta, handler| {
+                meta.setup.insert(0, Box::new(func));
+                (self.build)(ty, meta, handler)
             }),
             phantom: PhantomData,
         }
@@ -131,8 +129,8 @@ where
         update: impl FnOnce(&mut rspc_procedure::ProcedurePolicy) + 'static,
     ) -> Self {
         Self {
-            build: Box::new(move |ty, setups, context_headers, mw_errors, handler| {
-                let mut erased = (self.build)(ty, setups, context_headers, mw_errors, handler);
+            build: Box::new(move |ty, meta, handler| {
+                let mut erased = (self.build)(ty, meta, handler);
                 update(&mut erased.policy);
                 erased
             }),
@@ -188,7 +186,11 @@ where
                 let handler: CallHandler<_, _, _> = Arc::new(move |ctx, input, meta, _| {
                     Box::pin(handler(ctx, input, meta).map(|r| r.map(LayerOutput::new)))
                 });
-                let mut procedure = (self.build)(kind, setups, Vec::new(), Vec::new(), handler);
+                let meta = LayerMeta {
+                    setup: setups,
+                    ..Default::default()
+                };
+                let mut procedure = (self.build)(kind, meta, handler);
                 procedure.invalidates = invalidates;
                 procedure
             }),

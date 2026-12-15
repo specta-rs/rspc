@@ -10,7 +10,7 @@
 use std::{fmt, marker::PhantomData, time::Instant};
 
 use rspc::{
-    middleware::{Layer, Transform},
+    middleware::{DownstreamErrorKind, Layer, LayerError, Transform},
     CallEvent, CallObserver, CallOutcome, ProcedureKind,
 };
 use tracing::{error, info, warn};
@@ -108,9 +108,7 @@ where
             let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
             let outcome = match &result {
                 Ok(_) => "ok",
-                Err(rspc::middleware::LayerError::Downstream(e))
-                    if e.kind() == rspc::middleware::DownstreamErrorKind::Domain =>
-                {
+                Err(LayerError::Downstream(e)) if e.kind() == DownstreamErrorKind::Domain => {
                     "domain_error"
                 }
                 Err(_) => "middleware_error",
@@ -121,9 +119,10 @@ where
             } else {
                 "procedure completed"
             };
-            let output = config
-                .log_results
-                .then(|| format!("{:?}", DebugWrapper(&result, PhantomData::<M>)));
+            let output = config.log_results.then(|| match &result {
+                Ok(reply) => format!("{:?}", DebugWrapper(reply.value(), PhantomData::<M>)),
+                Err(err) => format!("{err:?}"),
+            });
             info!(
                 duration_ms,
                 outcome,
@@ -213,17 +212,11 @@ impl CallObserver for TracingObserver {
     }
 }
 
-struct DebugWrapper<'a, T: Traceable<M>, TErr, M>(
-    &'a Result<rspc::middleware::LayerOutput<T>, TErr>,
-    PhantomData<M>,
-);
+struct DebugWrapper<'a, T, M>(&'a T, PhantomData<M>);
 
-impl<T: Traceable<M>, TErr: fmt::Debug, M> fmt::Debug for DebugWrapper<'_, T, TErr, M> {
+impl<T: Traceable<M>, M> fmt::Debug for DebugWrapper<'_, T, M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.0 {
-            Ok(v) => v.value().fmt(f),
-            Err(e) => write!(f, "{e:?}"),
-        }
+        self.0.fmt(f)
     }
 }
 

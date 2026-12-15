@@ -16,12 +16,9 @@ use crate::{
     Error, ProcedureMeta,
 };
 
-pub(crate) type CallResult<T> = Result<LayerOutput<T>, DownstreamError>;
-pub(crate) type CallHandler<C, I, R> = Arc<
-    dyn Fn(C, I, ProcedureMeta, ParsedContextHeaders) -> BoxFuture<'static, CallResult<R>>
-        + Send
-        + Sync,
->;
+type CallFuture<T = Opaque> = BoxFuture<'static, Result<LayerOutput<T>, DownstreamError>>;
+pub(crate) type CallHandler<C, I, R> =
+    Arc<dyn Fn(C, I, ProcedureMeta, ParsedContextHeaders) -> CallFuture<R> + Send + Sync>;
 
 pub(crate) type MiddlewareErrorTypeFn = fn(&mut SpectaTypes) -> Option<DataType>;
 
@@ -100,12 +97,10 @@ impl DownstreamError {
         }
     }
     fn header(err: ContextHeaderError) -> Self {
+        let error = ResolverError::from_value(err.message().to_string()).with_status(err.status());
         Self {
             kind: DownstreamErrorKind::ContextHeader,
-            status: err.status(),
-            inner: ProcedureError::Middleware(
-                ResolverError::from_value(err.message().to_string()).with_status(err.status()),
-            ),
+            ..Self::middleware(error)
         }
     }
     fn middleware(err: ResolverError) -> Self {
@@ -161,9 +156,7 @@ impl<E: Error> From<DownstreamError> for LayerError<E> {
 
 /// Continuation passed to [`Layer::around`].
 pub struct LayerNext<TNextCtx> {
-    exec_fn: Box<
-        dyn FnOnce(TNextCtx) -> BoxFuture<'static, Result<LayerOutput, DownstreamError>> + Send,
-    >,
+    exec_fn: Box<dyn FnOnce(TNextCtx) -> CallFuture + Send>,
 }
 
 impl<TNextCtx> fmt::Debug for LayerNext<TNextCtx> {
@@ -179,17 +172,9 @@ impl<TNextCtx> LayerNext<TNextCtx> {
     }
 }
 
-type LayerExecFn<TCtx, TNextCtx, THeader, TErr> = Arc<
-    dyn Fn(
-            TCtx,
-            THeader,
-            ProcedureMeta,
-            LayerNext<TNextCtx>,
-        ) -> BoxFuture<'static, Result<LayerOutput, LayerError<TErr>>>
-        + Send
-        + Sync
-        + 'static,
->;
+type LayerFuture<E> = BoxFuture<'static, Result<LayerOutput, LayerError<E>>>;
+type LayerExecFn<C, N, H, E> =
+    Arc<dyn Fn(C, H, ProcedureMeta, LayerNext<N>) -> LayerFuture<E> + Send + Sync>;
 
 type Signature<C, N, H, E> = fn(C, H) -> Result<N, E>;
 
@@ -284,27 +269,13 @@ pub(crate) fn error_type<E: Error>(types: &mut SpectaTypes) -> Option<DataType> 
     (TypeId::of::<E>() != TypeId::of::<Infallible>()).then(|| E::definition(types))
 }
 
-type Continuation<C> =
-    Box<dyn FnOnce(C, ParsedContextHeaders) -> BoxFuture<'static, CallResult<Opaque>> + Send>;
+type Continuation<C> = Box<dyn FnOnce(C, ParsedContextHeaders) -> CallFuture + Send>;
 pub(crate) type ContextLayer<C, N> = Arc<
-    dyn Fn(
-            C,
-            ProcedureMeta,
-            ParsedContextHeaders,
-            Continuation<N>,
-        ) -> BoxFuture<'static, CallResult<Opaque>>
-        + Send
-        + Sync,
+    dyn Fn(C, ProcedureMeta, ParsedContextHeaders, Continuation<N>) -> CallFuture + Send + Sync,
 >;
 
-type Deferred<C> = Box<
-    dyn FnOnce(
-            ProcedureMeta,
-            ParsedContextHeaders,
-            Continuation<C>,
-        ) -> BoxFuture<'static, CallResult<Opaque>>
-        + Send,
->;
+type Deferred<C> =
+    Box<dyn FnOnce(ProcedureMeta, ParsedContextHeaders, Continuation<C>) -> CallFuture + Send>;
 
 /// Delay router layers until the borrowed input has been decoded. The direct
 /// path needs neither an erased context nor a boxed continuation.
@@ -331,7 +302,7 @@ impl<C: Send + 'static> Root<C> {
         input: I,
         meta: ProcedureMeta,
         parsed: ParsedContextHeaders,
-    ) -> BoxFuture<'static, CallResult<R>> {
+    ) -> CallFuture<R> {
         let start = match self {
             Self::Direct(ctx) => return handler(ctx, input, meta, parsed),
             Self::Wrapped(start) => start,

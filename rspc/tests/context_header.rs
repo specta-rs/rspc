@@ -597,22 +597,9 @@ fn router_layers_and_transforms_share_headers_errors_policies_and_factory_identi
         .unwrap();
     assert_eq!(info.middleware_errors.len(), 2);
     assert_eq!(info.context_headers.len(), 2);
-    assert_eq!(
-        procedures
-            .get("private.profile")
-            .unwrap()
-            .policy()
-            .response_limit,
-        Some(None)
-    );
-    assert_eq!(
-        procedures
-            .get("private.other")
-            .unwrap()
-            .policy()
-            .response_limit,
-        Some(Some(32))
-    );
+    let limit = |key: &str| procedures.get(key).unwrap().policy().response_limit;
+    assert_eq!(limit("private.profile"), Some(None));
+    assert_eq!(limit("private.other"), Some(Some(32)));
     #[cfg(feature = "typescript")]
     {
         let ts = rspc::Typescript::default().export(&types).unwrap();
@@ -625,37 +612,22 @@ fn router_layers_and_transforms_share_headers_errors_policies_and_factory_identi
     futures_executor::block_on(async {
         let ctx = BaseCtx::default();
         let headers = [("authorization", "Bearer alice"), ("x-tenant-id", "org_a")];
-        assert_eq!(
-            caller
-                .call_with_headers(ctx.clone(), profile.at(0), &headers)
-                .await
-                .unwrap(),
-            "user:alice:org_a:1"
-        );
+        let fetch = |id, headers| caller.call_with_headers(ctx.clone(), profile.at(id), headers);
+        assert_eq!(fetch(0, &headers).await.unwrap(), "user:alice:org_a:1");
         assert!(matches!(
             caller.call(ctx.clone(), profile.at(0)).await,
             Err(TestError::ContextHeader { status: 401, .. })
         ));
         assert!(matches!(
-            caller
-                .call_with_headers(
-                    ctx.clone(),
-                    profile.at(0),
-                    &[("authorization", "Bearer forbidden")]
-                )
-                .await,
+            fetch(0, &[("authorization", "Bearer forbidden")]).await,
             Err(TestError::Middleware { status: 403, .. })
         ));
         assert!(matches!(
-            caller
-                .call_with_headers(ctx.clone(), profile.at(1), &headers)
-                .await,
+            fetch(1, &headers).await,
             Err(TestError::Middleware { status: 429, .. })
         ));
         assert!(matches!(
-            caller
-                .call_with_headers(ctx.clone(), profile.at(2), &headers)
-                .await,
+            fetch(2, &headers).await,
             Err(TestError::Domain(DomainError::NotFound))
         ));
         let (_, hints) = caller

@@ -214,14 +214,8 @@ fn closing_one_window_drops_its_idle_stream() {
     let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
         .unwrap();
-    let handler = Arc::new(RpcHandler {
-        procedures,
-        ctx_fn: |_| (),
-        subscriptions: Mutex::default(),
-        supervised_limit: Arc::new(ConcurrencyLimiter::new(1)),
-        phantom: Default::default(),
-    });
-    let result = handler.clone().handle_rpc_impl(
+    let handler = Arc::new(RpcHandler::new(procedures, |_| (), 1));
+    let result = handler.clone().handle_rpc(
         webview.as_ref().window(),
         Channel::new(|_| panic!("idle stream emitted a frame")),
         Request::Start {

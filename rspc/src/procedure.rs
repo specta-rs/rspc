@@ -83,16 +83,17 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
     {
         let location = *Location::caller();
         ProcedureBuilder {
-            build: Box::new(move |kind, setup, context_headers, mw_error_fns, handler| {
+            build: Box::new(move |kind, layers, handler| {
+                let mw_error_fns = layers.errors;
                 ErasedProcedure {
                     kind,
                     factory: None,
                     invalidates: false,
                     families: Vec::new(),
-                    setup,
+                    setup: layers.setup,
                     location,
                     policy: ProcedurePolicy::default(),
-                    context_headers,
+                    context_headers: layers.headers,
                     inner: Box::new(move |key, state, types, invalidates, context_headers| {
                         #[cfg(feature = "typescript")]
                         let has_hints = invalidates.is_some();
