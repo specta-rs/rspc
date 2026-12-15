@@ -18,6 +18,16 @@ export type FailureCode = KnownFailureCode | (string & {});
 
 const RSPC_ERROR_BRAND = Symbol.for("rspc.error");
 
+function applicationMessage(error: unknown, fallback: string): string {
+	const message =
+		typeof error === "object" &&
+		error !== null &&
+		Object.hasOwn(error, "message")
+			? (error as { message: unknown }).message
+			: error;
+	return typeof message === "string" && message.trim() ? message : fallback;
+}
+
 abstract class RspcErrorBase extends Error {
 	readonly [RSPC_ERROR_BRAND] = true as const;
 	abstract readonly kind: "domain" | "middleware" | "framework" | "transport";
@@ -41,7 +51,7 @@ export class RspcDomainError<TError = unknown> extends RspcErrorBase {
 	}
 
 	constructor(error: TError, status: number) {
-		super("rspc domain error");
+		super(applicationMessage(error, "rspc domain error"));
 		this.error = error;
 		this.status = status;
 	}
@@ -71,7 +81,7 @@ export class RspcMiddlewareError<
 	}
 
 	constructor(error: TMiddlewareError, status: number) {
-		super("rspc middleware error");
+		super(applicationMessage(error, "rspc middleware error"));
 		this.error = error;
 		this.status = status;
 	}

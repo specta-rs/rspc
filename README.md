@@ -214,6 +214,14 @@ the client sent.
 
 </details>
 
+## Application errors
+
+The TypeScript client uses a nonblank string payload or a top-level string
+`message` as the message of a domain or middleware error. Other payloads keep
+the generic message. This includes errors delivered over a subscription.
+Treat messages as server-authored text when displaying or logging them.
+Use `err.kind` and the original typed `err.error` for application logic.
+
 ## Explore
 
 | I want to… | Start here |

@@ -1532,3 +1532,48 @@ describe("single-flight mutations", () => {
 		expect(typeof types).toBe("function");
 	});
 });
+
+describe("application error messages", () => {
+	for (const [type, kind, ctor] of [
+		["error", "domain", RspcDomainError],
+		["middleware_error", "middleware", RspcMiddlewareError],
+	] as const) {
+		it(`preserves the ${kind} payload and message in unary and SSE errors`, async () => {
+			const fallback = `rspc ${kind} error`;
+			for (const [error, message] of [
+				["Unknown item", "Unknown item"],
+				[{ code: 1, message: "Nope" }, "Nope"],
+				[{ message: 5 }, fallback],
+				[{ detail: { message: "private" } }, fallback],
+				["  ", fallback],
+				[null, fallback],
+			] as const) {
+				const frame = { type, error };
+				const client = testClient({
+					fetch: async (url) =>
+						url.includes("events.ping")
+							? sseResponse([
+									new TextEncoder().encode(
+										`data: ${JSON.stringify(frame)}\n\n`,
+									),
+								])
+							: jsonResponse(frame, 422),
+				});
+				const unary = await client.version.query().catch((e) => e);
+				const stream = await new Promise<unknown>((resolve) => {
+					client.events.ping.subscribe(undefined, {
+						onError: resolve,
+						onData: () => {},
+					});
+				});
+				for (const [actual, status] of [
+					[unary, 422],
+					[stream, 200],
+				] as const) {
+					expect(actual).toBeInstanceOf(ctor);
+					expect(actual).toMatchObject({ kind, status, message, error });
+				}
+			}
+		});
+	}
+});
