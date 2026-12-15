@@ -235,8 +235,9 @@ successful query data in the same response.
 - **SFM-03** Each read MUST be a query with a fresh context. Require every
   declared query header key, including optional keys, to be declared by the
   mutation. Parse the query's headers from this request and run the query's
-  middleware, input checks and limits. Skip reads if the context cannot be
-  rebuilt. After matching, deduplication and eligibility checks, attempt
+  middleware, input checks and limits. Axum extracts once per request and
+  clones the root context before mutation middleware runs. Each read gets
+  its own clone of that snapshot. Skip reads if cloning fails. After matching, deduplication and eligibility checks, attempt
   reads in offer order up to the smaller of the endpoint limit and the
   client's `maxReads`. Apply the shorter of the server deadline and
   `timeoutMs` to the whole read phase. Axum defaults to 32 matches, two
@@ -430,8 +431,10 @@ successful query data in the same response.
   frame.
 - **CLIENT-09** The client disregards SSE comments and the `event`, `id`, and
   `retry` fields.
-- **CLIENT-10** The client MUST NOT retry and MUST NOT reconnect. The caller
-  controls retry logic.
+- **CLIENT-10** The raw client MUST NOT retry or reconnect. A caller such as a
+  UI hook MAY open a new subscription after a disconnect. Each attempt is
+  independent and MUST resolve its request metadata again. No event replay
+  or deduplication is implied.
 - **CLIENT-11** The client MUST be safe during server-side rendering. It keeps
   no module-level mutable state and reads or changes no globals at import time.
   It MUST NOT use `window`, `document`, or `EventSource`. The caller can give a
@@ -445,7 +448,7 @@ Version 2 excludes the following features.
 - **NG-01** WebSockets.
 - **NG-02** Tauri IPC.
 - **NG-03** Independent batch or multiplex requests. SFM reads depend on one write.
-- **NG-04** `Last-Event-ID`, resumable streams, and automatic SSE reconnect.
+- **NG-04** `Last-Event-ID`, resumable streams, and automatic reconnect in the raw transport.
 - **NG-05** Multipart requests and file uploads.
 - **NG-06** Compatibility with the `rspc-legacy` JSON-RPC protocol.
 - **NG-07** Stream results from queries or mutations (RES-02).

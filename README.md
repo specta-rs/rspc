@@ -126,7 +126,7 @@ context. Here each request gets a handle to the same in-memory list.
 
 ```rust
 let todos = Arc::new(RwLock::new(vec![Todo { id: 1, done: false }]));
-let app = rspc_axum::Endpoint::new(procedures, move || todos.clone())
+let app = rspc_axum::Endpoint::new(procedures, move |()| todos.clone())
     .mount("/rspc");
 ```
 
@@ -197,8 +197,8 @@ const { data, invalidations, refreshed } = await client.todos.complete.execute(1
 ```
 
 Enable this only where the write commits before returning and each query
-authorizes its own read. Axum requires a zero-argument context factory for
-inline reads. Request extractors still work with ordinary invalidation.
+authorizes its own read. Axum extracts a cloneable context once per request
+and gives each read a [fresh clone](docs/execution-0.5.md#authentication).
 Deploy the server and client together because [HTTP v2](PROTOCOL.md)
 wraps every POST input, including POST queries and subscriptions.
 
@@ -213,6 +213,14 @@ for paginated data or when the input's serialized form can differ from what
 the client sent.
 
 </details>
+
+## Application errors
+
+The TypeScript client uses a nonblank string payload or a top-level string
+`message` as the message of a domain or middleware error. Other payloads keep
+the generic message. This includes errors delivered over a subscription.
+Treat messages as server-authored text when displaying or logging them.
+Use `err.kind` and the original typed `err.error` for application logic.
 
 ## Explore
 

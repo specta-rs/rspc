@@ -21,8 +21,52 @@ import {
 	setupE2eServer,
 } from "../../client/test/e2e-server";
 import { createTanstackQueryUtils } from "./index";
+import { runSubscription, type SubscribableUtils } from "./subscription";
 
 const server = setupE2eServer();
+
+it("reconnects a truncated HTTP stream by default with fresh headers and stops on done", async ({
+	onTestFinished,
+}) => {
+	let connections = 0;
+	const attempts: string[] = [];
+	const api = createTanstackQueryUtils(
+		createClient<E2eProcedures>({
+			transport: httpTransport({
+				url: server.url,
+				headers: () => ({ "x-attempt": String(++connections) }),
+				async fetch(url, init) {
+					attempts.push(init!.headers!.get("x-attempt")!);
+					const response = await fetch(url, init);
+					if (attempts.length !== 1) return response;
+					// Simulate a proxy dropping the connection before the terminal frame.
+					const text = await response.text();
+					return new Response(text.slice(0, text.lastIndexOf("data:")), {
+						headers: response.headers,
+					});
+				},
+			}),
+		}),
+	);
+	const values: unknown[] = [];
+	const errors: unknown[] = [];
+	const done = Promise.withResolvers<void>();
+	const stop = runSubscription(
+		api.events.ticks as unknown as SubscribableUtils,
+		() => ({
+			input: 2,
+			onData: (value) => values.push(value),
+			onError: (error) => errors.push(error),
+			onComplete: done.resolve,
+		}),
+		() => {},
+	);
+	onTestFinished(stop);
+	await done.promise;
+	expect(errors).toMatchObject([{ kind: "transport", reconnectable: true }]);
+	expect(attempts).toEqual(["1", "2"]);
+	expect(values).toEqual([0, 1, 0, 1]);
+});
 
 describe("E2E: @rspc/tanstack-query + QueryClient against real rspc-axum server", () => {
 	it("refetches the exact active input on a committed write and preserves onSuccess", async () => {

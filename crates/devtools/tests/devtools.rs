@@ -778,7 +778,7 @@ mod axum_integration {
         let (procedures, types) = build_demo_router().build().unwrap();
         let (procedures, devtools) = Devtools::new(procedures, &types).mount();
 
-        let app = rspc_axum::Endpoint::new(&procedures, || ())
+        let app = rspc_axum::Endpoint::new(&procedures, |()| ())
             .observer(devtools.observer())
             .expose_trace_id_header(true)
             .mount("/rspc");

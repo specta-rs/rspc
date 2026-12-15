@@ -3,14 +3,24 @@ import {
 	type FetchLike,
 	httpTransport,
 	type RspcError,
+	RspcTransportError,
 } from "@rspc/client";
 import { skipToken } from "@tanstack/query-core";
-import { describe, expect, expectTypeOf, it } from "vitest";
+import {
+	afterEach,
+	beforeEach,
+	describe,
+	expect,
+	expectTypeOf,
+	it,
+	vi,
+} from "vitest";
 import { createTanstackQueryUtils } from "./index";
 import { useSubscription } from "./react";
 import {
 	runSubscription,
 	type SubscribableUtils,
+	type SubscribeOptions,
 	type SubscriptionState,
 	stateForHash,
 	subscriptionHash,
@@ -88,6 +98,179 @@ function waitFor(check: () => boolean) {
 		tick();
 	});
 }
+
+describe("subscription reconnect", () => {
+	beforeEach(() => {
+		vi.useFakeTimers();
+	});
+	afterEach(() => {
+		vi.useRealTimers();
+		vi.restoreAllMocks();
+	});
+
+	const offline = new RspcTransportError("lost", { reconnectable: true });
+
+	function open(options: SubscribeOptions = {}, completeImmediately = false) {
+		const calls: SubscribeOptions[] = [];
+		const states: SubscriptionState<unknown, unknown>[] = [];
+		const unsubscribe = vi.fn();
+		const stop = runSubscription(
+			{
+				subscriptionKey: () => [],
+				subscribe(call) {
+					calls.push(call);
+					if (completeImmediately) call.onComplete!();
+					return { unsubscribe };
+				},
+			},
+			() => options,
+			(state) => states.push(state),
+		);
+		return { calls, states, stop, unsubscribe, options };
+	}
+
+	it("only retries connection failures, unexpected EOF and Unavailable by default", async () => {
+		const stream = (body: BodyInit) =>
+			new Response(body, {
+				headers: { "content-type": "text/event-stream" },
+			});
+		const frame = (value: unknown) => async () =>
+			stream(`data: ${JSON.stringify(value)}\n\n`);
+		const failure = (code: string) =>
+			frame({ type: "failure", code, message: "failed" });
+		const reject = (error: Error) => () => Promise.reject(error);
+		const reset = async () =>
+			stream(
+				new ReadableStream({
+					start(c) {
+						c.error(new Error("reset"));
+					},
+				}),
+			);
+		const denied = { type: "middleware_error", error: "denied" };
+		const auth = async () =>
+			new Response(JSON.stringify(denied), { status: 401 });
+		const invalid = async () =>
+			new Response("<html>error</html>", { status: 503 });
+		const abort = new DOMException("cancelled", "AbortError");
+		const cases: [string, FetchLike, boolean][] = [
+			["network", reject(new TypeError("offline")), true],
+			["read", reset, true],
+			["truncated", async () => stream(": keepalive\n\n"), true],
+			["shutdown", failure("Unavailable"), true],
+			["complete", frame({ type: "done" }), false],
+			["malformed", async () => stream("data: bad json\n\n"), false],
+			["domain", frame({ type: "error", error: "gone" }), false],
+			["middleware", frame(denied), false],
+			["internal", failure("Internal"), false],
+			["auth", auth, false],
+			["invalid response", invalid, false],
+			["abort", reject(abort), false],
+		];
+		for (const [name, response, retry] of cases) {
+			const fetch = vi.fn(response);
+			const ended = vi.fn();
+			const stop = runSubscription(
+				utilsFor(fetch).ticks as unknown as SubscribableUtils,
+				() => ({ input: 1, onError: ended, onComplete: ended }),
+				() => {},
+			);
+			await vi.advanceTimersByTimeAsync(999);
+			expect(ended, name).toHaveBeenCalledTimes(1);
+			expect(fetch, name).toHaveBeenCalledTimes(1);
+			await vi.advanceTimersByTimeAsync(201);
+			expect(fetch, name).toHaveBeenCalledTimes(retry ? 2 : 1);
+			stop();
+		}
+	});
+
+	it("jitters exponential backoff up to 30 seconds, resets on data and honors opt-out", () => {
+		const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
+		const { calls, options, stop } = open();
+		for (const delay of [1100, 2200, 4400, 8800, 17600, 27500, 27500]) {
+			const count = calls.length;
+			calls.at(-1)!.onStarted!();
+			calls.at(-1)!.onError!(offline);
+			vi.advanceTimersByTime(delay - 1);
+			expect(calls).toHaveLength(count);
+			vi.advanceTimersByTime(1);
+			expect(calls).toHaveLength(count + 1);
+		}
+		random.mockReturnValue(0);
+		calls.at(-1)!.onData!(5);
+		calls.at(-1)!.onError!(offline);
+		vi.advanceTimersByTime(1000);
+		expect(calls).toHaveLength(9);
+		calls.at(-1)!.onError!(offline);
+		options.reconnect = false;
+		vi.advanceTimersByTime(30000);
+		expect(calls).toHaveLength(9);
+		stop();
+		const disabled = open({ reconnect: false });
+		disabled.calls[0].onError!(offline);
+		vi.advanceTimersByTime(30000);
+		expect(disabled.calls).toHaveLength(1);
+		disabled.stop();
+	});
+
+	it("reopens with fresh options, resets backoff on data and cancels pending retries", () => {
+		const reconnect = vi.fn(() => 10);
+		const { calls, states, options, stop } = open({ reconnect });
+		calls[0].onError!(offline);
+		options.headers = { version: 1 };
+		vi.advanceTimersByTime(9);
+		expect(calls).toHaveLength(1);
+		vi.advanceTimersByTime(1);
+		expect(calls[1].headers).toEqual({ version: 1 });
+		expect(states.at(-1)).toMatchObject({
+			status: "connecting",
+			error: undefined,
+		});
+		calls[1].onStarted!();
+		calls[1].onError!(offline);
+		vi.advanceTimersByTime(10);
+		calls[2].onData!(42);
+		calls[0].onData!(1);
+		calls[2].onComplete!();
+		expect(states.at(-1)).toMatchObject({ status: "complete", data: 42 });
+		expect(reconnect.mock.calls).toEqual([
+			[0, offline],
+			[1, offline],
+			[0, null],
+		]);
+		stop();
+		vi.advanceTimersByTime(100);
+		expect(calls).toHaveLength(3);
+	});
+
+	it("stops when the policy declines a retry or is removed during backoff", () => {
+		const removed = open({ reconnect: () => 10 }, true);
+		delete removed.options.reconnect;
+		const declined = open({ reconnect: () => false }, true);
+		vi.advanceTimersByTime(10);
+		expect(removed.calls).toHaveLength(1);
+		expect(declined.calls).toHaveLength(1);
+		removed.stop();
+		declined.stop();
+	});
+
+	it("closes a retry disposed from a synchronous callback", () => {
+		let count = 0;
+		const { stop, unsubscribe } = open(
+			{
+				reconnect: () => 1,
+				onComplete() {
+					if (++count === 2) stop();
+				},
+			},
+			true,
+		);
+		vi.advanceTimersByTime(10);
+		expect(count).toBe(2);
+		expect(unsubscribe).toHaveBeenCalledTimes(2);
+		expect(vi.getTimerCount()).toBe(0);
+	});
+});
 
 describe("runSubscription", () => {
 	it("moves from connecting to active to complete and keeps the last value", async () => {
@@ -310,6 +493,7 @@ describe("types", () => {
 			RspcError<AppError> | undefined
 		>();
 		() => useSubscription(utils.ticks, skipToken);
+		() => useSubscription(utils.ticks, { input: 1, reconnect: false });
 		// @ts-expect-error input must be a number
 		() => useSubscription(utils.ticks, { input: "nope" });
 		const signal = AbortSignal.abort();

@@ -194,3 +194,55 @@ fn registered_paths_cannot_be_overwritten_on_a_clone() {
         7
     );
 }
+
+#[test]
+fn declared_targets_are_checked_before_setup() {
+    fn save() -> Mutation<u32, (), (), String> {
+        Procedure::builder::<String>()
+            .mutation(|_, ()| async { Ok(()) })
+            .invalidates_all(get)
+    }
+    let errors = Router::new()
+        .nest("admin", Router::new().register("save", save))
+        .setup(|_| panic!("setup must not run"))
+        .build()
+        .unwrap_err();
+    assert!(matches!(
+        &errors[..],
+        [RouterBuildError::UnregisteredInvalidationTarget { .. }]
+    ));
+    assert!(errors[0].to_string().contains("admin.save"));
+    assert!(errors[0].to_string().contains("::get"));
+}
+
+#[test]
+fn successful_mutations_emit_declared_families_once_per_call() {
+    fn save() -> Mutation<u32, (), (), String> {
+        Procedure::builder::<String>()
+            .mutation(|_, ()| async { Ok(()) })
+            .invalidates_all(get)
+            .invalidates_all(other)
+            .invalidates_all(get)
+    }
+    let caller = TestCaller::new(
+        Router::new()
+            .register("save", save)
+            .nest("items", Router::new().register("read", get))
+            .merge(Router::new().register("literal.dot", other)),
+    )
+    .unwrap();
+    futures_executor::block_on(async {
+        for _ in 0..2 {
+            let ((), hints) = caller
+                .call_with_invalidations(3, save.at(()), &[])
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(hints).unwrap(),
+                serde_json::json!([
+                    {"path":["items","read"]}, {"path":["literal.dot"]}
+                ])
+            );
+        }
+    });
+}

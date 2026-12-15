@@ -32,6 +32,7 @@ import type {
 	TaggedQueryKey,
 	TaggedStreamedQueryKey,
 } from "./keys";
+import type { Reconnect } from "./subscription";
 
 type IsAny<T> = 0 extends 1 & T ? true : false;
 
@@ -751,8 +752,8 @@ export type inferOutput<T extends AnyProcedureUtils> = T["~types"]["output"];
 export type inferError<T extends AnyProcedureUtils> = T["~types"]["error"];
 
 /**
- * Arguments for `useSubscription` and `createSubscription`. The same as
- * `subscribe` without `signal`: the hooks close the stream on unmount or
+ * Arguments for `useSubscription` and `createSubscription`. The hooks own
+ * reconnection and cancellation. They close the stream on unmount or
  * `skipToken`, and an external abort would leave their status stale.
  */
 export type SubscribeArgs<P extends Procedure> = CallArgs<
@@ -761,7 +762,15 @@ export type SubscribeArgs<P extends Procedure> = CallArgs<
 			SubscriptionOptions<P["output"], P["error"], ProcMiddlewareError<P>>,
 			"context" | "contextHeaders" | "signal"
 	  > &
-			CallFields<P>)
+			CallFields<P> & {
+				/**
+				 * By default retry connection loss and Unavailable with jittered backoff.
+				 * Set false to disable, or supply a policy for errors and clean completion (null).
+				 * Return a delay in ms or false to stop. Attempts start at zero and
+				 * reset on data. Each retry opens a new stream without replay.
+				 */
+				reconnect?: Reconnect<ProcedureTypes<P>["error"]>;
+			})
 	| SkipToken
 >;
 

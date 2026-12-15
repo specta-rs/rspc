@@ -77,7 +77,7 @@ async fn main() {
     };
 
     let calls = Arc::new(Calls::default());
-    let rpc_app = Endpoint::new(procedures, move || ctx.clone())
+    let rpc_app = Endpoint::new(procedures, move |()| ctx.clone())
         .observer(calls.clone())
         .mount("/rspc")
         .route(
