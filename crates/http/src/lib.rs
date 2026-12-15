@@ -1,4 +1,4 @@
-//! `rspc-http`: sans-I/O implementation of the rspc HTTP + SSE protocol (`PROTOCOL.md` v2).
+//! `rspc-http`: sans-I/O implementation of the rspc HTTP + SSE protocol (`PROTOCOL.md` v3).
 //!
 //! This crate performs no networking, no async I/O, and depends on no web framework or async
 //! runtime. It uses the standard [`http`] vocabulary types so server integrations (such as
@@ -24,7 +24,7 @@ pub use request::{
 };
 pub use response::{
     apply_context_headers, bad_input_response, context_header_error_response, format_panic,
-    format_procedure_error, internal_error_response, method_not_allowed_response,
+    format_procedure_error, frame_response, internal_error_response, method_not_allowed_response,
     not_found_response, payload_too_large_response, timeout_response, unavailable_response,
     unsupported_media_type_response, RefreshBudget, UnaryCollector, UnaryStep,
     DEFAULT_REFRESH_OUTPUT_LIMIT, JSON_CACHE_CONTROL, JSON_CONTENT_TYPE,
@@ -38,11 +38,7 @@ pub use sse::{
 /// Default maximum POST request body size: 2 MiB (`PROTOCOL.md` IN-05).
 pub const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
-/// Default maximum serialized unary response or SSE frame payload size: 8 MiB (`PROTOCOL.md` LIM-02).
-pub const DEFAULT_RESPONSE_LIMIT: usize = 8 * 1024 * 1024;
-
-/// Default maximum number of concurrent supervised mutations (`PROTOCOL.md` LIM-03).
-pub const DEFAULT_MAX_CONCURRENT_MUTATIONS: usize = 256;
+pub use rspc_protocol::{DEFAULT_MAX_CONCURRENT_MUTATIONS, DEFAULT_RESPONSE_LIMIT};
 
 /// Default SSE keepalive interval: 15 seconds (`PROTOCOL.md` SSE-09).
 pub const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(15);
@@ -59,5 +55,7 @@ pub fn handle_immediate_error_with_limit(
     err: ProcedureError,
     max_response_bytes: Option<usize>,
 ) -> (http::Response<Vec<u8>>, Option<String>) {
-    response::procedure_error_response(err, max_response_bytes, "procedure failed immediately")
+    let mut frame = rspc_protocol::Frame::error(err, max_response_bytes);
+    let log = frame.log_error.take();
+    (frame_response(frame), log)
 }

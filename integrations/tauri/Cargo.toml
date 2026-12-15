@@ -19,7 +19,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 rspc-procedure = { version = "0.5.0-alpha.0", path = "../../crates/procedure" }
+rspc-protocol = { version = "0.5.0-alpha.0", path = "../../crates/protocol" }
 tauri = "2"
+tokio = { version = "1", features = ["time"] }
 serde = { version = "1", features = [
 	"derive",
 ] } # is a dependency of Tauri anyway
@@ -32,3 +34,11 @@ workspace = true
 
 [build-dependencies]
 tauri-plugin = { version = "2.8.1", features = ["build"] }
+
+[dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+rspc = { path = "../../rspc" }
+rspc-axum = { path = "../axum" }
+axum = { version = "0.8", default-features = false }
+tower = { version = "0.5", features = ["util"] }
+futures-util = { workspace = true }

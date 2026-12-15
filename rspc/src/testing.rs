@@ -10,10 +10,10 @@ use std::{
 };
 
 use rspc_procedure::{
-    ContextHeaderFailure, HeaderLookup, HeaderLookupResult, ProcedureError, ProcedureKind,
-    Procedures,
+    ContextHeaderFailure, HeaderLookup, HeaderLookupResult, ProcedureKind, Procedures,
 };
-use serde::{de::DeserializeOwned, Serialize};
+use rspc_protocol::{format_panic, Call as ProtocolCall, Frame, Outcome};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::{
     Call, Definition, Invalidation, Mutation, ProcedureRef, Router, RouterBuildError, Subscription,
@@ -31,7 +31,10 @@ pub enum TestError<E> {
         error: serde_json::Value,
     },
     /// Declared context header was missing, duplicate, or rejected (`401`/`400`).
-    ContextHeader { status: u16, message: String },
+    ContextHeader {
+        status: u16,
+        message: String,
+    },
     /// No procedure exists at the given key.
     NotFound(String),
     /// Procedure exists, but its [`ProcedureKind`] did not match the called method.
@@ -42,6 +45,8 @@ pub enum TestError<E> {
     },
     /// Input serialization or procedure input deserialization failed (`400 BadInput`).
     BadInput(String),
+    Timeout,
+    Unavailable,
     /// Framework/internal failure (panic, output/error serialization error, `RES-02` violation,
     /// or test output/error deserialization mismatch).
     Internal(String),
@@ -67,6 +72,8 @@ impl<E: fmt::Debug> fmt::Display for TestError<E> {
                 "procedure '{key}' has kind {actual:?}, expected {expected:?}"
             ),
             Self::BadInput(msg) => write!(f, "bad input: {msg}"),
+            Self::Timeout => f.write_str("procedure timed out"),
+            Self::Unavailable => f.write_str("service unavailable"),
             Self::Internal(msg) => write!(f, "internal error: {msg}"),
         }
     }
@@ -164,11 +171,9 @@ impl<TCtx> TestCaller<TCtx> {
         headers: &[(&str, &str)],
     ) -> Result<(O, Vec<Invalidation>), TestError<E>> {
         let key = self.registered_key(call.procedure)?;
-        let mut stream =
-            self.start_call(ctx, ProcedureKind::Mutation, key, &call.input, headers)?;
-        let hints = stream.take_invalidations();
-        let data = Self::finish_unary(stream).await?;
-        Ok((data, hints.map(|queue| queue.take()).unwrap_or_default()))
+        self.start_call(ctx, ProcedureKind::Mutation, key, &call.input, headers)?
+            .finish()
+            .await
     }
 
     fn registered_key<P, E>(&self, procedure: ProcedureRef<P>) -> Result<&str, TestError<E>> {
@@ -259,15 +264,13 @@ impl<TCtx> TestCaller<TCtx> {
         input: &I,
         headers: &[(&str, &str)],
     ) -> Result<Vec<O>, TestError<E>> {
-        let mut stream = self.start_call(ctx, ProcedureKind::Subscription, key, input, headers)?;
+        let mut started = self.start_call(ctx, ProcedureKind::Subscription, key, input, headers)?;
         let mut items = Vec::new();
-        while let Some(item) = stream.next().await {
-            let bytes = serialize_output_checked(item.map_err(map_procedure_error)?)?;
-            items.push(serde_json::from_slice(&bytes).map_err(|err| {
-                TestError::Internal(format!(
-                    "failed to deserialize subscription item into test output type: {err}"
-                ))
-            })?);
+        while let Some(frame) = started.call.next_frame().await {
+            if frame.outcome == Outcome::Done {
+                break;
+            }
+            items.push(decode(&frame)?);
         }
         Ok(items)
     }
@@ -280,35 +283,10 @@ impl<TCtx> TestCaller<TCtx> {
         input: &I,
         headers: &[(&str, &str)],
     ) -> Result<O, TestError<E>> {
-        let stream = self.start_call(ctx, expected_kind, key, input, headers)?;
-        Self::finish_unary(stream).await
-    }
-
-    async fn finish_unary<TOutput: DeserializeOwned, TError: DeserializeOwned>(
-        mut stream: rspc_procedure::ProcedureStream,
-    ) -> Result<TOutput, TestError<TError>> {
-        let first = match stream.next().await {
-            None => {
-                return Err(TestError::Internal(
-                    "query or mutation yielded zero items (RES-02)".to_string(),
-                ));
-            }
-            Some(Err(err)) => return Err(map_procedure_error(err)),
-            Some(Ok(out)) => serialize_output_checked(out)?,
-        };
-
-        // Enforce RES-02: unary streams must finish after exactly one item.
-        if stream.next().await.is_some() {
-            return Err(TestError::Internal(
-                "query or mutation yielded more than one item (RES-02)".to_string(),
-            ));
-        }
-
-        serde_json::from_slice(&first).map_err(|err| {
-            TestError::Internal(format!(
-                "failed to deserialize procedure output into test type: {err}"
-            ))
-        })
+        self.start_call(ctx, expected_kind, key, input, headers)?
+            .finish()
+            .await
+            .map(|(data, _)| data)
     }
 
     fn start_call<TInput: Serialize, TError: DeserializeOwned>(
@@ -318,7 +296,7 @@ impl<TCtx> TestCaller<TCtx> {
         key: &str,
         input: &TInput,
         headers: &[(&str, &str)],
-    ) -> Result<rspc_procedure::ProcedureStream, TestError<TError>> {
+    ) -> Result<Started, TestError<TError>> {
         let procedure = self
             .procedures
             .get(key)
@@ -335,40 +313,89 @@ impl<TCtx> TestCaller<TCtx> {
             .parse_context_header(&SliceHeaderLookup(headers))
             .map_err(map_context_header_failure)?;
 
-        let input_json = serde_json::to_string(input)
-            .map_err(|err| TestError::BadInput(format!("failed to serialize test input: {err}")))?;
-
-        let mut stream = {
-            let mut de = serde_json::Deserializer::from_str(&input_json);
-            procedure.exec_with_deserializer_and_context(ctx, &mut de, parsed_ctx)
-        };
-
-        if let Some(err) = stream.take_immediate_error() {
-            return Err(map_procedure_error(err));
-        }
-
-        Ok(stream)
+        let policy = procedure.policy();
+        let permit = rspc_protocol::admit(expected_kind, policy, None)
+            .map_err(|_| TestError::Unavailable)?;
+        let input_json = catch_unwind(AssertUnwindSafe(|| serde_json::to_string(input)))
+            .map_err(|_| TestError::BadInput("test input serializer panicked".into()))?
+            .map_err(|err| TestError::BadInput(err.to_string()))?;
+        let mut de = serde_json::Deserializer::from_str(&input_json);
+        let stream = procedure.exec_with_deserializer_and_context(ctx, &mut de, parsed_ctx);
+        let limit = policy
+            .response_limit
+            .unwrap_or(Some(rspc_protocol::DEFAULT_RESPONSE_LIMIT));
+        Ok(Started {
+            call: ProtocolCall::new(stream, expected_kind, limit),
+            timeout: policy.timeout.flatten(),
+            _permit: permit,
+        })
     }
 }
 
-fn serialize_output_checked<E>(
-    out: rspc_procedure::DynOutput<'_>,
-) -> Result<Vec<u8>, TestError<E>> {
-    let Some(ser) = out.as_serialize() else {
-        return Err(TestError::Internal(
-            "procedure yielded non-serializable output".to_string(),
-        ));
-    };
-    match catch_unwind(AssertUnwindSafe(|| serde_json::to_vec(&ser))) {
-        Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(err)) => Err(TestError::Internal(format!(
-            "failed to serialize procedure output: {err}"
-        ))),
-        Err(payload) => Err(TestError::Internal(format!(
-            "Serialize impl panicked: {}",
-            format_panic(payload.as_ref())
-        ))),
+struct Started {
+    call: ProtocolCall,
+    timeout: Option<std::time::Duration>,
+    _permit: Option<rspc_procedure::ConcurrencyPermit>,
+}
+impl Started {
+    async fn finish<O: DeserializeOwned, E: DeserializeOwned>(
+        self,
+    ) -> Result<(O, Vec<Invalidation>), TestError<E>> {
+        let frame = self
+            .call
+            .unary(self.timeout.map(futures_timer::Delay::new))
+            .await;
+        Ok((decode(&frame)?, frame.invalidations))
     }
+}
+
+// Decode payloads directly into the requested Rust types, including null and large integers.
+fn decode<O: DeserializeOwned, E: DeserializeOwned>(frame: &Frame) -> Result<O, TestError<E>> {
+    #[derive(Deserialize)]
+    struct Success<T> {
+        data: T,
+    }
+    #[derive(Deserialize)]
+    struct Failure<T> {
+        error: T,
+    }
+    #[derive(Deserialize)]
+    struct BadInput {
+        message: String,
+    }
+    let invalid =
+        |e: serde_json::Error| TestError::Internal(format!("failed to decode test result: {e}"));
+    Err(match frame.outcome {
+        Outcome::Ok => {
+            return serde_json::from_str::<Success<O>>(&frame.json)
+                .map(|v| v.data)
+                .map_err(invalid)
+        }
+        Outcome::Domain => TestError::Domain(
+            serde_json::from_str::<Failure<E>>(&frame.json)
+                .map_err(invalid)?
+                .error,
+        ),
+        Outcome::Middleware(status) => TestError::Middleware {
+            status,
+            error: serde_json::from_str::<Failure<serde_json::Value>>(&frame.json)
+                .map_err(invalid)?
+                .error,
+        },
+        Outcome::BadInput => TestError::BadInput(
+            serde_json::from_str::<BadInput>(&frame.json)
+                .map_err(invalid)?
+                .message,
+        ),
+        Outcome::Timeout => TestError::Timeout,
+        Outcome::Unavailable => TestError::Unavailable,
+        Outcome::Internal | Outcome::Done => TestError::Internal(
+            frame
+                .log_error
+                .clone()
+                .unwrap_or_else(|| "unexpected terminal frame".into()),
+        ),
+    })
 }
 
 fn map_context_header_failure<E>(failure: ContextHeaderFailure) -> TestError<E> {
@@ -391,72 +418,5 @@ fn map_context_header_failure<E>(failure: ContextHeaderFailure) -> TestError<E> 
             "context header parser panicked: {}",
             format_panic(payload.as_ref())
         )),
-    }
-}
-
-fn map_procedure_error<E: DeserializeOwned>(err: ProcedureError) -> TestError<E> {
-    match err {
-        ProcedureError::Deserialize(de_err) => TestError::BadInput(de_err.to_string()),
-        ProcedureError::Middleware(mw_err) => {
-            if mw_err.status() >= 500 {
-                return TestError::Internal(format!(
-                    "middleware returned internal status {}",
-                    mw_err.status()
-                ));
-            }
-            let status = if (400..=499).contains(&mw_err.status()) {
-                mw_err.status()
-            } else {
-                422
-            };
-            match catch_unwind(AssertUnwindSafe(|| serde_json::to_value(mw_err.value()))) {
-                Ok(Ok(error)) => TestError::Middleware { status, error },
-                Ok(Err(e)) => {
-                    TestError::Internal(format!("failed to serialize middleware error: {e}"))
-                }
-                Err(payload) => TestError::Internal(format!(
-                    "middleware error Serialize impl panicked: {}",
-                    format_panic(payload.as_ref())
-                )),
-            }
-        }
-        ProcedureError::Resolver(res_err) => {
-            let bytes = match catch_unwind(AssertUnwindSafe(|| {
-                serde_json::to_vec(&res_err.value())
-            })) {
-                Ok(Ok(b)) => b,
-                Ok(Err(e)) => {
-                    return TestError::Internal(format!("failed to serialize domain error: {e}"));
-                }
-                Err(payload) => {
-                    return TestError::Internal(format!(
-                        "domain error Serialize impl panicked: {}",
-                        format_panic(payload.as_ref())
-                    ));
-                }
-            };
-            match serde_json::from_slice::<E>(&bytes) {
-                Ok(domain) => TestError::Domain(domain),
-                Err(e) => TestError::Internal(format!(
-                    "failed to deserialize domain error into test type: {e}"
-                )),
-            }
-        }
-        ProcedureError::Unwind(payload) => TestError::Internal(format!(
-            "procedure panicked: {}",
-            format_panic(payload.as_ref())
-        )),
-        ProcedureError::NotFound => TestError::Internal("procedure not found".to_string()),
-        ProcedureError::Downcast(err) => TestError::Internal(err.to_string()),
-    }
-}
-
-fn format_panic(payload: &(dyn std::any::Any + Send)) -> &str {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        s
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.as_str()
-    } else {
-        "<non-string panic payload>"
     }
 }

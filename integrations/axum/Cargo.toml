@@ -18,6 +18,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 rspc-http = { version = "0.5.0-alpha.0", path = "../../crates/http" }
 rspc-procedure = { version = "0.5.0-alpha.0", path = "../../crates/procedure" }
+rspc-protocol = { version = "0.5.0-alpha.0", path = "../../crates/protocol" }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 futures-core = { workspace = true }
 futures-util = { workspace = true, features = ["std"] }

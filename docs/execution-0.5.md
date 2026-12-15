@@ -7,7 +7,7 @@ round trip. Each query still runs once. Every hint survives, so the client
 can refetch any missing results.
 
 For setup and limits see the [TanStack guide](../packages/tanstack-query/README.md#single-flight-mutations).
-The [HTTP v2 contract](../PROTOCOL.md#single-flight-mutations) defines framing,
+The [HTTP profile](../PROTOCOL.md#single-flight-mutations) defines framing,
 matching and failure behavior. Deploy the client and server together. Every
 POST now wraps its input, even when SFM is off.
 
@@ -50,7 +50,7 @@ executor or blanket `TCtx: Clone` bound.
    original JSON for deserialization. A parsed value can collapse duplicate
    members or round numbers, so skip ambiguous offers.
 2. Run the mutation with normal admission, supervision and middleware.
-   The [unary collector](../crates/http/src/response.rs) drains hints when
+   The [shared encoder](../crates/protocol/src/lib.rs) drains hints when
    serializing its first success. Require a clean end of stream and a valid
    base response before using that snapshot.
 3. Release the stream, mutation permit and shutdown guard. Match the offered
@@ -185,9 +185,9 @@ local to the original reply. Losing that reply leaves the write outcome
 unknown. Never replay a write or deliver its reads to a new session.
 
 The [transport result](../packages/client/src/types.ts) carries data, hints
-and indexed successes. Other transports can return empty arrays. Tauri
-uses that shape today. Delivering IPC hints would require the server to
-send them with the first confirmed result and remains separate work.
+and indexed successes. The Tauri plugin includes hints with the confirmed
+write. It returns no inline query results, so TanStack Query follows its
+ordinary invalidation and refetch path.
 
 ## Local HTTP measurement
 

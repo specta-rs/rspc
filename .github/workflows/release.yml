@@ -53,9 +53,9 @@ jobs:
             exit 1
           fi
 
-      - run: cargo test -p rspc-procedure -p rspc-http -p rspc -p rspc-axum --all-features
+      - run: cargo test -p rspc-procedure -p rspc-protocol -p rspc-http -p rspc -p rspc-axum --all-features
       - run: cargo build -p rspc --no-default-features
-      - run: cargo build -p tauri-plugin-rspc
+      - run: cargo test -p tauri-plugin-rspc
 
   publish:
     name: Publish to crates.io

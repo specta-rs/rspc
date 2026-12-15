@@ -29,14 +29,13 @@ use futures_util::{stream::FuturesUnordered, FutureExt, StreamExt};
 use http_body_util::BodyExt;
 use rspc_http::{
     apply_context_headers, apply_sse_headers, context_header_error_response, evaluate_head,
-    format_panic, handle_immediate_error_with_limit, internal_error_response, lookup_procedure,
-    lookup_procedure_with_key, normalize_prefix, timeout_response, unavailable_response,
-    HeadDecision, HeaderMapLookup, SseFramer, UnaryCollector, UnaryStep,
+    format_panic, frame_response, handle_immediate_error_with_limit, internal_error_response,
+    lookup_procedure, lookup_procedure_with_key, normalize_prefix, unavailable_response,
+    HeadDecision, HeaderMapLookup, SseFramer,
 };
 use rspc_procedure::{
-    CallEvent, CallObserver, CallOutcome, ConcurrencyLimit, ConcurrencyLimiter,
-    ContextHeaderFailure, ParsedContextHeaders, Procedure, ProcedureKind, ProcedureStream,
-    Procedures,
+    CallEvent, CallObserver, CallOutcome, ConcurrencyLimiter, ContextHeaderFailure,
+    ParsedContextHeaders, Procedure, ProcedureKind, ProcedureStream, Procedures,
 };
 use tokio::sync::{oneshot, watch, Notify};
 
@@ -307,6 +306,9 @@ fn classify_json_outcome(status: StatusCode, body: &[u8]) -> (CallOutcome, Optio
     }
     if body.starts_with(br#"{"type":"error""#) {
         return (CallOutcome::DomainError, preview);
+    }
+    if status == StatusCode::GATEWAY_TIMEOUT {
+        return (CallOutcome::Timeout, None);
     }
     if status == StatusCode::BAD_REQUEST {
         return (CallOutcome::BadInput, preview);
@@ -1053,22 +1055,10 @@ where
     };
 
     // LIM-03: enforce concurrent mutation limit before running context construction.
-    let mutation_permit = if kind == ProcedureKind::Mutation {
-        let limiter = match &policy.max_concurrent_mutations {
-            ConcurrencyLimit::Limited(limiter) => Some(limiter),
-            ConcurrencyLimit::Unlimited => None,
-            ConcurrencyLimit::Inherit => config.mutation_limiter_for(is_supervised),
-        };
-        if let Some(limiter) = limiter {
-            match limiter.try_acquire() {
-                Some(permit) => Some(permit),
-                None => return unavailable(recorder),
-            }
-        } else {
-            None
-        }
-    } else {
-        None
+    let Ok(mutation_permit) =
+        rspc_protocol::admit(kind, policy, config.mutation_limiter_for(is_supervised))
+    else {
+        return unavailable(recorder);
     };
 
     // LIM-04: register in-flight supervised mutations with Dekker ordering against shutdown, and
@@ -1135,8 +1125,8 @@ where
     }
 
     let unary = run_unary(
-        stream,
-        effective_response_limit,
+        rspc_protocol::Call::new(stream, kind, effective_response_limit)
+            .on_drop_panic(log_drop_panic),
         effective_timeout,
         recorder,
     );
@@ -1158,43 +1148,16 @@ where
 }
 
 async fn run_unary(
-    mut stream: ProcedureStream,
-    response_limit: Option<usize>,
+    call: rspc_protocol::Call,
     timeout: Option<Duration>,
-    mut recorder: Option<CallRecorder>,
+    recorder: Option<CallRecorder>,
 ) -> CallResponse {
-    let mut collector = UnaryCollector::with_response_limit(response_limit)
-        .with_invalidations(stream.take_invalidations());
-    let deadline = timeout.map(|dur| tokio::time::Instant::now() + dur);
-    loop {
-        let item = match deadline {
-            Some(at) => match tokio::time::timeout_at(at, stream.next()).await {
-                Ok(item) => item,
-                Err(_) => {
-                    drop_procedure_stream(stream);
-                    if let Some(rec) = recorder.take() {
-                        rec.finish(Some(504), CallOutcome::Timeout, None, None);
-                    }
-                    return CallResponse::Json(timeout_response(), Vec::new());
-                }
-            },
-            None => stream.next().await,
-        };
-        match collector.on_next(item) {
-            UnaryStep::PollEnd => continue,
-            UnaryStep::Respond {
-                response,
-                invalidations,
-                log_error,
-            } => {
-                // ORD-03 / CANCEL-01: drop the procedure promptly, but contain a panic from an
-                // application `Drop` impl so the decided response is still sent.
-                drop_procedure_stream(stream);
-                record_json_response(recorder.take(), &response, log_error);
-                return CallResponse::Json(response, invalidations);
-            }
-        }
-    }
+    let mut frame = call.unary(timeout.map(tokio::time::sleep)).await;
+    let hints = std::mem::take(&mut frame.invalidations);
+    let log = frame.log_error.take();
+    let response = frame_response(frame);
+    record_json_response(recorder, &response, log);
+    CallResponse::Json(response, hints)
 }
 
 /// Drop the procedure stream, containing any panic from an application `Drop` impl (`ORD-03`).
@@ -1204,11 +1167,12 @@ async fn run_unary(
 /// client).
 fn drop_procedure_stream(stream: ProcedureStream) {
     if let Err(payload) = std::panic::catch_unwind(AssertUnwindSafe(|| drop(stream))) {
-        tracing::error!(
-            panic = %format_panic(payload.as_ref()),
-            "dropping procedure stream panicked"
-        );
+        log_drop_panic(format_panic(payload.as_ref()));
     }
+}
+
+fn log_drop_panic(panic: &str) {
+    tracing::error!(%panic, "dropping procedure stream panicked");
 }
 
 fn handle_subscription(

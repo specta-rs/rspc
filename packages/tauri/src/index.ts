@@ -1,9 +1,13 @@
 import {
 	type CallOptions,
-	RspcDomainError,
+	decodeEnvelope,
+	type MutationResult,
+	mutationResult,
+	type ProcedureKind,
 	type RspcError,
 	RspcFrameworkError,
 	RspcTransportError,
+	reportCallbackError,
 	type SubscriptionOptions,
 	type Transport,
 	type Unsubscribable,
@@ -11,51 +15,24 @@ import {
 import { Channel, invoke } from "@tauri-apps/api/core";
 
 const COMMAND = "plugin:rspc|handle_rpc";
-const SUCCESS_CODE = 200;
-
-/**
- * A request accepted by `tauri-plugin-rspc` (`integrations/tauri/src/lib.rs`).
- * `Abort` takes the id of the Tauri `Channel` that started the call.
- */
 type WireRequest =
-	| { method: "request"; params: { path: string; input: unknown } }
+	| {
+			method: "requestV3";
+			params: { path: string; input: unknown; kind: ProcedureKind };
+	  }
 	| { method: "abort"; params: number };
 
-/**
- * One frame of the plugin's `Channel`. `{ code, value }` is a result and
- * `null` terminates the call (`Response::Done`).
- */
-type WireResponse = { code: number; value: unknown } | null;
+type WireResponse = { status: number; envelope: unknown };
 
-/**
- * The value `invoke` resolves with. Pre-execution failures (unknown path,
- * bad input, a synchronous handler panic) are returned here instead of being
- * sent on the channel, so the client knows whether execution started.
- */
-type WireCommandResult =
-	| { type: "started" }
-	| { type: "failed"; code: number; value: unknown }
-	| { type: "aborted" };
-
-/** Marker that `ProcedureError` uses to tag non-domain failures. */
-const FRAMEWORK_MARKER = "~rspc";
-
-/** Maps `ProcedureError::variant` onto the protocol's failure codes. */
-const FAILURE_CODE_BY_VARIANT: Record<string, string> = {
-	NotFound: "NotFound",
-	Deserialize: "BadInput",
-	Downcast: "BadInput",
-	ResolverPanic: "Internal",
-};
-
-function request(path: string, input: unknown): WireRequest {
-	return {
-		method: "request",
-		params: { path, input: input ?? null },
-	};
+function request(
+	path: string,
+	input: unknown,
+	kind: ProcedureKind,
+): WireRequest {
+	return { method: "requestV3", params: { path, input: input ?? null, kind } };
 }
 
-function invokeCommand(
+async function invokeCommand(
 	req: WireRequest,
 	channel: Channel<WireResponse>,
 ): Promise<unknown> {
@@ -77,15 +54,16 @@ function abortReason(signal: AbortSignal): unknown {
 	);
 }
 
-function reportCallbackError(err: unknown): void {
-	const reporter = (globalThis as { reportError?: (error: unknown) => void })
-		.reportError;
-	if (typeof reporter === "function") {
-		reporter(err);
-	} else {
-		queueMicrotask(() => {
-			throw err;
-		});
+function unsupportedOptions(opts?: CallOptions) {
+	if (
+		opts?.headers !== undefined ||
+		(opts?.context && Object.keys(opts.context).length)
+	) {
+		return new RspcFrameworkError(
+			"ContextHeader",
+			"Tauri IPC cannot send HTTP headers",
+			0,
+		);
 	}
 }
 
@@ -93,79 +71,42 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function parseResponse(raw: unknown): WireResponse | RspcTransportError {
-	if (raw === null) return null;
-	if (!isRecord(raw)) {
-		return new RspcTransportError("rspc tauri response is not an object");
-	}
-	if (typeof raw.code !== "number" || !("value" in raw)) {
-		return new RspcTransportError(
-			"rspc tauri response is missing its code or value",
-		);
-	}
-	return { code: raw.code, value: raw.value };
+function parseResponse(raw: unknown, stream: boolean) {
+	if (
+		!isRecord(raw) ||
+		typeof raw.status !== "number" ||
+		!Number.isInteger(raw.status) ||
+		raw.status < 100 ||
+		raw.status > 599
+	)
+		return new RspcTransportError("invalid rspc IPC frame");
+	return decodeEnvelope(raw.envelope, raw.status, stream);
 }
 
-function parseCommandResult(
-	raw: unknown,
-): WireCommandResult | RspcTransportError {
-	if (!isRecord(raw) || typeof raw.type !== "string") {
-		return new RspcTransportError(
-			"rspc tauri command returned an invalid result",
-		);
+function startError(raw: unknown): RspcError<unknown, unknown> | undefined {
+	if (isRecord(raw)) {
+		if (raw.type === "started") return;
+		if (raw.type === "failed") {
+			const error = parseResponse(raw.frame, false);
+			if (error instanceof Error) return error;
+		}
 	}
-	switch (raw.type) {
-		case "started":
-			return { type: "started" };
-		case "aborted":
-			return { type: "aborted" };
-		case "failed":
-			if (typeof raw.code !== "number" || !("value" in raw)) {
-				return new RspcTransportError(
-					"rspc tauri command returned an invalid failure",
-				);
-			}
-			return { type: "failed", code: raw.code, value: raw.value };
-		default:
-			return new RspcTransportError(
-				`rspc tauri command returned an unknown result type "${raw.type}"`,
-			);
-	}
-}
-
-function toRspcError(response: { code: number; value: unknown }): RspcError {
-	const { code, value } = response;
-
-	// The plugin serializes `ProcedureError` as
-	// `{ "~rspc": true, variant, message }` for everything except resolver
-	// errors, which are sent as the resolver's own (domain) value.
-	if (isRecord(value) && value[FRAMEWORK_MARKER] === true) {
-		const variant =
-			typeof value.variant === "string" ? value.variant : "Internal";
-		const message =
-			typeof value.message === "string"
-				? value.message
-				: "rspc procedure failed";
-		return new RspcFrameworkError(
-			FAILURE_CODE_BY_VARIANT[variant] ?? variant,
-			message,
-			code,
-		);
-	}
-
-	return new RspcDomainError(value, code);
+	return new RspcTransportError("invalid rspc IPC command result");
 }
 
 function executeUnary(
 	path: string,
 	input: unknown,
+	kind: "query" | "mutation",
 	opts?: CallOptions,
-): Promise<unknown> {
+): Promise<MutationResult> {
 	const signal = opts?.signal;
 	// CLIENT-07: reject with the caller's abort reason, never an RspcError.
 	if (signal?.aborted) return Promise.reject(abortReason(signal));
+	const unsupported = unsupportedOptions(opts);
+	if (unsupported) return Promise.reject(unsupported);
 
-	return new Promise<unknown>((resolve, reject) => {
+	return new Promise<MutationResult>((resolve, reject) => {
 		const channel = new Channel<WireResponse>();
 		let settled = false;
 		let invoked = false;
@@ -176,7 +117,7 @@ function executeUnary(
 			channel.onmessage = () => {};
 		};
 
-		const settle = (fn: (value: unknown) => void, value: unknown) => {
+		const settle = <T>(fn: (value: T) => void, value: T) => {
 			if (settled) return;
 			settled = true;
 			cleanup();
@@ -192,42 +133,21 @@ function executeUnary(
 
 		channel.onmessage = (raw) => {
 			if (settled) return;
-			const response = parseResponse(raw);
-			if (response instanceof RspcTransportError) {
-				settle(reject, response);
-				return;
-			}
-			if (response === null) {
-				settle(
-					reject,
-					new RspcTransportError(
-						"rspc tauri request completed without a response",
-					),
-				);
-				return;
-			}
-			if (response.code === SUCCESS_CODE) {
-				settle(resolve, response.value);
-			} else {
-				settle(reject, toRspcError(response));
-			}
+			const response = parseResponse(raw, false);
+			if (response instanceof Error) settle(reject, response);
+			else if (response.type === "done")
+				settle(reject, new RspcTransportError("unexpected done"));
+			else settle(resolve, mutationResult(response));
 		};
 
 		signal?.addEventListener("abort", onAbort, { once: true });
 
-		invokeCommand(request(path, input), channel).then(
+		invokeCommand(request(path, input, kind), channel).then(
 			(raw) => {
 				invoked = true;
 				if (!settled) {
-					const result = parseCommandResult(raw);
-					if (result instanceof RspcTransportError) {
-						settle(reject, result);
-					} else if (result.type === "failed") {
-						settle(
-							reject,
-							toRspcError({ code: result.code, value: result.value }),
-						);
-					}
+					const error = startError(raw);
+					if (error) settle(reject, error);
 				}
 				// The plugin registers the call before `invoke` resolves, so the
 				// abort is guaranteed to find it now.
@@ -248,10 +168,27 @@ function executeUnary(
 function executeSubscription(
 	path: string,
 	input: unknown,
-	opts?: SubscriptionOptions<unknown, unknown>,
+	opts?: SubscriptionOptions<unknown, unknown, unknown>,
 ): Unsubscribable {
 	// CLIENT-07: an already-aborted signal receives no callbacks.
 	if (opts?.signal?.aborted) return { unsubscribe() {} };
+	const unsupported = unsupportedOptions(opts);
+	if (unsupported) {
+		let cancelled = false;
+		queueMicrotask(() => {
+			if (cancelled || opts?.signal?.aborted) return;
+			try {
+				opts?.onError?.(unsupported);
+			} catch (err) {
+				reportCallbackError(err);
+			}
+		});
+		return {
+			unsubscribe() {
+				cancelled = true;
+			},
+		};
+	}
 
 	const channel = new Channel<WireResponse>();
 	let stopped = false;
@@ -260,12 +197,13 @@ function executeSubscription(
 	let abortRequested = false;
 	let queue: unknown[] = [];
 
-	const stop = () => {
+	const stop = (cancel = true) => {
 		if (stopped) return;
 		stopped = true;
 		opts?.signal?.removeEventListener("abort", onAbort);
 		channel.onmessage = () => {};
 		queue = [];
+		if (!cancel) return;
 		// Cancelling the call drops the Rust-side task and its stream.
 		abortRequested = true;
 		if (invoked) sendAbort(channel);
@@ -286,32 +224,28 @@ function executeSubscription(
 		}
 	};
 
-	const fail = (err: RspcError) => {
+	const fail = (err: RspcError<unknown, unknown>, cancel = false) => {
 		if (stopped) return;
-		stop();
+		stop(cancel);
 		const onError = opts?.onError;
 		if (onError) invokeCallback(() => onError(err), false);
 	};
 
 	const handle = (raw: unknown) => {
 		if (stopped) return;
-		const response = parseResponse(raw);
-		if (response instanceof RspcTransportError) {
-			fail(response);
+		const response = parseResponse(raw, true);
+		if (response instanceof Error) {
+			fail(response, response instanceof RspcTransportError);
 			return;
 		}
-		if (response === null) {
-			stop();
+		if (response.type === "done") {
+			stop(false);
 			const onComplete = opts?.onComplete;
 			if (onComplete) invokeCallback(onComplete, false);
 			return;
 		}
-		if (response.code === SUCCESS_CODE) {
-			const onData = opts?.onData;
-			if (onData) invokeCallback(() => onData(response.value), true);
-			return;
-		}
-		fail(toRspcError(response));
+		const onData = opts?.onData;
+		if (onData) invokeCallback(() => onData(response.data), true);
 	};
 
 	// Frames can arrive before `invoke` resolves; hold them so `onStarted`
@@ -348,7 +282,7 @@ function executeSubscription(
 
 	opts?.signal?.addEventListener("abort", onAbort, { once: true });
 
-	invokeCommand(request(path, input), channel).then(
+	invokeCommand(request(path, input, "subscription"), channel).then(
 		(raw) => {
 			invoked = true;
 			if (abortRequested) {
@@ -356,20 +290,9 @@ function executeSubscription(
 				return;
 			}
 
-			const result = parseCommandResult(raw);
-			if (result instanceof RspcTransportError) {
-				fail(result);
-				return;
-			}
-			if (result.type === "failed") {
-				// Execution never started, so unlike the HTTP transport there is
-				// no stream to establish and no `onStarted`.
-				queue = [];
-				fail(toRspcError({ code: result.code, value: result.value }));
-				return;
-			}
-			if (result.type === "aborted") {
-				stop();
+			const error = startError(raw);
+			if (error) {
+				fail(error);
 				return;
 			}
 			markStarted();
@@ -388,53 +311,16 @@ function executeSubscription(
 	};
 }
 
-/**
- * Transport for the `tauri-plugin-rspc` plugin
- * (`integrations/tauri/src/lib.rs`).
- *
- * Wire format:
- * - Calls go through `invoke("plugin:rspc|handle_rpc", { req, channel })`.
- *   `req` is `{ method: "request", params: { path, input } }` or
- *   `{ method: "abort", params: channelId }`.
- * - `invoke` resolves with `{ type: "started" }` when execution started,
- *   `{ type: "failed", code, value }` when it failed before execution (unknown
- *   path, bad input, a synchronous handler panic), or `{ type: "aborted" }`
- *   for an abort request. `onStarted` only runs for `"started"`; a
- *   `"failed"` result goes to `onError` (or rejects a unary call) without
- *   `onStarted`.
- * - The plugin answers on the `Channel` with `{ code, value }` frames and
- *   sends `null` (`Response::Done`) to finish. The channel id is the
- *   request/subscription id, so `unsubscribe()` and an aborted signal send an
- *   abort for it. Frames can arrive before `invoke` resolves, so they are
- *   buffered until `onStarted` has run.
- *
- * Response mapping:
- * - `200`: `value` is the procedure output.
- * - Any other code whose value carries the plugin's
- *   `{ "~rspc": true, variant, message }` marker is a framework failure ->
- *   `RspcFrameworkError` (`NotFound` -> `NotFound`,
- *   `Deserialize`/`Downcast` -> `BadInput`, `ResolverPanic` -> `Internal`)
- *   with the reported code as `status`.
- * - Any other code carries the procedure's serialized domain error ->
- *   `RspcDomainError` with the reported code as `status`. The Rust plugin
- *   reports resolver errors with code `500`, so that is the status a domain
- *   error gets over Tauri.
- * - `invoke` rejection, malformed frames, and a unary call that ends before
- *   producing a value are `RspcTransportError`.
- *
- * `CallOptions.headers` and `CallOptions.method` do not apply to IPC.
+/** Protocol v3 over Tauri channels. Requires the matching Rust plugin.
+ * HTTP headers and inline refreshes are unavailable. Mutation hints are preserved.
  */
 export function tauriTransport(): Transport {
 	return {
-		query(path, input, opts) {
-			return executeUnary(path.join("."), input, opts);
+		async query(path, input, opts) {
+			return (await executeUnary(path.join("."), input, "query", opts)).data;
 		},
-		async mutation(path, input, opts) {
-			return {
-				data: await executeUnary(path.join("."), input, opts),
-				invalidations: [],
-				refreshed: [],
-			};
+		mutation(path, input, opts) {
+			return executeUnary(path.join("."), input, "mutation", opts);
 		},
 		subscription(path, input, opts) {
 			return executeSubscription(path.join("."), input, opts);

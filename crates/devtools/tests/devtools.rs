@@ -220,7 +220,7 @@ fn schema_conversion_covers_structs_enums_tags_generics_recursive_collision_poli
     let (_procedures, handle) = Devtools::new(procedures, &types).mount();
     let schema = handle.schema();
 
-    assert_eq!(schema.protocol, "rspc-http-v2");
+    assert_eq!(schema.protocol, "rspc-v3");
     assert_eq!(schema.procedure_count, 8);
     assert_eq!(schema.procedures.len(), 8);
 
