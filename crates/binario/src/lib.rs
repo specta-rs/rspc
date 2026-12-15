@@ -99,7 +99,7 @@ pub(crate) mod sealed {
             self,
         ) -> impl Stream<Item = Result<Self::T, ProcedureError>> + Send + 'static;
     }
-    pub enum ValueMarker {}
+    pub type ValueMarker = rspc::Single;
     impl<T: Encode + Type + Send + Sync + 'static> ValidBinarioOutput<ValueMarker> for T {
         type T = T;
         fn data_type(types: &mut Types) -> DataType {
@@ -111,7 +111,7 @@ pub(crate) mod sealed {
             stream::once(async move { Ok(self) })
         }
     }
-    pub enum StreamMarker {}
+    pub type StreamMarker = rspc::Many;
     impl<S: Stream + Send + Sync + 'static> ValidBinarioOutput<StreamMarker> for rspc::Stream<S>
     where
         S::Item: Encode + Type + Send + Sync + 'static,
@@ -132,6 +132,7 @@ pub(crate) mod sealed {
 impl<TError, M: 'static, T: sealed::ValidBinarioOutput<M>> ResolverOutput<TError>
     for TypedBinarioOutput<T, M>
 {
+    type Cardinality = M;
     type T = BinarioOutput;
 
     fn data_type(types: &mut Types) -> DataType {

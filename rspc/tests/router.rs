@@ -187,74 +187,42 @@ fn policy_precedence_root_nested_merged_and_procedure() {
 
     let (procs, _) = root.build().unwrap();
 
-    // 1. Root procedure inherits root defaults.
-    let root_p = procs.get("root_mut").unwrap().policy();
-    assert_eq!(root_p.timeout, Some(Some(Duration::from_secs(10))));
-    assert_eq!(root_p.response_limit, Some(Some(512)));
-    assert_eq!(root_p.supervise_mutations, Some(false));
-    let root_lim = match &root_p.max_concurrent_mutations {
-        ConcurrencyLimit::Limited(l) => {
-            assert_eq!(l.limit(), 16);
-            Arc::clone(l)
-        }
-        other => panic!("expected root limiter, got {other:?}"),
+    // Each group shares one limiter. Check the effective settings and the
+    // limiter identity independently, including explicit opt-outs.
+    let check = |key: &str, seconds: u64, bytes, supervise, cap| {
+        let policy = procs[key].policy();
+        assert_eq!(
+            policy.timeout,
+            Some(Some(Duration::from_secs(seconds))),
+            "{key}"
+        );
+        assert_eq!(policy.response_limit, Some(Some(bytes)), "{key}");
+        assert_eq!(policy.supervise_mutations, Some(supervise), "{key}");
+        let ConcurrencyLimit::Limited(limiter) = &policy.max_concurrent_mutations else {
+            panic!("expected a limiter for {key}");
+        };
+        assert_eq!(limiter.limit(), cap, "{key}");
+        Arc::clone(limiter)
     };
 
-    // 2. Merged child without its own settings inherits root defaults AND shares root's limiter.
-    let plain_p = procs.get("merged_plain").unwrap().policy();
-    assert_eq!(plain_p.timeout, Some(Some(Duration::from_secs(10))));
-    assert_eq!(plain_p.supervise_mutations, Some(false));
-    match &plain_p.max_concurrent_mutations {
-        ConcurrencyLimit::Limited(l) => assert!(Arc::ptr_eq(l, &root_lim)),
-        other => panic!("expected shared root limiter, got {other:?}"),
-    }
+    let root = check("root_mut", 10, 512, false, 16);
+    let inherited = check("merged_plain", 10, 512, false, 16);
+    let merged = check("merged_a", 10, 512, true, 2);
+    let sibling = check("merged_b", 10, 512, true, 2);
+    let charge = check("billing.charge", 60, 2048, true, 4);
+    let refund = check("billing.refund", 60, 2048, true, 4);
+    let leaf = check("billing.stripe.leaf", 3, 2048, false, 4);
+    let reconcile = check("billing.reconcile", 120, 4096, true, 1);
 
-    // 3. Merged child with its own settings overrides root and shares its own limiter across siblings.
-    let ma = procs.get("merged_a").unwrap().policy();
-    let mb = procs.get("merged_b").unwrap().policy();
-    assert_eq!(ma.timeout, Some(Some(Duration::from_secs(10)))); // inherited from root
-    assert_eq!(ma.supervise_mutations, Some(true)); // overridden by merged child
-    match (&ma.max_concurrent_mutations, &mb.max_concurrent_mutations) {
-        (ConcurrencyLimit::Limited(la), ConcurrencyLimit::Limited(lb)) => {
-            assert_eq!(la.limit(), 2);
-            assert!(Arc::ptr_eq(la, lb));
-            assert!(!Arc::ptr_eq(la, &root_lim));
-        }
-        other => panic!("expected shared merged limiter, got {other:?}"),
-    }
+    assert!(Arc::ptr_eq(&root, &inherited));
+    assert!(Arc::ptr_eq(&merged, &sibling));
+    assert!(Arc::ptr_eq(&charge, &refund));
+    assert!(Arc::ptr_eq(&charge, &leaf));
+    assert!(!Arc::ptr_eq(&root, &merged));
+    assert!(!Arc::ptr_eq(&root, &charge));
+    assert!(!Arc::ptr_eq(&charge, &reconcile));
 
-    // 4. Nested child overrides root, and sibling procedures share one limiter.
-    let charge = procs.get("billing.charge").unwrap().policy();
-    let refund = procs.get("billing.refund").unwrap().policy();
-    assert_eq!(charge.timeout, Some(Some(Duration::from_secs(60))));
-    assert_eq!(charge.response_limit, Some(Some(2048)));
-    assert_eq!(charge.supervise_mutations, Some(true));
-    let billing_lim = match (
-        &charge.max_concurrent_mutations,
-        &refund.max_concurrent_mutations,
-    ) {
-        (ConcurrencyLimit::Limited(lc), ConcurrencyLimit::Limited(lr)) => {
-            assert_eq!(lc.limit(), 4);
-            assert!(Arc::ptr_eq(lc, lr));
-            assert!(!Arc::ptr_eq(lc, &root_lim));
-            Arc::clone(lc)
-        }
-        other => panic!("expected shared billing limiter, got {other:?}"),
-    };
-
-    // 5. Grandchild overrides billing on timeout & supervise_mutations, inherits billing's
-    //    response_limit and shared billing limiter!
-    let leaf = procs.get("billing.stripe.leaf").unwrap().policy();
-    assert_eq!(leaf.timeout, Some(Some(Duration::from_secs(3))));
-    assert_eq!(leaf.supervise_mutations, Some(false));
-    assert_eq!(leaf.response_limit, Some(Some(2048)));
-    match &leaf.max_concurrent_mutations {
-        ConcurrencyLimit::Limited(l) => assert!(Arc::ptr_eq(l, &billing_lim)),
-        other => panic!("expected inherited billing limiter, got {other:?}"),
-    }
-
-    // 6. Procedure explicit opt-outs override nested router & root defaults.
-    let preview = procs.get("billing.preview").unwrap().policy();
+    let preview = procs["billing.preview"].policy();
     assert_eq!(preview.timeout, Some(None));
     assert_eq!(preview.response_limit, Some(None));
     assert_eq!(preview.supervise_mutations, Some(false));
@@ -262,19 +230,6 @@ fn policy_precedence_root_nested_merged_and_procedure() {
         preview.max_concurrent_mutations,
         ConcurrencyLimit::Unlimited
     ));
-
-    // 7. Procedure explicit settings override nested router & get their own dedicated limiter.
-    let reconcile = procs.get("billing.reconcile").unwrap().policy();
-    assert_eq!(reconcile.timeout, Some(Some(Duration::from_secs(120))));
-    assert_eq!(reconcile.response_limit, Some(Some(4096)));
-    assert_eq!(reconcile.supervise_mutations, Some(true));
-    match &reconcile.max_concurrent_mutations {
-        ConcurrencyLimit::Limited(l) => {
-            assert_eq!(l.limit(), 1);
-            assert!(!Arc::ptr_eq(l, &billing_lim));
-        }
-        other => panic!("expected dedicated procedure limiter, got {other:?}"),
-    }
 }
 
 #[test]
@@ -322,19 +277,19 @@ fn builtin_infallible_and_string_error_impls_and_from_value_work() {
 
     futures_executor::block_on(async {
         let pong: String = caller
-            .query::<_, String, serde_json::Value>((), "ping", &())
+            .query_by_key::<_, String, serde_json::Value>((), "ping", &())
             .await
             .unwrap();
         assert_eq!(pong, "pong");
 
         let ok: String = caller
-            .query::<_, String, String>((), "check", &true)
+            .query_by_key::<_, String, String>((), "check", &true)
             .await
             .unwrap();
         assert_eq!(ok, "good");
 
         let err = caller
-            .query::<_, String, String>((), "check", &false)
+            .query_by_key::<_, String, String>((), "check", &false)
             .await
             .unwrap_err();
         assert!(matches!(err, TestError::Domain(msg) if msg == "bad request"));
@@ -399,10 +354,13 @@ fn middleware_extension_and_builder_setup_hooks_all_run_in_registration_order() 
                 .with(mw_b)
                 .setup(push("proc_1"))
                 .setup(push("proc_2"))
-                .query(|_, _: ()| async { Ok(()) }),
+                .query(|_, _: ()| async { Ok(()) })
+                .with(Extension::new().setup(push("after_1")))
+                .with(Extension::new().setup(push("after_2"))),
         ),
     );
 
+    assert!(log.lock().unwrap().is_empty());
     router.build().unwrap();
 
     assert_eq!(
@@ -416,6 +374,8 @@ fn middleware_extension_and_builder_setup_hooks_all_run_in_registration_order() 
             "mw_b_2:api.run",
             "proc_1:api.run",
             "proc_2:api.run",
+            "after_1:api.run",
+            "after_2:api.run",
         ]
     );
 }
@@ -492,4 +452,31 @@ fn router_rejects_invalid_keys_prefix_overlaps_and_flattened_collisions() {
         ),
         "expected DuplicateProcedureKey for flattened collision, got {flat_errs:?}"
     );
+}
+
+#[test]
+fn same_context_layers_cover_the_group_and_leave_parent_siblings_alone() {
+    use rspc::{middleware::Layer, LayeredRouter, TestCaller, TestError};
+
+    let read = || Procedure::builder::<String>().query(|_: (), _: ()| async { Ok(7u32) });
+    let group: LayeredRouter = Router::new()
+        .procedure("first", read())
+        .procedure("second", read())
+        .with(|| Layer::<(), (), (), String>::map(|_, _| async { Err("denied".into()) }));
+    let caller = TestCaller::new(Router::new().merge(group).procedure("public", read())).unwrap();
+    futures_executor::block_on(async {
+        for name in ["first", "second"] {
+            assert!(matches!(
+                caller.query_by_key::<_, u32, String>((), name, &()).await,
+                Err(TestError::Middleware { .. })
+            ));
+        }
+        assert_eq!(
+            caller
+                .query_by_key::<_, u32, String>((), "public", &())
+                .await
+                .unwrap(),
+            7
+        );
+    });
 }

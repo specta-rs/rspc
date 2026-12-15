@@ -1,18 +1,4 @@
-//! A procedure holds a single operation that can be executed by the server.
-//!
-//! A procedure is built up from:
-//!  - any number of middleware
-//!  - a single resolver function (of type `query`, `mutation` or `subscription`)
-//!
-//! Features:
-//!  - Input types (Serde-compatible or custom)
-//!  - Result types (Serde-compatible or custom)
-//!  - [`Future`](#todo) or [`Stream`](#todo) results
-//!  - Typesafe error handling
-//!
-//! TODO: Request flow overview
-//! TODO: Explain, what a procedure is, return type/struct, middleware, execution order, etc
-//!
+//! Typed procedures, resolver conversion and middleware assembly.
 
 mod builder;
 mod erased;
@@ -24,17 +10,33 @@ pub use builder::ProcedureBuilder;
 pub use erased::ErasedProcedure;
 pub use meta::ProcedureMeta;
 pub use resolver_input::ResolverInput;
-pub use resolver_output::ResolverOutput;
+pub use resolver_output::{Many, ResolverOutput, Single};
 
-use std::{marker::PhantomData, panic::Location, sync::Arc, time::Duration};
+use std::{future::Future, marker::PhantomData, panic::Location, sync::Arc, time::Duration};
 
-use futures_util::{FutureExt, StreamExt, TryStreamExt};
+use futures_util::{FutureExt, TryStreamExt};
 
 use specta::{datatype::DataType, Type};
 
 use rspc_procedure::{ConcurrencyLimit, ConcurrencyLimiter, ContextHeaderSpec, ProcedurePolicy};
 
-use crate::{Error, Extension, ProcedureKind, State};
+use crate::{
+    middleware::{CallHandler, DownstreamError, LayerOutput},
+    Error, Extension, ProcedureKind, State,
+};
+
+// Builder resolvers and registered async functions share the same response path.
+pub(crate) fn call_handler<C, I, O, E: Error, F: Future<Output = Result<O, E>> + Send + 'static>(
+    handler: impl Fn(C, I, ProcedureMeta) -> F + Send + Sync + 'static,
+) -> CallHandler<C, I, O> {
+    Arc::new(move |ctx, input, meta, _| {
+        Box::pin(handler(ctx, input, meta).map(|result| {
+            result
+                .map(LayerOutput::new)
+                .map_err(DownstreamError::domain)
+        }))
+    })
+}
 
 pub(crate) type SetupHook = Box<dyn FnOnce(&mut State, ProcedureMeta)>;
 
@@ -52,10 +54,7 @@ pub(crate) struct ProcedureType {
     pub(crate) location: Location<'static>,
 }
 
-/// Represents a single operations on the server that can be executed.
-///
-/// A [`Procedure`] is built from a [`ProcedureBuilder`] and holds the type information along with the logic to execute the operation.
-///
+/// A completed operation with a typed context, input, output, error and kind.
 pub struct Procedure<
     TCtx,
     TInput,
@@ -63,8 +62,8 @@ pub struct Procedure<
     E = std::convert::Infallible,
     K = crate::reference::QueryKind,
 > {
-    pub(crate) build: Box<dyn FnOnce(Vec<SetupHook>) -> ErasedProcedure<TCtx>>,
-    pub(crate) phantom: PhantomData<(TInput, TResult, E, K)>,
+    erased: ErasedProcedure<TCtx>,
+    phantom: PhantomData<(TInput, TResult, E, K)>,
 }
 
 // TODO: `Debug`, `PartialEq`, `Eq`, `Hash`
@@ -83,6 +82,7 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
     {
         let location = *Location::caller();
         ProcedureBuilder {
+            policy: ProcedurePolicy::default(),
             build: Box::new(move |kind, layers, handler| {
                 let mw_error_fns = layers.errors;
                 ErasedProcedure {
@@ -120,13 +120,7 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                                 TOutput::into_procedure_stream(
                                     ctx.call(&handler, input, call_meta, parsed_context_headers)
                                         .into_stream()
-                                        .map_ok(|output| {
-                                            let guards = output.guards;
-                                            output.value.into_stream().map(move |item| {
-                                                let _ = &guards;
-                                                item
-                                            })
-                                        })
+                                        .map_ok(|output| output.into_stream::<TError>())
                                         .map_err(|err| err.inner)
                                         .try_flatten()
                                         .into_stream(),
@@ -154,14 +148,18 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
     }
 }
 
-fn check_timeout(duration: Option<Duration>) {
+pub(crate) fn check_timeout(duration: Option<Duration>) {
     assert!(
         duration != Some(Duration::ZERO),
         "procedure timeout must be greater than zero"
     );
 }
 
-fn mutation_limit(limit: Option<usize>) -> ConcurrencyLimit {
+pub(crate) fn check_response_limit(limit: Option<usize>) {
+    assert!(limit != Some(0), "response_limit must be greater than zero");
+}
+
+pub(crate) fn mutation_limit(limit: Option<usize>) -> ConcurrencyLimit {
     let Some(cap) = limit else {
         return ConcurrencyLimit::Unlimited;
     };
@@ -173,94 +171,53 @@ fn mutation_limit(limit: Option<usize>) -> ConcurrencyLimit {
 }
 
 impl<TCtx: 'static, TInput, TOutput, E, K> Procedure<TCtx, TInput, TOutput, E, K> {
-    pub fn with(self, mw: Extension<TCtx, TInput, TOutput>) -> Self {
-        Procedure {
-            build: Box::new(move |setups| {
-                let mut all_setups = mw.setup;
-                all_setups.extend(setups);
-                (self.build)(all_setups)
-            }),
-            phantom: PhantomData,
-        }
+    pub fn with(mut self, extension: Extension<TCtx, TInput, TOutput>) -> Self {
+        self.erased.setup.extend(extension.setup);
+        self
     }
 
-    /// Configure a per-procedure execution timeout for unary calls (`query` and `mutation`).
-    ///
-    /// Overrides router-level and endpoint-level timeouts. Pass `None` to explicitly disable
-    /// timeouts for this procedure even when an outer router or endpoint sets one.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `duration` is `Some(Duration::ZERO)`.
-    pub fn timeout(self, duration: Option<Duration>) -> Self {
+    /// Override the unary timeout. `None` disables it. A zero duration panics.
+    pub fn timeout(mut self, duration: Option<Duration>) -> Self {
         check_timeout(duration);
-        self.with_policy(move |policy| policy.timeout = Some(duration))
+        self.erased.policy.timeout = Some(duration);
+        self
     }
 
-    /// Override the router's single-flight policy for this procedure.
-    pub fn single_flight(self, enabled: bool) -> Self {
-        self.with_policy(move |policy| policy.single_flight = Some(enabled))
+    /// Override the router's single-flight policy.
+    pub fn single_flight(mut self, enabled: bool) -> Self {
+        self.erased.policy.single_flight = Some(enabled);
+        self
     }
 
-    /// Configure a per-procedure maximum serialized response or SSE frame payload size in bytes
-    /// (`PROTOCOL.md` LIM-02).
-    ///
-    /// Overrides router-level and endpoint-level limits. Pass `None` to explicitly disable the
-    /// limit for this procedure.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `bytes` is `Some(0)`.
-    pub fn response_limit(self, bytes: Option<usize>) -> Self {
-        if let Some(limit) = bytes {
-            assert!(limit > 0, "response_limit must be greater than zero");
-        }
-        self.with_policy(move |policy| policy.response_limit = Some(bytes))
+    /// Limit serialized response or frame bytes. `None` disables the limit. Zero panics.
+    pub fn response_limit(mut self, bytes: Option<usize>) -> Self {
+        check_response_limit(bytes);
+        self.erased.policy.response_limit = Some(bytes);
+        self
     }
 
-    /// Configure whether this mutation continues running to completion in a supervised task if the
-    /// client disconnects before the response is sent (`PROTOCOL.md` CANCEL-01, LIM-04).
-    ///
-    /// Overrides router-level and endpoint-level settings.
-    pub fn supervise_mutations(self, enabled: bool) -> Self {
-        self.with_policy(move |policy| policy.supervise_mutations = Some(enabled))
+    /// Set whether the mutation continues after a client disconnect.
+    pub fn supervise_mutations(mut self, enabled: bool) -> Self {
+        self.erased.policy.supervise_mutations = Some(enabled);
+        self
     }
 
-    /// Configure a per-procedure maximum number of concurrent executions for this mutation
-    /// (`PROTOCOL.md` LIM-03).
-    ///
-    /// Overrides router-level and endpoint-level limits. Pass `None` to explicitly disable the
-    /// concurrency cap for this procedure.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `limit` is `Some(0)`.
-    pub fn max_concurrent_mutations(self, limit: Option<usize>) -> Self {
-        let concurrency_limit = mutation_limit(limit);
-        self.with_policy(move |policy| policy.max_concurrent_mutations = concurrency_limit)
-    }
-
-    fn with_policy(self, update: impl FnOnce(&mut ProcedurePolicy) + 'static) -> Self {
-        Procedure {
-            build: Box::new(move |setups| {
-                let mut erased = (self.build)(setups);
-                update(&mut erased.policy);
-                erased
-            }),
-            phantom: PhantomData,
-        }
+    /// Limit concurrent mutations. `None` disables the limit. Zero panics.
+    pub fn max_concurrent_mutations(mut self, limit: Option<usize>) -> Self {
+        self.erased.policy.max_concurrent_mutations = mutation_limit(limit);
+        self
     }
 }
 
 impl<C, I, O, E, K> From<Procedure<C, I, O, E, K>> for ErasedProcedure<C> {
     fn from(procedure: Procedure<C, I, O, E, K>) -> Self {
-        (procedure.build)(Default::default())
+        procedure.erased
     }
 }
 
 impl<C: 'static, I, O, E> crate::Mutation<C, I, O, E> {
     /// Invalidate every input of a named query on success. Chain for more targets.
-    /// The router resolves and validates the factory after nesting and merging.
+    /// The router resolves and validates the target after nesting and merging.
     /// Use [`crate::Invalidator`] for conditional or exact-input hints.
     ///
     /// ```compile_fail
@@ -268,20 +225,15 @@ impl<C: 'static, I, O, E> crate::Mutation<C, I, O, E> {
     /// let _ = edit().invalidates_all(edit);
     /// ```
     #[track_caller]
-    pub fn invalidates_all<Q, A, B, F>(
-        self,
-        query: impl crate::ProcedureExt<Procedure = crate::Query<Q, A, B, F>>,
+    pub fn invalidates_all<Q: crate::ProcedureTarget<crate::QueryKind, M>, M>(
+        mut self,
+        query: Q,
     ) -> Self {
-        let target = query.reference();
-        let declaration = (target.id, target.name, *Location::caller());
-        Self {
-            build: Box::new(move |setups| {
-                let mut erased = (self.build)(setups);
-                erased.invalidates = true;
-                erased.families.push(declaration);
-                erased
-            }),
-            phantom: PhantomData,
-        }
+        let target = query.into_ref();
+        self.erased.invalidates = true;
+        self.erased
+            .families
+            .push((target.id, target.name, *Location::caller()));
+        self
     }
 }

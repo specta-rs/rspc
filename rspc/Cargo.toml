@@ -32,6 +32,7 @@ futures-util = { workspace = true, features = ["alloc"] }
 specta = { workspace = true, features = ["std", "derive"] }
 
 # Private
+pin-project-lite = { workspace = true }
 futures-timer = "3"
 specta-typescript = { workspace = true, optional = true, features = [] }
 specta-serde = { workspace = true, optional = true }

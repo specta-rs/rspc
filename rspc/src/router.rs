@@ -10,62 +10,111 @@ use std::{
 use specta::Types as SpectaTypes;
 
 use rspc_procedure::{
-    is_reserved_header_name, is_valid_context_key, is_valid_header_name, ConcurrencyLimit,
-    ConcurrencyLimiter, ProcedurePolicy, Procedures,
+    is_reserved_header_name, is_valid_context_key, is_valid_header_name, ProcedurePolicy,
+    Procedures,
 };
 
-use crate::{procedure::ErasedProcedure, types::TypesOrType, ProcedureKind, State, Types};
+use crate::{
+    handler::Shape, middleware::RouterLayer, procedure::ErasedProcedure, types::TypesOrType,
+    ProcedureKind, State, Types,
+};
 
-#[derive(Clone, Copy, Debug, Default)]
-struct RouterPolicy {
-    timeout: Option<Option<Duration>>,
-    response_limit: Option<Option<usize>>,
-    single_flight: Option<bool>,
-    supervise_mutations: Option<bool>,
-    max_concurrent_mutations: Option<Option<usize>>,
-}
-
-impl RouterPolicy {
-    fn into_procedure_policy(self) -> ProcedurePolicy {
-        let max_concurrent_mutations = match self.max_concurrent_mutations {
-            None => ConcurrencyLimit::Inherit,
-            Some(None) => ConcurrencyLimit::Unlimited,
-            Some(Some(cap)) => ConcurrencyLimit::Limited(Arc::new(ConcurrencyLimiter::new(cap))),
-        };
-        ProcedurePolicy {
-            timeout: self.timeout,
-            response_limit: self.response_limit,
-            single_flight: self.single_flight,
-            supervise_mutations: self.supervise_mutations,
-            max_concurrent_mutations,
-        }
-    }
-}
-
-/// TODO: Examples exporting types and with `rspc_axum`
-pub struct Router<TCtx = ()> {
+/// A group of procedures. `Router<Request, User>` receives a `Request` and
+/// supplies a `User` to its handlers. `Router<Request>` uses the same context
+/// for both. See [crate::middleware] for reusable router functions.
+#[must_use]
+pub struct Router<TCtx = (), I = TCtx, const CLOSED: bool = false> {
+    // Compose middleware once during registration. Built procedures own their
+    // individual layers and never call this closure during a request.
+    wrap: Box<dyn Fn(ErasedProcedure<I>) -> ErasedProcedure<TCtx>>,
     setup: Vec<Box<dyn FnOnce(&mut State) + 'static>>,
-    types: SpectaTypes,
     procedures: BTreeMap<Vec<Cow<'static, str>>, ErasedProcedure<TCtx>>,
     errors: Vec<RouterBuildError>,
-    policy: RouterPolicy,
+    policy: ProcedurePolicy,
 }
+
+/// A group closed by [Router::with]. Mount it on a parent to add siblings.
+pub type LayeredRouter<C = ()> = Router<C, C, true>;
 
 impl<TCtx> Default for Router<TCtx> {
     fn default() -> Self {
         Self {
+            wrap: Box::new(|p| p),
             setup: Default::default(),
-            types: Default::default(),
             procedures: Default::default(),
             errors: vec![],
-            policy: RouterPolicy::default(),
+            policy: ProcedurePolicy::default(),
         }
     }
 }
 
-impl<TCtx> Router<TCtx> {
-    pub fn new() -> Self {
-        Self::default()
+impl<TCtx, I> Router<TCtx, I> {
+    /// Add middleware in request order, before registering any procedures.
+    /// Accepts an async function taking the context and optionally a typed
+    /// context header, or a factory returning a [crate::middleware::Layer].
+    /// Each layer supplies the context for the next layer or handler.
+    ///
+    /// Calling this after mounting a procedure produces [RouterBuildError::LateLayer]
+    /// at build time. Use [Self::with] to wrap an existing group.
+    ///
+    /// ```
+    /// use rspc::Router;
+    /// async fn login(id: Option<u32>) -> Result<u32, String> {
+    ///     id.ok_or_else(|| "sign in first".to_owned())
+    /// }
+    /// async fn me(id: u32) -> Result<u32, String> { Ok(id) }
+    ///
+    /// fn authed() -> Router<Option<u32>, u32> {
+    ///     Router::new().then(login)
+    /// }
+    /// let router = authed().query("me", me);
+    /// ```
+    #[track_caller]
+    pub fn then<L, M: 'static>(mut self, layer: L) -> Router<TCtx, L::Next>
+    where
+        L: Shape<M> + RouterLayer<M, Context = I> + 'static,
+        I: 'static,
+        TCtx: 'static,
+    {
+        if let Some((path, procedure)) = self.procedures.first_key_value() {
+            self.errors.push(RouterBuildError::LateLayer {
+                path: path.clone(),
+                registered: procedure.location,
+                location: *Location::caller(),
+            });
+        }
+        // Wrap inside out so the first declared layer runs first.
+        let wrap = self.wrap;
+        let layer = layer.into_wrapper();
+        Router {
+            wrap: Box::new(move |p| wrap(layer(p))),
+            setup: self.setup,
+            errors: self.errors,
+            policy: self.policy,
+            procedures: self.procedures,
+        }
+    }
+
+    // Both a procedure and a nested router reserve the whole top-level key.
+    #[track_caller]
+    fn check_key(&mut self, key: &str) -> bool {
+        let caller = *Location::caller();
+        if let Some(reason) = validate_key_segment(key) {
+            self.errors.push(RouterBuildError::InvalidProcedureKey {
+                path: vec![key.to_owned().into()],
+                reason,
+                location: caller,
+            });
+        } else if let Some((_, original)) = self.procedures.iter().find(|(k, _)| k[0] == key) {
+            self.errors.push(RouterBuildError::DuplicateProcedureKey {
+                path: vec![key.to_owned().into()],
+                original: original.location,
+                duplicate: caller,
+            });
+        } else {
+            return true;
+        }
+        false
     }
 
     /// Register a named factory by identity. Pass the item itself, e.g.
@@ -73,10 +122,9 @@ impl<TCtx> Router<TCtx> {
     #[track_caller]
     pub fn register<F>(self, key: impl Into<Cow<'static, str>>, factory: F) -> Self
     where
-        F: crate::ProcedureExt,
-        F::Procedure: crate::Definition<Context = TCtx> + Into<ErasedProcedure<TCtx>>,
+        F: crate::ProcedureExt<Context = I>,
     {
-        let mut procedure = factory.build_definition().into();
+        let mut procedure = factory.build_definition();
         let reference = factory.reference();
         procedure.factory = Some((reference.id, *Location::caller()));
         self.procedure(key, procedure)
@@ -86,34 +134,19 @@ impl<TCtx> Router<TCtx> {
     pub fn procedure(
         mut self,
         key: impl Into<Cow<'static, str>>,
-        procedure: impl Into<ErasedProcedure<TCtx>>,
+        procedure: impl Into<ErasedProcedure<I>>,
     ) -> Self {
         let key = key.into();
-        let caller = *Location::caller();
-
-        if let Some(reason) = validate_key_segment(&key) {
-            self.errors.push(RouterBuildError::InvalidProcedureKey {
-                path: vec![key],
-                reason,
-                location: caller,
-            });
-            return self;
-        }
-
-        if let Some((_, original)) = self.procedures.iter().find(|(k, _)| k[0] == key) {
-            self.errors.push(RouterBuildError::DuplicateProcedureKey {
-                path: vec![key],
-                original: original.location,
-                duplicate: caller,
-            });
-        } else {
-            let procedure = procedure.into();
+        if self.check_key(&key) {
+            let procedure = (self.wrap)(procedure.into());
             self.procedures.insert(vec![key], procedure);
         }
 
         self
     }
+}
 
+impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
     /// Registers a hook which is run when the router is built.
     ///
     /// Every router-level setup hook (registered here, or on a router which is later nested or
@@ -157,9 +190,7 @@ impl<TCtx> Router<TCtx> {
     ///
     /// Panics if `bytes` is `Some(0)`.
     pub fn response_limit(mut self, bytes: Option<usize>) -> Self {
-        if let Some(limit) = bytes {
-            assert!(limit > 0, "response_limit must be greater than zero");
-        }
+        crate::procedure::check_response_limit(bytes);
         self.policy.response_limit = Some(bytes);
         self
     }
@@ -193,65 +224,53 @@ impl<TCtx> Router<TCtx> {
     ///
     /// Panics if `limit` is `Some(0)`.
     pub fn max_concurrent_mutations(mut self, limit: Option<usize>) -> Self {
-        if let Some(cap) = limit {
-            assert!(
-                cap > 0,
-                "max_concurrent_mutations must be greater than zero"
-            );
-        }
-        self.policy.max_concurrent_mutations = Some(limit);
+        self.policy.max_concurrent_mutations = crate::procedure::mutation_limit(limit);
         self
     }
 
     fn bake_policy(&mut self) {
-        let policy = self.policy.into_procedure_policy();
         for proc in self.procedures.values_mut() {
-            proc.policy = proc.policy.or_else_from(&policy);
+            proc.policy = proc.policy.or_else_from(&self.policy);
         }
     }
+}
 
+impl<TCtx> Router<TCtx> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl<TCtx, I> Router<TCtx, I> {
+    /// Mount a child under a prefix, applying the parent middleware to every child route.
     #[track_caller]
-    pub fn nest(mut self, prefix: impl Into<Cow<'static, str>>, mut other: Self) -> Self {
+    pub fn nest<N, const CLOSED: bool>(
+        mut self,
+        prefix: impl Into<Cow<'static, str>>,
+        mut other: Router<I, N, CLOSED>,
+    ) -> Self {
         let prefix = prefix.into();
-        let caller = *Location::caller();
         other.bake_policy();
         let nested_errors = other
             .errors
             .into_iter()
             .map(|e| e.with_prefix(prefix.clone()));
 
-        if let Some(reason) = validate_key_segment(&prefix) {
-            self.errors.push(RouterBuildError::InvalidProcedureKey {
-                path: vec![prefix.clone()],
-                reason,
-                location: caller,
-            });
-            self.errors.extend(nested_errors);
-            return self;
-        }
-
-        if let Some((_, original)) = self.procedures.iter().find(|(k, _)| k[0] == prefix) {
-            self.errors.push(RouterBuildError::DuplicateProcedureKey {
-                path: vec![prefix],
-                original: original.location,
-                duplicate: caller,
-            });
-        } else {
+        if self.check_key(&prefix) {
             self.setup.append(&mut other.setup);
-            self.errors.extend(nested_errors);
-            self.types.extend(&other.types);
             self.procedures
                 .extend(other.procedures.into_iter().map(|(mut key, v)| {
                     key.insert(0, prefix.clone());
-                    (key, v)
+                    (key, (self.wrap)(v))
                 }));
         }
-
+        self.errors.extend(nested_errors);
         self
     }
 
+    /// Mount a child at this level, applying the parent middleware to every child route.
     #[track_caller]
-    pub fn merge(mut self, mut other: Self) -> Self {
+    pub fn merge<N, const CLOSED: bool>(mut self, mut other: Router<I, N, CLOSED>) -> Self {
         other.bake_policy();
 
         for (k, original) in other.procedures.iter() {
@@ -278,35 +297,45 @@ impl<TCtx> Router<TCtx> {
         }
 
         self.setup.append(&mut other.setup);
-        self.procedures.extend(other.procedures);
-        self.types.extend(&other.types);
+        self.procedures.extend(
+            other
+                .procedures
+                .into_iter()
+                .map(|(key, p)| (key, (self.wrap)(p))),
+        );
         self.errors.extend(other.errors);
 
         self
     }
+}
 
-    /// Wrap the procedures currently in this router. The factory supplies one
-    /// layer per procedure, including its setup hooks and type information.
+impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
+    /// Wrap the entire group with an outer layer and close it to registration.
+    /// Accepts the same middleware as [Router::then]. Each call adds a layer
+    /// outside the previous ones, so the last layer runs first.
     /// Attach the result to a parent with `nest` or `merge`.
-    pub fn with<B, H, E>(
-        self,
-        layer: impl Fn() -> crate::middleware::Layer<B, TCtx, H, E>,
-    ) -> Router<B>
+    ///
+    /// Even a same-context layer must cover the whole group.
+    /// ```compile_fail,E0599
+    /// use rspc::{middleware::Layer, Procedure, Router};
+    /// let _ = Router::<()>::new()
+    ///     .with(|| Layer::<()>::map(|ctx, _| async move { Ok(ctx) }))
+    ///     .procedure("late", Procedure::builder::<String>().query(|_: (), _: ()| async { Ok(1) }));
+    /// ```
+    pub fn with<L, M>(self, layer: L) -> LayeredRouter<L::Context>
     where
-        TCtx: Send + 'static,
-        B: Send + 'static,
-        H: crate::context_header::FromContextHeader,
-        E: crate::Error + Send,
+        L: Shape<M> + RouterLayer<M, Next = TCtx>,
     {
+        let layer = layer.into_wrapper();
         Router {
+            wrap: Box::new(|p| p),
             setup: self.setup,
-            types: self.types,
             errors: self.errors,
             policy: self.policy,
             procedures: self
                 .procedures
                 .into_iter()
-                .map(|(key, p)| (key, p.wrap(layer())))
+                .map(|(key, p)| (key, layer(p)))
                 .collect(),
         }
     }
@@ -394,6 +423,7 @@ impl<TCtx> Router<TCtx> {
         }
         let state = Arc::new(state);
 
+        let mut types = SpectaTypes::default();
         let mut procedure_types = BTreeMap::new();
         let procedures = self
             .procedures
@@ -409,7 +439,7 @@ impl<TCtx> Router<TCtx> {
                 let (handler, mut ty) = (p.inner)(
                     full_key.clone(),
                     state.clone(),
-                    &mut self.types,
+                    &mut types,
                     p.invalidates.then(|| {
                         p.families
                             .into_iter()
@@ -456,14 +486,14 @@ impl<TCtx> Router<TCtx> {
         Ok((
             Procedures::new(procedures, state),
             Types {
-                types: self.types,
+                types,
                 procedures: procedure_types,
             },
         ))
     }
 }
 
-impl<TCtx> fmt::Debug for Router<TCtx> {
+impl<TCtx, I, const CLOSED: bool> fmt::Debug for Router<TCtx, I, CLOSED> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let procedure_keys = |kind: ProcedureKind| {
             self.procedures
@@ -484,7 +514,7 @@ impl<TCtx> fmt::Debug for Router<TCtx> {
     }
 }
 
-impl<'a, TCtx> IntoIterator for &'a Router<TCtx> {
+impl<'a, TCtx, I, const CLOSED: bool> IntoIterator for &'a Router<TCtx, I, CLOSED> {
     type Item = (&'a Vec<Cow<'static, str>>, &'a ErasedProcedure<TCtx>);
     type IntoIter =
         std::collections::btree_map::Iter<'a, Vec<Cow<'static, str>>, ErasedProcedure<TCtx>>;
@@ -593,16 +623,22 @@ fn validate_router_context_headers<TCtx>(
     }
 }
 
-/// Error returned by [`Router::build`] when procedure keys or context header declarations are invalid.
+/// A configuration error detected by [`Router::build`].
 #[derive(Clone, PartialEq, Eq)]
 pub enum RouterBuildError {
+    /// [Router::then] would leave an existing procedure without the new middleware.
+    LateLayer {
+        path: Vec<Cow<'static, str>>,
+        registered: Location<'static>,
+        location: Location<'static>,
+    },
     /// A mutation declares a query that was never registered in this router.
     UnregisteredInvalidationTarget {
         path: Vec<Cow<'static, str>>,
         target: &'static str,
         location: Location<'static>,
     },
-    /// A named factory must have exactly one path in a built router.
+    /// A named procedure must have exactly one path in a built router.
     DuplicateFactory {
         path: Vec<Cow<'static, str>>,
         other: String,
@@ -633,7 +669,8 @@ pub enum RouterBuildError {
 impl RouterBuildError {
     fn with_prefix(mut self, prefix: Cow<'static, str>) -> Self {
         let path = match &mut self {
-            Self::UnregisteredInvalidationTarget { path, .. }
+            Self::LateLayer { path, .. }
+            | Self::UnregisteredInvalidationTarget { path, .. }
             | Self::DuplicateFactory { path, .. }
             | Self::DuplicateProcedureKey { path, .. }
             | Self::InvalidProcedureKey { path, .. }
@@ -647,8 +684,13 @@ impl RouterBuildError {
 impl fmt::Debug for RouterBuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::LateLayer { path, registered, location } => write!(
+                f,
+                "Router::then at {location} would skip '{}' (registered at {registered}). Call .then(...) before registering procedures or wrap the group with .with(...).",
+                path.join(".")
+            ),
             Self::UnregisteredInvalidationTarget { path, target, location } => write!(
-                f, "Mutation '{}' invalidates unregistered query {target} at {location}. Mount the query with Router::register.", path.join(".")
+                f, "Mutation '{}' invalidates unregistered query {target} at {location}. Use Router::query for a handler or Router::register for a factory.", path.join(".")
             ),
             Self::DuplicateFactory {
                 path,
@@ -657,7 +699,7 @@ impl fmt::Debug for RouterBuildError {
                 duplicate,
             } => write!(
                 f,
-                "Procedure factory mounted at both '{other}' ({original}) and '{}' ({duplicate}). Use a separate named factory for each alias.",
+                "Procedure mounted at both '{other}' ({original}) and '{}' ({duplicate}). Use a distinct function for each alias.",
                 path.join(".")
             ),
             Self::DuplicateProcedureKey {

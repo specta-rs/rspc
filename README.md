@@ -46,9 +46,9 @@ struct Todo {
 }
 
 let todos = Router::new()
-    .register("get", get)
-    .register("list", list)
-    .register("complete", complete);
+    .query("get", get)
+    .query("list", list)
+    .procedure("complete", rspc::mutation(complete).invalidates_all(list));
 
 let router = Router::new().nest("todos", todos);
 ```
@@ -80,30 +80,28 @@ request, so the client only sends the ID.
 
 ```rust
 use std::sync::Arc;
-use rspc::{Procedure, Query, Router};
 use tokio::sync::RwLock;
 
 type Todos = Arc<RwLock<Vec<Todo>>>;
 
-fn get() -> Query<Todos, u32, Todo, String> {
-    Procedure::builder().query(|todos: Todos, id| async move {
-        let todos = todos.read().await;
-        todos
-            .iter()
-            .find(|todo| todo.id == id)
-            .cloned()
-            .ok_or_else(|| "Unknown todo".into())
-    })
+async fn get(todos: Todos, id: u32) -> Result<Todo, String> {
+    todos
+        .read()
+        .await
+        .iter()
+        .find(|todo| todo.id == id)
+        .cloned()
+        .ok_or_else(|| "Unknown todo".into())
 }
 ```
 
-Read `Query<Todos, u32, Todo, String>` from left to right. The handler
-receives the server context (`Todos`) and the client's input (`u32`). It
-returns a `Todo` on success or a `String` on failure.
-
-The router calls `get` once during registration. The closure inside
-`.query(...)` runs on each request. See the [full server](examples/invalidation/src/main.rs)
-for the list query and the mutation.
+The handler receives the server context (`Todos`) and the client's input
+(`u32`). It returns a `Todo` on success or a `String` on failure.
+Register ordinary async functions with `.query`, `.mutation` or
+`.subscription`. For per-route middleware or policies, use `.procedure`
+with `query(get)`, `mutation(complete)` or `subscription(events)`.
+See the [full server](examples/invalidation/src/main.rs) and
+[procedure guide](docs/procedure-api.md).
 
 </details>
 
@@ -153,19 +151,19 @@ it uses the full URL printed by the server. It adds TanStack Query for caching.
 <summary><strong>How does the UI know what to refresh?</strong></summary>
 
 Completing a todo changes its detail view and moves it between two lists.
-Even an empty completed list is now out of date. Inside
-`.mutation_with_invalidation(...)`, the Rust handler can tell the calling
-client which queries changed.
+Even an empty completed list is now out of date. The router declares
+`.invalidates_all(list)` for every successful completion. The handler
+takes a final `changes: rspc::Invalidator` argument to identify the
+specific todo that changed.
 
 ```rust
-changes.invalidate(get.at(id)).map_err(|e| e.to_string())?;
-changes.invalidate_all(list.reference()).map_err(|e| e.to_string())?;
+changes.invalidate(get, id).map_err(|e| e.to_string())?;
 ```
 
 | Target | What happens in the [todo example](examples/invalidation) |
 | --- | --- |
-| `get.at(id)` | The response includes the active detail for todo 1. Todo 2 stays fresh. |
-| `list.reference()` | Both inactive lists become stale. Each refreshes on its next read. |
+| `changes.invalidate(get, id)` | The response includes the active detail for todo 1. Todo 2 stays fresh. |
+| `.invalidates_all(list)` | Both inactive lists become stale. Each refreshes on its next read. |
 
 The [TanStack Query adapter](packages/tanstack-query/README.md#mutation-invalidation)
 applies these hints automatically. To include active queries in the same
@@ -202,10 +200,11 @@ and gives each read a [fresh clone](docs/execution-0.5.md#authentication).
 [Protocol v3](PROTOCOL.md) keeps the HTTP v2 wire format, including wrapped
 POST inputs. Upgrade the Tauri plugin and `@rspc/tauri` together for v3.
 
-Rust checks `get.at(id)` against the query's input type without running the
-query. Both invalidation methods return a `Result` because a target might be
-unregistered. An exact hint also requires a serializable input and can fail
-during serialization. The example handles both errors before changing the todo.
+Rust checks the type of `id` against the input of `get`. The router checks
+static targets at build time. For conditional hints, `changes.invalidate`
+and `changes.invalidate_all` return a `Result` because a target might be
+unregistered. An exact hint also requires a serializable input. The example
+handles these errors before changing the todo.
 
 Only successful mutations send hints. An exact hint includes the serialized
 input in the response. Keep secrets out of it. Prefer whole-query invalidation

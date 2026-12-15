@@ -7,11 +7,11 @@
     html_favicon_url = "https://github.com/specta-rs/rspc/blob/main/.github/logo.png?raw=true"
 )]
 
-use std::{fmt, marker::PhantomData, time::Instant};
+use std::{convert::Infallible, fmt, future::Future, marker::PhantomData, time::Instant};
 
 use rspc::{
-    middleware::{DownstreamErrorKind, Layer, LayerError, Transform},
-    CallEvent, CallObserver, CallOutcome, ProcedureKind,
+    middleware::{DownstreamErrorKind, Layer, LayerError, LayerOutput, StreamObserver, Transform},
+    CallEvent, CallObserver, CallOutcome, ProcedureKind, ProcedureMeta,
 };
 use tracing::{error, info, warn};
 use tracing_futures::Instrument;
@@ -53,13 +53,17 @@ impl TracingConfig {
 /// Safe default tracing middleware: opens a structured `rspc.procedure` span with `procedure` and
 /// `kind` fields and records `duration_ms` and `outcome` for setup or unary execution, without
 /// logging raw input or output payloads.
-pub fn tracing<TCtx, TInput, TResult, M>() -> Transform<TCtx, TInput, TResult>
-where
-    TCtx: Send + 'static,
-    TInput: fmt::Debug + Send + 'static,
-    TResult: Traceable<M> + Send + 'static,
-{
-    tracing_with_config(TracingConfig::new())
+///
+/// Apply to an entire group with `router.with(rspc_tracing::tracing)`.
+pub fn tracing<C: Send + 'static>() -> Layer<C> {
+    Layer::around(|ctx, (), meta, next| {
+        trace(
+            meta,
+            async move { next.exec(ctx).await.map_err(LayerError::Downstream) },
+            None,
+            |_| None,
+        )
+    })
 }
 
 /// Verbose tracing middleware for local development: logs `input` and `result` in addition to
@@ -76,12 +80,73 @@ where
 struct StreamTrace {
     span: tracing::Span,
     opened: Instant,
+    items: u64,
 }
 
-impl Drop for StreamTrace {
-    fn drop(&mut self) {
-        info!(parent: &self.span, lifetime_ms = self.opened.elapsed().as_secs_f64()*1000.0, "subscription closed");
+impl StreamObserver for StreamTrace {
+    fn enter(&self) -> impl Sized + '_ {
+        self.span.enter()
     }
+
+    fn on_item(&mut self) {
+        self.items += 1;
+    }
+
+    fn on_finish(&mut self, outcome: CallOutcome) {
+        info!(parent: &self.span,
+            lifetime_ms = self.opened.elapsed().as_secs_f64() * 1000.0,
+            items_emitted = self.items, outcome = outcome.as_str(), "subscription closed");
+    }
+}
+
+type Reply<T> = Result<LayerOutput<T>, LayerError<Infallible>>;
+
+async fn trace<T>(
+    meta: ProcedureMeta,
+    future: impl Future<Output = Reply<T>>,
+    input: Option<String>,
+    format_result: impl FnOnce(&Reply<T>) -> Option<String>,
+) -> Reply<T> {
+    let streaming = meta.kind() == ProcedureKind::Subscription;
+    let span = tracing::info_span!("rspc.procedure", procedure = %meta.name(), kind = %meta.kind());
+    async {
+        let start = Instant::now();
+        let result = future.await;
+        let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let outcome = match &result {
+            Ok(_) => "ok",
+            Err(LayerError::Downstream(e)) if e.kind() == DownstreamErrorKind::Domain => {
+                "domain_error"
+            }
+            Err(_) => "middleware_error",
+        };
+        let message = if streaming {
+            "subscription setup finished"
+        } else {
+            "procedure completed"
+        };
+        let output = format_result(&result);
+        info!(
+            duration_ms,
+            outcome,
+            input = input.as_deref(),
+            result = output.as_deref(),
+            "{message}"
+        );
+        if streaming {
+            result.map(|reply| {
+                reply.observe_stream(StreamTrace {
+                    span: span.clone(),
+                    opened: Instant::now(),
+                    items: 0,
+                })
+            })
+        } else {
+            result
+        }
+    }
+    .instrument(span.clone())
+    .await
 }
 
 /// Configurable tracing middleware. A subscription keeps the span open
@@ -95,52 +160,13 @@ where
     TResult: Traceable<M> + Send + 'static,
 {
     Layer::transform(move |ctx, input, next| {
-        let meta = next.meta();
-        let streaming = meta.kind() == ProcedureKind::Subscription;
-        let span =
-            tracing::info_span!("rspc.procedure", procedure = %meta.name(), kind = %meta.kind());
-        let stream_span = streaming.then(|| span.clone());
-
-        async move {
-            let input_str = config.log_inputs.then(|| format!("{input:?}"));
-            let start = Instant::now();
-            let result = next.exec(ctx, input).await;
-            let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
-            let outcome = match &result {
-                Ok(_) => "ok",
-                Err(LayerError::Downstream(e)) if e.kind() == DownstreamErrorKind::Domain => {
-                    "domain_error"
-                }
-                Err(_) => "middleware_error",
-            };
-
-            let message = if streaming {
-                "subscription setup finished"
-            } else {
-                "procedure completed"
-            };
-            let output = config.log_results.then(|| match &result {
+        let logged = config.log_inputs.then(|| format!("{input:?}"));
+        trace(next.meta(), next.exec(ctx, input), logged, move |result| {
+            config.log_results.then(|| match result {
                 Ok(reply) => format!("{:?}", DebugWrapper(reply.value(), PhantomData::<M>)),
                 Err(err) => format!("{err:?}"),
-            });
-            info!(
-                duration_ms,
-                outcome,
-                input = input_str.as_deref(),
-                result = output.as_deref(),
-                "{message}"
-            );
-            match stream_span {
-                Some(span) => result.map(|reply| {
-                    reply.hold(StreamTrace {
-                        span,
-                        opened: Instant::now(),
-                    })
-                }),
-                None => result,
-            }
-        }
-        .instrument(span)
+            })
+        })
     })
 }
 
@@ -257,13 +283,13 @@ mod tests {
 
         let caller = TestCaller::new(router).unwrap();
         let echoed: String = futures_executor::block_on(
-            caller.query::<_, String, serde_json::Value>((), "echo", &"hello".to_string()),
+            caller.query_by_key::<_, String, serde_json::Value>((), "echo", &"hello".to_string()),
         )
         .unwrap();
         assert_eq!(echoed, "hello");
 
         let ticks: Vec<u32> = futures_executor::block_on(
-            caller.subscription::<_, u32, serde_json::Value>((), "ticks", &3u32),
+            caller.subscription_by_key::<_, u32, serde_json::Value>((), "ticks", &3u32),
         )
         .unwrap();
         assert_eq!(ticks, vec![0, 1, 2]);

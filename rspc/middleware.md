@@ -1,46 +1,91 @@
 # Middleware
 
-Use `Layer` on a procedure or wrap an entire group before mounting it.
-A router wrapper takes a factory so each procedure gets its own setup hooks.
-It wraps the procedures present at that point. Add public siblings on the
-parent. Apply a wrapper last if it must cover the whole router.
+## Reusing layers
+
+A function returning `Router<Request, User>` creates a fresh router that
+accepts a `Request` and supplies a `User` to each handler. Use `Router<Request>`
+when the context stays the same. Add middleware with `.then` in request order.
 
 ```rust
-use rspc::{middleware::Layer, Procedure, Router};
+use rspc::Router;
 
 struct Request { user_id: Option<u32> }
 struct User(u32);
+struct Admin(u32);
 
-fn signed_in() -> Layer<Request, User, (), String> {
-    Layer::map(|ctx: Request, ()| async move {
-        ctx.user_id.map(User).ok_or_else(|| "sign in first".to_owned())
-    })
+async fn signed_in(ctx: Request) -> Result<User, String> {
+    ctx.user_id.map(User).ok_or_else(|| "sign in first".to_owned())
 }
 
-let account = Router::<User>::new()
-    .procedure("id", Procedure::builder::<String>()
-        .query(|user: User, _: ()| async move { Ok(user.0) }))
-    .with(signed_in);
+async fn require_admin(user: User) -> Result<Admin, String> {
+    if user.0 == 1 { Ok(Admin(user.0)) } else { Err("admin required".to_owned()) }
+}
 
-let (procedures, types) = Router::<Request>::new()
-    .nest("account", account)
-    .procedure("version", Procedure::builder::<String>()
-        .query(|_, _: ()| async { Ok(3) }))
+fn authed() -> Router<Request, User> {
+    Router::new().then(signed_in)
+}
+
+fn admin() -> Router<Request, Admin> {
+    authed().then(require_admin)
+}
+
+async fn me(user: User) -> Result<u32, String> { Ok(user.0) }
+async fn audit(admin: Admin) -> Result<u32, String> { Ok(admin.0) }
+
+let (procedures, types) = Router::new()
+    .merge(authed().query("me", me))
+    .nest("admin", admin().query("audit", audit))
     .build().unwrap();
 ```
 
-The parent supplies `Request`. The protected resolver can only run after
-`signed_in` supplies `User`. A header-free layer works across transports.
-For HTTP, replace the third type parameter with a `ContextHeader` or
-`Option<Header>`. The generated bindings include inherited headers and
-middleware errors on each affected procedure. Named factories keep their
-identity after wrapping. Their references work in tests and invalidations
-even when the parent and child have different context types.
+An async middleware function takes the current context and returns the
+next context in a `Result`. Returning `Err` stops the request with a typed
+middleware error. For HTTP, add a second argument implementing
+[`crate::ContextHeader`] or use `Option<Header>` for an optional header.
+Generated bindings include inherited headers and middleware errors.
+
+For setup hooks or work around the handler, pass a function returning
+a [`Layer`] to `.then`. Each procedure gets its own layer during registration.
+To share runtime state, capture an `Arc` in a factory such as
+`.then(move || rate_limit(limiter.clone()))`.
+
+Each call to a router function creates its own group. Any `.setup(...)`
+hook runs once per mounted group, and each group gets its own
+`.max_concurrent_mutations(...)` limit. Set these on the common parent
+to share them across groups.
+
+Set group defaults such as `.timeout(Some(limit))` in the function or
+on the returned router. To override one timeout, use
+`.procedure("me", query(me).timeout(None))`. To protect an existing
+`Router<User>`, use `authed().nest("billing", billing())` or
+`authed().merge(billing())`. Handler and factory references still work
+in tests and invalidations across context changes. A module returning
+`Router<Request, User>` can keep adding user handlers. To return a plain
+`Router<Request>` with public siblings, use `Router::new().merge(group)`.
+
+Call `.then` before mounting procedures. A late `.then` would skip existing
+procedures, so [`crate::Router::build`] reports [`crate::RouterBuildError::LateLayer`].
+To wrap a completed group, use [`crate::Router::with`]. Its
+[`crate::LayeredRouter`] accepts further layers, policies and setup hooks.
+Rust rejects further registrations on that group, even when the layer
+preserves the context type.
 
 ## Ordering and lifetime
 
-Router layers run from the outside in. On a procedure, the first registered
-layer runs first. All declared headers are parsed before execution. Input
+Each of these forms runs `a` before `b`.
+
+| Where | In request order |
+| --- | --- |
+| Reusable router | `Router::new().then(a).then(b)` |
+| Completed router | `router.with(b).with(a)` |
+| Configured route | `query(get).with(b()).with(a())` |
+| Procedure builder | `Procedure::builder().with(a()).with(b())` |
+
+Router methods accept async functions and layer factories. A configured
+route or procedure builder takes a layer value, such as `a()` or
+`Layer::map(signed_in_with_header)`.
+
+All declared headers are parsed before execution. Input
 decoding completes before any async layer runs. Setup hooks run once at
 build time with the final nested procedure name.
 
@@ -58,6 +103,35 @@ stream can still fail later. Return `Ok(next.exec(ctx).await?.hold(guard))`
 from an around layer to retain a permit or other RAII guard until the
 stream ends, fails or is cancelled. A guard held locally while awaiting
 setup also drops if that future is cancelled.
+
+Use `LayerOutput::observe_stream` to follow the stream after setup.
+Each observer's `enter` guard lives for one poll, including polls that return
+`Pending`. Nested observers enter from the outside in. Successful items
+and the final outcome are reported from the inside out. Observers see
+the resolver's output before encoding. A transport's `CallObserver` can
+report a later failure such as a frame exceeding the response limit.
+
+```rust
+use rspc::{CallOutcome, middleware::{Layer, StreamObserver}};
+
+struct Count(u64);
+impl StreamObserver for Count {
+    fn on_item(&mut self) { self.0 += 1; }
+
+    fn on_finish(&mut self, outcome: CallOutcome) {
+        println!("{} items, {}", self.0, outcome.as_str());
+    }
+}
+
+let layer = Layer::<()>::around(|ctx, _, meta, next| async move {
+    let reply = next.exec(ctx).await?;
+    Ok(if meta.kind() == rspc::ProcedureKind::Subscription {
+        reply.observe_stream(Count(0))
+    } else {
+        reply
+    })
+});
+```
 
 ## Migrating from Middleware
 

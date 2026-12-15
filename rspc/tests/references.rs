@@ -19,11 +19,11 @@ fn ticks() -> Subscription<u32, u32, u32, String> {
 
 fn edit() -> Mutation<u32, u32, u32, String> {
     Procedure::builder::<String>().mutation_with_invalidation(|_, id: u32, changes| async move {
-        changes.invalidate(get.at(id)).unwrap();
-        changes.invalidate(get.at(id)).unwrap();
-        changes.invalidate(other.at(id)).unwrap();
-        changes.invalidate_all(other.reference()).unwrap();
-        changes.invalidate(other.at(id + 1)).unwrap();
+        changes.invalidate(get, id).unwrap();
+        changes.invalidate(get, id).unwrap();
+        changes.invalidate(other, id).unwrap();
+        changes.invalidate_all(other).unwrap();
+        changes.invalidate(other, id + 1).unwrap();
         Ok(id)
     })
 }
@@ -121,9 +121,9 @@ fn missing_target_is_fallible_and_whole_query_does_not_require_serialize() {
         "write",
         Procedure::builder::<String>().mutation_with_invalidation(
             |_, (): (), changes| async move {
-                changes.invalidate_all(read.reference()).unwrap();
+                changes.invalidate_all(read).unwrap();
                 assert!(matches!(
-                    changes.invalidate(get.at(1)),
+                    changes.invalidate(get, 1),
                     Err(InvalidationError::Unregistered(_))
                 ));
                 Ok(())
@@ -131,7 +131,7 @@ fn missing_target_is_fallible_and_whole_query_does_not_require_serialize() {
         ),
     ))
     .unwrap();
-    futures_executor::block_on(caller.mutation::<_, (), String>(0, "write", &())).unwrap();
+    futures_executor::block_on(caller.mutation_by_key::<_, (), String>(0, "write", &())).unwrap();
 }
 
 #[test]
@@ -158,7 +158,7 @@ fn different_middleware_contexts_use_the_public_query_input() {
             }))
             .mutation_with_invalidation(|editor: Editor, id, changes| async move {
                 changes
-                    .invalidate(read.at((id, editor.0.to_string())))
+                    .invalidate(read, (id, editor.0.to_string()))
                     .map_err(|e| e.to_string())
             })
     }

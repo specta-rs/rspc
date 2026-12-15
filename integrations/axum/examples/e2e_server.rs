@@ -15,7 +15,7 @@ use futures_core::Stream;
 use futures_util::stream;
 use rspc::{
     middleware::Layer, ContextHeader, ContextHeaderError, Error, Procedure, ProcedureError,
-    ProcedureExt, ResolverError, Router,
+    ResolverError, Router,
 };
 use rspc_axum::Endpoint;
 use serde::{Deserialize, Serialize};
@@ -149,8 +149,8 @@ async fn main() {
             "create",
             Procedure::builder::<AppError>().mutation_with_invalidation(
                 |_, input: CreateInput, changes| async move {
-                    changes.invalidate(user.at(7)).unwrap();
-                    changes.invalidate_all(list.reference()).unwrap();
+                    changes.invalidate(user, 7).unwrap();
+                    changes.invalidate_all(list).unwrap();
                     if input.name.is_empty() {
                         return Err(AppError::EmptyName);
                     }

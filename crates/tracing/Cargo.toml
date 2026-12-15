@@ -11,6 +11,7 @@ futures = { workspace = true }
 tracing-futures = "0.2.5"
 
 [dev-dependencies]
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 futures-executor = "0.3"
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }

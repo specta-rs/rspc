@@ -1,128 +1,174 @@
-# Design notes for declaring procedures in Rust
+# Declaring procedures in Rust
 
-**Status: deferred.** The examples under “Candidate API” are proposals. The
-[working todo server](../examples/invalidation/src/main.rs) uses the current API.
+## Registration declares the operation kind
 
-## What prompted this
-
-The smallest useful example should let someone expose two ordinary async
-functions, read a typed object from TypeScript and mutate it. Today this works
-when `get` and `complete` are async handlers with concrete `Result` types.
+Use ordinary async functions. The router declares which calls clients can
+cache, which are mutations and which deliver a stream. The same Rust function
+can serve both unary roles. Its signature cannot tell rspc what side effects
+it has. See the [working todo server](../examples/invalidation/src/main.rs).
 
 ```rust
-let router = Router::new()
-    .procedure("get", Procedure::builder().query(get))
-    .procedure("complete", Procedure::builder().mutation(complete));
-```
+use rspc::{Invalidator, Router};
 
-Rust infers the router context from the first argument and the error from
-`Result<O, E>`. In a standalone example with an ignored context and only
-`Ok(...)`, both can be ambiguous. That's why `Router::<()>` and
-`Procedure::builder::<String>()` sometimes appear. The latter selects the
-error type.
-
-[PR #377](https://github.com/specta-rs/rspc/pull/377) added a second way to
-declare procedures. A named zero-argument factory returns a `Query`,
-`Mutation` or `Subscription`. Registering the factory itself lets other modules
-use `get.at(id)` for testing and invalidation. An inline `.procedure(...)`
-doesn't give the handler that identity.
-
-## What must survive a shorter API
-
-- References work across modules and resolve to the final path in each router
-  after nesting and merging. Registering the same identity twice in one router
-  is ambiguous. Separate factories can define intentional aliases.
-- Rust checks the public input and operation kind. A query's middleware may
-  change the input and context before its handler sees them. Invalidation
-  targets the public query and only needs the same root context.
-- Constructing a reference never builds or runs a procedure. Ordinary writes
-  shouldn't need to allocate an invalidation queue.
-- Keep the existing middleware, policies, diagnostics, source locations and
-  generated bindings. Prefer stable Rust without requiring a macro.
-
-## Candidate API
-
-Keep explicit operation names on the router. Infer the kind of a named
-handler from its signature and check it against the registration method.
-
-```rust
 async fn get(db: Db, id: u32) -> Result<Todo, AppError> {
-    db.get(id).await
+    db.find(id).await
 }
 
-async fn complete(db: Db, id: u32, changes: Invalidator<Db>) -> Result<Todo, AppError> {
-    changes.invalidate(get.at(id))?;
+async fn complete(db: Db, id: u32, changes: Invalidator) -> Result<Todo, AppError> {
+    changes.invalidate(get, id)?;
     db.complete(id).await
 }
 
 let router = Router::new()
     .query("get", get)
-    .mutation("complete", complete);
+    .mutation("complete", complete)
+    .subscription("updates", updates);
 ```
 
-This assumes `AppError: From<InvalidationError>`. Only a successful mutation
-delivers hints. The procedure kind needs to be visible *where the reference
-is made*. Two functions with the same signature have distinct identities,
-but knowing their identities doesn't tell Rust which router method will
-eventually receive them.
+The context comes first. Omit the input for a unit request, as in
+`async fn list(db: Db)` or `async fn clear(db: Db, changes: Invalidator)`.
+Only mutations may take a final `Invalidator`. Queries and mutations return
+`Result<T, E>`. A subscription returns `Result<impl Stream<Item = Result<T, E>>, E>`.
 
-| Proposed handler parameters | Kind | Builder path |
+### Layers and policies
+
+`.query("get", get)` is shorthand for `.procedure("get", query(get))`.
+Use the longer form to configure the handler.
+
+```rust
+use rspc::{mutation, query};
+
+let router = Router::new()
+    .procedure("get", query(get).with(positive()).with(require_user()).timeout(Some(limit)))
+    .query("list", list)
+    .procedure("complete", mutation(complete).invalidates_all(list));
+```
+
+Each `.with` wraps the existing route, just like `Router::with`. Here
+`require_user` runs first and can change the context. `positive` then checks
+the input before `get` runs. The older `Procedure::builder()` starts at
+the outermost layer, so its first declared layer runs first.
+
+A layer that changes the public input or output needs a new identity.
+Put that builder in a named zero-argument factory and use
+`.register("read", read)`. Refer to the factory as `read` when testing or
+invalidating the public input. Calling `.procedure("read", read())` mounts
+only the anonymous result and loses the factory identity.
+
+### Reusing middleware with short registrations
+
+Return a [router with middleware](../rspc/middleware.md#reusing-layers)
+from a function. Each call creates an independent group. Add middleware
+in request order before mounting any procedures.
+
+```rust
+use rspc::Router;
+
+fn authed() -> Router<Request, User> {
+    Router::new()
+        .then(trace)
+        .then(signed_in)
+}
+
+fn admin() -> Router<Request, Admin> {
+    authed().then(require_admin)
+}
+
+let router = Router::new()
+    .merge(authed().query("me", me).mutation("update", update))
+    .nest("admin", admin().query("users", users).timeout(Some(limit)));
+```
+
+The [Clerk example](../examples/auth-clerk/src/router.rs) uses a shared
+sign-in layer for a query, mutation and subscription, then extends it for
+organization membership.
+
+### Invalidation and testing
+
+```rust
+changes.invalidate(get, id)?;
+changes.invalidate_all(list)?;
+
+let todo = caller.query(db.clone(), get, id).await?;
+let updated = caller.mutation(db.clone(), complete, id).await?;
+let items = caller.subscription(db, updates, ()).await?;
+```
+
+Here `AppError` converts from `InvalidationError`. Static hints such as
+`.invalidates_all(list)` are checked when the router builds. Dynamic hints
+can fail if the target is missing or the input cannot be serialized. Queue
+them before committing a write if you propagate these failures. Only
+successful mutations return hints.
+
+Calling `get(db, id).await` directly bypasses middleware. The test caller
+executes the mounted route and deserializes its output and error. Use
+`query(get).at(id)` for a first-class call, for example with
+`caller.call_with_headers`. Use `mutation(complete).at(id)` with
+`caller.call_with_invalidations` to inspect the hints. For a finite stream,
+`caller.collect(db, subscription(updates).at(()))` collects the items.
+
+### Identity and migration
+
+- `Router<C, User>` takes an incoming `C` and supplies `User` to handlers.
+  `Router<C>` is shorthand for `Router<C, C>`. Replace explicit
+  `Router<C, true>` annotations with `LayeredRouter<C>` for groups closed
+  by `.with(...)`. Applying `.then(...)` after mounting a procedure causes
+  `Router::build` to return `RouterBuildError::LateLayer`.
+- A typed reference identifies a function item and its kind. Mounting only
+  `.mutation("edit", edit)` leaves `query(edit)` unregistered. Each router
+  resolves the final path after nesting and merging. Registering the same
+  identity twice in one router fails at build time.
+- Use named functions for references. Closures with stored captures and
+  coerced function pointers can mount by path. Referencing them fails during
+  code generation, which `cargo check` can miss. References never run the
+  handler. Checking `Send` at mount allows mutually referring functions.
+- The old string-based test methods are `query_by_key`, `mutation_by_key`
+  and `subscription_by_key`. The explicit header methods still take paths.
+- Replace `Invalidator<C>` with `Invalidator`, `changes.invalidate(get.at(id))`
+  with `changes.invalidate(get, id)`, and `changes.invalidate_all(list.reference())`
+  with `changes.invalidate_all(list)`.
+- `ProcedureRef` and `Call` now take kind, input, emitted item and error.
+  They keep their types across context changes. Generic helpers can use
+  `ProcedureTarget<K, M>`. The old `Definition` trait is gone.
+- Custom `ResolverOutput` implementations declare `type Cardinality = rspc::Single`
+  or `rspc::Many`. The public item type is `ResolverOutput::T`. Protocol v3
+  still checks the number of items a unary implementation actually produces.
+
+## Why registration supplies the kind
+
+A plain Rust function gives rspc its argument and result types. A unary
+signature alone cannot tell a query from a mutation. Registration supplies
+the missing information. References carry the kind too, so mounting a
+function as a mutation never makes it a target for query invalidation.
+The same function can be mounted once in each role.
+
+### Earlier experiments
+
+These are prototype spellings. Each let the router use a single
+`.procedure("get", get)` entry point, at a cost to the handler or its callers.
+
+| Where the kind lived | Example | Tradeoff |
 | --- | --- | --- |
-| `(Ctx, Input)` | Query | `.query(...)` |
-| `(Ctx, Input, Invalidator<Ctx>)` | Mutation with hints | `.mutation_with_invalidation(...)` |
-| `(Ctx, Input, _: Write)` | Mutation without hints | `.mutation(...)` |
+| Extra argument | `async fn get(db: Db, id: u32, _: kind::Query)` | Normal `Result` and `get.at(id)`, but direct calls need a marker. A mutation could use an invalidator as its marker. |
+| Input wrapper | `async fn get(db: Db, Query(id): Query<u32>)` | Keeps two arguments. Direct calls wrap the input and unit handlers still need `_: Query`. |
+| Opaque reply | `async fn get(db: Db, id: u32) -> impl Query<Todo, AppError>` | The body can use `?`, but callers need `.await.result()?` to recover the concrete result. |
+| Tagged future | `fn get(db: Db, id: u32) -> impl Query<Todo, AppError>` | Restores `.await?` at the cost of wrapping the body in `rpc(async move { … })`. Exposing only `IntoFuture` also complicates future combinators. |
+| Attribute | `#[rspc::query]` | Generated a named factory, introduced a macro dependency and changed direct Rust calls. |
 
-**Open question:** Is an unused zero-sized `Write` argument worth preserving
-the compile-time distinction? Requiring `Invalidator<Ctx>` for every mutation
-would also distinguish writes, but today it creates a per-call queue even
-if the handler ignores it. A regular mutation factory remains available.
+The opaque reply prototype implemented several kinds for an ordinary
+`Result`. Inference rejected an ambiguous registration, but explicitly
+selecting the query implementation let an invalidation point to a mutation
+with the same function identity. That experiment motivated including the
+kind in the identity. Checking `Send` only at mount also allows handlers
+to refer to themselves or one another without a cycle in trait resolution.
 
-Keep `.register()` for factories. With a single method inferring everything,
-removing an unused third argument silently turned a write into a query in
-the prototype. That changes the [HTTP methods](../PROTOCOL.md) it accepts.
-With explicit `.mutation()`, the same edit fails at compile time.
+### Type-changing adapters
 
-When a handler needs middleware, replace it with a named factory returning
-`Query<Db, u32, Todo, AppError>` and build the middleware chain inside it.
-The proposed `.query("get", get)`, `get.at(id)` and `get.reference()` all stay
-the same. Keep subscriptions as factories until the stream case is designed.
-
-## Alternatives considered
-
-| Approach | Benefit | Cost |
-| --- | --- | --- |
-| Router methods delegating to `.procedure()` | Short, discoverable, supports capturing closures | The handler alone has no registered identity for typed calls. |
-| Free `query(get)` or `Query::new(get)` constructors | Shorten the builder and keep per-procedure policies | Still need a named factory to use typed references. |
-| `query(get)` returning a zero-argument factory | Reuses the existing identity mechanism and supports `query(get).at(id)` | The caller can also write `query(complete)` for a two-argument mutation. The mistake can survive until lookup. |
-| Two-argument handlers for both operations, with kind stored on the router | Keeps `get.at(id)` and avoids a marker | Needs an unknown kind and a runtime error when invalidating a mutation. |
-| `#[rspc::query]` and `#[rspc::mutation]` | Could generate typed factories and attach middleware at the declaration | Adds macro tooling, compile cost and diagnostic work. No prototype yet. |
-
-## Where to resume
-
-The scratch prototype used a marker parameter on the sealed
-[`ProcedureExt`](../rspc/src/reference.rs) trait. A default marker of `()`
-kept existing factory bounds working. Distinct markers let Rust infer
-implementations for two- and three-argument handlers without overlapping
-blanket impls. [Router](../rspc/src/router.rs) methods constrained
-`Definition::Kind` and shared registration internally. Each implementation
-delegated to the [existing builder](../rspc/src/procedure/builder.rs).
-
-Keep the function item's `TypeId` and zero-size check. A coerced function
-pointer loses identity, and closures with captured values can share a type.
-Keep `#[track_caller]` through construction so tooling reports the user's
-registration site. A naive adapter closure reported the library instead.
-
-The prototype passed 39 existing core tests and two additional tests in
-a scratch checkout. Recreate these checks before implementing the API.
-
-- Register nested handlers, call them through `TestCaller`, inspect exact
-  hints, and check that `Write` leaves the queue absent.
-- Register a middleware factory through the same typed router method. Check
-  public input types, source locations and distinct same-signature handlers.
-- Compile-fail wrong input, wrong registration kind, invalidating either
-  mutation kind, removing the third argument and passing a function pointer.
-- Compare generated bindings with today's API. Check errors for non-`Send`
-  futures and inline closures. The overloaded prototype needed explicit
-  closure parameter types in cases where a direct builder inferred them.
-
-No handler API changes have landed as part of these notes.
+Two prototypes gave a transformed query an external contract without a
+named factory. One paired the function and adapter in
+`query_via(fetch, parse_and_format)`. Every reference had to repeat the pair.
+Another declared `Via<PublicInput, PublicOutput, LayerError>` in the reply and
+required `.adapt(layer)` at registration. This caught a missing adapter and
+a stale input type at compile time. Both experiments covered a single query
+transform. A named factory supports stacked transforms and all three kinds
+while keeping a single name for the public contract.

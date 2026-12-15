@@ -1326,24 +1326,17 @@ mod tests {
 
     #[tokio::test]
     async fn saturated_refresh_pool_skips_work_and_disconnect_releases_read_permits() {
-        use rspc::ProcedureExt;
-
-        fn wait() -> rspc::Query<(), (), (), String> {
-            rspc::Procedure::builder::<String>()
-                .query(|(), _: ()| async { std::future::pending().await })
+        async fn wait(_: ()) -> Result<(), String> {
+            std::future::pending().await
+        }
+        async fn write(_: (), changes: rspc::Invalidator) -> Result<(), String> {
+            changes.invalidate(wait, ()).unwrap();
+            Ok(())
         }
         let (procedures, _) = rspc::Router::new()
             .single_flight(true)
-            .register("wait", wait)
-            .procedure(
-                "write",
-                rspc::Procedure::builder::<String>().mutation_with_invalidation(
-                    |(), _: (), changes| async move {
-                        changes.invalidate(wait.at(())).unwrap();
-                        Ok(())
-                    },
-                ),
-            )
+            .query("wait", wait)
+            .mutation("write", write)
             .build()
             .unwrap();
         let (config, _) = Endpoint::<_, _, _, ()>::new(procedures, |()| ())

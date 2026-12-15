@@ -1,52 +1,49 @@
-use std::{fmt, future::Future, marker::PhantomData, sync::Arc, time::Duration};
+use std::{fmt, future::Future, marker::PhantomData, time::Duration};
 
 use crate::{
-    middleware::{CallHandler, DownstreamError, IntoMiddleware, LayerMeta, LayerOutput},
+    middleware::{CallHandler, IntoMiddleware, LayerMeta},
     Error, Procedure,
 };
 
-use super::{ErasedProcedure, ProcedureKind, ProcedureMeta};
+use super::{ErasedProcedure, ProcedureKind, ProcedureMeta, ResolverOutput};
 
 use futures_util::{FutureExt, Stream};
 use rspc_procedure::State;
 
 /// Each layer can change the context, input and result seen by the next layer.
 /// The base types stay fixed for dispatch and generated bindings.
-pub struct ProcedureBuilder<TError, TBaseCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult> {
-    pub(crate) build: Box<
-        dyn FnOnce(
-            ProcedureKind,
-            LayerMeta,
-            CallHandler<TCtx, TInput, TResult>,
-        ) -> ErasedProcedure<TBaseCtx>,
-    >,
-    pub(crate) phantom: PhantomData<(TBaseInput, TBaseResult, TError)>,
+pub struct ProcedureBuilder<E, BaseCtx, C, BaseInput, I, BaseOutput, O> {
+    pub(crate) policy: rspc_procedure::ProcedurePolicy,
+    pub(crate) build:
+        Box<dyn FnOnce(ProcedureKind, LayerMeta, CallHandler<C, I, O>) -> ErasedProcedure<BaseCtx>>,
+    pub(crate) phantom: PhantomData<(BaseInput, BaseOutput, E)>,
 }
 
-impl<TBaseCtx, TError, TCtx, TBaseInput, TInput, TBaseResult, TResult> fmt::Debug
-    for ProcedureBuilder<TError, TBaseCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult>
+impl<BaseCtx, E, C, BaseInput, I, BaseOutput, O> fmt::Debug
+    for ProcedureBuilder<E, BaseCtx, C, BaseInput, I, BaseOutput, O>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Procedure").finish()
     }
 }
 
-impl<TRootCtx, TCtx, TError, TBaseInput, TInput, TBaseResult, TResult>
-    ProcedureBuilder<TError, TRootCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult>
+impl<BaseCtx, C, E, BaseInput, I, BaseOutput, O>
+    ProcedureBuilder<E, BaseCtx, C, BaseInput, I, BaseOutput, O>
 where
-    TError: Error,
-    TRootCtx: 'static,
-    TCtx: 'static,
-    TInput: 'static,
-    TBaseInput: 'static,
-    TResult: 'static,
-    TBaseResult: 'static,
+    E: Error,
+    BaseCtx: 'static,
+    C: 'static,
+    I: 'static,
+    BaseInput: 'static,
+    O: 'static,
+    BaseOutput: 'static,
 {
-    pub fn with<M: IntoMiddleware<TCtx, TBaseInput, TInput, TBaseResult, TResult> + 'static>(
+    pub fn with<M: IntoMiddleware<C, BaseInput, I, BaseOutput, O> + 'static>(
         self,
         mw: M,
-    ) -> ProcedureBuilder<TError, TRootCtx, M::TNextCtx, TBaseInput, M::I, TBaseResult, M::R> {
+    ) -> ProcedureBuilder<E, BaseCtx, M::TNextCtx, BaseInput, M::I, BaseOutput, M::R> {
         ProcedureBuilder {
+            policy: self.policy,
             build: Box::new(move |kind, mut meta, next| {
                 let handler = mw.wrap(&mut meta, next);
                 (self.build)(kind, meta, handler)
@@ -64,167 +61,113 @@ where
     /// *Note:* [`ProcedureMeta::state`] returns a fresh, empty [`State`] which is not the state
     /// populated by the router's setup hooks.
     pub fn setup(self, func: impl FnOnce(&mut State, ProcedureMeta) + 'static) -> Self {
-        Self {
-            build: Box::new(|ty, mut meta, handler| {
-                meta.setup.insert(0, Box::new(func));
-                (self.build)(ty, meta, handler)
-            }),
-            phantom: PhantomData,
-        }
+        self.with(crate::Extension::new().setup(func))
     }
 
-    /// Configure a per-procedure execution timeout for unary calls (`query` and `mutation`).
-    ///
-    /// Overrides router-level and endpoint-level timeouts. Pass `None` to explicitly disable
-    /// timeouts for this procedure even when an outer router or endpoint sets one.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `duration` is `Some(Duration::ZERO)`.
-    pub fn timeout(self, duration: Option<Duration>) -> Self {
+    /// Set the [procedure timeout](Procedure::timeout).
+    pub fn timeout(mut self, duration: Option<Duration>) -> Self {
         super::check_timeout(duration);
-        self.with_policy(move |policy| policy.timeout = Some(duration))
+        self.policy.timeout = Some(duration);
+        self
     }
 
-    /// Configure a per-procedure maximum serialized response or SSE frame payload size in bytes
-    /// (`PROTOCOL.md` LIM-02).
-    ///
-    /// Overrides router-level and endpoint-level limits. Pass `None` to explicitly disable the
-    /// limit for this procedure.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `bytes` is `Some(0)`.
-    pub fn response_limit(self, bytes: Option<usize>) -> Self {
-        if let Some(limit) = bytes {
-            assert!(limit > 0, "response_limit must be greater than zero");
-        }
-        self.with_policy(move |policy| policy.response_limit = Some(bytes))
+    /// Set the [response size limit](Procedure::response_limit).
+    pub fn response_limit(mut self, bytes: Option<usize>) -> Self {
+        super::check_response_limit(bytes);
+        self.policy.response_limit = Some(bytes);
+        self
     }
 
-    /// Configure whether this mutation continues running to completion in a supervised task if the
-    /// client disconnects before the response is sent (`PROTOCOL.md` CANCEL-01, LIM-04).
-    ///
-    /// Overrides router-level and endpoint-level settings.
-    pub fn supervise_mutations(self, enabled: bool) -> Self {
-        self.with_policy(move |policy| policy.supervise_mutations = Some(enabled))
+    /// Set the [disconnect policy](Procedure::supervise_mutations).
+    pub fn supervise_mutations(mut self, enabled: bool) -> Self {
+        self.policy.supervise_mutations = Some(enabled);
+        self
     }
 
-    /// Configure a per-procedure maximum number of concurrent executions for this mutation
-    /// (`PROTOCOL.md` LIM-03).
-    ///
-    /// Overrides router-level and endpoint-level limits. Pass `None` to explicitly disable the
-    /// concurrency cap for this procedure.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `limit` is `Some(0)`.
-    pub fn max_concurrent_mutations(self, limit: Option<usize>) -> Self {
-        let concurrency_limit = super::mutation_limit(limit);
-        self.with_policy(move |policy| policy.max_concurrent_mutations = concurrency_limit)
+    /// Set the [mutation concurrency limit](Procedure::max_concurrent_mutations).
+    pub fn max_concurrent_mutations(mut self, limit: Option<usize>) -> Self {
+        self.policy.max_concurrent_mutations = super::mutation_limit(limit);
+        self
     }
 
-    fn with_policy(
+    pub fn query<F: Future<Output = Result<O, E>> + Send + 'static>(
         self,
-        update: impl FnOnce(&mut rspc_procedure::ProcedurePolicy) + 'static,
-    ) -> Self {
-        Self {
-            build: Box::new(move |ty, meta, handler| {
-                let mut erased = (self.build)(ty, meta, handler);
-                update(&mut erased.policy);
-                erased
-            }),
-            phantom: PhantomData,
-        }
+        handler: impl Fn(C, I) -> F + Send + Sync + 'static,
+    ) -> crate::Query<BaseCtx, BaseInput, BaseOutput::T, E>
+    where
+        BaseOutput: ResolverOutput<E, Cardinality = crate::Single>,
+    {
+        self.finish(ProcedureKind::Query, false, move |ctx, input, _| {
+            handler(ctx, input)
+        })
     }
 
-    pub fn query<F: Future<Output = Result<TResult, TError>> + Send + 'static>(
+    pub fn mutation<F: Future<Output = Result<O, E>> + Send + 'static>(
         self,
-        handler: impl Fn(TCtx, TInput) -> F + Send + Sync + 'static,
-    ) -> crate::Query<TRootCtx, TBaseInput, TBaseResult, TError> {
-        self.unary(false, move |ctx, input, _| handler(ctx, input))
-    }
-
-    pub fn mutation<F: Future<Output = Result<TResult, TError>> + Send + 'static>(
-        self,
-        handler: impl Fn(TCtx, TInput) -> F + Send + Sync + 'static,
-    ) -> crate::Mutation<TRootCtx, TBaseInput, TBaseResult, TError> {
-        self.unary(false, move |ctx, input, _| handler(ctx, input))
+        handler: impl Fn(C, I) -> F + Send + Sync + 'static,
+    ) -> crate::Mutation<BaseCtx, BaseInput, BaseOutput::T, E>
+    where
+        BaseOutput: ResolverOutput<E, Cardinality = crate::Single>,
+    {
+        self.finish(ProcedureKind::Mutation, false, move |ctx, input, _| {
+            handler(ctx, input)
+        })
     }
 
     /// Give this mutation a request-local invalidator. Only successful mutations
     /// return hints. Do not include secrets in exact inputs sent to the caller.
-    pub fn mutation_with_invalidation<
-        F: Future<Output = Result<TResult, TError>> + Send + 'static,
-    >(
+    pub fn mutation_with_invalidation<F: Future<Output = Result<O, E>> + Send + 'static>(
         self,
-        handler: impl Fn(TCtx, TInput, crate::Invalidator<TRootCtx>) -> F + Send + Sync + 'static,
-    ) -> crate::Mutation<TRootCtx, TBaseInput, TBaseResult, TError> {
-        self.unary(true, move |ctx, input, meta| {
+        handler: impl Fn(C, I, crate::Invalidator) -> F + Send + Sync + 'static,
+    ) -> crate::Mutation<BaseCtx, BaseInput, BaseOutput::T, E>
+    where
+        BaseOutput: ResolverOutput<E, Cardinality = crate::Single>,
+    {
+        self.finish(ProcedureKind::Mutation, true, move |ctx, input, meta| {
             handler(ctx, input, crate::Invalidator::new(meta))
         })
     }
 
-    fn unary<K: crate::Unary, F: Future<Output = Result<TResult, TError>> + Send + 'static>(
-        self,
-        invalidates: bool,
-        handler: impl Fn(TCtx, TInput, ProcedureMeta) -> F + Send + Sync + 'static,
-    ) -> Procedure<TRootCtx, TBaseInput, TBaseResult, TError, K> {
-        self.finish(K::KIND, invalidates, move |ctx, input, meta| {
-            handler(ctx, input, meta).map(|r| r.map_err(DownstreamError::domain))
-        })
-    }
-
-    fn finish<O, K, F: Future<Output = Result<TResult, DownstreamError>> + Send + 'static>(
+    fn finish<K, F: Future<Output = Result<O, E>> + Send + 'static>(
         self,
         kind: ProcedureKind,
         invalidates: bool,
-        handler: impl Fn(TCtx, TInput, ProcedureMeta) -> F + Send + Sync + 'static,
-    ) -> Procedure<TRootCtx, TBaseInput, O, TError, K> {
+        handler: impl Fn(C, I, ProcedureMeta) -> F + Send + Sync + 'static,
+    ) -> Procedure<BaseCtx, BaseInput, BaseOutput::T, E, K>
+    where
+        BaseOutput: ResolverOutput<E>,
+    {
+        let mut erased = (self.build)(kind, LayerMeta::default(), super::call_handler(handler));
+        erased.policy = self.policy;
+        erased.invalidates = invalidates;
         Procedure {
-            build: Box::new(move |setups| {
-                let handler: CallHandler<_, _, _> = Arc::new(move |ctx, input, meta, _| {
-                    Box::pin(handler(ctx, input, meta).map(|r| r.map(LayerOutput::new)))
-                });
-                let meta = LayerMeta {
-                    setup: setups,
-                    ..Default::default()
-                };
-                let mut procedure = (self.build)(kind, meta, handler);
-                procedure.invalidates = invalidates;
-                procedure
-            }),
+            erased,
             phantom: PhantomData,
         }
     }
 }
 
-impl<TRootCtx, TCtx, TError, TBaseInput, TInput, TBaseResult, TResult, S>
-    ProcedureBuilder<TError, TRootCtx, TCtx, TBaseInput, TInput, TBaseResult, crate::Stream<S>>
+impl<BaseCtx, C, E, BaseInput, I, BaseOutput, O, S>
+    ProcedureBuilder<E, BaseCtx, C, BaseInput, I, BaseOutput, crate::Stream<S>>
 where
-    TError: Error,
-    TRootCtx: 'static,
-    TCtx: 'static,
-    TInput: 'static,
-    TBaseInput: 'static,
-    TResult: 'static,
-    TBaseResult: 'static,
-    S: Stream<Item = TResult> + 'static,
+    E: Error,
+    BaseCtx: 'static,
+    C: 'static,
+    I: 'static,
+    BaseInput: 'static,
+    O: 'static,
+    BaseOutput: 'static,
+    S: Stream<Item = O> + 'static,
 {
-    pub fn subscription<F: Future<Output = Result<S, TError>> + Send + 'static>(
+    pub fn subscription<F: Future<Output = Result<S, E>> + Send + 'static>(
         self,
-        handler: impl Fn(TCtx, TInput) -> F + Send + Sync + 'static,
-    ) -> crate::Subscription<
-        TRootCtx,
-        TBaseInput,
-        <TBaseResult as super::ResolverOutput<TError>>::T,
-        TError,
-    >
+        handler: impl Fn(C, I) -> F + Send + Sync + 'static,
+    ) -> crate::Subscription<BaseCtx, BaseInput, BaseOutput::T, E>
     where
-        TBaseResult: super::ResolverOutput<TError>,
+        BaseOutput: ResolverOutput<E, Cardinality = crate::Many>,
     {
         self.finish(ProcedureKind::Subscription, false, move |ctx, input, _| {
-            handler(ctx, input).map(|r| r.map(crate::Stream).map_err(DownstreamError::domain))
+            handler(ctx, input).map(|r| r.map(crate::Stream))
         })
     }
 }
