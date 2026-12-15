@@ -71,7 +71,6 @@ export function createRspcContext<P extends Procedures>(): RspcContext<P> {
 		client,
 		baseKey,
 		singleFlight,
-		onSingleFlight,
 		children,
 	}: RspcProviderProps<P>): ReactElement {
 		const baseKeyHash = baseKey !== undefined ? hashKey(baseKey) : undefined;
@@ -81,13 +80,9 @@ export function createRspcContext<P extends Procedures>(): RspcContext<P> {
 		const value = useMemo<InternalRspcContextValue<P>>(
 			() => ({
 				client,
-				utils: createTanstackQueryUtils(client, {
-					baseKey,
-					singleFlight,
-					onSingleFlight,
-				}),
+				utils: createTanstackQueryUtils(client, { baseKey, singleFlight }),
 			}),
-			[client, baseKeyHash, policyKey, onSingleFlight],
+			[client, baseKeyHash, policyKey],
 		);
 
 		return createElement(Context.Provider, { value }, children);

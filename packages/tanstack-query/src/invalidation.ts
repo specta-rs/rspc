@@ -12,8 +12,6 @@ import {
 	type QueryFilters,
 } from "@tanstack/query-core";
 
-import type { SingleFlightDiagnostic } from "./types";
-
 type Ids = Record<string, string | null>;
 
 // Keep segment boundaries, including literal dots. TanStack's partial key
@@ -172,8 +170,6 @@ export async function executeMutation(
 	path: readonly string[],
 	input: unknown,
 	call?: CallOptions,
-	observe?: (event: SingleFlightDiagnostic) => void,
-	skip?: SingleFlightDiagnostic["reason"],
 ) {
 	const providers = call?.context && { ...call.context };
 	const ids = extractContextIds(providers);
@@ -186,7 +182,6 @@ export async function executeMutation(
 		writes.generation++;
 	}
 	const generation = writes.generation;
-	let event: SingleFlightDiagnostic | undefined;
 	try {
 		const entries = offer
 			? snapshot(client, runtime, baseKey, providers, mode.maxCandidates)
@@ -200,24 +195,6 @@ export async function executeMutation(
 			input,
 			opts,
 		);
-		if (observe) {
-			event = {
-				candidates: entries.length,
-				received: refreshed.length,
-				applied: 0,
-				reason:
-					skip ??
-					(!offer || writes.generation !== generation
-						? "overlapping-write"
-						: !entries.length
-							? "no-eligible-query"
-							: !invalidations.length
-								? "no-hints"
-								: !refreshed.length
-									? "no-results"
-									: "stale-entry"),
-			};
-		}
 		if (!invalidations.length) return data;
 		// Stale bindings can miss a newly added invalidator. Honor its hints and
 		// prevent other pending writes from applying older inline data.
@@ -240,12 +217,7 @@ export async function executeMutation(
 						continue;
 					query.setData(value, { manual: true });
 					applied.add(query);
-					if (event) {
-						event.applied = applied.size;
-						event.reason = "applied";
-					}
 				} catch (err) {
-					if (event) event.reason = "cache-error";
 					report(err);
 				}
 			}
@@ -260,19 +232,10 @@ export async function executeMutation(
 			}
 			await client.invalidateQueries(filters);
 		} catch (err) {
-			if (event) event.reason = "cache-error";
 			report(err);
 		}
 		return data;
 	} finally {
 		if (tracked) writes.active--;
-		if (event && observe) {
-			// Diagnostics cannot reject a confirmed write or delay its completion.
-			try {
-				void Promise.resolve(observe(event)).catch(report);
-			} catch (err) {
-				report(err);
-			}
-		}
 	}
 }

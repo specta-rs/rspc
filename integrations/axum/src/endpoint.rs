@@ -816,18 +816,12 @@ where
                 if AssertUnwindSafe(reads).catch_unwind().await.is_err() {
                     tracing::error!("single-flight processing panicked");
                 }
-            } else if !candidates.is_empty() {
-                let reason = if hints.is_empty() {
-                    "no-hints"
-                } else if limits.max_reads == 0
-                    || limits.timeout.is_zero()
-                    || limits.response_limit == 0
-                {
-                    "disabled-budget"
-                } else {
-                    "context-unavailable"
-                };
-                refresh_diagnostic(trace_id, None, reason);
+            } else if response.status().is_success() && !candidates.is_empty() {
+                if !refresh {
+                    refresh_diagnostic(trace_id, None, "disabled-budget");
+                } else if hints.is_empty() {
+                    refresh_diagnostic(trace_id, None, "no-hints");
+                }
             }
             apply_context_headers(response.headers_mut(), &method, procedure.context_headers());
             response.map(Body::from)
