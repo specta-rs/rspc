@@ -283,13 +283,13 @@ mod tests {
 
         let caller = TestCaller::new(router).unwrap();
         let echoed: String = futures_executor::block_on(
-            caller.query::<_, String, serde_json::Value>((), "echo", &"hello".to_string()),
+            caller.query_by_key::<_, String, serde_json::Value>((), "echo", &"hello".to_string()),
         )
         .unwrap();
         assert_eq!(echoed, "hello");
 
         let ticks: Vec<u32> = futures_executor::block_on(
-            caller.subscription::<_, u32, serde_json::Value>((), "ticks", &3u32),
+            caller.subscription_by_key::<_, u32, serde_json::Value>((), "ticks", &3u32),
         )
         .unwrap();
         assert_eq!(ticks, vec![0, 1, 2]);

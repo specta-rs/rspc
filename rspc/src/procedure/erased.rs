@@ -5,7 +5,7 @@ use specta::Types as SpectaTypes;
 
 use crate::{
     context_header::FromContextHeader,
-    middleware::{error_type, Layer, Root},
+    middleware::{error_type, ContextLayer, Root},
     procedure::ProcedureType,
     Error, ProcedureKind, State,
 };
@@ -45,14 +45,13 @@ pub struct ErasedProcedure<TCtx> {
 impl<C: Send + 'static> ErasedProcedure<C> {
     pub(crate) fn wrap<B: Send + 'static, H: FromContextHeader, E: Error + Send>(
         mut self,
-        mut layer: Layer<B, C, H, E>,
+        layer: ContextLayer<B, C>,
+        mut setup: Vec<super::SetupHook>,
     ) -> ErasedProcedure<B> {
         if let Some(header) = H::registration() {
             self.context_headers.insert(0, header);
         }
-        let mut setup = std::mem::take(&mut layer.setup);
         setup.extend(self.setup);
-        let layer = layer.compile();
         ErasedProcedure {
             factory: self.factory,
             invalidates: self.invalidates,

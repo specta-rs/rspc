@@ -47,6 +47,18 @@ impl Error for AppError {
     }
 }
 
+// Bypass the typed builder to exercise the protocol's unary response checks.
+fn malformed_query<S: Stream<Item = Result<u32, AppError>> + Send + 'static>(
+    f: impl Fn() -> S + Send + Sync + 'static,
+) -> LowLevelProcedure<()> {
+    LowLevelProcedure::new(ProcedureKind::Query, move |_, _| {
+        ProcedureStream::from_stream(futures_util::TryStreamExt::map_err(
+            f(),
+            Error::into_procedure_error,
+        ))
+    })
+}
+
 #[derive(Deserialize, Serialize, Type)]
 struct EchoInput {
     msg: String,
@@ -375,40 +387,6 @@ async fn spawn_test_server(body_limit: usize, keep_alive: Duration) -> TestServe
             }),
         )
         .procedure(
-            "stream.empty",
-            Procedure::builder::<AppError>().query(|_, _: ()| async move {
-                Ok(rspc::Stream(stream::empty::<Result<u32, AppError>>()))
-            }),
-        )
-        .procedure(
-            "stream.two",
-            Procedure::builder::<AppError>().query(|_, _: ()| async move {
-                Ok(rspc::Stream(stream::iter(vec![
-                    Ok::<_, AppError>(1u32),
-                    Ok(2u32),
-                ])))
-            }),
-        )
-        .procedure(
-            "query.droppanic.err",
-            Procedure::builder::<AppError>().query(|_, _: ()| async move {
-                Ok(rspc::Stream(PanicDropStream::new([Err::<u32, _>(
-                    AppError::Boom {
-                        reason: "drop-err".into(),
-                    },
-                )])))
-            }),
-        )
-        .procedure(
-            "query.droppanic.two",
-            Procedure::builder::<AppError>().query(|_, _: ()| async move {
-                Ok(rspc::Stream(PanicDropStream::new([
-                    Ok::<u32, AppError>(1),
-                    Ok(2),
-                ])))
-            }),
-        )
-        .procedure(
             "sub.droppanic.err",
             Procedure::builder::<AppError>().subscription(|_, _: ()| async move {
                 Ok(PanicDropStream::new([Err::<u32, _>(AppError::Boom {
@@ -501,6 +479,24 @@ async fn spawn_test_server(body_limit: usize, keep_alive: Duration) -> TestServe
         );
 
     let (mut procedures, _) = router.build().unwrap();
+
+    procedures.insert("stream.empty".into(), malformed_query(stream::empty));
+    procedures.insert(
+        "stream.two".into(),
+        malformed_query(|| stream::iter([Ok(1), Ok(2)])),
+    );
+    procedures.insert(
+        "query.droppanic.err".into(),
+        malformed_query(|| {
+            PanicDropStream::new([Err(AppError::Boom {
+                reason: "drop-err".into(),
+            })])
+        }),
+    );
+    procedures.insert(
+        "query.droppanic.two".into(),
+        malformed_query(|| PanicDropStream::new([Ok(1), Ok(2)])),
+    );
 
     // Low-level procedures whose handlers fail synchronously with a domain error, so the
     // immediate-error path (ORD-01 step 7) sees a `ProcedureError::Resolver` (RES-03).
@@ -1273,18 +1269,6 @@ async fn lim_01_endpoint_and_per_procedure_timeouts_drop_procedure_and_send_504(
                 .timeout(Some(Duration::from_millis(30))),
         )
         .procedure(
-            "query.hang_second_poll",
-            Procedure::builder::<AppError>().query(move |_, _: ()| {
-                let flag = d3.clone();
-                async move {
-                    Ok(rspc::Stream(HangAfterFirstStream {
-                        sent: false,
-                        _guard: DropGuard(flag),
-                    }))
-                }
-            }),
-        )
-        .procedure(
             "sub.long",
             Procedure::builder::<AppError>().subscription(|_, _: ()| async move {
                 Ok(stream::unfold(0u32, |i| async move {
@@ -1298,7 +1282,14 @@ async fn lim_01_endpoint_and_per_procedure_timeouts_drop_procedure_and_send_504(
             }),
         );
 
-    let (procedures, _) = router.build().unwrap();
+    let (mut procedures, _) = router.build().unwrap();
+    procedures.insert(
+        "query.hang_second_poll".into(),
+        malformed_query(move || HangAfterFirstStream {
+            sent: false,
+            _guard: DropGuard(d3.clone()),
+        }),
+    );
     let app = Endpoint::new(procedures, |()| {})
         .timeout(Some(Duration::from_millis(80)))
         .mount("/rspc");
@@ -2367,7 +2358,7 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
 
 mod single_flight {
     use super::*;
-    use rspc::{Mutation, ProcedureExt, Query};
+    use rspc::{Mutation, Query};
 
     #[derive(Default)]
     struct State {
@@ -2408,7 +2399,7 @@ mod single_flight {
 
     fn write() -> Mutation<Root, u32, u32, String> {
         Procedure::builder::<String>().mutation_with_invalidation(|_, id, changes| async move {
-            changes.invalidate_all(read.reference()).unwrap();
+            changes.invalidate_all(read).unwrap();
             if id == 0 {
                 return Err("failed write".into());
             }
@@ -2689,7 +2680,7 @@ mod single_flight {
 
 #[tokio::test]
 async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
-    use rspc::{middleware::Layer, ContextHeader, ContextHeaderError, ProcedureExt};
+    use rspc::{middleware::Layer, ContextHeader, ContextHeaderError};
 
     struct Account(String);
     impl ContextHeader for Account {
@@ -2706,45 +2697,35 @@ async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
         checks: Arc<AtomicUsize>,
     }
 
-    fn protected() -> rspc::Query<Identity, Option<u32>, String, String> {
-        Procedure::builder::<String>()
-            .with(Layer::<Identity, String, Account, String>::map(
-                |ctx, account| async move {
-                    ctx.checks.fetch_add(1, Ordering::SeqCst);
-                    if account.0 == "writer" || ctx.cookie == "demo=blocked" {
-                        return Err("cannot read".to_string());
-                    }
-                    Ok(ctx.cookie)
-                },
-            ))
-            .query(|name, _| async move { Ok(name) })
+    async fn protected(name: String, _: Option<u32>) -> Result<String, String> {
+        Ok(name)
     }
 
-    async fn write(_: Identity, _: (), changes: rspc::Invalidator<Identity>) -> Result<(), String> {
-        changes.invalidate(protected.at(None)).unwrap();
-        changes.invalidate(protected.at(Some(1))).unwrap();
+    async fn write(_: Identity, changes: rspc::Invalidator) -> Result<(), String> {
+        changes.invalidate(protected, None).unwrap();
+        changes.invalidate(protected, Some(1)).unwrap();
         Ok(())
     }
 
+    let read_access = Layer::<Identity, String, Account, String>::map(|ctx, account| async move {
+        ctx.checks.fetch_add(1, Ordering::SeqCst);
+        if account.0 == "writer" || ctx.cookie == "demo=blocked" {
+            return Err("cannot read".to_string());
+        }
+        Ok(ctx.cookie)
+    });
+    let write_access = Layer::<Identity, Identity, Account, String>::map(|mut ctx, _| async move {
+        ctx.checks.fetch_add(1, Ordering::SeqCst);
+        ctx.cookie.clear(); // Reads need the original identity.
+        Ok(ctx)
+    });
     let (procedures, _) = Router::new()
         .single_flight(true)
-        .register("protected", protected)
-        .procedure(
-            "write",
-            Procedure::builder::<String>()
-                .with(Layer::<Identity, Identity, Account, String>::map(
-                    |mut ctx, _| async move {
-                        ctx.checks.fetch_add(1, Ordering::SeqCst);
-                        ctx.cookie.clear(); // Reads need the original identity.
-                        Ok(ctx)
-                    },
-                ))
-                .mutation_with_invalidation(write),
-        )
-        .procedure(
-            "unscoped",
-            Procedure::builder::<String>().mutation_with_invalidation(write),
-        )
+        .procedure("protected", rspc::query(protected).with(read_access))
+        .procedure("write", rspc::mutation(write).with(write_access))
+        .mutation("unscoped", |ctx, changes: rspc::Invalidator| {
+            write(ctx, changes)
+        })
         .build()
         .unwrap();
     let extractions = Arc::new(AtomicUsize::new(0));

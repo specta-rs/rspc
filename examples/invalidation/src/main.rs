@@ -1,6 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
-use rspc::{Mutation, Procedure, ProcedureExt, Router};
+use rspc::{mutation, Invalidator, Router};
 use rspc_axum::{Endpoint, SingleFlight};
 use tokio::{net::TcpListener, sync::RwLock};
 
@@ -12,56 +12,45 @@ struct Todo {
 
 type Todos = Arc<RwLock<Vec<Todo>>>;
 
-type Query<I, O> = rspc::Query<Todos, I, O, String>;
-
-fn get() -> Query<u32, Todo> {
-    Procedure::builder::<String>().query(|todos: Todos, id| async move {
-        todos
-            .read()
-            .await
-            .iter()
-            .find(|t| t.id == id)
-            .cloned()
-            .ok_or_else(|| "Unknown todo".into())
-    })
+async fn get(todos: Todos, id: u32) -> Result<Todo, String> {
+    todos
+        .read()
+        .await
+        .iter()
+        .find(|t| t.id == id)
+        .cloned()
+        .ok_or_else(|| "Unknown todo".into())
 }
 
-fn list() -> Query<bool, Vec<Todo>> {
-    Procedure::builder::<String>().query(|todos: Todos, done| async move {
-        Ok(todos
-            .read()
-            .await
-            .iter()
-            .filter(|t| t.done == done)
-            .cloned()
-            .collect())
-    })
+async fn list(todos: Todos, done: bool) -> Result<Vec<Todo>, String> {
+    Ok(todos
+        .read()
+        .await
+        .iter()
+        .filter(|t| t.done == done)
+        .cloned()
+        .collect())
 }
 
-fn complete() -> Mutation<Todos, u32, (), String> {
-    Procedure::builder::<String>()
-        .mutation_with_invalidation(|todos: Todos, id, changes| async move {
-            let mut todos = todos.write().await;
-            let todo = todos
-                .iter_mut()
-                .find(|t| t.id == id)
-                .ok_or("Unknown todo")?;
-
-            // Only this detail changed, but the todo moved between both lists.
-            changes.invalidate(get.at(id)).map_err(|e| e.to_string())?;
-            todo.done = true;
-            Ok(())
-        })
-        .invalidates_all(list)
+async fn complete(todos: Todos, id: u32, changes: Invalidator) -> Result<(), String> {
+    let mut todos = todos.write().await;
+    let todo = todos
+        .iter_mut()
+        .find(|t| t.id == id)
+        .ok_or("Unknown todo")?;
+    // Only this detail changed, but the todo moved between both lists.
+    changes.invalidate(get, id).map_err(|e| e.to_string())?;
+    todo.done = true;
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() {
     let router = Router::new()
         .single_flight(true)
-        .register("get", get)
-        .register("list", list)
-        .register("complete", complete);
+        .query("get", get)
+        .query("list", list)
+        .procedure("complete", mutation(complete).invalidates_all(list));
     let (procedures, types) = Router::new().nest("todos", router).build().unwrap();
     rspc::Typescript::default()
         .export_to(concat!(env!("CARGO_MANIFEST_DIR"), "/bindings.ts"), &types)

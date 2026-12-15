@@ -53,12 +53,8 @@ pub fn mount() -> rspc::Router<()> {
         .procedure("streaming", {
             <BaseProcedure>::builder()
                 .with(rspc_binario::binario())
-                .query(|_, input: Input| async move {
-                    Ok(rspc::Stream(futures::stream::iter([
-                        input.clone(),
-                        input.clone(),
-                        input,
-                    ])))
+                .subscription(|_, input: Input| async move {
+                    Ok(futures::stream::iter([input.clone(), input.clone(), input]))
                 })
         })
 }

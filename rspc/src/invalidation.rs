@@ -1,14 +1,13 @@
-use std::{fmt, marker::PhantomData};
+use std::fmt;
 
 use rspc_procedure::Invalidation;
 use serde::Serialize;
 
-use crate::{Call, ProcedureMeta, ProcedureRef, Query};
+use crate::{ProcedureMeta, ProcedureRef, ProcedureTarget, QueryKind};
 
 /// A mutation-local collection of typed invalidation hints for the calling client.
-pub struct Invalidator<C> {
+pub struct Invalidator {
     meta: ProcedureMeta,
-    marker: PhantomData<fn(C) -> C>,
 }
 
 #[derive(Debug)]
@@ -22,7 +21,7 @@ impl fmt::Display for InvalidationError {
         match self {
             Self::Unregistered(name) => write!(
                 f,
-                "unregistered query {name}, mount the factory with Router::register"
+                "unregistered query {name}, use Router::query for a handler or Router::register for a factory"
             ),
             Self::Input(err) => write!(f, "cannot serialize query input: {err}"),
         }
@@ -31,34 +30,43 @@ impl fmt::Display for InvalidationError {
 
 impl std::error::Error for InvalidationError {}
 
-impl<C> Invalidator<C> {
+impl Invalidator {
     pub(crate) fn new(meta: ProcedureMeta) -> Self {
-        Self {
-            meta,
-            marker: PhantomData,
-        }
+        Self { meta }
     }
 
     /// Invalidate one exact query input. Its serialized form must match the client's input.
-    pub fn invalidate<Q, I: Serialize, O, E>(
+    ///
+    /// If propagating errors, queue the hint before committing the write. Only
+    /// successful mutations send hints to the calling client.
+    ///
+    /// ```compile_fail
+    /// async fn get(_: (), id: u32) -> Result<u32, String> { Ok(id) }
+    /// fn wrong(changes: rspc::Invalidator) { let _ = changes.invalidate(get, "1"); }
+    /// ```
+    pub fn invalidate<Q: ProcedureTarget<QueryKind, M>, M>(
         &self,
-        call: Call<Query<Q, I, O, E>>,
-    ) -> Result<(), InvalidationError> {
-        let input = serde_json::to_value(call.input).map_err(InvalidationError::Input)?;
-        self.push(call.procedure, Some(input))
+        query: Q,
+        input: Q::Input,
+    ) -> Result<(), InvalidationError>
+    where
+        Q::Input: Serialize,
+    {
+        let input = serde_json::to_value(input).map_err(InvalidationError::Input)?;
+        self.push(query.into_ref(), Some(input))
     }
 
-    /// Invalidate all inputs of one query, including paginated lists.
-    pub fn invalidate_all<Q, I, O, E>(
+    /// Invalidate every cached input for a query.
+    pub fn invalidate_all<Q: ProcedureTarget<QueryKind, M>, M>(
         &self,
-        query: ProcedureRef<Query<Q, I, O, E>>,
+        query: Q,
     ) -> Result<(), InvalidationError> {
-        self.push(query, None)
+        self.push(query.into_ref(), None)
     }
 
-    fn push<P>(
+    fn push<I, O, E>(
         &self,
-        query: ProcedureRef<P>,
+        query: ProcedureRef<QueryKind, I, O, E>,
         input: Option<serde_json::Value>,
     ) -> Result<(), InvalidationError> {
         let target = query

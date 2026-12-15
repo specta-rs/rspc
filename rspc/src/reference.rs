@@ -20,28 +20,9 @@ pub type Mutation<C, I, O, E> = Procedure<C, I, O, E, MutationKind>;
 pub type Subscription<C, I, O, E> = Procedure<C, I, O, E, SubscriptionKind>;
 
 mod sealed {
-    pub trait Definition {}
     pub trait Unary {}
     pub trait Factory {}
-    impl<F: Fn() -> P, P: super::Definition> Factory for F {}
-}
-
-/// The signature exposed to callers, before input and after output middleware.
-pub trait Definition: sealed::Definition {
-    type Context;
-    type Input;
-    type Output;
-    type Error;
-    type Kind;
-}
-
-impl<C, I, O, E, K> sealed::Definition for Procedure<C, I, O, E, K> {}
-impl<C, I, O, E, K> Definition for Procedure<C, I, O, E, K> {
-    type Context = C;
-    type Input = I;
-    type Output = O;
-    type Error = E;
-    type Kind = K;
+    impl<F: Fn() -> super::Procedure<C, I, O, E, K>, C, I, O, E, K> Factory for F {}
 }
 
 #[diagnostic::on_unimplemented(
@@ -60,15 +41,17 @@ impl Unary for MutationKind {
     const KIND: crate::ProcedureKind = crate::ProcedureKind::Mutation;
 }
 
-/// A factory's identity within this process. Its public path belongs to the built router.
-pub struct ProcedureRef<P> {
+type Invariant<T> = PhantomData<fn(T) -> T>;
+
+/// A procedure's identity within this process. Its public path belongs to the built router.
+pub struct ProcedureRef<K, I, O, E> {
     pub(crate) id: TypeId,
     pub(crate) name: &'static str,
-    marker: PhantomData<fn(P) -> P>,
+    marker: Invariant<(K, I, O, E)>,
 }
 
-impl<P> Copy for ProcedureRef<P> {}
-impl<P> Clone for ProcedureRef<P> {
+impl<K, I, O, E> Copy for ProcedureRef<K, I, O, E> {}
+impl<K, I, O, E> Clone for ProcedureRef<K, I, O, E> {
     fn clone(&self) -> Self {
         *self
     }
@@ -76,13 +59,26 @@ impl<P> Clone for ProcedureRef<P> {
 
 /// An owned input and a typed reference. Constructing it performs no I/O.
 #[must_use = "a call describes a procedure and input without executing it"]
-pub struct Call<P: Definition> {
-    pub procedure: ProcedureRef<P>,
-    pub input: P::Input,
+pub struct Call<K, I, O, E> {
+    pub procedure: ProcedureRef<K, I, O, E>,
+    pub input: I,
 }
 
-impl<P: Definition> ProcedureRef<P> {
-    pub fn at(self, input: P::Input) -> Call<P> {
+impl<K, I, O, E> ProcedureRef<K, I, O, E> {
+    pub(crate) fn named<Id: 'static, F: 'static>() -> Self {
+        // Function pointers of the same signature have the same TypeId. Capturing
+        // closures can also denote different operations with the same type.
+        const {
+            assert!(std::mem::size_of::<F>() == 0, "pass a named handler or factory directly, without coercing to a function pointer or capturing state");
+        }
+        ProcedureRef {
+            id: TypeId::of::<Id>(),
+            name: type_name::<F>(),
+            marker: PhantomData,
+        }
+    }
+
+    pub fn at(self, input: I) -> Call<K, I, O, E> {
         Call {
             procedure: self,
             input,
@@ -107,10 +103,10 @@ impl<P: Definition> ProcedureRef<P> {
 /// ```
 ///
 /// Only queries may be invalidated:
-/// ```compile_fail,E0308
-/// use rspc::{Invalidator, Mutation, ProcedureExt};
+/// ```compile_fail
+/// use rspc::{Invalidator, Mutation};
 /// fn update() -> Mutation<(), u32, String, String> { todo!() }
-/// fn check(changes: Invalidator<()>) { let _ = changes.invalidate(update.at(42)); }
+/// fn check(changes: Invalidator) { let _ = changes.invalidate(update, 42); }
 /// ```
 ///
 /// Function pointers have lost the identity of the original factory:
@@ -125,34 +121,32 @@ impl<P: Definition> ProcedureRef<P> {
     note = "pass the function itself, for example register(\"get\", get), without calling get()"
 )]
 pub trait ProcedureExt: sealed::Factory + Sized + 'static {
-    type Procedure: Definition;
+    type Context;
+    type Input;
+    type Output;
+    type Error;
+    type Kind;
     #[doc(hidden)]
-    fn build_definition(&self) -> Self::Procedure;
+    fn build_definition(&self) -> crate::ErasedProcedure<Self::Context>;
 
-    fn reference(self) -> ProcedureRef<Self::Procedure> {
-        // Function pointers of the same signature have the same TypeId. Capturing
-        // closures can also denote different operations with the same type.
-        const {
-            assert!(std::mem::size_of::<Self>() == 0, "pass a named procedure factory directly, without coercing to a function pointer or capturing state");
-        }
-        ProcedureRef {
-            id: TypeId::of::<Self>(),
-            name: type_name::<Self>(),
-            marker: PhantomData,
-        }
+    fn reference(self) -> ProcedureRef<Self::Kind, Self::Input, Self::Output, Self::Error> {
+        ProcedureRef::named::<Self, Self>()
     }
 
-    fn at(self, input: <Self::Procedure as Definition>::Input) -> Call<Self::Procedure> {
+    fn at(self, input: Self::Input) -> Call<Self::Kind, Self::Input, Self::Output, Self::Error> {
         self.reference().at(input)
     }
 }
 
 #[diagnostic::do_not_recommend]
-impl<F: Fn() -> P + 'static, P: Definition> ProcedureExt for F {
-    type Procedure = P;
-
-    fn build_definition(&self) -> P {
-        self()
+impl<C, I, O, E, K, F: Fn() -> Procedure<C, I, O, E, K> + 'static> ProcedureExt for F {
+    type Context = C;
+    type Input = I;
+    type Output = O;
+    type Error = E;
+    type Kind = K;
+    fn build_definition(&self) -> crate::ErasedProcedure<C> {
+        self().into()
     }
 }
 
@@ -163,7 +157,7 @@ pub(crate) struct Target {
 }
 pub(crate) type Targets = HashMap<TypeId, Target>;
 
-impl<P> ProcedureRef<P> {
+impl<K, I, O, E> ProcedureRef<K, I, O, E> {
     pub(crate) fn target(self, state: &State) -> Option<&Target> {
         state.get::<Targets>()?.get(&self.id)
     }

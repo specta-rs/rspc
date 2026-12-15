@@ -9,9 +9,14 @@ use futures_util::StreamExt;
 /// [subscription builder](crate::ProcedureBuilder::subscription) wraps the
 /// returned stream automatically. Each successful item becomes one event.
 ///
-/// Queries and mutations require exactly one result. A multi-item stream
-/// used as a unary output fails the protocol's cardinality check. Collect
-/// the items into a `Vec` to return a list in one response.
+/// Queries and mutations require exactly one result. Collect the items
+/// into a `Vec` to return a list in one response.
+///
+/// ```compile_fail
+/// let _ = rspc::Procedure::builder::<String>().query(|_: (), _: ()| async {
+///     Ok(rspc::Stream(futures_util::stream::empty::<Result<u32, String>>()))
+/// });
+/// ```
 ///
 /// ```rust
 /// use futures_util::stream;

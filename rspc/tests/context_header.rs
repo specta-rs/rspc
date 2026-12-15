@@ -114,27 +114,82 @@ struct AuthedCtx {
     tag: &'static str,
 }
 
+async fn authenticate(base: BaseCtx, token: AuthToken) -> Result<AuthedCtx, AuthError> {
+    match token.0.as_str() {
+        "expired" => Err(AuthError::Expired),
+        "forbidden" => Err(AuthError::Forbidden),
+        user => Ok(AuthedCtx {
+            user: user.to_string(),
+            tenant: None,
+            tag: base.tag,
+        }),
+    }
+}
+
 fn require_auth() -> Layer<BaseCtx, AuthedCtx, AuthToken, AuthError> {
-    Layer::map(|base: BaseCtx, token: AuthToken| async move {
-        match token.0.as_str() {
-            "expired" => Err(AuthError::Expired),
-            "forbidden" => Err(AuthError::Forbidden),
-            user => Ok(AuthedCtx {
-                user: user.to_string(),
-                tenant: None,
-                tag: base.tag,
-            }),
-        }
-    })
+    Layer::map(authenticate)
+}
+
+async fn tenant(mut ctx: AuthedCtx, header: Option<TenantHeader>) -> Result<AuthedCtx, Infallible> {
+    ctx.tenant = header.map(|h| h.0);
+    Ok(ctx)
 }
 
 fn optional_tenant() -> Layer<AuthedCtx, AuthedCtx, Option<TenantHeader>, Infallible> {
-    Layer::map(
-        |mut ctx: AuthedCtx, tenant: Option<TenantHeader>| async move {
-            ctx.tenant = tenant.map(|t| t.0);
-            Ok(ctx)
-        },
-    )
+    Layer::map(tenant)
+}
+
+#[test]
+fn async_router_middleware_preserves_required_and_optional_headers() {
+    async fn who(ctx: AuthedCtx) -> Result<String, String> {
+        Ok(format!("{}:{}", ctx.user, ctx.tenant.unwrap_or_default()))
+    }
+
+    let (procedures, types) = Router::new()
+        .then(authenticate)
+        .then(tenant)
+        .query("who", who)
+        .build()
+        .expect("valid middleware chain");
+    let info = types
+        .procedures()
+        .into_iter()
+        .next()
+        .expect("registered query");
+    assert_eq!(info.middleware_errors.len(), 1);
+    assert_eq!(info.context_headers.len(), 2);
+
+    let caller = TestCaller::from_procedures(procedures);
+    let call = rspc::query(who);
+    futures_executor::block_on(async {
+        let ctx = BaseCtx::default();
+        assert!(matches!(
+            caller.query(ctx.clone(), who, ()).await,
+            Err(TestError::ContextHeader { status: 401, .. })
+        ));
+        let auth = ("authorization", "Bearer alice");
+        let tenant = ("x-tenant-id", "org_a");
+        assert_eq!(
+            caller
+                .call_with_headers(ctx.clone(), call.at(()), &[auth])
+                .await
+                .expect("optional tenant omitted"),
+            "alice:"
+        );
+        assert_eq!(
+            caller
+                .call_with_headers(ctx.clone(), call.at(()), &[auth, tenant])
+                .await
+                .expect("valid tenant"),
+            "alice:org_a"
+        );
+        assert!(matches!(
+            caller
+                .call_with_headers(ctx, call.at(()), &[("authorization", "Bearer forbidden")])
+                .await,
+            Err(TestError::Middleware { status: 403, .. })
+        ));
+    });
 }
 
 #[test]
@@ -242,7 +297,7 @@ fn layers_context_header_around_and_test_caller() {
 
         // Required header missing -> ContextHeader 401
         let missing = caller
-            .query::<_, String, DomainError>(BaseCtx { tag: "t" }, "profile", &1u32)
+            .query_by_key::<_, String, DomainError>(BaseCtx { tag: "t" }, "profile", &1u32)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -288,7 +343,11 @@ fn layers_context_header_around_and_test_caller() {
 
         // Same key `auth` required on `profile` and optional on `opt_only`: absent returns None!
         let anon: Option<String> = caller
-            .query::<_, Option<String>, serde_json::Value>(BaseCtx::default(), "opt_only", &())
+            .query_by_key::<_, Option<String>, serde_json::Value>(
+                BaseCtx::default(),
+                "opt_only",
+                &(),
+            )
             .await
             .unwrap();
         assert_eq!(anon, None);
@@ -571,7 +630,7 @@ fn router_layers_and_transforms_share_headers_errors_policies_and_factory_identi
     fn edit() -> rspc::Mutation<BaseCtx, (), (), String> {
         Procedure::builder::<String>()
             .mutation_with_invalidation(|_, _, changes| async move {
-                changes.invalidate(profile.at(1)).unwrap();
+                changes.invalidate(profile, 1).unwrap();
                 Ok(())
             })
             .invalidates_all(profile)

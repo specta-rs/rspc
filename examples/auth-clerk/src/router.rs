@@ -6,7 +6,7 @@ use std::{
 };
 
 use futures_util::stream;
-use rspc::{Error, Procedure, ProcedureError, ProcedureExt, ResolverError, Router, Types};
+use rspc::{Error, Invalidator, ProcedureError, ResolverError, Router, Types};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
@@ -69,108 +69,101 @@ pub struct OrgMembersResponse {
     pub members: Vec<String>,
 }
 
-fn profile() -> rspc::Query<AppCtx, (), Profile, AppError> {
-    Procedure::builder::<AppError>()
-        .with(require_clerk_auth())
-        .query(|ctx: AuthedCtx, _: ()| async move {
-            let bio = ctx
-                .bios
-                .read()
-                .ok()
-                .and_then(|map| map.get(&ctx.user.user_id).cloned())
-                .unwrap_or_else(|| "No bio yet".to_string());
-            Ok(Profile {
-                user: ctx.user,
-                bio,
-            })
-        })
+fn authed() -> Router<AppCtx, AuthedCtx> {
+    Router::new().then(require_clerk_auth)
+}
+
+fn organization() -> Router<AppCtx, OrgAuthedCtx> {
+    authed().then(require_clerk_org)
+}
+
+async fn profile(ctx: AuthedCtx) -> Result<Profile, AppError> {
+    let bio = ctx
+        .bios
+        .read()
+        .ok()
+        .and_then(|map| map.get(&ctx.user.user_id).cloned())
+        .unwrap_or_else(|| "No bio yet".to_string());
+    Ok(Profile {
+        user: ctx.user,
+        bio,
+    })
+}
+
+async fn update_bio(
+    ctx: AuthedCtx,
+    bio: String,
+    changes: Invalidator,
+) -> Result<Profile, AppError> {
+    const MAX_LEN: usize = 160;
+    if bio.len() > MAX_LEN {
+        return Err(AppError::BioTooLong {
+            max: MAX_LEN as u32,
+        });
+    }
+    changes
+        .invalidate(profile, ())
+        .expect("profile is registered and unit always serializes");
+    if let Ok(mut map) = ctx.bios.write() {
+        map.insert(ctx.user.user_id.clone(), bio.clone());
+    }
+    Ok(Profile {
+        user: ctx.user,
+        bio,
+    })
+}
+
+async fn notifications(
+    ctx: AuthedCtx,
+    count: u32,
+) -> Result<impl futures_util::Stream<Item = Result<String, AppError>>, AppError> {
+    let user_id = ctx.user.user_id;
+    Ok(stream::iter((0..count).map(move |i| {
+        Ok::<_, AppError>(format!("notification-{i}-for-{user_id}"))
+    })))
+}
+
+async fn members(ctx: OrgAuthedCtx) -> Result<OrgMembersResponse, AppError> {
+    Ok(OrgMembersResponse {
+        org_id: ctx.org_id.clone(),
+        requested_by: ctx.user.user_id.clone(),
+        role: ctx.user.org_role.clone(),
+        members: vec![ctx.user.user_id, format!("teammate@{}", ctx.org_id)],
+    })
+}
+
+async fn feed(ctx: OptionalAuthedCtx) -> Result<FeedResponse, Infallible> {
+    match ctx.user {
+        Some(user) => Ok(FeedResponse {
+            viewer_id: Some(user.user_id.clone()),
+            items: vec![
+                format!("Welcome back, {}", user.user_id),
+                "Pinned announcement".to_string(),
+            ],
+        }),
+        None => Ok(FeedResponse {
+            viewer_id: None,
+            items: vec!["Public announcement".to_string()],
+        }),
+    }
 }
 
 pub fn build_router() -> Router<AppCtx> {
-    let public = Router::<AppCtx>::new().procedure(
-        "health",
-        Procedure::builder::<Infallible>().query(|_ctx: AppCtx, _: ()| async move { Ok("ok") }),
-    );
+    let public = Router::new().query("health", |_: AppCtx| async { Ok::<_, Infallible>("ok") });
+    let me = authed()
+        .query("profile", profile)
+        .mutation("updateBio", update_bio)
+        .subscription("notifications", notifications)
+        .single_flight(true);
 
-    let feed = Router::<AppCtx>::new().procedure(
-        "list",
-        Procedure::builder::<Infallible>()
-            .with(optional_clerk_auth())
-            .query(|ctx: OptionalAuthedCtx, _: ()| async move {
-                match ctx.user {
-                    Some(user) => Ok(FeedResponse {
-                        viewer_id: Some(user.user_id.clone()),
-                        items: vec![
-                            format!("Welcome back, {}", user.user_id),
-                            "Pinned announcement".to_string(),
-                        ],
-                    }),
-                    None => Ok(FeedResponse {
-                        viewer_id: None,
-                        items: vec!["Public announcement".to_string()],
-                    }),
-                }
-            }),
-    );
-
-    let me = Router::<AppCtx>::new()
-        .single_flight(true)
-        .register("profile", profile)
-        .procedure(
-            "updateBio",
-            Procedure::builder::<AppError>()
-                .with(require_clerk_auth())
-                .mutation_with_invalidation(|ctx: AuthedCtx, bio: String, changes| async move {
-                    const MAX_LEN: usize = 160;
-                    if bio.len() > MAX_LEN {
-                        return Err(AppError::BioTooLong {
-                            max: MAX_LEN as u32,
-                        });
-                    }
-                    changes
-                        .invalidate(profile.at(()))
-                        .expect("profile is registered and unit always serializes");
-                    if let Ok(mut map) = ctx.bios.write() {
-                        map.insert(ctx.user.user_id.clone(), bio.clone());
-                    }
-                    Ok(Profile {
-                        user: ctx.user,
-                        bio,
-                    })
-                }),
-        )
-        .procedure(
-            "notifications",
-            Procedure::builder::<AppError>()
-                .with(require_clerk_auth())
-                .subscription(|ctx: AuthedCtx, count: u32| async move {
-                    let user_id = ctx.user.user_id;
-                    Ok(stream::iter((0..count).map(move |i| {
-                        Ok::<_, AppError>(format!("notification-{i}-for-{user_id}"))
-                    })))
-                }),
-        );
-
-    let org = Router::<AppCtx>::new().procedure(
-        "members",
-        Procedure::builder::<AppError>()
-            .with(require_clerk_auth())
-            .with(require_clerk_org())
-            .query(|ctx: OrgAuthedCtx, _: ()| async move {
-                Ok(OrgMembersResponse {
-                    org_id: ctx.org_id.clone(),
-                    requested_by: ctx.user.user_id.clone(),
-                    role: ctx.user.org_role.clone(),
-                    members: vec![ctx.user.user_id, format!("teammate@{}", ctx.org_id)],
-                })
-            }),
-    );
-
-    Router::<AppCtx>::new()
+    Router::new()
         .nest("public", public)
-        .nest("feed", feed)
+        .nest(
+            "feed",
+            Router::new().then(optional_clerk_auth).query("list", feed),
+        )
         .nest("me", me)
-        .nest("org", org)
+        .nest("org", organization().query("members", members))
 }
 
 pub fn export_bindings(path: impl AsRef<Path>, types: &Types) -> Result<(), String> {

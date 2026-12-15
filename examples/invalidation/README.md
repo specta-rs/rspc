@@ -18,11 +18,11 @@ It keeps the first todo active with a `QueryObserver` and calls
 
 | Rust target | What the client observes |
 | --- | --- |
-| `get.at(1)` | The mutation response includes the updated todo 1. Todo 2 stays fresh. |
+| `changes.invalidate(get, 1)` | The mutation response includes the updated todo 1. Todo 2 stays fresh. |
 | `.invalidates_all(list)` | Both the open and completed lists become stale. On the next read, todo 1 has moved from open to completed. |
 
 The router checks the declared list target at build time. Keep conditional or
-input-specific hints in the handler with `mutation_with_invalidation`.
+input-specific hints in the handler by taking a final `changes: Invalidator` argument.
 
 The second write runs with only the open list mounted. The response carries
 that filtered list. The completed list and second detail become stale.

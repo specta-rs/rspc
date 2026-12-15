@@ -65,11 +65,14 @@ fn router_tracing_enters_each_poll_without_debug_bounds() {
             .with(tracing);
         let caller = TestCaller::new(router).unwrap();
         let reply: Quiet =
-            futures_executor::block_on(caller.query::<_, _, String>((), "echo", &Quiet(4)))
+            futures_executor::block_on(caller.query_by_key::<_, _, String>((), "echo", &Quiet(4)))
                 .unwrap();
         assert_eq!(reply.0, 4);
-        let end =
-            futures_executor::block_on(caller.subscription::<_, Quiet, String>((), "ticks", &()));
+        let end = futures_executor::block_on(caller.subscription_by_key::<_, Quiet, String>(
+            (),
+            "ticks",
+            &(),
+        ));
         assert!(matches!(end, Err(rspc::TestError::Domain(_))));
         assert!(tracing::Span::current().is_none());
     });

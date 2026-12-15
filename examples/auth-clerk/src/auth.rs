@@ -10,9 +10,7 @@ use jsonwebtoken::{
     jwk::{Jwk, JwkSet},
     Algorithm, DecodingKey, Validation,
 };
-use rspc::{
-    middleware::Layer, ContextHeader, ContextHeaderError, Error, ProcedureError, ResolverError,
-};
+use rspc::{ContextHeader, ContextHeaderError, Error, ProcedureError, ResolverError};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tokio::sync::{Mutex, RwLock};
@@ -231,44 +229,39 @@ impl ClerkVerifier {
     }
 }
 
-/// Requires a verified Clerk session JWT (`String -> ClerkUser`).
-/// Reusable across any query, mutation, or subscription regardless of its domain error `TError`.
-pub fn require_clerk_auth() -> Layer<AppCtx, AuthedCtx, ClerkSessionToken, ClerkAuthError> {
-    Layer::map(|ctx: AppCtx, token: ClerkSessionToken| async move {
-        let user = ctx.verifier.verify(&token.0).await?;
-        Ok(AuthedCtx {
-            user,
-            bios: ctx.bios,
-        })
+/// Verify the required session before exposing the user to handlers.
+pub async fn require_clerk_auth(
+    ctx: AppCtx,
+    token: ClerkSessionToken,
+) -> Result<AuthedCtx, ClerkAuthError> {
+    let user = ctx.verifier.verify(&token.0).await?;
+    Ok(AuthedCtx {
+        user,
+        bios: ctx.bios,
     })
 }
 
-/// Accepts an optional Clerk session JWT:
-/// - Absent `authorization` header -> `user: None`
-/// - Malformed `authorization` header -> `401 ContextHeader`
-/// - Present but expired/invalid JWT -> `401 ClerkAuthError`
-pub fn optional_clerk_auth(
-) -> Layer<AppCtx, OptionalAuthedCtx, Option<ClerkSessionToken>, ClerkAuthError> {
-    Layer::map(|ctx: AppCtx, token: Option<ClerkSessionToken>| async move {
-        let user = match token {
-            Some(tok) => Some(ctx.verifier.verify(&tok.0).await?),
-            None => None,
-        };
-        Ok(OptionalAuthedCtx { user })
-    })
+/// Accept an absent token. A malformed or invalid token still fails the request.
+pub async fn optional_clerk_auth(
+    ctx: AppCtx,
+    token: Option<ClerkSessionToken>,
+) -> Result<OptionalAuthedCtx, ClerkAuthError> {
+    let user = match token {
+        Some(tok) => Some(ctx.verifier.verify(&tok.0).await?),
+        None => None,
+    };
+    Ok(OptionalAuthedCtx { user })
 }
 
-/// Composable second layer requiring an active Clerk Organization on the verified session.
-pub fn require_clerk_org() -> Layer<AuthedCtx, OrgAuthedCtx, (), ClerkAuthError> {
-    Layer::map(|ctx: AuthedCtx, ()| async move {
-        let org_id = ctx
-            .user
-            .org_id
-            .clone()
-            .ok_or(ClerkAuthError::OrganizationRequired)?;
-        Ok(OrgAuthedCtx {
-            user: ctx.user,
-            org_id,
-        })
+/// Require an active organization on the already verified session.
+pub async fn require_clerk_org(ctx: AuthedCtx) -> Result<OrgAuthedCtx, ClerkAuthError> {
+    let org_id = ctx
+        .user
+        .org_id
+        .clone()
+        .ok_or(ClerkAuthError::OrganizationRequired)?;
+    Ok(OrgAuthedCtx {
+        user: ctx.user,
+        org_id,
     })
 }

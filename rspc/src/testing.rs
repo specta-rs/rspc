@@ -16,8 +16,8 @@ use rspc_protocol::{format_panic, Call as ProtocolCall, Frame, Outcome};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 use crate::{
-    Call, Definition, Invalidation, Mutation, ProcedureRef, Router, RouterBuildError, Subscription,
-    Unary,
+    Call, Invalidation, MutationKind, ProcedureRef, ProcedureTarget, QueryKind, Router,
+    RouterBuildError, SubscriptionKind, Unary,
 };
 
 /// Error returned by [`TestCaller`] when invoking a procedure in tests.
@@ -116,7 +116,9 @@ impl<TCtx> Clone for TestCaller<TCtx> {
 
 impl<TCtx> TestCaller<TCtx> {
     /// Build a [`Router`] and wrap its [`Procedures`] in a [`TestCaller`].
-    pub fn new<const L: bool>(router: Router<TCtx, L>) -> Result<Self, Vec<RouterBuildError>>
+    pub fn new<I, const CLOSED: bool>(
+        router: Router<TCtx, I, CLOSED>,
+    ) -> Result<Self, Vec<RouterBuildError>>
     where
         TCtx: 'static,
     {
@@ -135,47 +137,37 @@ impl<TCtx> TestCaller<TCtx> {
     }
 
     /// Execute a registered query or mutation through its complete middleware pipeline.
-    pub async fn call<P>(&self, ctx: TCtx, call: Call<P>) -> Result<P::Output, TestError<P::Error>>
-    where
-        P: Definition,
-        P::Kind: Unary,
-        P::Input: Serialize,
-        P::Output: DeserializeOwned,
-        P::Error: DeserializeOwned,
-    {
+    pub async fn call<K: Unary, I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+        &self,
+        ctx: TCtx,
+        call: Call<K, I, O, E>,
+    ) -> Result<O, TestError<E>> {
         self.call_with_headers(ctx, call, &[]).await
     }
 
     /// Like [Self::call], with explicit headers for the context pipeline.
-    pub async fn call_with_headers<P>(
-        &self,
-        ctx: TCtx,
-        call: Call<P>,
-        headers: &[(&str, &str)],
-    ) -> Result<P::Output, TestError<P::Error>>
-    where
-        P: Definition,
-        P::Kind: Unary,
-        P::Input: Serialize,
-        P::Output: DeserializeOwned,
-        P::Error: DeserializeOwned,
-    {
-        let key = self.registered_key(call.procedure)?;
-        self.call_unary(ctx, P::Kind::KIND, key, &call.input, headers)
-            .await
-    }
-
-    /// Execute a mutation and inspect the hints that would accompany its success response.
-    /// Pass an empty slice for a mutation without context headers.
-    pub async fn call_with_invalidations<
-        C,
+    pub async fn call_with_headers<
+        K: Unary,
         I: Serialize,
         O: DeserializeOwned,
         E: DeserializeOwned,
     >(
         &self,
         ctx: TCtx,
-        call: Call<Mutation<C, I, O, E>>,
+        call: Call<K, I, O, E>,
+        headers: &[(&str, &str)],
+    ) -> Result<O, TestError<E>> {
+        let key = self.registered_key(call.procedure)?;
+        self.call_unary(ctx, K::KIND, key, &call.input, headers)
+            .await
+    }
+
+    /// Execute a mutation and inspect the hints that would accompany its success response.
+    /// Pass an empty slice for a mutation without context headers.
+    pub async fn call_with_invalidations<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+        &self,
+        ctx: TCtx,
+        call: Call<MutationKind, I, O, E>,
         headers: &[(&str, &str)],
     ) -> Result<(O, Vec<Invalidation>), TestError<E>> {
         let key = self.registered_key(call.procedure)?;
@@ -184,27 +176,72 @@ impl<TCtx> TestCaller<TCtx> {
             .await
     }
 
-    fn registered_key<P, E>(&self, procedure: ProcedureRef<P>) -> Result<&str, TestError<E>> {
-        procedure.key(self.procedures.state()).ok_or_else(|| {
-            TestError::NotFound(format!(
-                "{} (mount the factory with Router::register)",
-                procedure.name
-            ))
-        })
+    fn registered_key<K, I, O, E>(
+        &self,
+        procedure: ProcedureRef<K, I, O, E>,
+    ) -> Result<&str, TestError<E>> {
+        procedure
+            .key(self.procedures.state())
+            .ok_or_else(|| TestError::NotFound(procedure.name.to_owned()))
     }
 
     /// Collect all items of a finite registered subscription.
-    pub async fn collect<C, I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+    pub async fn collect<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
-        call: Call<Subscription<C, I, O, E>>,
+        call: Call<SubscriptionKind, I, O, E>,
     ) -> Result<Vec<O>, TestError<E>> {
         let key = self.registered_key(call.procedure)?;
-        self.subscription(ctx, key, &call.input).await
+        self.subscription_by_key(ctx, key, &call.input).await
     }
 
-    /// Execute a `query` procedure with typed JSON-roundtripped input, output, and domain error.
-    pub async fn query<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+    /// Execute a registered query through its middleware pipeline.
+    pub async fn query<T: ProcedureTarget<QueryKind, M>, M>(
+        &self,
+        ctx: TCtx,
+        target: T,
+        input: T::Input,
+    ) -> Result<T::Output, TestError<T::Error>>
+    where
+        T::Input: Serialize,
+        T::Output: DeserializeOwned,
+        T::Error: DeserializeOwned,
+    {
+        self.call(ctx, target.into_ref().at(input)).await
+    }
+
+    /// Execute a registered mutation through its middleware pipeline.
+    pub async fn mutation<T: ProcedureTarget<MutationKind, M>, M>(
+        &self,
+        ctx: TCtx,
+        target: T,
+        input: T::Input,
+    ) -> Result<T::Output, TestError<T::Error>>
+    where
+        T::Input: Serialize,
+        T::Output: DeserializeOwned,
+        T::Error: DeserializeOwned,
+    {
+        self.call(ctx, target.into_ref().at(input)).await
+    }
+
+    /// Execute a registered subscription through its middleware pipeline.
+    pub async fn subscription<T: ProcedureTarget<SubscriptionKind, M>, M>(
+        &self,
+        ctx: TCtx,
+        target: T,
+        input: T::Input,
+    ) -> Result<Vec<T::Output>, TestError<T::Error>>
+    where
+        T::Input: Serialize,
+        T::Output: DeserializeOwned,
+        T::Error: DeserializeOwned,
+    {
+        self.collect(ctx, target.into_ref().at(input)).await
+    }
+
+    /// Call a query by path, including anonymous handlers and malformed inputs.
+    pub async fn query_by_key<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
         key: &str,
@@ -227,7 +264,7 @@ impl<TCtx> TestCaller<TCtx> {
     }
 
     /// Execute a `mutation` procedure with typed JSON-roundtripped input, output, and domain error.
-    pub async fn mutation<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+    pub async fn mutation_by_key<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
         key: &str,
@@ -251,7 +288,7 @@ impl<TCtx> TestCaller<TCtx> {
 
     /// Execute a `subscription` procedure and collect every `ok` item until clean end-of-stream
     /// or the first terminal error.
-    pub async fn subscription<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+    pub async fn subscription_by_key<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
         key: &str,
