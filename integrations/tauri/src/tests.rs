@@ -7,7 +7,7 @@ use axum::{
 use rspc::{middleware::Layer, Procedure, ProcedureExt, Router, TestCaller, TestError};
 use serde_json::{json, Value};
 use std::sync::mpsc;
-use tauri::{ipc::Channel, test::mock_app};
+use tauri::test::mock_app;
 use tower::ServiceExt;
 
 fn get() -> rspc::Query<(), (), u32, String> {
@@ -62,13 +62,7 @@ fn same_router_over_axum_tauri_and_test_caller() {
         .build()
         .unwrap();
     let window = webview.as_ref().window();
-    let handler = Arc::new(RpcHandler {
-        procedures,
-        ctx_fn: |_| (),
-        subscriptions: Mutex::default(),
-        supervised_limit: Arc::new(ConcurrencyLimiter::new(1)),
-        phantom: Default::default(),
-    });
+    let handler = Arc::new(RpcHandler::new(procedures, |_| (), 1));
     let ipc = |path: &str, kind: &str| {
         let (tx, rx) = mpsc::channel();
         let channel = Channel::new(move |body| {
@@ -79,10 +73,7 @@ fn same_router_over_axum_tauri_and_test_caller() {
             json!({"method":"requestV3","params":{"kind":kind,"path":path,"input":null}}),
         )
         .unwrap();
-        match handler
-            .clone()
-            .handle_rpc_impl(window.clone(), channel, req)
-        {
+        match handler.clone().handle_rpc(window.clone(), channel, req) {
             CommandResult::Started => {
                 let mut frames = Vec::new();
                 loop {
