@@ -8,6 +8,7 @@ use crate::{procedure::ProcedureType, ProcedureKind, State};
 pub struct ErasedProcedure<TCtx> {
     pub(crate) factory: Option<(std::any::TypeId, Location<'static>)>,
     pub(crate) invalidates: bool,
+    pub(crate) families: Vec<(std::any::TypeId, &'static str, Location<'static>)>,
     pub(crate) setup: Vec<super::SetupHook>,
     pub(crate) location: Location<'static>,
     pub(crate) kind: ProcedureKind,
@@ -18,7 +19,7 @@ pub struct ErasedProcedure<TCtx> {
             Cow<'static, str>,
             Arc<State>,
             &mut SpectaTypes,
-            bool,
+            Option<Vec<rspc_procedure::Invalidation>>,
             Vec<RegisteredContextHeader>,
         ) -> (rspc_procedure::Procedure<TCtx>, ProcedureType),
     >,

@@ -323,6 +323,19 @@ impl<TCtx> Router<TCtx> {
             }
         }
 
+        for (path, procedure) in &self.procedures {
+            for &(id, target, location) in &procedure.families {
+                if !targets.contains_key(&id) {
+                    self.errors
+                        .push(RouterBuildError::UnregisteredInvalidationTarget {
+                            path: path.clone(),
+                            target,
+                            location,
+                        });
+                }
+            }
+        }
+
         validate_router_context_headers(&self.procedures, &mut self.errors);
 
         if !self.errors.is_empty() {
@@ -368,7 +381,20 @@ impl<TCtx> Router<TCtx> {
                     full_key.clone(),
                     state.clone(),
                     &mut self.types,
-                    p.invalidates,
+                    p.invalidates.then(|| {
+                        p.families
+                            .into_iter()
+                            .map(|(id, _, _)| {
+                                let targets = state
+                                    .get::<crate::reference::Targets>()
+                                    .expect("validated query targets");
+                                rspc_procedure::Invalidation {
+                                    path: targets[&id].path.clone(),
+                                    input: None,
+                                }
+                            })
+                            .collect()
+                    }),
                     p.context_headers,
                 );
                 ty.single_flight = policy.single_flight == Some(true);
@@ -534,6 +560,12 @@ fn validate_router_context_headers<TCtx>(
 /// Error returned by [`Router::build`] when procedure keys or context header declarations are invalid.
 #[derive(Clone, PartialEq, Eq)]
 pub enum RouterBuildError {
+    /// A mutation declares a query that was never registered in this router.
+    UnregisteredInvalidationTarget {
+        path: Vec<Cow<'static, str>>,
+        target: &'static str,
+        location: Location<'static>,
+    },
     /// A named factory must have exactly one path in a built router.
     DuplicateFactory {
         path: Vec<Cow<'static, str>>,
@@ -565,7 +597,8 @@ pub enum RouterBuildError {
 impl RouterBuildError {
     fn with_prefix(mut self, prefix: Cow<'static, str>) -> Self {
         let path = match &mut self {
-            Self::DuplicateFactory { path, .. }
+            Self::UnregisteredInvalidationTarget { path, .. }
+            | Self::DuplicateFactory { path, .. }
             | Self::DuplicateProcedureKey { path, .. }
             | Self::InvalidProcedureKey { path, .. }
             | Self::InvalidContextHeader { path, .. } => path,
@@ -578,6 +611,9 @@ impl RouterBuildError {
 impl fmt::Debug for RouterBuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UnregisteredInvalidationTarget { path, target, location } => write!(
+                f, "Mutation '{}' invalidates unregistered query {target} at {location}. Mount the query with Router::register.", path.join(".")
+            ),
             Self::DuplicateFactory {
                 path,
                 other,
