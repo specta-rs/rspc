@@ -534,3 +534,136 @@ fn typescript_export_emits_context_middleware_error_headers_and_source_maps() {
     assert!(!plain.contains("contextHeaders"));
     assert!(!plain.contains("middlewareError"));
 }
+
+#[test]
+fn router_layers_and_transforms_share_headers_errors_policies_and_factory_identity() {
+    use rspc::ProcedureExt;
+    fn profile() -> rspc::Query<AuthedCtx, u32, String, DomainError> {
+        Procedure::builder::<DomainError>()
+            .with(Layer::transform(
+                |ctx: AuthedCtx, id: u32, next| async move {
+                    let result = next.exec(ctx, id + 1).await?;
+                    Ok(result.map(|name: String| format!("user:{name}")))
+                },
+            ))
+            .with(optional_tenant())
+            .with(Layer::validate(|id: &u32| {
+                if *id == 2 {
+                    return Err(RateLimitError {
+                        retry_after_secs: 1,
+                        internal_bucket: "private".into(),
+                    });
+                }
+                Ok(())
+            }))
+            .query(|ctx, id| async move {
+                if id == 3 {
+                    return Err(DomainError::NotFound);
+                }
+                Ok(format!(
+                    "{}:{}:{id}",
+                    ctx.user,
+                    ctx.tenant.unwrap_or_default()
+                ))
+            })
+            .response_limit(None)
+    }
+    fn edit() -> rspc::Mutation<BaseCtx, (), (), String> {
+        Procedure::builder::<String>()
+            .mutation_with_invalidation(|_, _, changes| async move {
+                changes.invalidate(profile.at(1)).unwrap();
+                Ok(())
+            })
+            .invalidates_all(profile)
+    }
+    let private = Router::new()
+        .response_limit(Some(32))
+        .register("profile", profile)
+        .procedure(
+            "other",
+            Procedure::builder::<String>().query(|_: AuthedCtx, _: ()| async { Ok(()) }),
+        )
+        .with(|| require_auth().setup(|_, meta| assert!(meta.name().starts_with("private."))))
+        .with(|| Layer::<BaseCtx>::map(|ctx, _| async move { Ok(ctx) }));
+    let (procedures, types) = Router::new()
+        .register("edit", edit)
+        .nest("private", private)
+        .build()
+        .unwrap();
+    let info = types
+        .procedures()
+        .into_iter()
+        .find(|p| p.key == "private.profile")
+        .unwrap();
+    assert_eq!(info.middleware_errors.len(), 2);
+    assert_eq!(info.context_headers.len(), 2);
+    assert_eq!(
+        procedures
+            .get("private.profile")
+            .unwrap()
+            .policy()
+            .response_limit,
+        Some(None)
+    );
+    assert_eq!(
+        procedures
+            .get("private.other")
+            .unwrap()
+            .policy()
+            .response_limit,
+        Some(Some(32))
+    );
+    #[cfg(feature = "typescript")]
+    {
+        let ts = rspc::Typescript::default().export(&types).unwrap();
+        assert!(
+            ts.contains("middlewareError: AuthError | RateLimitError"),
+            "{ts}"
+        );
+    }
+    let caller = TestCaller::from_procedures(procedures);
+    futures_executor::block_on(async {
+        let ctx = BaseCtx::default();
+        let headers = [("authorization", "Bearer alice"), ("x-tenant-id", "org_a")];
+        assert_eq!(
+            caller
+                .call_with_headers(ctx.clone(), profile.at(0), &headers)
+                .await
+                .unwrap(),
+            "user:alice:org_a:1"
+        );
+        assert!(matches!(
+            caller.call(ctx.clone(), profile.at(0)).await,
+            Err(TestError::ContextHeader { status: 401, .. })
+        ));
+        assert!(matches!(
+            caller
+                .call_with_headers(
+                    ctx.clone(),
+                    profile.at(0),
+                    &[("authorization", "Bearer forbidden")]
+                )
+                .await,
+            Err(TestError::Middleware { status: 403, .. })
+        ));
+        assert!(matches!(
+            caller
+                .call_with_headers(ctx.clone(), profile.at(1), &headers)
+                .await,
+            Err(TestError::Middleware { status: 429, .. })
+        ));
+        assert!(matches!(
+            caller
+                .call_with_headers(ctx.clone(), profile.at(2), &headers)
+                .await,
+            Err(TestError::Domain(DomainError::NotFound))
+        ));
+        let (_, hints) = caller
+            .call_with_invalidations(ctx, edit.at(()), &[])
+            .await
+            .unwrap();
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].path, ["private", "profile"]);
+        assert!(hints[0].input.is_none());
+    });
+}

@@ -1,7 +1,9 @@
 use std::{fmt, future::Future, marker::PhantomData, sync::Arc, time::Duration};
 
 use crate::{
-    middleware::{CallError, CallHandler, IntoMiddleware, LayersOpen, MiddlewareErrorTypeFn},
+    middleware::{
+        CallHandler, DownstreamError, IntoMiddleware, LayerOutput, MiddlewareErrorTypeFn,
+    },
     Error, Procedure,
 };
 
@@ -10,39 +12,31 @@ use super::{ErasedProcedure, ProcedureKind, ProcedureMeta, SetupHook};
 use futures_util::{FutureExt, Stream};
 use rspc_procedure::{RegisteredContextHeader, State};
 
-// TODO: Document the generics like `Middleware`. What order should they be in?
-pub struct ProcedureBuilder<
-    TError,
-    TBaseCtx,
-    TCtx,
-    TBaseInput,
-    TInput,
-    TBaseResult,
-    TResult,
-    TStage = LayersOpen,
-> {
+/// Each layer can change the context, input and result seen by the next layer.
+/// The base types stay fixed for dispatch and generated bindings.
+pub struct ProcedureBuilder<TError, TBaseCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult> {
     pub(crate) build: Box<
         dyn FnOnce(
             ProcedureKind,
             Vec<SetupHook>,
             Vec<RegisteredContextHeader>,
             Vec<MiddlewareErrorTypeFn>,
-            CallHandler<TError, TCtx, TInput, TResult>,
+            CallHandler<TCtx, TInput, TResult>,
         ) -> ErasedProcedure<TBaseCtx>,
     >,
-    pub(crate) phantom: PhantomData<(TBaseInput, TBaseResult, TStage)>,
+    pub(crate) phantom: PhantomData<(TBaseInput, TBaseResult, TError)>,
 }
 
-impl<TBaseCtx, TError, TCtx, TBaseInput, TInput, TBaseResult, TResult, TStage> fmt::Debug
-    for ProcedureBuilder<TError, TBaseCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult, TStage>
+impl<TBaseCtx, TError, TCtx, TBaseInput, TInput, TBaseResult, TResult> fmt::Debug
+    for ProcedureBuilder<TError, TBaseCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult>
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Procedure").finish()
     }
 }
 
-impl<TRootCtx, TCtx, TError, TBaseInput, TInput, TBaseResult, TResult, TStage>
-    ProcedureBuilder<TError, TRootCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult, TStage>
+impl<TRootCtx, TCtx, TError, TBaseInput, TInput, TBaseResult, TResult>
+    ProcedureBuilder<TError, TRootCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult>
 where
     TError: Error,
     TRootCtx: 'static,
@@ -51,23 +45,13 @@ where
     TBaseInput: 'static,
     TResult: 'static,
     TBaseResult: 'static,
-    TStage: 'static,
 {
     pub fn with<
-        M: IntoMiddleware<TError, TRootCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult, TStage>,
+        M: IntoMiddleware<TError, TRootCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult>,
     >(
         self,
         mw: M,
-    ) -> ProcedureBuilder<
-        TError,
-        TRootCtx,
-        M::TNextCtx,
-        TBaseInput,
-        M::I,
-        TBaseResult,
-        M::R,
-        M::NextStage,
-    > {
+    ) -> ProcedureBuilder<TError, TRootCtx, M::TNextCtx, TBaseInput, M::I, TBaseResult, M::R> {
         mw.build(self)
     }
 
@@ -189,11 +173,11 @@ where
         handler: impl Fn(TCtx, TInput, ProcedureMeta) -> F + Send + Sync + 'static,
     ) -> Procedure<TRootCtx, TBaseInput, TBaseResult, TError, K> {
         self.finish(K::KIND, invalidates, move |ctx, input, meta| {
-            handler(ctx, input, meta).map(|r| r.map_err(CallError::Domain))
+            handler(ctx, input, meta).map(|r| r.map_err(DownstreamError::domain))
         })
     }
 
-    fn finish<O, K, F: Future<Output = Result<TResult, CallError<TError>>> + Send + 'static>(
+    fn finish<O, K, F: Future<Output = Result<TResult, DownstreamError>> + Send + 'static>(
         self,
         kind: ProcedureKind,
         invalidates: bool,
@@ -201,8 +185,9 @@ where
     ) -> Procedure<TRootCtx, TBaseInput, O, TError, K> {
         Procedure {
             build: Box::new(move |setups| {
-                let handler: CallHandler<_, _, _, _> =
-                    Arc::new(move |ctx, input, meta, _| Box::pin(handler(ctx, input, meta)));
+                let handler: CallHandler<_, _, _> = Arc::new(move |ctx, input, meta, _| {
+                    Box::pin(handler(ctx, input, meta).map(|r| r.map(LayerOutput::new)))
+                });
                 let mut procedure = (self.build)(kind, setups, Vec::new(), Vec::new(), handler);
                 procedure.invalidates = invalidates;
                 procedure
@@ -212,17 +197,8 @@ where
     }
 }
 
-impl<TRootCtx, TCtx, TError, TBaseInput, TInput, TBaseResult, TResult, S, TStage>
-    ProcedureBuilder<
-        TError,
-        TRootCtx,
-        TCtx,
-        TBaseInput,
-        TInput,
-        TBaseResult,
-        crate::Stream<S>,
-        TStage,
-    >
+impl<TRootCtx, TCtx, TError, TBaseInput, TInput, TBaseResult, TResult, S>
+    ProcedureBuilder<TError, TRootCtx, TCtx, TBaseInput, TInput, TBaseResult, crate::Stream<S>>
 where
     TError: Error,
     TRootCtx: 'static,
@@ -232,7 +208,6 @@ where
     TResult: 'static,
     TBaseResult: 'static,
     S: Stream<Item = TResult> + 'static,
-    TStage: 'static,
 {
     pub fn subscription<F: Future<Output = Result<S, TError>> + Send + 'static>(
         self,
@@ -247,7 +222,7 @@ where
         TBaseResult: super::ResolverOutput<TError>,
     {
         self.finish(ProcedureKind::Subscription, false, move |ctx, input, _| {
-            handler(ctx, input).map(|r| r.map(crate::Stream).map_err(CallError::Domain))
+            handler(ctx, input).map(|r| r.map(crate::Stream).map_err(DownstreamError::domain))
         })
     }
 }

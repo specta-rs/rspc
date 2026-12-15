@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use rspc::middleware::Middleware;
+use rspc::middleware::{Layer, Transform};
 use serde::{ser::SerializeStruct, Serialize};
 use specta::{
     datatype::{DataType, Field, List, Map, Primitive, Struct},
@@ -17,20 +17,15 @@ use specta::{
 use specta_typescript::Any;
 use validator::{Validate, ValidationErrors};
 
-/// TODO
-pub fn validate<TError, TCtx, TInput, TResult>() -> Middleware<TError, TCtx, TInput, TResult>
+/// Reject invalid inputs with a typed middleware error.
+pub fn validate<TCtx, TInput, TResult>(
+) -> Transform<TCtx, TInput, TResult, TCtx, TInput, TResult, RspcValidatorError>
 where
-    TError: From<RspcValidatorError> + Send + 'static,
     TCtx: Send + 'static,
     TInput: Validate + Send + 'static,
     TResult: Send + 'static,
 {
-    Middleware::new(|ctx, input: TInput, next| async move {
-        match input.validate() {
-            Ok(()) => next.exec(ctx, input).await,
-            Err(err) => Err(RspcValidatorError(err).into()),
-        }
-    })
+    Layer::validate(|input: &TInput| input.validate().map_err(RspcValidatorError))
 }
 
 #[derive(Clone)]
@@ -49,6 +44,12 @@ impl fmt::Display for RspcValidatorError {
 }
 
 impl std::error::Error for RspcValidatorError {}
+
+impl rspc::Error for RspcValidatorError {
+    fn into_procedure_error(self) -> rspc::ProcedureError {
+        rspc::ResolverError::from_value(self).into()
+    }
+}
 
 impl Serialize for RspcValidatorError {
     fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
@@ -105,18 +106,19 @@ mod tests {
     use serde_json::json;
     use validator::{ValidationError, ValidationErrorsKind};
 
-    /// Stand-in for an application error type which carries [`RspcValidatorError`].
-    struct TestError;
-
-    impl rspc::Error for TestError {
-        fn into_procedure_error(self) -> rspc::ProcedureError {
-            unreachable!("TestError is never constructed")
-        }
+    #[derive(serde::Deserialize, Type)]
+    struct Input {
+        name: String,
     }
 
-    impl Type for TestError {
-        fn definition(types: &mut specta::Types) -> DataType {
-            RspcValidatorError::definition(types)
+    impl Validate for Input {
+        fn validate(&self) -> Result<(), ValidationErrors> {
+            if !self.name.is_empty() {
+                return Ok(());
+            }
+            let mut errors = ValidationErrors::new();
+            errors.add("name", ValidationError::new("length"));
+            Err(errors)
         }
     }
 
@@ -124,7 +126,9 @@ mod tests {
         let (_, types) = Router::<()>::new()
             .procedure(
                 "validate",
-                Procedure::builder::<TestError>().query(|_, _: ()| async move { Ok(()) }),
+                Procedure::builder::<String>()
+                    .with(validate())
+                    .query(|_, _: Input| async move { Ok(()) }),
             )
             .build()
             .expect("router should build");
@@ -137,6 +141,7 @@ mod tests {
     #[test]
     fn typescript_type_matches_the_serialized_error() {
         let ts = exported_types();
+        assert!(ts.contains("error: string, middlewareError:"), "{ts}");
 
         assert!(
             ts.contains("\"~rspc.validator\""),

@@ -188,3 +188,62 @@ fn legacy_request_cannot_execute_a_write() {
     )
     .is_err());
 }
+
+#[test]
+fn closing_one_window_drops_its_idle_stream() {
+    use std::time::Duration;
+    let (ready, started) = mpsc::channel();
+    let (dropped, done) = mpsc::channel();
+    struct Guard(mpsc::Sender<()>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    let (procedures, _) = Router::<()>::new()
+        .procedure(
+            "idle",
+            Procedure::builder::<String>()
+                .with(Layer::<()>::around(move |ctx, _, _, next| {
+                    let ready = ready.clone();
+                    let guard = Guard(dropped.clone());
+                    async move {
+                        let reply = next.exec(ctx).await?.hold(guard);
+                        ready.send(()).unwrap();
+                        Ok(reply)
+                    }
+                }))
+                .subscription(|_, _: ()| async {
+                    Ok(futures_util::stream::pending::<Result<u32, String>>())
+                }),
+        )
+        .build()
+        .unwrap();
+    let app = mock_app();
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let handler = Arc::new(RpcHandler {
+        procedures,
+        ctx_fn: |_| (),
+        subscriptions: Mutex::default(),
+        supervised_limit: Arc::new(ConcurrencyLimiter::new(1)),
+        phantom: Default::default(),
+    });
+    let result = handler.clone().handle_rpc_impl(
+        webview.as_ref().window(),
+        Channel::new(|_| panic!("idle stream emitted a frame")),
+        Request::Start {
+            path: "idle".into(),
+            kind: "subscription".into(),
+            input: None,
+        },
+    );
+    assert!(matches!(result, CommandResult::Started));
+    started.recv_timeout(Duration::from_secs(5)).unwrap();
+    handler.disconnect("other");
+    assert_eq!(handler.subscriptions().len(), 1);
+    handler.disconnect("main");
+    done.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(handler.subscriptions().is_empty());
+}

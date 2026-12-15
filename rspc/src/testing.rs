@@ -116,7 +116,10 @@ impl<TCtx> Clone for TestCaller<TCtx> {
 
 impl<TCtx> TestCaller<TCtx> {
     /// Build a [`Router`] and wrap its [`Procedures`] in a [`TestCaller`].
-    pub fn new(router: Router<TCtx>) -> Result<Self, Vec<RouterBuildError>> {
+    pub fn new(router: Router<TCtx>) -> Result<Self, Vec<RouterBuildError>>
+    where
+        TCtx: 'static,
+    {
         let (procedures, _) = router.build()?;
         Ok(Self { procedures })
     }
@@ -134,7 +137,7 @@ impl<TCtx> TestCaller<TCtx> {
     /// Execute a registered query or mutation through its complete middleware pipeline.
     pub async fn call<P>(&self, ctx: TCtx, call: Call<P>) -> Result<P::Output, TestError<P::Error>>
     where
-        P: Definition<Context = TCtx>,
+        P: Definition,
         P::Kind: Unary,
         P::Input: Serialize,
         P::Output: DeserializeOwned,
@@ -151,7 +154,7 @@ impl<TCtx> TestCaller<TCtx> {
         headers: &[(&str, &str)],
     ) -> Result<P::Output, TestError<P::Error>>
     where
-        P: Definition<Context = TCtx>,
+        P: Definition,
         P::Kind: Unary,
         P::Input: Serialize,
         P::Output: DeserializeOwned,
@@ -164,10 +167,15 @@ impl<TCtx> TestCaller<TCtx> {
 
     /// Execute a mutation and inspect the hints that would accompany its success response.
     /// Pass an empty slice for a mutation without context headers.
-    pub async fn call_with_invalidations<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+    pub async fn call_with_invalidations<
+        C,
+        I: Serialize,
+        O: DeserializeOwned,
+        E: DeserializeOwned,
+    >(
         &self,
         ctx: TCtx,
-        call: Call<Mutation<TCtx, I, O, E>>,
+        call: Call<Mutation<C, I, O, E>>,
         headers: &[(&str, &str)],
     ) -> Result<(O, Vec<Invalidation>), TestError<E>> {
         let key = self.registered_key(call.procedure)?;
@@ -186,10 +194,10 @@ impl<TCtx> TestCaller<TCtx> {
     }
 
     /// Collect all items of a finite registered subscription.
-    pub async fn collect<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+    pub async fn collect<C, I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
-        call: Call<Subscription<TCtx, I, O, E>>,
+        call: Call<Subscription<C, I, O, E>>,
     ) -> Result<Vec<O>, TestError<E>> {
         let key = self.registered_key(call.procedure)?;
         self.subscription(ctx, key, &call.input).await

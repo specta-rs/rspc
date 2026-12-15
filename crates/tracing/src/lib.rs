@@ -9,7 +9,10 @@
 
 use std::{fmt, marker::PhantomData, time::Instant};
 
-use rspc::{middleware::Middleware, CallEvent, CallObserver, CallOutcome};
+use rspc::{
+    middleware::{Layer, Transform},
+    CallEvent, CallObserver, CallOutcome, ProcedureKind,
+};
 use tracing::{error, info, warn};
 use tracing_futures::Instrument;
 
@@ -48,11 +51,10 @@ impl TracingConfig {
 }
 
 /// Safe default tracing middleware: opens a structured `rspc.procedure` span with `procedure` and
-/// `kind` fields and records `duration_ms` and `outcome` (`"ok"` / `"domain_error"`), without
+/// `kind` fields and records `duration_ms` and `outcome` for setup or unary execution, without
 /// logging raw input or output payloads.
-pub fn tracing<TError, TCtx, TInput, TResult, M>() -> Middleware<TError, TCtx, TInput, TResult>
+pub fn tracing<TCtx, TInput, TResult, M>() -> Transform<TCtx, TInput, TResult>
 where
-    TError: fmt::Debug + Send + 'static,
     TCtx: Send + 'static,
     TInput: fmt::Debug + Send + 'static,
     TResult: Traceable<M> + Send + 'static,
@@ -62,10 +64,8 @@ where
 
 /// Verbose tracing middleware for local development: logs `input` and `result` in addition to
 /// structured span metadata. Do not attach to procedures handling passwords or tokens.
-pub fn tracing_verbose<TError, TCtx, TInput, TResult, M>(
-) -> Middleware<TError, TCtx, TInput, TResult>
+pub fn tracing_verbose<TCtx, TInput, TResult, M>() -> Transform<TCtx, TInput, TResult>
 where
-    TError: fmt::Debug + Send + 'static,
     TCtx: Send + 'static,
     TInput: fmt::Debug + Send + 'static,
     TResult: Traceable<M> + Send + 'static,
@@ -73,55 +73,73 @@ where
     tracing_with_config(TracingConfig::new().log_inputs(true).log_results(true))
 }
 
-/// Configurable tracing middleware.
-pub fn tracing_with_config<TError, TCtx, TInput, TResult, M>(
+struct StreamTrace {
+    span: tracing::Span,
+    opened: Instant,
+}
+
+impl Drop for StreamTrace {
+    fn drop(&mut self) {
+        info!(parent: &self.span, lifetime_ms = self.opened.elapsed().as_secs_f64()*1000.0, "subscription closed");
+    }
+}
+
+/// Configurable tracing middleware. A subscription keeps the span open
+/// through the last item or cancellation, including idle time.
+pub fn tracing_with_config<TCtx, TInput, TResult, M>(
     config: TracingConfig,
-) -> Middleware<TError, TCtx, TInput, TResult>
+) -> Transform<TCtx, TInput, TResult>
 where
-    TError: fmt::Debug + Send + 'static,
     TCtx: Send + 'static,
     TInput: fmt::Debug + Send + 'static,
     TResult: Traceable<M> + Send + 'static,
 {
-    Middleware::new(move |ctx, input, next| {
-        let key = next.meta().name().to_string();
-        let kind = next.meta().kind().to_string();
-        let span = tracing::info_span!("rspc.procedure", procedure = %key, kind = %kind);
+    Layer::transform(move |ctx, input, next| {
+        let meta = next.meta();
+        let streaming = meta.kind() == ProcedureKind::Subscription;
+        let span =
+            tracing::info_span!("rspc.procedure", procedure = %meta.name(), kind = %meta.kind());
+        let stream_span = streaming.then(|| span.clone());
 
         async move {
             let input_str = config.log_inputs.then(|| format!("{input:?}"));
             let start = Instant::now();
             let result = next.exec(ctx, input).await;
             let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
-            let outcome = if result.is_ok() { "ok" } else { "domain_error" };
+            let outcome = match &result {
+                Ok(_) => "ok",
+                Err(rspc::middleware::LayerError::Downstream(e))
+                    if e.kind() == rspc::middleware::DownstreamErrorKind::Domain =>
+                {
+                    "domain_error"
+                }
+                Err(_) => "middleware_error",
+            };
 
-            match (input_str, config.log_results) {
-                (Some(inp), true) => {
-                    info!(
-                        duration_ms,
-                        outcome,
-                        input = %inp,
-                        result = ?DebugWrapper(&result, PhantomData::<M>),
-                        "procedure completed"
-                    );
-                }
-                (Some(inp), false) => {
-                    info!(duration_ms, outcome, input = %inp, "procedure completed");
-                }
-                (None, true) => {
-                    info!(
-                        duration_ms,
-                        outcome,
-                        result = ?DebugWrapper(&result, PhantomData::<M>),
-                        "procedure completed"
-                    );
-                }
-                (None, false) => {
-                    info!(duration_ms, outcome, "procedure completed");
-                }
+            let message = if streaming {
+                "subscription setup finished"
+            } else {
+                "procedure completed"
+            };
+            let output = config
+                .log_results
+                .then(|| format!("{:?}", DebugWrapper(&result, PhantomData::<M>)));
+            info!(
+                duration_ms,
+                outcome,
+                input = input_str.as_deref(),
+                result = output.as_deref(),
+                "{message}"
+            );
+            match stream_span {
+                Some(span) => result.map(|reply| {
+                    reply.hold(StreamTrace {
+                        span,
+                        opened: Instant::now(),
+                    })
+                }),
+                None => result,
             }
-
-            result
         }
         .instrument(span)
     })
@@ -195,12 +213,15 @@ impl CallObserver for TracingObserver {
     }
 }
 
-struct DebugWrapper<'a, T: Traceable<M>, TErr, M>(&'a Result<T, TErr>, PhantomData<M>);
+struct DebugWrapper<'a, T: Traceable<M>, TErr, M>(
+    &'a Result<rspc::middleware::LayerOutput<T>, TErr>,
+    PhantomData<M>,
+);
 
 impl<T: Traceable<M>, TErr: fmt::Debug, M> fmt::Debug for DebugWrapper<'_, T, TErr, M> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.0 {
-            Ok(v) => v.fmt(f),
+            Ok(v) => v.value().fmt(f),
             Err(e) => write!(f, "{e:?}"),
         }
     }

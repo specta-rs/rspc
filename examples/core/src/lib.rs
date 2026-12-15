@@ -4,7 +4,8 @@ use std::{
 };
 
 use rspc::{
-    middleware::Middleware, Procedure, ProcedureBuilder, ResolverInput, ResolverOutput, Router,
+    middleware::{Layer, Transform},
+    Procedure, ProcedureBuilder, ResolverInput, ResolverOutput, Router,
 };
 use rspc_cache::{cache, cache_ttl, CacheState, Memory};
 use rspc_zer::Zer;
@@ -18,7 +19,6 @@ pub struct MySession {
     name: String,
 }
 
-// `Clone` is only required for usage with Websockets
 #[derive(Clone)]
 pub struct Ctx {}
 
@@ -43,8 +43,6 @@ pub enum DeserializationError {
 pub enum Error {
     #[error("you made a mistake: {0}")]
     Mistake(String),
-    #[error("validation: {0}")]
-    Validator(#[from] rspc_validator::RspcValidatorError),
     #[error("authorization: {0}")]
     Authorization(#[from] rspc_zer::UnauthorizedError), // TODO: This ends up being cringe: `{"type":"Authorization","error":"Unauthorized"}`
     #[error("internal error: {0}")]
@@ -104,7 +102,7 @@ pub fn mount() -> Router<Ctx> {
         })
         .procedure("newstuff2", {
             <BaseProcedure>::builder()
-                .with(Middleware::new(
+                .with(Layer::transform(
                     move |ctx: Ctx, input: (), next| async move {
                         let result = next.exec(ctx, input).await;
                         result
@@ -131,7 +129,7 @@ pub fn mount() -> Router<Ctx> {
         })
         .procedure("sfmPost", {
             <BaseProcedure>::builder()
-                .with(Middleware::new(
+                .with(Layer::transform(
                     move |ctx: Ctx, input: (String, ()), next| async move {
                         let result = next.exec(ctx, input.0).await;
                         result
@@ -203,17 +201,16 @@ pub fn mount() -> Router<Ctx> {
 // TODO: Debug, etc
 pub struct File<T = ()>(T);
 
-pub fn timing_middleware<TError, TCtx, TInput, TResult>(
-) -> Middleware<TError, TCtx, TInput, (TResult, String), TCtx, TInput, TResult>
+pub fn timing_middleware<TCtx, TInput, TResult>(
+) -> Transform<TCtx, TInput, (TResult, String), TCtx, TInput, TResult>
 where
-    TError: Send + 'static,
     TCtx: Send + 'static,
     TInput: Send + 'static,
     TResult: Send + Sync + 'static,
 {
-    Middleware::new(move |ctx: TCtx, input: TInput, next| async move {
+    Layer::transform(move |ctx: TCtx, input: TInput, next| async move {
         let instant = Instant::now();
         let result = next.exec(ctx, input).await?;
-        Ok((result, format!("{:?}", instant.elapsed())))
+        Ok(result.map(|v| (v, format!("{:?}", instant.elapsed()))))
     })
 }

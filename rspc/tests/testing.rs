@@ -233,3 +233,67 @@ fn test_caller_enforces_limits_and_releases_permits_on_cancellation() {
             .unwrap();
     });
 }
+
+#[test]
+fn subscription_guards_survive_setup_and_drop_once_on_end_error_or_cancel() {
+    use rspc::middleware::Layer;
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    struct Guard(Arc<AtomicUsize>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let drops = Arc::new(AtomicUsize::new(0));
+    let guard = drops.clone();
+    let (procedures, _) = Router::<()>::new()
+        .procedure(
+            "events",
+            Procedure::builder::<String>().subscription(|_, fail: bool| async move {
+                let mut items = vec![Ok(1)];
+                if fail {
+                    items.push(Err("closed".to_owned()))
+                }
+                Ok(stream::iter(items))
+            }),
+        )
+        .with(|| {
+            let guard = guard.clone();
+            Layer::<()>::around(move |ctx, _, _, next| {
+                let guard = Guard(guard.clone());
+                async move { Ok(next.exec(ctx).await?.hold(guard)) }
+            })
+        })
+        .build()
+        .unwrap();
+    futures_executor::block_on(async {
+        for (i, end) in [
+            Some(rspc_protocol::Outcome::Done),
+            Some(rspc_protocol::Outcome::Domain),
+            None,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let stream = procedures
+                .get("events")
+                .unwrap()
+                .exec_with_deserializer((), serde_json::json!(i == 1));
+            let mut call = rspc_protocol::Call::new(stream, ProcedureKind::Subscription, None);
+            assert_eq!(
+                call.next_frame().await.unwrap().outcome,
+                rspc_protocol::Outcome::Ok
+            );
+            assert_eq!(drops.load(Ordering::SeqCst), i);
+            if let Some(outcome) = end {
+                assert_eq!(call.next_frame().await.unwrap().outcome, outcome);
+                assert!(call.next_frame().await.is_none());
+            }
+            drop(call);
+            assert_eq!(drops.load(Ordering::SeqCst), i + 1);
+        }
+    });
+}

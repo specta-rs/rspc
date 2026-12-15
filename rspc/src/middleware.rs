@@ -1,12 +1,11 @@
+#![doc = include_str!("../middleware.md")]
+
 mod into_middleware;
 mod layer;
-mod middleware;
-mod next;
+mod transform;
 
 pub use layer::{DownstreamError, DownstreamErrorKind, Layer, LayerError, LayerNext, LayerOutput};
-pub use middleware::Middleware;
-pub use next::Next;
+pub use transform::{Next, Transform};
 
-pub(crate) use into_middleware::{IntoMiddleware, LayersOpen};
-pub(crate) use layer::{CallError, CallHandler, MiddlewareErrorTypeFn};
-pub(crate) use middleware::MiddlewareHandler;
+pub(crate) use into_middleware::IntoMiddleware;
+pub(crate) use layer::{error_type, CallHandler, MiddlewareErrorTypeFn, Root};

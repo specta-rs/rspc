@@ -17,7 +17,7 @@ use axum::{
     Json,
 };
 use futures::StreamExt;
-use rspc::{middleware::Middleware, Extension, Procedure, ResolverInput, Router};
+use rspc::{Extension, Procedure, ResolverInput, Router};
 use serde_json::json;
 
 // TODO: Properly handle inputs from query params

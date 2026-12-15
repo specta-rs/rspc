@@ -9,54 +9,57 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use rspc_procedure::{ParsedContextHeaders, ProcedureError, ResolverError, State};
-use specta::{datatype::DataType, Type, Types as SpectaTypes};
+use specta::{datatype::DataType, Types as SpectaTypes};
 
 use crate::{
     context_header::{ContextHeaderError, FromContextHeader},
     Error, ProcedureMeta,
 };
 
-/// Internal error enum carried through a procedure's [`Layer`] chain so domain errors and
-/// middleware errors remain strictly separated (`PROTOCOL.md` Option 3).
-pub(crate) enum CallError<TError> {
-    Domain(TError),
-    Middleware(ResolverError),
-    ContextHeader(ContextHeaderError),
-}
-
-impl<TError: Error> CallError<TError> {
-    pub(crate) fn into_procedure_error(self) -> ProcedureError {
-        match self {
-            Self::Domain(err) => err.into_procedure_error(),
-            Self::Middleware(err) => ProcedureError::Middleware(err),
-            Self::ContextHeader(err) => ProcedureError::Middleware(
-                ResolverError::from_value(err.message().to_string()).with_status(err.status()),
-            ),
-        }
-    }
-}
-
-pub(crate) type CallHandler<TError, TCtx, TInput, TResult> = Arc<
-    dyn Fn(
-            TCtx,
-            TInput,
-            ProcedureMeta,
-            ParsedContextHeaders,
-        ) -> BoxFuture<'static, Result<TResult, CallError<TError>>>
+pub(crate) type CallResult<T> = Result<LayerOutput<T>, DownstreamError>;
+pub(crate) type CallHandler<C, I, R> = Arc<
+    dyn Fn(C, I, ProcedureMeta, ParsedContextHeaders) -> BoxFuture<'static, CallResult<R>>
         + Send
-        + Sync
-        + 'static,
+        + Sync,
 >;
 
-pub(crate) type MiddlewareErrorTypeFn =
-    Box<dyn FnOnce(&mut SpectaTypes) -> Option<DataType> + 'static>;
+pub(crate) type MiddlewareErrorTypeFn = fn(&mut SpectaTypes) -> Option<DataType>;
 
-/// Opaque success value returned by [`LayerNext::exec`] inside [`Layer::around`].
-///
-/// Only `rspc` can construct a [`LayerOutput`], guaranteeing type safety across arbitrary
-/// query, mutation, and subscription return types.
-pub struct LayerOutput {
-    pub(crate) value: Box<dyn Any + Send>,
+/// A context-only layer can forward a result without knowing its concrete type.
+pub struct Opaque(Box<dyn Any + Send>);
+
+/// A resolver result and resources held until its response stream is dropped.
+/// Transform the value with [Self::map] to preserve downstream guards.
+pub struct LayerOutput<T = Opaque> {
+    pub(crate) value: T,
+    pub(crate) guards: Vec<Box<dyn Send>>,
+}
+
+impl<T> LayerOutput<T> {
+    /// Short-circuit a typed layer, for example on a cache hit.
+    pub fn new(value: T) -> Self {
+        Self {
+            value,
+            guards: Vec::new(),
+        }
+    }
+
+    pub fn value(&self) -> &T {
+        &self.value
+    }
+
+    pub fn map<R>(self, f: impl FnOnce(T) -> R) -> LayerOutput<R> {
+        LayerOutput {
+            value: f(self.value),
+            guards: self.guards,
+        }
+    }
+
+    /// Keep a resource alive across subscription setup, polling and cancellation.
+    pub fn hold(mut self, guard: impl Send + 'static) -> Self {
+        self.guards.push(Box::new(guard));
+        self
+    }
 }
 
 impl fmt::Debug for LayerOutput {
@@ -83,22 +86,33 @@ pub enum DownstreamErrorKind {
 /// unchanged via `?`, or replace it with its own `TErr`, but cannot forge another layer's or
 /// procedure's error type.
 pub struct DownstreamError {
-    pub(crate) inner: Box<dyn Any + Send>,
+    pub(crate) inner: ProcedureError,
     kind: DownstreamErrorKind,
     status: u16,
 }
 
 impl DownstreamError {
-    pub(crate) fn from_call_error<TError: Error + Send>(err: CallError<TError>) -> Self {
-        let (kind, status) = match &err {
-            CallError::Domain(_) => (DownstreamErrorKind::Domain, 422),
-            CallError::Middleware(e) => (DownstreamErrorKind::Middleware, e.status()),
-            CallError::ContextHeader(e) => (DownstreamErrorKind::ContextHeader, e.status()),
-        };
+    pub(crate) fn domain<E: Error>(err: E) -> Self {
         Self {
-            inner: Box::new(err),
-            kind,
-            status,
+            kind: DownstreamErrorKind::Domain,
+            status: 422,
+            inner: err.into_procedure_error(),
+        }
+    }
+    fn header(err: ContextHeaderError) -> Self {
+        Self {
+            kind: DownstreamErrorKind::ContextHeader,
+            status: err.status(),
+            inner: ProcedureError::Middleware(
+                ResolverError::from_value(err.message().to_string()).with_status(err.status()),
+            ),
+        }
+    }
+    fn middleware(err: ResolverError) -> Self {
+        Self {
+            kind: DownstreamErrorKind::Middleware,
+            status: err.status(),
+            inner: ProcedureError::Middleware(err),
         }
     }
 
@@ -177,26 +191,32 @@ type LayerExecFn<TCtx, TNextCtx, THeader, TErr> = Arc<
         + 'static,
 >;
 
+type Signature<C, N, H, E> = fn(C, H) -> Result<N, E>;
+
 /// Typed, procedure-error-independent middleware layer with optional [`crate::ContextHeader`]
-/// extraction and its own typed middleware error `TErr` (`PROTOCOL.md` Option 3).
+/// extraction and its own typed middleware error `TErr`.
 ///
-/// Unlike [`crate::middleware::Middleware`], a [`Layer`] has a concrete return type independent
+/// A [`Layer`] has a concrete return type independent
 /// of procedure input, output, or domain error types — write `pub fn authed() -> Layer<Ctx,
 /// AuthedCtx, AuthToken, AuthError>` once and attach it to any query, mutation, or subscription
 /// via [`crate::ProcedureBuilder::with`].
-pub struct Layer<TCtx, TNextCtx = TCtx, THeader: FromContextHeader = (), TErr: Error = Infallible> {
-    pub(crate) setup: Vec<Box<dyn FnOnce(&mut State, ProcedureMeta) + 'static>>,
-    pub(crate) exec: LayerExecFn<TCtx, TNextCtx, THeader, TErr>,
-    phantom: PhantomData<fn(TCtx, THeader) -> Result<TNextCtx, TErr>>,
+pub struct Layer<C, N = C, H = (), E = Infallible, F = LayerExecFn<C, N, H, E>> {
+    pub(crate) setup: Vec<crate::procedure::SetupHook>,
+    pub(crate) exec: F,
+    pub(crate) phantom: PhantomData<Signature<C, N, H, E>>,
 }
 
-impl<TCtx, TNextCtx, THeader, TErr> fmt::Debug for Layer<TCtx, TNextCtx, THeader, TErr>
-where
-    THeader: FromContextHeader,
-    TErr: Error,
-{
+impl<C, N, H, E, F> fmt::Debug for Layer<C, N, H, E, F> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Layer").finish()
+        f.write_str("Layer(..)")
+    }
+}
+
+impl<C, N, H, E, F> Layer<C, N, H, E, F> {
+    /// Register a setup hook that runs when the router is built. Multiple calls chain in order.
+    pub fn setup(mut self, func: impl FnOnce(&mut State, ProcedureMeta) + 'static) -> Self {
+        self.setup.push(Box::new(func));
+        self
     }
 }
 
@@ -215,18 +235,10 @@ where
         F: Fn(TCtx, THeader) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<TNextCtx, TErr>> + Send + 'static,
     {
-        let func = Arc::new(func);
-        Self {
-            setup: Vec::new(),
-            exec: Arc::new(move |ctx, client, _meta, next| {
-                let func = Arc::clone(&func);
-                Box::pin(async move {
-                    let next_ctx = func(ctx, client).await.map_err(LayerError::Own)?;
-                    next.exec(next_ctx).await.map_err(LayerError::Downstream)
-                })
-            }),
-            phantom: PhantomData,
-        }
+        Self::around(move |ctx, header, _, next| {
+            let mapped = func(ctx, header);
+            async move { Ok(next.exec(mapped.await?).await?) }
+        })
     }
 
     /// Full wrapping form: observe `ProcedureMeta`, call `next.exec(next_ctx).await`, and pass
@@ -236,84 +248,115 @@ where
         F: Fn(TCtx, THeader, ProcedureMeta, LayerNext<TNextCtx>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<LayerOutput, LayerError<TErr>>> + Send + 'static,
     {
-        let func = Arc::new(func);
         Self {
             setup: Vec::new(),
-            exec: Arc::new(move |ctx, client, meta, next| {
-                let func = Arc::clone(&func);
-                Box::pin(async move { func(ctx, client, meta, next).await })
-            }),
+            exec: Arc::new(move |ctx, client, meta, next| Box::pin(func(ctx, client, meta, next))),
             phantom: PhantomData,
         }
     }
 
-    /// Register a setup hook that runs when the router is built. Multiple calls chain in order.
-    pub fn setup(mut self, func: impl FnOnce(&mut State, ProcedureMeta) + 'static) -> Self {
-        self.setup.push(Box::new(func));
-        self
-    }
-
-    pub(crate) fn register_error_type() -> MiddlewareErrorTypeFn {
-        Box::new(|types: &mut SpectaTypes| {
-            if TypeId::of::<TErr>() == TypeId::of::<Infallible>() {
-                None
-            } else {
-                Some(<TErr as Type>::definition(types))
-            }
+    pub(crate) fn compile(self) -> ContextLayer<TCtx, TNextCtx> {
+        Arc::new(move |ctx, meta, mut parsed, next| {
+            let exec = self.exec.clone();
+            Box::pin(async move {
+                let header = THeader::extract(&mut parsed).map_err(DownstreamError::header)?;
+                let next = LayerNext {
+                    exec_fn: Box::new(move |ctx| next(ctx, parsed)),
+                };
+                exec(ctx, header, meta, next)
+                    .await
+                    .map_err(LayerError::erase)
+            })
         })
     }
+}
 
-    pub(crate) fn wrap<TError, TInput, TResult>(
+impl<E: Error> LayerError<E> {
+    pub(crate) fn erase(self) -> DownstreamError {
+        match self {
+            Self::Own(e) => DownstreamError::middleware(into_middleware_resolver_error(e)),
+            Self::Downstream(e) => e,
+        }
+    }
+}
+
+pub(crate) fn error_type<E: Error>(types: &mut SpectaTypes) -> Option<DataType> {
+    (TypeId::of::<E>() != TypeId::of::<Infallible>()).then(|| E::definition(types))
+}
+
+type Continuation<C> =
+    Box<dyn FnOnce(C, ParsedContextHeaders) -> BoxFuture<'static, CallResult<Opaque>> + Send>;
+pub(crate) type ContextLayer<C, N> = Arc<
+    dyn Fn(
+            C,
+            ProcedureMeta,
+            ParsedContextHeaders,
+            Continuation<N>,
+        ) -> BoxFuture<'static, CallResult<Opaque>>
+        + Send
+        + Sync,
+>;
+
+type Deferred<C> = Box<
+    dyn FnOnce(
+            ProcedureMeta,
+            ParsedContextHeaders,
+            Continuation<C>,
+        ) -> BoxFuture<'static, CallResult<Opaque>>
+        + Send,
+>;
+
+/// Delay router layers until the borrowed input has been decoded. The direct
+/// path needs neither an erased context nor a boxed continuation.
+pub(crate) enum Root<C> {
+    Direct(C),
+    Wrapped(Deferred<C>),
+}
+
+impl<C: Send + 'static> Root<C> {
+    pub(crate) fn wrap<N: Send + 'static>(self, layer: ContextLayer<C, N>) -> Root<N> {
+        Root::Wrapped(Box::new(move |meta, parsed, next| match self {
+            Self::Direct(ctx) => layer(ctx, meta, parsed, next),
+            Self::Wrapped(start) => start(
+                meta.clone(),
+                parsed,
+                Box::new(move |ctx, parsed| layer(ctx, meta, parsed, next)),
+            ),
+        }))
+    }
+
+    pub(crate) fn call<I: Send + 'static, R: Send + 'static>(
         self,
-        next: CallHandler<TError, TNextCtx, TInput, TResult>,
-    ) -> CallHandler<TError, TCtx, TInput, TResult>
-    where
-        TError: Error + Send + 'static,
-        TInput: Send + 'static,
-        TResult: Send + 'static,
-    {
-        let exec = self.exec;
-        Arc::new(move |ctx, input, meta, mut parsed_context_headers| {
-            let exec = Arc::clone(&exec);
-            let next = Arc::clone(&next);
-            Box::pin(async move {
-                let client = THeader::extract(&mut parsed_context_headers)
-                    .map_err(CallError::ContextHeader)?;
-                let meta_for_next = meta.clone();
-                let layer_next = LayerNext {
-                    exec_fn: Box::new(move |next_ctx| {
-                        Box::pin(async move {
-                            let value =
-                                next(next_ctx, input, meta_for_next, parsed_context_headers)
-                                    .await
-                                    .map_err(DownstreamError::from_call_error)?;
-                            Ok(LayerOutput {
-                                value: Box::new(value),
-                            })
-                        })
-                    }),
-                };
-                match exec(ctx, client, meta, layer_next).await {
-                    Ok(LayerOutput { value }) => match value.downcast::<TResult>() {
-                        Ok(res) => Ok(*res),
-                        Err(_) => Err(CallError::Middleware(
-                            ResolverError::from_value("layer output type mismatch")
-                                .with_status(500),
-                        )),
-                    },
-                    Err(LayerError::Own(err)) => {
-                        Err(CallError::Middleware(into_middleware_resolver_error(err)))
-                    }
-                    Err(LayerError::Downstream(DownstreamError { inner, .. })) => {
-                        match inner.downcast::<CallError<TError>>() {
-                            Ok(call_err) => Err(*call_err),
-                            Err(_) => Err(CallError::Middleware(
-                                ResolverError::from_value("downstream error type mismatch")
-                                    .with_status(500),
-                            )),
-                        }
-                    }
-                }
+        handler: &CallHandler<C, I, R>,
+        input: I,
+        meta: ProcedureMeta,
+        parsed: ParsedContextHeaders,
+    ) -> BoxFuture<'static, CallResult<R>> {
+        let start = match self {
+            Self::Direct(ctx) => return handler(ctx, input, meta, parsed),
+            Self::Wrapped(start) => start,
+        };
+        let handler = handler.clone();
+        let fut = start(
+            meta.clone(),
+            parsed,
+            Box::new(move |ctx, parsed| {
+                Box::pin(async move {
+                    let output = handler(ctx, input, meta, parsed).await?;
+                    Ok(output.map(|v| Opaque(Box::new(v))))
+                })
+            }),
+        );
+        Box::pin(async move {
+            let LayerOutput { value, guards } = fut.await?;
+            let value = value.0.downcast::<R>().map_err(|_| {
+                DownstreamError::middleware(
+                    ResolverError::from_value("layer output type mismatch").with_status(500),
+                )
+            })?;
+            Ok(LayerOutput {
+                value: *value,
+                guards,
             })
         })
     }
