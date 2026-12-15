@@ -1,214 +1,84 @@
-use std::{marker::PhantomData, sync::Arc};
+use super::{error_type, CallHandler, Layer, MiddlewareErrorTypeFn, Root, Transform};
+use crate::{context_header::FromContextHeader, procedure::SetupHook, Error, Extension};
+use rspc_procedure::RegisteredContextHeader;
+use std::sync::Arc;
 
-use crate::{
-    context_header::FromContextHeader,
-    middleware::{CallError, CallHandler, Layer, Middleware, MiddlewareHandler},
-    Error, Extension, ProcedureBuilder,
-};
+#[derive(Default)]
+pub struct LayerMeta {
+    pub(crate) setup: Vec<SetupHook>,
+    pub(crate) headers: Vec<RegisteredContextHeader>,
+    pub(crate) errors: Vec<MiddlewareErrorTypeFn>,
+}
 
-/// Type-state marker indicating [`Layer`] middleware (with independent errors / context header)
-/// may still be attached before any legacy [`Middleware`].
-pub struct LayersOpen;
+impl LayerMeta {
+    // Wrappers are built from the resolver outwards. Keep hooks in declaration order.
+    fn prepend(&mut self, mut hooks: Vec<SetupHook>) {
+        hooks.append(&mut self.setup);
+        self.setup = hooks;
+    }
+}
 
-/// Type-state marker indicating a legacy [`Middleware`] has been attached.
-pub struct LegacyActive;
-
-pub trait IntoMiddleware<
-    TError,
-    TRootCtx,
-    TCtx,
-    TBaseInput,
-    TInput,
-    TBaseResult,
-    TResult,
-    TStage = LayersOpen,
->
-{
+pub trait IntoMiddleware<C, A, I, O, R> {
     type TNextCtx;
     type I;
     type R;
-    type NextStage;
 
-    fn build(
+    fn wrap(
         self,
-        this: ProcedureBuilder<
-            TError,
-            TRootCtx,
-            TCtx,
-            TBaseInput,
-            TInput,
-            TBaseResult,
-            TResult,
-            TStage,
-        >,
-    ) -> ProcedureBuilder<
-        TError,
-        TRootCtx,
-        Self::TNextCtx,
-        TBaseInput,
-        Self::I,
-        TBaseResult,
-        Self::R,
-        Self::NextStage,
-    >;
+        meta: &mut LayerMeta,
+        next: CallHandler<Self::TNextCtx, Self::I, Self::R>,
+    ) -> CallHandler<C, I, R>;
 }
 
-impl<TError, TRootCtx, TCtx, TNextCtx, TBaseInput, TInput, TBaseResult, TResult, THeader, TErr>
-    IntoMiddleware<TError, TRootCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult, LayersOpen>
-    for Layer<TCtx, TNextCtx, THeader, TErr>
+impl<C, A, I, O, R, N, H, E> IntoMiddleware<C, A, I, O, R> for Layer<C, N, H, E>
 where
-    TError: Error + Send + 'static,
-    TRootCtx: Send + 'static,
-    TCtx: Send + 'static,
-    TNextCtx: Send + 'static,
-    TBaseInput: 'static,
-    TInput: Send + 'static,
-    TBaseResult: 'static,
-    TResult: Send + 'static,
-    THeader: FromContextHeader,
-    TErr: Error + Send + 'static,
-{
-    type TNextCtx = TNextCtx;
-    type I = TInput;
-    type R = TResult;
-    type NextStage = LayersOpen;
-
-    fn build(
-        self,
-        this: ProcedureBuilder<TError, TRootCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult>,
-    ) -> ProcedureBuilder<TError, TRootCtx, TNextCtx, TBaseInput, TInput, TBaseResult, TResult>
-    {
-        let mut layer = self;
-        let mut all_setups = std::mem::take(&mut layer.setup);
-        let context_header_reg = THeader::registration();
-        let error_type_reg = Self::register_error_type();
-
-        ProcedureBuilder {
-            build: Box::new(
-                move |ty, setups, mut context_headers, mut mw_errors, handler| {
-                    all_setups.extend(setups);
-
-                    if let Some(reg) = context_header_reg {
-                        context_headers.insert(0, reg);
-                    }
-                    mw_errors.insert(0, error_type_reg);
-
-                    let wrapped = layer.wrap(handler);
-                    (this.build)(ty, all_setups, context_headers, mw_errors, wrapped)
-                },
-            ),
-            phantom: PhantomData,
-        }
-    }
-}
-
-impl<TError, TRootCtx, TCtx, TInput, TResult, TNextCtx, TBaseInput, I, TBaseResult, R, TStage>
-    IntoMiddleware<TError, TRootCtx, TCtx, TBaseInput, TInput, TBaseResult, TResult, TStage>
-    for Middleware<TError, TCtx, TInput, TResult, TNextCtx, I, R>
-where
-    TError: Error + Send + 'static,
-    TRootCtx: 'static,
-    TNextCtx: Send + 'static,
-    TCtx: Send + 'static,
-    TInput: Send + 'static,
-    TResult: Send + 'static,
-    TBaseInput: 'static,
+    C: Send + 'static,
     I: Send + 'static,
-    TBaseResult: 'static,
     R: Send + 'static,
-    TStage: 'static,
+    N: Send + 'static,
+    H: FromContextHeader,
+    E: Error + Send,
 {
-    type TNextCtx = TNextCtx;
+    type TNextCtx = N;
     type I = I;
     type R = R;
-    type NextStage = LegacyActive;
 
-    fn build(
-        self,
-        this: ProcedureBuilder<
-            TError,
-            TRootCtx,
-            TCtx,
-            TBaseInput,
-            TInput,
-            TBaseResult,
-            TResult,
-            TStage,
-        >,
-    ) -> ProcedureBuilder<TError, TRootCtx, TNextCtx, TBaseInput, I, TBaseResult, R, LegacyActive>
-    {
-        ProcedureBuilder {
-            build: Box::new(move |ty, setups, context_headers, mw_errors, handler| {
-                let mut all_setups = self.setup;
-                all_setups.extend(setups);
-
-                // Legacy `Middleware` operates strictly in `TError` (no inner `Layer`s after it,
-                // enforced by `NextStage = LegacyActive`).
-                let inner_legacy: MiddlewareHandler<TError, TNextCtx, I, R> =
-                    Arc::new(move |ctx, input, meta| {
-                        let handler = Arc::clone(&handler);
-                        Box::pin(async move {
-                            match handler(ctx, input, meta, Default::default()).await {
-                                Ok(v) => Ok(v),
-                                Err(CallError::Domain(e)) => Err(e),
-                                Err(CallError::Middleware(_))
-                                | Err(CallError::ContextHeader(_)) => {
-                                    unreachable!(
-                                        "Layer cannot be attached inside legacy Middleware"
-                                    )
-                                }
-                            }
-                        })
-                    });
-
-                let wrapped_legacy = (self.inner)(inner_legacy);
-                let wrapped: CallHandler<TError, TCtx, TInput, TResult> =
-                    Arc::new(move |ctx, input, meta, _parsed| {
-                        let wrapped_legacy = Arc::clone(&wrapped_legacy);
-                        Box::pin(async move {
-                            wrapped_legacy(ctx, input, meta)
-                                .await
-                                .map_err(CallError::Domain)
-                        })
-                    });
-
-                (this.build)(ty, all_setups, context_headers, mw_errors, wrapped)
-            }),
-            phantom: PhantomData,
+    fn wrap(mut self, meta: &mut LayerMeta, next: CallHandler<N, I, R>) -> CallHandler<C, I, R> {
+        meta.prepend(std::mem::take(&mut self.setup));
+        if let Some(header) = H::registration() {
+            meta.headers.insert(0, header);
         }
+        meta.errors.insert(0, error_type::<E>);
+        let layer = self.compile();
+        Arc::new(move |ctx, input, meta, parsed| {
+            Root::Direct(ctx)
+                .wrap(layer.clone())
+                .call(&next, input, meta, parsed)
+        })
     }
 }
 
-impl<TError, TRootCtx, TCtx, TBaseInput, I, TBaseResult, R, TStage>
-    IntoMiddleware<TError, TRootCtx, TCtx, TBaseInput, I, TBaseResult, R, TStage>
-    for Extension<TCtx, TBaseInput, TBaseResult>
-where
-    TError: Error,
-    TRootCtx: 'static,
-    TCtx: 'static,
-    TBaseInput: 'static,
-    I: 'static,
-    TBaseResult: 'static,
-    R: 'static,
-    TStage: 'static,
+impl<C, A, I, O, R, N, J, S, E: Error> IntoMiddleware<C, A, I, O, R>
+    for Transform<C, I, R, N, J, S, E>
 {
-    type TNextCtx = TCtx;
+    type TNextCtx = N;
+    type I = J;
+    type R = S;
+
+    fn wrap(self, meta: &mut LayerMeta, next: CallHandler<N, J, S>) -> CallHandler<C, I, R> {
+        meta.prepend(self.setup);
+        meta.errors.insert(0, error_type::<E>);
+        (self.exec.0)(next)
+    }
+}
+
+impl<C, A, I, O, R> IntoMiddleware<C, A, I, O, R> for Extension<C, A, O> {
+    type TNextCtx = C;
     type I = I;
     type R = R;
-    type NextStage = TStage;
 
-    fn build(
-        self,
-        this: ProcedureBuilder<TError, TRootCtx, TCtx, TBaseInput, I, TBaseResult, R, TStage>,
-    ) -> ProcedureBuilder<TError, TRootCtx, TCtx, TBaseInput, I, TBaseResult, R, TStage> {
-        ProcedureBuilder {
-            build: Box::new(|ty, setups, context_headers, mw_errors, handler| {
-                let mut all_setups = self.setup;
-                all_setups.extend(setups);
-
-                (this.build)(ty, all_setups, context_headers, mw_errors, handler)
-            }),
-            phantom: PhantomData,
-        }
+    fn wrap(self, meta: &mut LayerMeta, next: CallHandler<C, I, R>) -> CallHandler<C, I, R> {
+        meta.prepend(self.setup);
+        next
     }
 }

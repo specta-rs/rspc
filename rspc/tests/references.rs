@@ -136,14 +136,14 @@ fn missing_target_is_fallible_and_whole_query_does_not_require_serialize() {
 
 #[test]
 fn different_middleware_contexts_use_the_public_query_input() {
-    use rspc::middleware::Middleware;
+    use rspc::middleware::Layer;
 
     struct Viewer(u32);
     struct Editor(u32);
 
     fn read() -> Query<u32, (u32, String), u32, String> {
         Procedure::builder::<String>()
-            .with(Middleware::new(
+            .with(Layer::transform(
                 |ctx: u32, input: (u32, String), next| async move {
                     next.exec(Viewer(ctx), input.0).await
                 },
@@ -153,7 +153,7 @@ fn different_middleware_contexts_use_the_public_query_input() {
 
     fn write() -> Mutation<u32, u32, (), String> {
         Procedure::builder::<String>()
-            .with(Middleware::new(|ctx: u32, id: u32, next| async move {
+            .with(Layer::transform(|ctx: u32, id: u32, next| async move {
                 next.exec(Editor(ctx), id).await
             }))
             .mutation_with_invalidation(|editor: Editor, id, changes| async move {

@@ -28,7 +28,7 @@ pub use resolver_output::ResolverOutput;
 
 use std::{marker::PhantomData, panic::Location, sync::Arc, time::Duration};
 
-use futures_util::{FutureExt, TryStreamExt};
+use futures_util::{FutureExt, StreamExt, TryStreamExt};
 
 use specta::{datatype::DataType, Type};
 
@@ -83,16 +83,17 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
     {
         let location = *Location::caller();
         ProcedureBuilder {
-            build: Box::new(move |kind, setup, context_headers, mw_error_fns, handler| {
+            build: Box::new(move |kind, layers, handler| {
+                let mw_error_fns = layers.errors;
                 ErasedProcedure {
                     kind,
                     factory: None,
                     invalidates: false,
                     families: Vec::new(),
-                    setup,
+                    setup: layers.setup,
                     location,
                     policy: ProcedurePolicy::default(),
-                    context_headers,
+                    context_headers: layers.headers,
                     inner: Box::new(move |key, state, types, invalidates, context_headers| {
                         #[cfg(feature = "typescript")]
                         let has_hints = invalidates.is_some();
@@ -102,34 +103,36 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                             mw_error_fns.into_iter().filter_map(|f| f(types)).collect();
 
                         (
-                            rspc_procedure::Procedure::new_with_context_headers(
-                                kind,
-                                context_headers,
-                                move |ctx, input, parsed_context_headers| {
-                                    let input = match TInput::from_input(input) {
-                                        Ok(input) => input,
-                                        Err(err) => return err.into(),
-                                    };
-                                    let mut call_meta = meta.clone();
-                                    let changes = invalidates.as_ref().map(|families| {
-                                        let hints = rspc_procedure::Invalidations::default();
-                                        for hint in families {
-                                            hints.push(hint.clone());
-                                        }
-                                        hints
-                                    });
-                                    call_meta.invalidations = changes.clone();
-                                    TOutput::into_procedure_stream(
-                                        handler(ctx, input, call_meta, parsed_context_headers)
-                                            .into_stream()
-                                            .map_ok(|v| v.into_stream())
-                                            .map_err(|err| err.into_procedure_error())
-                                            .try_flatten()
-                                            .into_stream(),
-                                    )
-                                    .with_invalidations(changes)
-                                },
-                            ),
+                            Arc::new(move |ctx, input, parsed_context_headers| {
+                                let input = match TInput::from_input(input) {
+                                    Ok(input) => input,
+                                    Err(err) => return err.into(),
+                                };
+                                let mut call_meta = meta.clone();
+                                let changes = invalidates.as_ref().map(|families| {
+                                    let hints = rspc_procedure::Invalidations::default();
+                                    for hint in families {
+                                        hints.push(hint.clone());
+                                    }
+                                    hints
+                                });
+                                call_meta.invalidations = changes.clone();
+                                TOutput::into_procedure_stream(
+                                    ctx.call(&handler, input, call_meta, parsed_context_headers)
+                                        .into_stream()
+                                        .map_ok(|output| {
+                                            let guards = output.guards;
+                                            output.value.into_stream().map(move |item| {
+                                                let _ = &guards;
+                                                item
+                                            })
+                                        })
+                                        .map_err(|err| err.inner)
+                                        .try_flatten()
+                                        .into_stream(),
+                                )
+                                .with_invalidations(changes)
+                            }),
                             ProcedureType {
                                 single_flight: false,
                                 #[cfg(feature = "typescript")]
@@ -265,9 +268,9 @@ impl<C: 'static, I, O, E> crate::Mutation<C, I, O, E> {
     /// let _ = edit().invalidates_all(edit);
     /// ```
     #[track_caller]
-    pub fn invalidates_all<A, B, F>(
+    pub fn invalidates_all<Q, A, B, F>(
         self,
-        query: impl crate::ProcedureExt<Procedure = crate::Query<C, A, B, F>>,
+        query: impl crate::ProcedureExt<Procedure = crate::Query<Q, A, B, F>>,
     ) -> Self {
         let target = query.reference();
         let declaration = (target.id, target.name, *Location::caller());

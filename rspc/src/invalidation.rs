@@ -40,18 +40,18 @@ impl<C> Invalidator<C> {
     }
 
     /// Invalidate one exact query input. Its serialized form must match the client's input.
-    pub fn invalidate<I: Serialize, O, E>(
+    pub fn invalidate<Q, I: Serialize, O, E>(
         &self,
-        call: Call<Query<C, I, O, E>>,
+        call: Call<Query<Q, I, O, E>>,
     ) -> Result<(), InvalidationError> {
         let input = serde_json::to_value(call.input).map_err(InvalidationError::Input)?;
         self.push(call.procedure, Some(input))
     }
 
     /// Invalidate all inputs of one query, including paginated lists.
-    pub fn invalidate_all<I, O, E>(
+    pub fn invalidate_all<Q, I, O, E>(
         &self,
-        query: ProcedureRef<Query<C, I, O, E>>,
+        query: ProcedureRef<Query<Q, I, O, E>>,
     ) -> Result<(), InvalidationError> {
         self.push(query, None)
     }

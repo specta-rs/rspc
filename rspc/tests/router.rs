@@ -367,7 +367,7 @@ fn middleware_extension_and_builder_setup_hooks_all_run_in_registration_order() 
         sync::{Arc, Mutex},
     };
 
-    use rspc::{middleware::Middleware, Extension};
+    use rspc::{middleware::Layer, Extension};
 
     let log = Arc::new(Mutex::new(Vec::<String>::new()));
     let push = |label: &'static str| {
@@ -378,14 +378,14 @@ fn middleware_extension_and_builder_setup_hooks_all_run_in_registration_order() 
     };
 
     let mw_a =
-        Middleware::new(|ctx: (), input: (), next| async move { next.exec(ctx, input).await })
+        Layer::transform(|ctx: (), input: (), next| async move { next.exec(ctx, input).await })
             .setup(push("mw_a_1"))
             .setup(push("mw_a_2"));
 
     let ext = Extension::new().setup(push("ext_1")).setup(push("ext_2"));
 
     let mw_b =
-        Middleware::new(|ctx: (), input: (), next| async move { next.exec(ctx, input).await })
+        Layer::transform(|ctx: (), input: (), next| async move { next.exec(ctx, input).await })
             .setup(push("mw_b_1"))
             .setup(push("mw_b_2"));
 
