@@ -22,8 +22,8 @@ use binario::{encode, Decode, Encode};
 use futures_util::FutureExt;
 use futures_util::{stream, Stream, StreamExt};
 use rspc::{
-    middleware::Middleware, DynInput, ProcedureError, ProcedureStream, ResolverInput,
-    ResolverOutput,
+    middleware::{Layer, Transform},
+    DynInput, ProcedureError, ProcedureStream, ResolverInput, ResolverOutput,
 };
 use rspc_procedure::DeserializeError;
 use specta::{datatype::DataType, Type, Types};
@@ -160,26 +160,18 @@ impl<TError, M: 'static, T: sealed::ValidBinarioOutput<M>> ResolverOutput<TError
     }
 }
 
-pub fn binario<TError, TCtx, TInput, TResult, M>() -> Middleware<
-    TError,
-    TCtx,
-    TypedBinarioInput<TInput>,
-    TypedBinarioOutput<TResult, M>,
-    TCtx,
-    TInput,
-    TResult,
->
+pub fn binario<TCtx, TInput, TResult, M>(
+) -> Transform<TCtx, TypedBinarioInput<TInput>, TypedBinarioOutput<TResult, M>, TCtx, TInput, TResult>
 where
-    TError: 'static,
     TCtx: Send + 'static,
     TInput: Decode + Send + 'static,
     TResult: sealed::ValidBinarioOutput<M>,
 {
-    Middleware::new(
+    Layer::transform(
         move |ctx: TCtx, input: TypedBinarioInput<TInput>, next| async move {
             next.exec(ctx, input.0)
                 .await
-                .map(|v| TypedBinarioOutput(v, PhantomData))
+                .map(|output| output.map(|v| TypedBinarioOutput(v, PhantomData)))
         },
     )
 }

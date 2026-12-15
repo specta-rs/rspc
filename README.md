@@ -230,6 +230,7 @@ Use `err.kind` and the original typed `err.error` for application logic.
 | Stream updates over Server-Sent Events | [Subscriptions](packages/tanstack-query/README.md#streamed-subscriptions-streamedqueryoptions) |
 | Render on the server | [Next.js App Router](examples/nextjs) |
 | Authenticate requests | [Clerk](examples/auth-clerk) or [WorkOS](examples/auth-workos) |
+| Protect a subrouter or validate inputs | [Middleware and migration](rspc/middleware.md) |
 | Test procedures without a server | [TestCaller examples](rspc/tests/references.rs) |
 | Understand HTTP, SSE and Tauri IPC | [Protocol](PROTOCOL.md) |
 

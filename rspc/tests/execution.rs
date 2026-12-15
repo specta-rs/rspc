@@ -3,8 +3,8 @@
 use futures_executor::block_on;
 use futures_util::stream;
 use rspc::{
-    middleware::Middleware, DynInput, Error, Procedure, ProcedureError, ProcedureKind,
-    ResolverError, Router,
+    middleware::Layer, DynInput, Error, Procedure, ProcedureError, ProcedureKind, ResolverError,
+    Router,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -78,10 +78,10 @@ fn invalid_input_returns_deserialize_error_not_panic() {
 #[test]
 fn domain_error_and_middleware_and_subscription_execution() {
     block_on(async {
-        let auth = Middleware::<AppError, bool, i32, i32, String, i32, i32>::new(
-            |is_authed, input, next| async move {
+        let auth = Layer::<bool, String, (), AppError>::try_transform(
+            |is_authed, input: i32, next| async move {
                 if !is_authed {
-                    return Err(AppError::Forbidden);
+                    return Err(AppError::Forbidden.into());
                 }
                 next.exec("alice".to_string(), input * 2).await
             },
@@ -123,20 +123,20 @@ fn domain_error_and_middleware_and_subscription_execution() {
             serde_json::to_value(s.next().await.unwrap().unwrap().as_serialize().unwrap()).unwrap();
         assert_eq!(out, json!(42));
 
-        // Middleware rejects unauthorized request with typed ResolverError
+        // Middleware rejects unauthorized request with its own typed error
         let mut s = procedures
             .get("double")
             .unwrap()
             .exec_with_deserializer(false, json!(21));
         let err = s.next().await.unwrap().unwrap_err();
         match err {
-            ProcedureError::Resolver(r) => {
+            ProcedureError::Middleware(r) => {
                 assert_eq!(
                     serde_json::to_value(r.value()).unwrap(),
                     json!({ "code": "Forbidden" })
                 );
             }
-            other => panic!("expected Resolver error, got {other:?}"),
+            other => panic!("expected Middleware error, got {other:?}"),
         }
 
         // Subscription yields all items in order then terminates
@@ -172,7 +172,7 @@ fn procedure_meta_key_kind_and_immediate_error_work_across_nesting() {
     let setup_seen_clone = setup_seen.clone();
     let mw_seen_clone = mw_seen.clone();
 
-    let mw = Middleware::<AppError, (), AddInput, i32>::new(move |ctx, input, next| {
+    let mw = Layer::<()>::transform(move |ctx, input: AddInput, next| {
         let mw_seen = mw_seen_clone.clone();
         async move {
             mw_seen.lock().unwrap().push(next.meta().name().to_string());

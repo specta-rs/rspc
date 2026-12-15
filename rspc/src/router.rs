@@ -285,7 +285,36 @@ impl<TCtx> Router<TCtx> {
         self
     }
 
-    pub fn build(mut self) -> Result<(Procedures<TCtx>, Types), Vec<RouterBuildError>> {
+    /// Wrap the procedures currently in this router. The factory supplies one
+    /// layer per procedure, including its setup hooks and type information.
+    /// Attach the result to a parent with `nest` or `merge`.
+    pub fn with<B, H, E>(
+        self,
+        layer: impl Fn() -> crate::middleware::Layer<B, TCtx, H, E>,
+    ) -> Router<B>
+    where
+        TCtx: Send + 'static,
+        B: Send + 'static,
+        H: crate::context_header::FromContextHeader,
+        E: crate::Error + Send,
+    {
+        Router {
+            setup: self.setup,
+            types: self.types,
+            errors: self.errors,
+            policy: self.policy,
+            procedures: self
+                .procedures
+                .into_iter()
+                .map(|(key, p)| (key, p.wrap(layer())))
+                .collect(),
+        }
+    }
+
+    pub fn build(mut self) -> Result<(Procedures<TCtx>, Types), Vec<RouterBuildError>>
+    where
+        TCtx: 'static,
+    {
         let mut state = State::default();
         if !self.errors.is_empty() {
             return Err(self.errors);
@@ -377,7 +406,7 @@ impl<TCtx> Router<TCtx> {
                 {
                     policy.single_flight = None;
                 }
-                let (procedure, mut ty) = (p.inner)(
+                let (handler, mut ty) = (p.inner)(
                     full_key.clone(),
                     state.clone(),
                     &mut self.types,
@@ -395,10 +424,17 @@ impl<TCtx> Router<TCtx> {
                             })
                             .collect()
                     }),
-                    p.context_headers,
+                    &p.context_headers,
                 );
                 ty.single_flight = policy.single_flight == Some(true);
-                let procedure = procedure.with_policy(policy);
+                let procedure = rspc_procedure::Procedure::new_with_context_headers(
+                    p.kind,
+                    p.context_headers,
+                    move |ctx, input, parsed| {
+                        handler(crate::middleware::Root::Direct(ctx), input, parsed)
+                    },
+                )
+                .with_policy(policy);
 
                 let mut current = &mut procedure_types;
                 let name = key.pop().expect("every procedure has a name");
