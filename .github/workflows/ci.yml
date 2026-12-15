@@ -22,11 +22,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        run: cargo fmt -p rspc-procedure -p rspc-http -p rspc -p rspc-axum -p rspc-tracing -p rspc-devtools -- --check
+        run: cargo fmt -p rspc-procedure -p rspc-protocol -p rspc-http -p rspc -p rspc-axum -p rspc-tracing -p rspc-devtools -- --check
 
       - name: Check feature combinations (without dev-deps)
         run: |
           cargo check -p rspc-procedure
+          cargo check -p rspc-protocol
           cargo check -p rspc-http
           cargo check -p rspc --no-default-features
           cargo check -p rspc --features typescript
@@ -38,8 +39,8 @@ jobs:
       - name: Test rspc-procedure
         run: cargo test -p rspc-procedure
 
-      - name: Test rspc-http (sans-I/O)
-        run: cargo test -p rspc-http
+      - name: Test the protocol and HTTP profile
+        run: cargo test -p rspc-protocol -p rspc-http
 
       - name: Test rspc
         run: cargo test -p rspc --all-features
@@ -53,11 +54,24 @@ jobs:
       - name: Test rspc-devtools
         run: cargo test -p rspc-devtools
 
-      - name: Clippy (strict on rspc-procedure, rspc-http, rspc-axum, rspc-tracing & rspc-devtools)
-        run: cargo clippy --no-deps -p rspc-procedure -p rspc-http -p rspc-axum -p rspc-tracing -p rspc-devtools --all-features --all-targets -- -D warnings -A clippy::cargo_common_metadata -A clippy::multiple_crate_versions
+      - name: Clippy (strict on rspc-procedure, rspc-protocol, rspc-http, rspc-axum, rspc-tracing & rspc-devtools)
+        run: cargo clippy --no-deps -p rspc-procedure -p rspc-protocol -p rspc-http -p rspc-axum -p rspc-tracing -p rspc-devtools --all-features --all-targets -- -D warnings -A clippy::cargo_common_metadata -A clippy::multiple_crate_versions
 
       - name: Clippy (rspc)
         run: cargo clippy -p rspc --all-features --all-targets -- -A clippy::cargo_common_metadata -A clippy::multiple_crate_versions
+
+  tauri:
+    name: Tauri and cross-adapter conformance
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Tauri build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev
+      - run: cargo test -p tauri-plugin-rspc
 
   typescript:
     name: TypeScript (@rspc/client + @rspc/tanstack-query + E2E)
@@ -77,18 +91,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile --filter @rspc/client... --filter @rspc/tanstack-query... --filter @rspc/examples-invalidation...
+        run: pnpm install --frozen-lockfile --filter @rspc/client... --filter @rspc/tauri... --filter @rspc/tanstack-query... --filter @rspc/examples-invalidation...
 
       - name: Build & typecheck TypeScript packages
         run: |
           pnpm --filter @rspc/client build
           pnpm --filter @rspc/client typecheck
+          pnpm --filter @rspc/tauri build
+          pnpm --filter @rspc/tauri typecheck
           pnpm --filter @rspc/tanstack-query build
           pnpm --filter @rspc/tanstack-query typecheck
 
       - name: Unit tests
         run: |
           pnpm --filter @rspc/client test
+          pnpm --filter @rspc/tauri test
           pnpm --filter @rspc/tanstack-query test
 
       - name: Live E2E tests (TS <-> rspc-axum)

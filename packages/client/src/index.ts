@@ -20,6 +20,11 @@ import type {
 export * from "./context";
 export * from "./error";
 export * from "./http";
+export {
+	decodeEnvelope,
+	mutationResult,
+	reportCallbackError,
+} from "./protocol";
 export * from "./types";
 
 export type ProcedureWithKind<V extends ProcedureKind> = Omit<

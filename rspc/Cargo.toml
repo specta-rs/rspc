@@ -25,12 +25,14 @@ rust = [] # TODO: "dep:specta-rust"]
 [dependencies]
 # Public
 rspc-procedure = { version = "0.5.0-alpha.0", path = "../crates/procedure" }
-serde = { workspace = true }
+rspc-protocol = { version = "0.5.0-alpha.0", path = "../crates/protocol" }
+serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["std"] }
 futures-util = { workspace = true, features = ["alloc"] }
 specta = { workspace = true, features = ["std", "derive"] }
 
 # Private
+futures-timer = "3"
 specta-typescript = { workspace = true, optional = true, features = [] }
 specta-serde = { workspace = true, optional = true }
 # specta-rust = { git = "https://github.com/specta-rs/specta", optional = true, rev = "bf3a0937cceb29eca11df207076b9e1b942ba7bb" }

@@ -1,12 +1,9 @@
-use std::{
-    io::Write,
-    panic::{catch_unwind, AssertUnwindSafe},
-};
-
 use http::{header, HeaderMap, HeaderValue, Method, Response, StatusCode};
 use rspc_procedure::{
     ContextHeaderFailure, DynOutput, ProcedureError, ProcedureKind, RegisteredContextHeader,
 };
+pub use rspc_protocol::{format_panic, format_procedure_error};
+use rspc_protocol::{Encoder, Frame, Outcome};
 use serde::Serialize;
 
 /// `Content-Type` header for unary JSON responses (`RES-01`).
@@ -18,12 +15,6 @@ pub const JSON_CACHE_CONTROL: &str = "no-store";
 /// `Cache-Control` header for non-SSE responses of procedures declaring context header (`CTX-05`).
 pub const JSON_PRIVATE_CACHE_CONTROL: &str = "private, no-store";
 
-pub(crate) const INTERNAL_FAILURE_JSON: &str =
-    r#"{"type":"failure","code":"Internal","message":"internal server error"}"#;
-const TIMEOUT_FAILURE_JSON: &str =
-    r#"{"type":"failure","code":"Timeout","message":"procedure timed out"}"#;
-pub(crate) const UNAVAILABLE_FAILURE_JSON: &str =
-    r#"{"type":"failure","code":"Unavailable","message":"service unavailable"}"#;
 const NOT_FOUND_JSON: &str =
     r#"{"type":"failure","code":"NotFound","message":"procedure not found"}"#;
 const METHOD_NOT_ALLOWED_JSON: &str =
@@ -31,22 +22,6 @@ const METHOD_NOT_ALLOWED_JSON: &str =
 const UNSUPPORTED_MEDIA_TYPE_JSON: &str = r#"{"type":"failure","code":"UnsupportedMediaType","message":"content-type must be application/json"}"#;
 const PAYLOAD_TOO_LARGE_JSON: &str =
     r#"{"type":"failure","code":"PayloadTooLarge","message":"request body too large"}"#;
-
-#[derive(Serialize)]
-pub(crate) struct OkEnvelope<'a, T: Serialize> {
-    #[serde(rename = "type")]
-    pub(crate) kind: &'static str,
-    pub(crate) data: T,
-    #[serde(skip_serializing_if = "<[rspc_procedure::Invalidation]>::is_empty")]
-    pub(crate) invalidations: &'a [rspc_procedure::Invalidation],
-}
-
-#[derive(Serialize)]
-pub(crate) struct ErrorEnvelope<E: Serialize> {
-    #[serde(rename = "type")]
-    pub(crate) kind: &'static str,
-    pub(crate) error: E,
-}
 
 #[derive(Serialize)]
 struct FailureEnvelope<'a> {
@@ -124,47 +99,35 @@ pub fn payload_too_large_response() -> Response<Vec<u8>> {
 
 /// Build a `400 BadInput` JSON response (`IN-02`, `IN-06`, `IN-07`).
 pub fn bad_input_response(message: &str) -> Response<Vec<u8>> {
-    let bytes = serde_json::to_vec(&FailureEnvelope {
-        kind: "failure",
-        code: "BadInput",
-        message,
-    })
-    .unwrap_or_else(|_| {
-        r#"{"type":"failure","code":"BadInput","message":"invalid input"}"#
-            .as_bytes()
-            .to_vec()
-    });
-    json_response(false, StatusCode::BAD_REQUEST, None, bytes)
+    frame_response(Frame::bad_input(message))
 }
 
-/// Build a constant `500 Internal` JSON response that leaks no internal details (`ENV-06`).
 pub fn internal_error_response() -> Response<Vec<u8>> {
-    json_response(
-        false,
-        StatusCode::INTERNAL_SERVER_ERROR,
-        None,
-        INTERNAL_FAILURE_JSON,
-    )
+    frame_response(Frame::internal(""))
 }
 
-/// Build a constant `504 Timeout` JSON response (`ENV-04`, `LIM-01`).
 pub fn timeout_response() -> Response<Vec<u8>> {
-    json_response(
-        false,
-        StatusCode::GATEWAY_TIMEOUT,
-        None,
-        TIMEOUT_FAILURE_JSON,
-    )
+    frame_response(Frame::timeout())
 }
 
-/// Build a constant `503 Unavailable` JSON response (`ENV-04`, `LIM-03`, `LIM-04`).
 pub fn unavailable_response() -> Response<Vec<u8>> {
-    json_response(
-        false,
-        StatusCode::SERVICE_UNAVAILABLE,
-        None,
-        UNAVAILABLE_FAILURE_JSON,
-    )
+    frame_response(Frame::unavailable())
+}
+
+/// Project a v3 outcome onto HTTP without reserializing the envelope.
+pub fn frame_response(frame: Frame) -> Response<Vec<u8>> {
+    let status = match frame.outcome {
+        Outcome::Ok | Outcome::Done => StatusCode::OK,
+        Outcome::Domain => StatusCode::UNPROCESSABLE_ENTITY,
+        Outcome::Middleware(s) => {
+            StatusCode::from_u16(s).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY)
+        }
+        Outcome::BadInput => StatusCode::BAD_REQUEST,
+        Outcome::Timeout => StatusCode::GATEWAY_TIMEOUT,
+        Outcome::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
+        Outcome::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    json_response(false, status, None, frame.json)
 }
 
 /// Build a `ContextHeader` failure response (`PROTOCOL.md` CTX-03, CTX-04, ENV-04, ENV-06).
@@ -247,46 +210,6 @@ pub fn apply_context_headers(
     }
 }
 
-/// Immediate and polled errors use the same wire contract (RES-01, ENV-06, LIM-02).
-/// Only middleware can override 422, and only with a 4xx status.
-pub(crate) fn procedure_error_response(
-    err: ProcedureError,
-    max_response_bytes: Option<usize>,
-    failure_message: &str,
-) -> (Response<Vec<u8>>, Option<String>) {
-    let internal = |reason| (internal_error_response(), Some(reason));
-    let (error, kind, label, status) = match err {
-        ProcedureError::Deserialize(err) => return (bad_input_response(&err.to_string()), None),
-        ProcedureError::Resolver(err) => (err, "error", "domain", StatusCode::UNPROCESSABLE_ENTITY),
-        ProcedureError::Middleware(err) => {
-            let raw = err.status();
-            if raw >= 500 {
-                return internal(format!("middleware returned internal error status {raw}"));
-            }
-            let status = if raw >= 400 {
-                StatusCode::from_u16(raw).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY)
-            } else {
-                StatusCode::UNPROCESSABLE_ENTITY
-            };
-            (err, "middleware_error", "middleware", status)
-        }
-        other => {
-            return internal(format!(
-                "{failure_message}: {}",
-                format_procedure_error(&other)
-            ))
-        }
-    };
-    let envelope = ErrorEnvelope {
-        kind,
-        error: error.value(),
-    };
-    match serialize_vec_checked(&envelope, max_response_bytes) {
-        Ok(bytes) => (json_response(false, status, None, bytes), None),
-        Err(reason) => internal(format!("failed to serialize {label} error: {reason}")),
-    }
-}
-
 /// Outcome of feeding one item from a unary (query or mutation) `ProcedureStream` into
 /// [`UnaryCollector`].
 #[derive(Debug)]
@@ -305,184 +228,41 @@ pub enum UnaryStep {
     },
 }
 
-/// Sans-I/O state machine enforcing `RES-01`, `RES-02` (exactly one item for queries and
-/// mutations), `LIM-02` (optional serialized response byte limit), and `ENV-06` (`catch_unwind`
-/// serialization containment).
-#[derive(Debug, Default)]
+/// HTTP projection of the shared unary state machine.
+#[derive(Debug)]
 pub struct UnaryCollector {
-    first_ok: Option<Vec<u8>>,
-    hints: Vec<rspc_procedure::Invalidation>,
-    invalidations: Option<rspc_procedure::Invalidations>,
-    max_response_bytes: Option<usize>,
+    encoder: Encoder,
+    limit: Option<usize>,
+}
+impl Default for UnaryCollector {
+    fn default() -> Self {
+        Self::with_response_limit(None)
+    }
 }
 
 impl UnaryCollector {
     pub fn new() -> Self {
         Self::default()
     }
-
-    /// Create a [`UnaryCollector`] enforcing an optional maximum serialized response envelope size
-    /// in bytes (`PROTOCOL.md` LIM-02).
-    pub fn with_response_limit(max_response_bytes: Option<usize>) -> Self {
+    pub fn with_response_limit(limit: Option<usize>) -> Self {
         Self {
-            max_response_bytes,
-            ..Self::default()
+            encoder: Encoder::unary(limit, None),
+            limit,
         }
     }
-
-    /// Install the mutation's request-local hints. Their bytes count against LIM-02.
     pub fn with_invalidations(mut self, hints: Option<rspc_procedure::Invalidations>) -> Self {
-        self.invalidations = hints;
+        self.encoder = Encoder::unary(self.limit, hints);
         self
     }
-
-    /// Advance the `RES-02` state machine with the next output from `ProcedureStream::next()`.
     pub fn on_next(&mut self, item: Option<Result<DynOutput, ProcedureError>>) -> UnaryStep {
-        let internal = |message: String| UnaryStep::Respond {
-            response: internal_error_response(),
-            invalidations: Vec::new(),
-            log_error: Some(message),
-        };
-        if let Some(first_bytes) = self.first_ok.take() {
-            return match item {
-                None => UnaryStep::Respond {
-                    response: json_response(false, StatusCode::OK, None, first_bytes),
-                    invalidations: std::mem::take(&mut self.hints),
-                    log_error: None,
-                },
-                Some(_) => internal("query or mutation yielded more than one item".into()),
-            };
+        match self.encoder.on_next(item) {
+            None => UnaryStep::PollEnd,
+            Some(mut frame) => UnaryStep::Respond {
+                invalidations: std::mem::take(&mut frame.invalidations),
+                log_error: frame.log_error.take(),
+                response: frame_response(frame),
+            },
         }
-
-        let out = match item {
-            None => return internal("query or mutation yielded zero items".into()),
-            Some(Err(err)) => {
-                let (response, log_error) =
-                    procedure_error_response(err, self.max_response_bytes, "procedure failed");
-                return UnaryStep::Respond {
-                    response,
-                    invalidations: Vec::new(),
-                    log_error,
-                };
-            }
-            Some(Ok(out)) => out,
-        };
-        let Some(data) = out.as_serialize() else {
-            return internal("procedure yielded non-serializable output".into());
-        };
-        self.hints = self
-            .invalidations
-            .take()
-            .map(|queue| queue.take())
-            .unwrap_or_default();
-        let envelope = OkEnvelope {
-            kind: "ok",
-            data,
-            invalidations: &self.hints,
-        };
-        match serialize_vec_checked(&envelope, self.max_response_bytes) {
-            Ok(bytes) => {
-                self.first_ok = Some(bytes);
-                UnaryStep::PollEnd
-            }
-            Err(reason) => internal(format!("failed to serialize procedure output: {reason}")),
-        }
-    }
-}
-
-struct BoundedWriter {
-    buf: Vec<u8>,
-    limit: usize,
-    exceeded: bool,
-}
-
-impl BoundedWriter {
-    fn new(limit: usize) -> Self {
-        Self {
-            buf: Vec::with_capacity(limit.min(128)),
-            limit,
-            exceeded: false,
-        }
-    }
-}
-
-impl Write for BoundedWriter {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        let Some(next_len) = self.buf.len().checked_add(data.len()) else {
-            self.exceeded = true;
-            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
-        };
-        if next_len > self.limit {
-            self.exceeded = true;
-            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
-        }
-        self.buf.extend_from_slice(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-pub(crate) fn serialize_vec_checked<T: Serialize>(
-    value: &T,
-    max_bytes: Option<usize>,
-) -> Result<Vec<u8>, String> {
-    if let Some(limit) = max_bytes {
-        let mut writer = BoundedWriter::new(limit);
-        return match catch_unwind(AssertUnwindSafe(|| {
-            serde_json::to_writer(&mut writer, value)
-        })) {
-            Ok(Ok(())) => Ok(writer.buf),
-            Ok(Err(_)) if writer.exceeded => Err(format!(
-                "serialized payload exceeded limit of {limit} bytes"
-            )),
-            Ok(Err(err)) => Err(err.to_string()),
-            Err(payload) => Err(format!(
-                "Serialize impl panicked: {}",
-                format_panic(payload.as_ref())
-            )),
-        };
-    }
-
-    match catch_unwind(AssertUnwindSafe(|| serde_json::to_vec(value))) {
-        Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(err)) => Err(err.to_string()),
-        Err(payload) => Err(format!(
-            "Serialize impl panicked: {}",
-            format_panic(payload.as_ref())
-        )),
-    }
-}
-
-pub(crate) fn serialize_string_checked<T: Serialize>(
-    value: &T,
-    max_bytes: Option<usize>,
-) -> Result<String, String> {
-    let bytes = serialize_vec_checked(value, max_bytes)?;
-    String::from_utf8(bytes).map_err(|err| format!("serialized JSON was not UTF-8: {err}"))
-}
-
-/// Extract a human-readable message from a caught panic payload for server-side logging only
-/// (`ENV-06`: MUST NOT be sent in any response).
-pub fn format_panic(payload: &(dyn std::any::Any + Send)) -> &str {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        s
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.as_str()
-    } else {
-        "<non-string panic payload>"
-    }
-}
-
-/// Format a [`ProcedureError`] for server-side logging (`ENV-06`: MUST NOT be sent in responses).
-pub fn format_procedure_error(err: &ProcedureError) -> String {
-    match err {
-        ProcedureError::Unwind(payload) => {
-            format!("panic: {}", format_panic(payload.as_ref()))
-        }
-        other => format!("{other:?}"),
     }
 }
 

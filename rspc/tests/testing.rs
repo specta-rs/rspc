@@ -179,3 +179,57 @@ fn test_caller_covers_queries_mutations_subscriptions_and_all_error_variants() {
         assert_eq!(ticks, vec![0, 1, 2, 3]);
     });
 }
+
+#[test]
+fn test_caller_enforces_limits_and_releases_permits_on_cancellation() {
+    use futures_util::FutureExt;
+    use std::{future::pending, time::Duration};
+    let caller = TestCaller::new(
+        Router::<()>::new()
+            .procedure(
+                "timeout",
+                Procedure::<(), (), ()>::builder::<String>()
+                    .query(|_, _| pending())
+                    .timeout(Some(Duration::from_millis(5))),
+            )
+            .procedure(
+                "big",
+                Procedure::builder::<String>()
+                    .query(|_, _: ()| async { Ok("too big") })
+                    .response_limit(Some(4)),
+            )
+            .procedure(
+                "write",
+                Procedure::builder::<String>()
+                    .mutation(|_, wait: bool| async move {
+                        if wait {
+                            pending::<()>().await
+                        }
+                        Ok(())
+                    })
+                    .max_concurrent_mutations(Some(1)),
+            ),
+    )
+    .unwrap();
+    futures_executor::block_on(async {
+        assert!(matches!(
+            caller.query::<_, (), String>((), "timeout", &()).await,
+            Err(TestError::Timeout)
+        ));
+        assert!(matches!(
+            caller.query::<_, String, String>((), "big", &()).await,
+            Err(TestError::Internal(_))
+        ));
+        let mut first = Box::pin(caller.mutation::<_, (), String>((), "write", &true));
+        assert!(first.as_mut().now_or_never().is_none());
+        assert!(matches!(
+            caller.mutation::<_, (), String>((), "write", &false).await,
+            Err(TestError::Unavailable)
+        ));
+        drop(first);
+        caller
+            .mutation::<_, (), String>((), "write", &false)
+            .await
+            .unwrap();
+    });
+}

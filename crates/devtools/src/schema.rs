@@ -17,8 +17,6 @@ use crate::types::{
     SourceLocation,
 };
 
-const PROTOCOL_VERSION: &str = "rspc-http-v2";
-
 /// Build a machine-readable Draft 2020-12 JSON Schema catalog for every procedure in `types`.
 ///
 /// Uses `specta_serde::PhasesFormat` so procedure inputs reflect the `Deserialize` wire shape
@@ -45,7 +43,7 @@ pub fn build_schema<TCtx>(procedures: &Procedures<TCtx>, types: &Types) -> Devto
     normalize_single_direction_defs(&mut proc_schemas, &mut defs);
 
     DevtoolsSchema {
-        protocol: PROTOCOL_VERSION.to_string(),
+        protocol: format!("rspc-v{}", rspc_protocol::VERSION),
         procedure_count: proc_schemas.len(),
         procedures: proc_schemas,
         defs,

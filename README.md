@@ -199,8 +199,8 @@ const { data, invalidations, refreshed } = await client.todos.complete.execute(1
 Enable this only where the write commits before returning and each query
 authorizes its own read. Axum extracts a cloneable context once per request
 and gives each read a [fresh clone](docs/execution-0.5.md#authentication).
-Deploy the server and client together because [HTTP v2](PROTOCOL.md)
-wraps every POST input, including POST queries and subscriptions.
+[Protocol v3](PROTOCOL.md) keeps the HTTP v2 wire format, including wrapped
+POST inputs. Upgrade the Tauri plugin and `@rspc/tauri` together for v3.
 
 Rust checks `get.at(id)` against the query's input type without running the
 query. Both invalidation methods return a `Result` because a target might be
@@ -231,7 +231,7 @@ Use `err.kind` and the original typed `err.error` for application logic.
 | Render on the server | [Next.js App Router](examples/nextjs) |
 | Authenticate requests | [Clerk](examples/auth-clerk) or [WorkOS](examples/auth-workos) |
 | Test procedures without a server | [TestCaller examples](rspc/tests/references.rs) |
-| Understand the HTTP requests and responses | [Protocol](PROTOCOL.md) |
+| Understand HTTP, SSE and Tauri IPC | [Protocol](PROTOCOL.md) |
 
 <details>
 <summary><strong>Where does the code live?</strong></summary>
@@ -240,6 +240,8 @@ Use `err.kind` and the original typed `err.error` for application logic.
 | --- | --- |
 | [`rspc`](rspc) | Router, procedures, middleware, testing and TypeScript export |
 | [`rspc-procedure`](crates/procedure) | Procedure execution, limits and observation |
+| [`rspc-protocol`](crates/protocol) | Shared outcomes, limits, stream state and JSON envelopes |
+| [`tauri-plugin-rspc`](integrations/tauri) and [`@rspc/tauri`](packages/tauri) | Tauri IPC |
 | [`rspc-http`](crates/http) | HTTP and Server-Sent Events protocol |
 | [`rspc-axum`](integrations/axum) | Axum endpoints, request handling and graceful shutdown |
 | [`rspc-devtools`](crates/devtools) | Experimental schema inspection, traces and statistics |

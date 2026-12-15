@@ -1,16 +1,66 @@
-# rspc HTTP + SSE protocol, version 2
+# rspc protocol, version 3
 
-This document specifies the protocol between an rspc server (`rspc-axum`) and an
-rspc client (`@rspc/client`). Each rule has an ID. Tests reference the ID of
-each rule that they check.
+The [sans-I/O core](crates/protocol) defines one call across HTTP/SSE,
+Tauri IPC and Rust's in-process test caller. The HTTP profile keeps version
+2's wire format. Tauri requires matching versions of the plugin and
+`@rspc/tauri`. Clients MUST NOT retry a write to detect the server version.
 
-This document uses ASD-STE100 Simplified Technical English. The keywords
-`MUST`, `MUST NOT`, `SHOULD`, and `MAY` have the meanings in RFC 2119.
+The keywords `MUST`, `MUST NOT`, `SHOULD`, and `MAY` have the meanings
+in RFC 2119. Rule IDs are stable across versions.
 
-This protocol has no version exchange on the wire. The client and the server
-use the same protocol version. Upgrade both together. Version 2 changes all
-POST bodies, including queries and subscriptions. GET and SSE are unchanged.
-Clients MUST NOT retry a write to detect the server version.
+## Shared contract
+
+- **CORE-01** Each call selects one procedure and one input. Drivers resolve
+  the kind from the router. If a caller supplies a kind, the driver MUST
+  check it before execution. Apply declared admission limits before building
+  context. The driver owns timers, cancellation, supervision and I/O.
+- **CORE-02** All profiles use the outcomes in ENV-01 and the unary
+  cardinality rule in RES-02. Return the mutation's hints only after the
+  producer ends successfully. A failed or skipped optional refresh MUST
+  preserve the original write and its hints.
+- **CORE-03** Once started, a subscription emits zero or more values and
+  one terminal outcome. Normal exhaustion emits `done`. The first error or
+  failure terminates the stream. Never append `done` after an error.
+  Cancellation can stop delivery before the terminal outcome. Drop the
+  producer on termination or cancellation, subject to CANCEL-01.
+- **CORE-04** Measure the UTF-8 bytes of the JSON envelope, including hints,
+  before adding transport framing. Apply LIM-02 to each value or typed error.
+  A catchable application panic or serialization failure produces a fixed
+  `Internal` envelope. Keep diagnostics local. A panic while dropping a
+  producer cannot replace a result that has already been decided.
+
+### Tauri IPC
+
+- **IPC-01** Invoke `plugin:rspc|handle_rpc` with a fresh channel and
+  `req` shaped like `{"method":"requestV3","params":{"path":"users.get","kind":"query","input":7}}`.
+  Reject older request methods before dispatch. Reject the wrong kind as
+  `BadInput`. Procedures that declare HTTP context headers fail with
+  `ContextHeader` before context construction. The TypeScript adapter rejects
+  per-call HTTP headers and context locally. IPC does not execute inline
+  refreshes. Use the invalidation hints to refetch.
+- **IPC-02** The command returns `{"type":"started"}` or
+  `{"type":"failed","frame":...}`. A failed start sends no channel messages.
+  Each frame has the shape `{"status":200,"envelope":{"type":"ok","data":7}}`.
+  The status follows RES-01 per frame, with 200 for `done`. An open SSE
+  response instead keeps its original HTTP status. Clients buffer early
+  subscription frames until the start acknowledgement.
+- **IPC-03** Send `{"method":"abort","params":<channel id>}` to cancel.
+  The plugin scopes IDs to the window. Destroying a window cancels its
+  remaining calls. Supervised writes can finish without delivering results.
+
+### In-process calls
+
+`TestCaller` takes context directly and accepts explicit header pairs. It
+decodes values and domain errors into Rust types, reports typed middleware
+failures separately, and retains private diagnostics for local assertions.
+It applies declared limits. Dropping the test future drops the call. There
+is no detached executor or optional refresh work.
+
+## HTTP and SSE
+
+The remaining sections specify the HTTP profile. There is no HTTP version
+negotiation. HTTP-specific routing, status codes, header handling, SSE
+framing, keepalives and shutdown apply to this profile only.
 
 ## 1. Terms
 
@@ -114,7 +164,7 @@ These technical names and technical verbs have fixed meanings in this document:
   | `error`            | `{"type":"error","error":<E>}`                | One typed error from the procedure.        |
   | `middleware_error` | `{"type":"middleware_error","error":<M>}`     | One typed error from a middleware layer.   |
   | `failure`          | `{"type":"failure","code":<C>,"message":<S>}` | The framework could not complete the call. |
-  | `done`             | `{"type":"done"}`                             | SSE only: the stream ended normally.       |
+  | `done`             | `{"type":"done"}`                             | The stream ended normally.       |
 
 - **ENV-02** The server sends only the keys shown in ENV-01 and the optional
   `invalidations` (INV-01) and `refreshed` (SFM-04) fields. The `data` and `error` keys MUST
@@ -122,8 +172,7 @@ These technical names and technical verbs have fixed meanings in this document:
 - **ENV-03** `<E>` is the serialized domain error value of the procedure. `<M>`
   is the serialized error value of a middleware layer. The server MUST NOT
   create an `error` or `middleware_error` envelope by itself.
-- **ENV-04** The `code` value is one of the codes in this table. Version 1 has
-  no other failure codes.
+- **ENV-04** The `code` value is one of the codes in this table.
 
   | `code`                 | HTTP status | `message`                               |
   | ---------------------- | ----------- | --------------------------------------- |
@@ -165,7 +214,7 @@ These technical names and technical verbs have fixed meanings in this document:
   The server completes serialization of the full body before it sends the
   status.
 - **RES-02** A query or a mutation MUST produce one item. A query or a mutation
-  does not support `rspc::Stream` in version 2.
+  does not support `rspc::Stream`.
   - If the first item is a domain error or middleware error, the server sends
     the error response immediately and drops the procedure.
   - If the first item is a value, the server polls the stream one more time. If
@@ -369,7 +418,7 @@ successful query data in the same response.
 - **CANCEL-02** The server detects a closed connection no later than its next
   write. As a result, the server drops an idle subscription within one
   keepalive interval.
-- **CANCEL-03** This protocol has no cancel message. To cancel a call, the
+- **CANCEL-03** The HTTP profile has no cancel message. To cancel a call, the
   client closes the connection.
 - **LIM-01** A server MAY enforce a unary execution timeout (at the endpoint,
   router, or procedure level). More specific settings override outer defaults.
@@ -441,12 +490,12 @@ successful query data in the same response.
   custom `fetch` function. By default, the client reads `globalThis.fetch` on
   each call.
 
-## 11. Non-goals in version 2
+## 11. Non-goals in version 3
 
-Version 2 excludes the following features.
+Version 3 excludes the following features.
 
 - **NG-01** WebSockets.
-- **NG-02** Tauri IPC.
+- **NG-02** Compatibility with the pre-v3 Tauri channel format.
 - **NG-03** Independent batch or multiplex requests. SFM reads depend on one write.
 - **NG-04** `Last-Event-ID`, resumable streams, and automatic reconnect in the raw transport.
 - **NG-05** Multipart requests and file uploads.

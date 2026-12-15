@@ -1,0 +1,23 @@
+[package]
+name = "rspc-protocol"
+description = "Transport-independent sans-I/O protocol for rspc"
+version = "0.5.0-alpha.0"
+authors = ["Oscar Beaumont <oscar@otbeaumont.me>"]
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/specta-rs/rspc"
+documentation = "https://docs.rs/rspc-protocol/latest/rspc-protocol"
+keywords = ["protocol", "sans-io", "rpc", "rspc"]
+categories = ["web-programming", "network-programming"]
+
+[package.metadata."docs.rs"]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[dependencies]
+rspc-procedure = { version = "0.5.0-alpha.0", path = "../procedure" }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std", "raw_value"] }
+
+[lints]
+workspace = true
