@@ -71,24 +71,15 @@ A later read can see another writer's commit. There is no shared snapshot.
 
 ## Authentication
 
-Axum requires a cloneable root context. Use `|()| ctx.clone()` when no
-request data is needed. A factory with request extractors works the same way.
+Axum extracts a cloneable root once per admitted request. Pass a factory
+such as `|parts: axum::http::request::Parts| AppContext::from_request(parts)`
+or `|()| ctx.clone()` when no request data is needed.
 
-```rust
-Endpoint::new(procedures, |parts: axum::http::request::Parts| {
-    AppContext::from_request(parts)
-})
-.mount("/rpc")
-```
-
-The endpoint extracts once after admission and snapshots the root before
-mutation middleware runs. Each matched read gets an independent clone of
-that snapshot and goes through its own middleware. No extractor is replayed.
-A clone may still share interior state. Keep request transactions, writable
-cookie jars and mutable permissions out of the snapshot. Check changing
-permissions inside each query. Disable inline reads on session-changing
-writes. Partition browser caches by session when credentials are ambient.
-The procedure and client opt-ins are still required.
+When both sides opt in, each matched read clones the root captured before
+mutation middleware and runs its own middleware. Clones can share state.
+Keep transactions, writable cookie jars and mutable permissions out of the
+snapshot. Recheck permissions in each query, disable inline reads on session
+changes and partition browser caches by session for ambient credentials.
 
 The [Clerk example](../examples/auth-clerk/web/src/e2e.test.ts) resolves
 Alice's provider once for the POST. Each procedure parses its own declared

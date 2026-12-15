@@ -460,13 +460,9 @@ where
     TCtxFnMarker: Send + Sync + 'static,
     TCtxFn: TCtxFunc<TCtx, S, TCtxFnMarker>,
 {
-    /// Extract the root context once per admitted request. Use `|()| ...` when
-    /// the factory needs no request data, or accept Axum request parts extractors.
-    ///
-    /// For single-flight mutations each read gets a clone of the pre-middleware
-    /// root and runs its own middleware. Only enable these reads for contexts
-    /// that can safely share services and immutable identity across calls.
-    /// Exclude credential changes, writable cookie jars and request transactions.
+    /// Extract once per admitted request. Use `|()| ...` for a factory without request data.
+    /// Each single-flight read clones the pre-middleware root. Exclude credential changes,
+    /// writable cookie jars and request transactions from single-flight execution.
     pub fn new(procedures: impl Borrow<Procedures<TCtx>>, ctx_fn: TCtxFn) -> Self {
         Self {
             procedures: procedures.borrow().clone(),
@@ -778,30 +774,26 @@ where
         })
     });
 
-    // Parse the target's headers before the context factory consumes the request parts.
-    // Keep the factory lazy so admission and header failures run no extractors.
-    let refresh_headers = (limits.max_reads > 0
-        && !limits.timeout.is_zero()
-        && limits.response_limit > 0
-        && !candidates.is_empty())
-    .then(|| parts.headers.clone());
     let mut snapshot = None;
-    let headers = procedure.parse_context_header(&HeaderMapLookup(&parts.headers));
+    let refresh = !candidates.is_empty()
+        && limits.max_reads > 0
+        && !limits.timeout.is_zero()
+        && limits.response_limit > 0;
     let response = run_call(
         &config,
         procedure,
         raw_json,
-        headers,
+        procedure.parse_context_header(&HeaderMapLookup(&parts.headers)),
         || async {
+            let headers = refresh.then(|| parts.headers.clone());
             let ctx = config.ctx_fn.exec(parts, &state).await?;
-            if let Some(headers) = refresh_headers {
-                // A failed optional snapshot must not prevent the primary write.
-                match std::panic::catch_unwind(AssertUnwindSafe(|| ctx.clone())) {
-                    Ok(root) => snapshot = Some((root, headers)),
-                    Err(_) => {
+            if let Some(headers) = headers {
+                // A clone panic must not fail the write.
+                snapshot = std::panic::catch_unwind(AssertUnwindSafe(|| (ctx.clone(), headers)))
+                    .inspect_err(|_| {
                         tracing::warn!("skipping single-flight reads after a context clone panic")
-                    }
-                }
+                    })
+                    .ok();
             }
             Ok(ctx)
         },
@@ -810,14 +802,14 @@ where
     .await;
     let response = match response {
         CallResponse::Json(mut response, hints) => {
-            if let Some((root, headers)) = snapshot.filter(|_| !hints.is_empty()) {
+            if let Some(source) = snapshot.filter(|_| !hints.is_empty()) {
                 let matches = rspc_http::matching_candidates(&candidates, &hints);
                 let reads = refresh_queries(
                     &config,
                     procedure,
                     matches,
                     limits,
-                    (&root, &headers),
+                    &source,
                     trace_id,
                     &mut response,
                 );
@@ -839,7 +831,7 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
     procedure: &Procedure<TCtx>,
     candidates: impl Iterator<Item = &'a rspc_http::Candidate>,
     limits: SingleFlight,
-    (root, headers): (&TCtx, &axum::http::HeaderMap),
+    (root, headers): &(TCtx, axum::http::HeaderMap),
     trace_id: Option<u64>,
     response: &mut Response<Vec<u8>>,
 ) {

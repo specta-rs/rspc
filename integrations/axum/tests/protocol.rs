@@ -2633,10 +2633,7 @@ mod single_flight {
 
     #[tokio::test]
     async fn failed_optional_reads_never_replace_a_write() {
-        let state = Arc::new(State::default());
-        let factory = state.clone();
-        let procedures = procedures(true);
-        let addr = serve(Endpoint::new(&procedures, move |()| root(&factory)).mount("/rpc")).await;
+        let (addr, state) = server(true, SingleFlight::new(), rspc_axum::DEFAULT_BODY_LIMIT).await;
         for bad in [1, 2, 3, 4] {
             let post = json!({"input":1,"refresh":[offer(bad),offer(5)]});
             let res = post_envelope(addr, "/rpc/write", &post.to_string()).await;
@@ -2647,9 +2644,8 @@ mod single_flight {
             );
         }
         let base = post_json(addr, "/rpc/write", "1").await;
-        let factory = state.clone();
         let tight = serve(
-            Endpoint::new(&procedures, move |()| root(&factory))
+            Endpoint::new(procedures(true), move |()| root(&state))
                 .response_limit(Some(base.body.len()))
                 .mount("/rpc"),
         )
@@ -2704,110 +2700,50 @@ async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
         }
     }
 
-    type Checks = Arc<AtomicUsize>;
-    fn protected() -> rspc::Query<Checks, (), String, String> {
-        Procedure::builder::<String>()
-            .with(Layer::<Checks, String, Account, String>::map(
-                |checks, account| async move {
-                    checks.fetch_add(1, Ordering::SeqCst);
-                    if account.0 == "writer" {
-                        return Err("cannot read".to_string());
-                    }
-                    Ok(account.0)
-                },
-            ))
-            .query(|name, _: ()| async move { Ok(name) })
+    #[derive(Clone)]
+    struct Identity {
+        cookie: String,
+        checks: Arc<AtomicUsize>,
     }
 
-    let (procedures, _) = Router::<Checks>::new()
+    fn protected() -> rspc::Query<Identity, Option<u32>, String, String> {
+        Procedure::builder::<String>()
+            .with(Layer::<Identity, String, Account, String>::map(
+                |ctx, account| async move {
+                    ctx.checks.fetch_add(1, Ordering::SeqCst);
+                    if account.0 == "writer" || ctx.cookie == "demo=blocked" {
+                        return Err("cannot read".to_string());
+                    }
+                    Ok(ctx.cookie)
+                },
+            ))
+            .query(|name, _| async move { Ok(name) })
+    }
+
+    async fn write(_: Identity, _: (), changes: rspc::Invalidator<Identity>) -> Result<(), String> {
+        changes.invalidate(protected.at(None)).unwrap();
+        changes.invalidate(protected.at(Some(1))).unwrap();
+        Ok(())
+    }
+
+    let (procedures, _) = Router::new()
         .single_flight(true)
         .register("protected", protected)
         .procedure(
             "write",
             Procedure::builder::<String>()
-                .with(Layer::<Checks, (), Account, String>::map(
-                    |checks, _| async move {
-                        checks.fetch_add(1, Ordering::SeqCst);
-                        Ok(())
+                .with(Layer::<Identity, Identity, Account, String>::map(
+                    |mut ctx, _| async move {
+                        ctx.checks.fetch_add(1, Ordering::SeqCst);
+                        ctx.cookie.clear(); // Reads need the original identity.
+                        Ok(ctx)
                     },
                 ))
-                .mutation_with_invalidation(|_, _: (), changes| async move {
-                    changes.invalidate(protected.at(())).unwrap();
-                    Ok(())
-                }),
+                .mutation_with_invalidation(write),
         )
         .procedure(
             "unscoped",
-            Procedure::builder::<String>().mutation_with_invalidation(
-                |_, _: (), changes| async move {
-                    changes.invalidate(protected.at(())).unwrap();
-                    Ok(())
-                },
-            ),
-        )
-        .build()
-        .unwrap();
-    let checks = Checks::default();
-    let counter = checks.clone();
-    let addr = serve(Endpoint::new(procedures, move |()| counter.clone()).mount("/rpc")).await;
-    for (path, user, expected) in [
-        ("write", "writer", false),
-        ("write", "reader", true),
-        ("unscoped", "reader", false),
-    ] {
-        let body = r#"{"input":null,"refresh":[{"path":["protected"],"input":{}},{"path":["protected"],"input":null}]}"#;
-        let req = format!("POST /rpc/{path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Account: {user}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len());
-        let res = send_raw(addr, &req).await;
-        assert_eq!(res.status, 200);
-        let body = res.json();
-        assert_eq!(
-            body["invalidations"],
-            json!([{"path":["protected"],"input":null}])
-        );
-        if expected {
-            assert_eq!(body["refreshed"], json!([{"index":1,"data":"reader"}]));
-        } else {
-            assert!(body.get("refreshed").is_none());
-        }
-    }
-    assert_eq!(checks.load(Ordering::SeqCst), 4);
-}
-
-#[tokio::test]
-async fn extractor_snapshot_is_request_local_and_reads_reauthorize() {
-    use rspc::{middleware::Layer, ProcedureExt};
-
-    #[derive(Clone)]
-    struct Identity {
-        name: String,
-        checks: Arc<AtomicUsize>,
-    }
-    fn profile() -> rspc::Query<Identity, u32, String, String> {
-        Procedure::builder::<String>()
-            .with(Layer::<Identity, String, (), String>::map(
-                |ctx, ()| async move {
-                    ctx.checks.fetch_add(1, Ordering::SeqCst);
-                    if ctx.name == "blocked" {
-                        return Err("denied".into());
-                    }
-                    Ok(ctx.name)
-                },
-            ))
-            .query(|name, _: u32| async move { Ok(name) })
-    }
-
-    let (procedures, _) = Router::new()
-        .single_flight(true)
-        .register("profile", profile)
-        .procedure(
-            "write",
-            Procedure::builder::<String>().mutation_with_invalidation(
-                |mut ctx: Identity, _: (), changes| async move {
-                    ctx.name.clear();
-                    changes.invalidate_all(profile.reference()).unwrap();
-                    Ok(())
-                },
-            ),
+            Procedure::builder::<String>().mutation_with_invalidation(write),
         )
         .build()
         .unwrap();
@@ -2815,40 +2751,53 @@ async fn extractor_snapshot_is_request_local_and_reads_reauthorize() {
     let checks = Arc::new(AtomicUsize::new(0));
     let extracted = extractions.clone();
     let seen = checks.clone();
-    let (app, shutdown) = Endpoint::new(procedures, move |parts: Parts| {
-        extracted.fetch_add(1, Ordering::SeqCst);
-        Identity {
-            name: parts.headers["cookie"]
-                .to_str()
-                .unwrap()
-                .strip_prefix("demo=")
-                .unwrap()
-                .to_owned(),
-            checks: seen.clone(),
-        }
-    })
+    let (app, shutdown) = Endpoint::new(
+        procedures,
+        move |method: axum::http::Method, parts: Parts| {
+            assert_eq!(method, "POST");
+            extracted.fetch_add(1, Ordering::SeqCst);
+            Identity {
+                cookie: parts.headers["cookie"].to_str().unwrap().to_owned(),
+                checks: seen.clone(),
+            }
+        },
+    )
     .supervise_mutations(true)
     .mount_with_shutdown("/rpc");
     let addr = serve(app).await;
-    let request = |name: &str| {
-        let body = r#"{"input":null,"refresh":[{"path":["profile"],"input":1},{"path":["profile"],"input":2}]}"#;
-        format!("POST /rpc/write HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nCookie: demo={name}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())
+    let request = |path: &str, role: &str, user: &str| {
+        let body = r#"{"input":null,"refresh":[{"path":["protected"],"input":2},{"path":["protected"],"input":null},{"path":["protected"],"input":1}]}"#;
+        format!("POST /rpc/{path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Account: {role}\r\nCookie: demo={user}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())
     };
-    for name in ["first", "blocked", "second"] {
-        let res = send_raw(addr, &request(name)).await;
+    for (path, role, user, allowed) in [
+        ("write", "reader", "first", true),
+        ("write", "writer", "first", false),
+        ("write", "reader", "blocked", false),
+        ("write", "reader", "second", true),
+        ("unscoped", "reader", "second", false),
+    ] {
+        let res = send_raw(addr, &request(path, role, user)).await;
         assert_eq!(res.status, 200);
         let body = res.json();
-        assert_eq!(body["invalidations"], json!([{"path":["profile"]}]));
-        if name == "blocked" {
-            assert!(body.get("refreshed").is_none());
-        } else {
+        assert_eq!(
+            body["invalidations"],
+            json!([
+                {"path":["protected"],"input":null}, {"path":["protected"],"input":1}
+            ])
+        );
+        if allowed {
             let reads = body["refreshed"].as_array().unwrap();
             assert_eq!(reads.len(), 2);
-            assert!(reads.iter().all(|r| r["data"] == name));
+            for index in [1, 2] {
+                assert!(reads.contains(&json!({"index":index,"data":format!("demo={user}")})));
+            }
+        } else {
+            assert!(body.get("refreshed").is_none());
         }
     }
     shutdown.begin_shutdown();
-    assert_eq!(send_raw(addr, &request("late")).await.status, 503);
-    assert_eq!(extractions.load(Ordering::SeqCst), 3);
-    assert_eq!(checks.load(Ordering::SeqCst), 6);
+    let late = request("write", "reader", "late");
+    assert_eq!(send_raw(addr, &late).await.status, 503);
+    assert_eq!(extractions.load(Ordering::SeqCst), 5);
+    assert_eq!(checks.load(Ordering::SeqCst), 12); // Four writes and eight read checks.
 }
