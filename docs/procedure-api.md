@@ -34,7 +34,7 @@ doesn't give the handler that identity.
   is ambiguous. Separate factories can define intentional aliases.
 - Rust checks the public input and operation kind. A query's middleware may
   change the input and context before its handler sees them. Invalidation
-  targets the public query and only needs the same root context.
+  targets the public query even across context-changing router layers.
 - Constructing a reference never builds or runs a procedure. Ordinary writes
   shouldn't need to allocate an invalidation queue.
 - Keep the existing middleware, policies, diagnostics, source locations and
@@ -42,11 +42,15 @@ doesn't give the handler that identity.
 
 ## Candidate API
 
-Keep explicit operation names on the router. Infer the kind of a named
-handler from its signature and check it against the registration method.
+A scratch prototype accepts named async functions through the same
+`register` method as factories. Declare the kind once in the signature.
+The proposed markers live in `rspc::kind` because `rspc::Query`,
+`rspc::Mutation` and `rspc::Subscription` already name completed procedures.
 
 ```rust
-async fn get(db: Db, id: u32) -> Result<Todo, AppError> {
+use rspc::{kind::{Query, Mutation, Subscription}, Invalidator, ProcedureExt, Router};
+
+async fn get(db: Db, id: u32, _: Query) -> Result<Todo, AppError> {
     db.get(id).await
 }
 
@@ -55,37 +59,47 @@ async fn complete(db: Db, id: u32, changes: Invalidator<Db>) -> Result<Todo, App
     db.complete(id).await
 }
 
+async fn clear(db: Db, _: (), _: Mutation) -> Result<(), AppError> {
+    db.clear().await
+}
+
+async fn updates(db: Db, id: u32, _: Subscription)
+    -> Result<impl futures_util::Stream<Item = Result<Todo, AppError>>, AppError>
+{
+    db.updates(id).await
+}
+
 let router = Router::new()
-    .query("get", get)
-    .mutation("complete", complete);
+    .register("get", get)
+    .register("complete", complete)
+    .register("clear", clear)
+    .register("updates", updates);
 ```
 
-This assumes `AppError: From<InvalidationError>`. Only a successful mutation
-delivers hints. The procedure kind needs to be visible *where the reference
-is made*. Two functions with the same signature have distinct identities,
-but knowing their identities doesn't tell Rust which router method will
-eventually receive them.
+This assumes `AppError: From<InvalidationError>`. An `Invalidator<Db>` in
+the third position declares a mutation with hints. A plain `Mutation`
+marker has zero size and leaves the invalidation queue absent. Removing
+the third argument fails to compile. Inferring query from two arguments
+would silently change a write into a read when someone removed an unused
+argument. The kind also needs to be known at `get.at(id)`, where there is
+no router to consult.
 
-| Proposed handler parameters | Kind | Builder path |
-| --- | --- | --- |
-| `(Ctx, Input)` | Query | `.query(...)` |
-| `(Ctx, Input, Invalidator<Ctx>)` | Mutation with hints | `.mutation_with_invalidation(...)` |
-| `(Ctx, Input, _: Write)` | Mutation without hints | `.mutation(...)` |
+Keep factories for per-procedure layers and policies. A factory exposes
+the public input and output types even if a transform changes the types
+inside the handler. Both forms can share router layers.
 
-**Open question:** Is an unused zero-sized `Write` argument worth preserving
-the compile-time distinction? Requiring `Invalidator<Ctx>` for every mutation
-would also distinguish writes, but today it creates a per-call queue even
-if the handler ignores it. A regular mutation factory remains available.
+### Output cardinality
 
-Keep `.register()` for factories. With a single method inferring everything,
-removing an unused third argument silently turned a write into a query in
-the prototype. That changes the [HTTP methods](../PROTOCOL.md) it accepts.
-With explicit `.mutation()`, the same edit fails at compile time.
+The kind marker distinguishes reads from writes. Separately, the prototype
+adds an associated `Cardinality` to `ResolverOutput`. Unary builders require
+`Single` on the external output. Subscriptions require `Many` and expose the
+item type. This catches `rspc::Stream` in a unary builder even when the
+handler has no marker. Protocol v3 still checks the actual number of items
+from custom output implementations.
 
-When a handler needs middleware, replace it with a named factory returning
-`Query<Db, u32, Todo, AppError>` and build the middleware chain inside it.
-The proposed `.query("get", get)`, `get.at(id)` and `get.reference()` all stay
-the same. Keep subscriptions as factories until the stream case is designed.
+Before shipping, migrate custom outputs such as Binario, the old streaming
+examples and tests that deliberately violate unary cardinality. Keep those
+protocol tests using a low-level malformed producer.
 
 ## Alternatives considered
 
@@ -97,32 +111,23 @@ the same. Keep subscriptions as factories until the stream case is designed.
 | Two-argument handlers for both operations, with kind stored on the router | Keeps `get.at(id)` and avoids a marker | Needs an unknown kind and a runtime error when invalidating a mutation. |
 | `#[rspc::query]` and `#[rspc::mutation]` | Could generate typed factories and attach middleware at the declaration | Adds macro tooling, compile cost and diagnostic work. No prototype yet. |
 
-## Where to resume
+## Prototype results
 
-The scratch prototype used a marker parameter on the sealed
-[`ProcedureExt`](../rspc/src/reference.rs) trait. A default marker of `()`
-kept existing factory bounds working. Distinct markers let Rust infer
-implementations for two- and three-argument handlers without overlapping
-blanket impls. [Router](../rspc/src/router.rs) methods constrained
-`Definition::Kind` and shared registration internally. Each implementation
-delegated to the [existing builder](../rspc/src/procedure/builder.rs).
+The prototype uses a defaulted signature parameter on the sealed
+`ProcedureExt` trait. Factories keep the default. Async functions select
+an implementation by context, input and marker. Each delegates to the
+existing builder. Keeping `#[track_caller]` on `build_definition` preserves
+the registration site. The original function item's `TypeId` remains the
+identity across routers.
 
-Keep the function item's `TypeId` and zero-size check. A coerced function
-pointer loses identity, and closures with captured values can share a type.
-Keep `#[track_caller]` through construction so tooling reports the user's
-registration site. A naive adapter closure reported the library instead.
+Two prototype tests and eight existing reference tests passed. They covered
+nested paths, distinct same-signature functions, testing and invalidation,
+subscription collection and source locations. A query and its equivalent
+factory generated identical TypeScript.
 
-The prototype passed 39 existing core tests and two additional tests in
-a scratch checkout. Recreate these checks before implementing the API.
-
-- Register nested handlers, call them through `TestCaller`, inspect exact
-  hints, and check that `Write` leaves the queue absent.
-- Register a middleware factory through the same typed router method. Check
-  public input types, source locations and distinct same-signature handlers.
-- Compile-fail wrong input, wrong registration kind, invalidating either
-  mutation kind, removing the third argument and passing a function pointer.
-- Compare generated bindings with today's API. Check errors for non-`Send`
-  futures and inline closures. The overloaded prototype needed explicit
-  closure parameter types in cases where a direct builder inferred them.
-
-No handler API changes have landed as part of these notes.
+Thirteen invalid examples failed compilation, including a missing marker,
+wrong input, invalidation of both mutation forms or a subscription, wrong
+caller methods, stream/scalar mismatches, a non-`Send` future and a coerced
+function pointer. Diagnostics still need work. Several failures reported
+“expected a named rspc procedure factory” even for correctly named functions.
+The handler API and cardinality changes remain experimental.
