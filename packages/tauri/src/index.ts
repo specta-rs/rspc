@@ -15,27 +15,26 @@ import {
 import { Channel, invoke } from "@tauri-apps/api/core";
 
 const COMMAND = "plugin:rspc|handle_rpc";
-type WireRequest =
-	| {
-			method: "requestV3";
-			params: { path: string; input: unknown; kind: ProcedureKind };
-	  }
-	| { method: "abort"; params: number };
-
 type WireResponse = { status: number; envelope: unknown };
+type StreamOptions = SubscriptionOptions<unknown, unknown, unknown>;
+type IpcCall =
+	| {
+			kind: "query" | "mutation";
+			resolve: (value: MutationResult) => void;
+			reject: (reason: unknown) => void;
+	  }
+	| { kind: "subscription"; opts: StreamOptions | undefined };
 
-function request(
+async function invokeCommand(
 	path: string,
 	input: unknown,
 	kind: ProcedureKind,
-): WireRequest {
-	return { method: "requestV3", params: { path, input: input ?? null, kind } };
-}
-
-async function invokeCommand(
-	req: WireRequest,
 	channel: Channel<WireResponse>,
-): Promise<unknown> {
+) {
+	const req = {
+		method: "requestV3",
+		params: { path, input: input ?? null, kind },
+	};
 	return invoke(COMMAND, { req, channel });
 }
 
@@ -94,6 +93,107 @@ function startError(raw: unknown): RspcError<unknown, unknown> | undefined {
 	return new RspcTransportError("invalid rspc IPC command result");
 }
 
+function dispatch(
+	path: string,
+	input: unknown,
+	signal: AbortSignal | undefined,
+	call: IpcCall,
+): Unsubscribable {
+	const channel = new Channel<WireResponse>();
+	let stopped = false;
+	let invoked = false;
+	let abortRequested = false;
+	// Unary frames settle immediately. Streams buffer until onStarted.
+	let queue: unknown[] | undefined =
+		call.kind === "subscription" ? [] : undefined;
+
+	const stop = (cancel = false) => {
+		if (stopped) return;
+		stopped = true;
+		signal?.removeEventListener("abort", onAbort);
+		channel.onmessage = () => {};
+		queue = undefined;
+		if (cancel) {
+			abortRequested = true;
+			if (invoked) sendAbort(channel);
+		}
+	};
+	const onAbort = () => {
+		if (stopped) return;
+		if (call.kind !== "subscription" && signal)
+			call.reject(abortReason(signal));
+		stop(true);
+	};
+	const notify = (fn?: () => void) => {
+		try {
+			fn?.();
+		} catch (err) {
+			stop(true);
+			reportCallbackError(err);
+		}
+	};
+	const fail = (err: RspcError<unknown, unknown>, cancel = false) => {
+		if (stopped) return;
+		stop(cancel);
+		if (call.kind !== "subscription") return call.reject(err);
+		const onError = call.opts?.onError;
+		if (onError) notify(() => onError(err));
+	};
+
+	const handle = (raw: unknown) => {
+		if (stopped) return;
+		const response = parseResponse(raw, call.kind === "subscription");
+		if (response instanceof Error) {
+			return fail(
+				response,
+				call.kind === "subscription" && response instanceof RspcTransportError,
+			);
+		}
+		if (call.kind !== "subscription") {
+			if (response.type === "done")
+				return fail(new RspcTransportError("unexpected done"));
+			const result = mutationResult(response);
+			stop();
+			call.resolve(result);
+		} else if (response.type === "done") {
+			stop();
+			notify(call.opts?.onComplete);
+		} else {
+			const onData = call.opts?.onData;
+			if (onData) notify(() => onData(response.data));
+		}
+	};
+
+	channel.onmessage = (raw) => {
+		if (queue) queue.push(raw);
+		else handle(raw);
+	};
+	signal?.addEventListener("abort", onAbort, { once: true });
+	invokeCommand(path, input, call.kind, channel).then(
+		(raw) => {
+			invoked = true;
+			// Wait for registration so an early abort finds its task.
+			if (abortRequested) return sendAbort(channel);
+			if (stopped) return;
+			const error = startError(raw);
+			if (error) return fail(error);
+			if (call.kind !== "subscription" || !queue) return;
+			const pending = queue;
+			queue = undefined;
+			notify(call.opts?.onStarted);
+			for (const frame of pending) {
+				if (stopped) break;
+				handle(frame);
+			}
+		},
+		(cause) => {
+			if (!stopped)
+				fail(new RspcTransportError("rspc tauri invoke failed", { cause }));
+		},
+	);
+	return { unsubscribe: onAbort };
+}
+
 function executeUnary(
 	path: string,
 	input: unknown,
@@ -105,70 +205,15 @@ function executeUnary(
 	if (signal?.aborted) return Promise.reject(abortReason(signal));
 	const unsupported = unsupportedOptions(opts);
 	if (unsupported) return Promise.reject(unsupported);
-
-	return new Promise<MutationResult>((resolve, reject) => {
-		const channel = new Channel<WireResponse>();
-		let settled = false;
-		let invoked = false;
-		let abortRequested = false;
-
-		const cleanup = () => {
-			signal?.removeEventListener("abort", onAbort);
-			channel.onmessage = () => {};
-		};
-
-		const settle = <T>(fn: (value: T) => void, value: T) => {
-			if (settled) return;
-			settled = true;
-			cleanup();
-			fn(value);
-		};
-
-		const onAbort = () => {
-			if (settled) return;
-			abortRequested = true;
-			settle(reject, abortReason(signal!));
-			if (invoked) sendAbort(channel);
-		};
-
-		channel.onmessage = (raw) => {
-			if (settled) return;
-			const response = parseResponse(raw, false);
-			if (response instanceof Error) settle(reject, response);
-			else if (response.type === "done")
-				settle(reject, new RspcTransportError("unexpected done"));
-			else settle(resolve, mutationResult(response));
-		};
-
-		signal?.addEventListener("abort", onAbort, { once: true });
-
-		invokeCommand(request(path, input, kind), channel).then(
-			(raw) => {
-				invoked = true;
-				if (!settled) {
-					const error = startError(raw);
-					if (error) settle(reject, error);
-				}
-				// The plugin registers the call before `invoke` resolves, so the
-				// abort is guaranteed to find it now.
-				if (abortRequested) sendAbort(channel);
-			},
-			(cause) => {
-				invoked = true;
-				if (settled) return;
-				settle(
-					reject,
-					new RspcTransportError("rspc tauri invoke failed", { cause }),
-				);
-			},
-		);
+	return new Promise((resolve, reject) => {
+		dispatch(path, input, signal, { kind, resolve, reject });
 	});
 }
 
 function executeSubscription(
 	path: string,
 	input: unknown,
-	opts?: SubscriptionOptions<unknown, unknown, unknown>,
+	opts?: StreamOptions,
 ): Unsubscribable {
 	// CLIENT-07: an already-aborted signal receives no callbacks.
 	if (opts?.signal?.aborted) return { unsubscribe() {} };
@@ -190,125 +235,7 @@ function executeSubscription(
 		};
 	}
 
-	const channel = new Channel<WireResponse>();
-	let stopped = false;
-	let started = false;
-	let invoked = false;
-	let abortRequested = false;
-	let queue: unknown[] = [];
-
-	const stop = (cancel = true) => {
-		if (stopped) return;
-		stopped = true;
-		opts?.signal?.removeEventListener("abort", onAbort);
-		channel.onmessage = () => {};
-		queue = [];
-		if (!cancel) return;
-		// Cancelling the call drops the Rust-side task and its stream.
-		abortRequested = true;
-		if (invoked) sendAbort(channel);
-	};
-
-	const invokeCallback = (
-		fn: (() => void) | undefined,
-		stopOnThrow: boolean,
-	): boolean => {
-		if (!fn) return true;
-		try {
-			fn();
-			return true;
-		} catch (err) {
-			if (stopOnThrow) stop();
-			reportCallbackError(err);
-			return false;
-		}
-	};
-
-	const fail = (err: RspcError<unknown, unknown>, cancel = false) => {
-		if (stopped) return;
-		stop(cancel);
-		const onError = opts?.onError;
-		if (onError) invokeCallback(() => onError(err), false);
-	};
-
-	const handle = (raw: unknown) => {
-		if (stopped) return;
-		const response = parseResponse(raw, true);
-		if (response instanceof Error) {
-			fail(response, response instanceof RspcTransportError);
-			return;
-		}
-		if (response.type === "done") {
-			stop(false);
-			const onComplete = opts?.onComplete;
-			if (onComplete) invokeCallback(onComplete, false);
-			return;
-		}
-		const onData = opts?.onData;
-		if (onData) invokeCallback(() => onData(response.data), true);
-	};
-
-	// Frames can arrive before `invoke` resolves; hold them so `onStarted`
-	// always runs first. Pre-execution failures arrive through the command
-	// result instead, so they never queue a frame.
-	const flush = () => {
-		const pending = queue;
-		queue = [];
-		for (const raw of pending) {
-			handle(raw);
-			if (stopped) return;
-		}
-	};
-
-	const markStarted = () => {
-		if (started || stopped) return;
-		started = true;
-		if (!invokeCallback(opts?.onStarted, true)) return;
-		flush();
-	};
-
-	const onAbort = () => {
-		stop();
-	};
-
-	channel.onmessage = (raw) => {
-		if (stopped) return;
-		if (!started) {
-			queue.push(raw);
-			return;
-		}
-		handle(raw);
-	};
-
-	opts?.signal?.addEventListener("abort", onAbort, { once: true });
-
-	invokeCommand(request(path, input, "subscription"), channel).then(
-		(raw) => {
-			invoked = true;
-			if (abortRequested) {
-				sendAbort(channel);
-				return;
-			}
-
-			const error = startError(raw);
-			if (error) {
-				fail(error);
-				return;
-			}
-			markStarted();
-		},
-		(cause) => {
-			invoked = true;
-			if (abortRequested) return;
-			fail(new RspcTransportError("rspc tauri invoke failed", { cause }));
-		},
-	);
-
-	return {
-		unsubscribe() {
-			stop();
-		},
-	};
+	return dispatch(path, input, opts?.signal, { kind: "subscription", opts });
 }
 
 /** Protocol v3 over Tauri channels. Requires the matching Rust plugin.

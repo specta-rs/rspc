@@ -296,22 +296,19 @@ impl Call {
     }
 
     /// The driver constructs the timer. A single deadline covers both unary polls.
-    pub async fn unary(self, deadline: Option<impl Future<Output = ()>>) -> Frame {
-        let mut call = self;
-        let mut result = pin!(call.next_frame());
-        let Some(timer) = deadline else {
-            return result
-                .await
-                .unwrap_or_else(|| Frame::internal("missing unary result"));
-        };
-        let mut timer = pin!(timer);
+    pub async fn unary(mut self, deadline: Option<impl Future<Output = ()>>) -> Frame {
+        let mut result = pin!(self.next_frame());
+        let mut deadline = pin!(deadline);
         poll_fn(|cx| {
             if let Poll::Ready(frame) = result.as_mut().poll(cx) {
                 return Poll::Ready(
                     frame.unwrap_or_else(|| Frame::internal("missing unary result")),
                 );
             }
-            timer.as_mut().poll(cx).map(|()| Frame::timeout())
+            match deadline.as_mut().as_pin_mut() {
+                Some(timer) => timer.poll(cx).map(|()| Frame::timeout()),
+                None => Poll::Pending,
+            }
         })
         .await
     }
@@ -344,8 +341,8 @@ struct OkEnvelope<'a, T: Serialize> {
     #[serde(rename = "type")]
     kind: &'static str,
     data: T,
-    #[serde(skip_serializing_if = "<[rspc_procedure::Invalidation]>::is_empty")]
-    invalidations: &'a [rspc_procedure::Invalidation],
+    #[serde(skip_serializing_if = "<[Invalidation]>::is_empty")]
+    invalidations: &'a [Invalidation],
 }
 
 #[derive(Serialize)]
@@ -369,23 +366,9 @@ struct BoundedWriter {
     exceeded: bool,
 }
 
-impl BoundedWriter {
-    fn new(limit: usize) -> Self {
-        Self {
-            buf: Vec::with_capacity(limit.min(128)),
-            limit,
-            exceeded: false,
-        }
-    }
-}
-
 impl Write for BoundedWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        let Some(next_len) = self.buf.len().checked_add(data.len()) else {
-            self.exceeded = true;
-            return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
-        };
-        if next_len > self.limit {
+        if data.len() > self.limit - self.buf.len() {
             self.exceeded = true;
             return Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
         }
@@ -398,42 +381,33 @@ impl Write for BoundedWriter {
     }
 }
 
-fn serialize_vec_checked<T: Serialize>(
-    value: &T,
-    max_bytes: Option<usize>,
-) -> Result<Vec<u8>, String> {
-    if let Some(limit) = max_bytes {
-        let mut writer = BoundedWriter::new(limit);
-        return match catch_unwind(AssertUnwindSafe(|| {
-            serde_json::to_writer(&mut writer, value)
-        })) {
-            Ok(Ok(())) => Ok(writer.buf),
-            Ok(Err(_)) if writer.exceeded => Err(format!(
-                "serialized payload exceeded limit of {limit} bytes"
-            )),
-            Ok(Err(err)) => Err(err.to_string()),
-            Err(payload) => Err(format!(
-                "Serialize impl panicked: {}",
-                format_panic(payload.as_ref())
-            )),
-        };
-    }
-
-    match catch_unwind(AssertUnwindSafe(|| serde_json::to_vec(value))) {
-        Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(err)) => Err(err.to_string()),
-        Err(payload) => Err(format!(
-            "Serialize impl panicked: {}",
-            format_panic(payload.as_ref())
-        )),
-    }
-}
-
 fn serialize_string_checked<T: Serialize>(
     value: &T,
     max_bytes: Option<usize>,
 ) -> Result<String, String> {
-    let bytes = serialize_vec_checked(value, max_bytes)?;
+    let bytes = catch_unwind(AssertUnwindSafe(|| {
+        let Some(limit) = max_bytes else {
+            return serde_json::to_vec(value).map_err(|e| e.to_string());
+        };
+        let mut writer = BoundedWriter {
+            buf: Vec::with_capacity(limit.min(128)),
+            limit,
+            exceeded: false,
+        };
+        match serde_json::to_writer(&mut writer, value) {
+            Ok(()) => Ok(writer.buf),
+            Err(_) if writer.exceeded => Err(format!(
+                "serialized payload exceeded limit of {limit} bytes"
+            )),
+            Err(err) => Err(err.to_string()),
+        }
+    }))
+    .map_err(|payload| {
+        format!(
+            "Serialize impl panicked: {}",
+            format_panic(payload.as_ref())
+        )
+    })??;
     String::from_utf8(bytes).map_err(|err| format!("serialized JSON was not UTF-8: {err}"))
 }
 

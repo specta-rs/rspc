@@ -22,8 +22,9 @@ use serde_json::value::RawValue;
 use tauri::{
     async_runtime::{spawn, JoinHandle},
     generate_handler,
+    ipc::Channel,
     plugin::{Builder, TauriPlugin},
-    Manager,
+    Manager, Window,
 };
 
 type CallId = (String, u32);
@@ -35,30 +36,64 @@ struct Subscription {
     token: Arc<()>,
 }
 
-struct RpcHandler<R, TCtxFn, TCtx> {
+struct RpcHandler<TCtxFn, TCtx> {
     subscriptions: Mutex<HashMap<CallId, Subscription>>,
     supervised_limit: Arc<ConcurrencyLimiter>,
     ctx_fn: TCtxFn,
     procedures: Procedures<TCtx>,
-    phantom: std::marker::PhantomData<fn() -> R>,
 }
 
-impl<R, TCtxFn, TCtx> RpcHandler<R, TCtxFn, TCtx>
-where
-    R: tauri::Runtime,
-    TCtxFn: Fn(tauri::Window<R>) -> TCtx + Send + Sync + 'static,
-    TCtx: Send + 'static,
-{
+impl<F, C> RpcHandler<F, C> {
+    fn new(procedures: Procedures<C>, ctx_fn: F, max_mutations: usize) -> Self {
+        Self {
+            subscriptions: Mutex::default(),
+            supervised_limit: Arc::new(ConcurrencyLimiter::new(max_mutations)),
+            ctx_fn,
+            procedures,
+        }
+    }
+
     fn subscriptions(&self) -> MutexGuard<'_, HashMap<CallId, Subscription>> {
         self.subscriptions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
+}
 
-    fn handle_rpc_impl(
+trait HandleRpc<R: tauri::Runtime>: Send + Sync {
+    fn disconnect(&self, label: &str);
+    fn handle_rpc(
         self: Arc<Self>,
-        window: tauri::Window<R>,
-        channel: tauri::ipc::Channel<WireFrame>,
+        window: Window<R>,
+        channel: Channel<WireFrame>,
+        req: Request,
+    ) -> CommandResult;
+}
+
+impl<R, F, C> HandleRpc<R> for RpcHandler<F, C>
+where
+    R: tauri::Runtime,
+    F: Fn(Window<R>) -> C + Send + Sync + 'static,
+    C: Send + 'static,
+{
+    fn disconnect(&self, label: &str) {
+        // Channel ids are local to the webview. A closed window may never
+        // send an abort, and an idle subscription may never try to send.
+        self.subscriptions().retain(|(owner, _), entry| {
+            if owner != label {
+                return true;
+            }
+            if let Some(task) = &entry.handle {
+                task.abort()
+            }
+            false
+        });
+    }
+
+    fn handle_rpc(
+        self: Arc<Self>,
+        window: Window<R>,
+        channel: Channel<WireFrame>,
         req: Request,
     ) -> CommandResult {
         match req {
@@ -72,13 +107,12 @@ where
                     return CommandResult::reject(404, "NotFound", "procedure not found");
                 };
                 let kind = procedure.kind();
-                if requested
-                    != match kind {
-                        ProcedureKind::Query => "query",
-                        ProcedureKind::Mutation => "mutation",
-                        ProcedureKind::Subscription => "subscription",
-                    }
-                {
+                let expected = match kind {
+                    ProcedureKind::Query => "query",
+                    ProcedureKind::Mutation => "mutation",
+                    ProcedureKind::Subscription => "subscription",
+                };
+                if requested != expected {
                     return CommandResult::failed(Frame::bad_input("wrong procedure kind"));
                 }
                 if !procedure.context_headers().is_empty() {
@@ -128,17 +162,13 @@ where
                     let _permit = permit;
                     if kind == ProcedureKind::Subscription {
                         while let Some(frame) = call.next_frame().await {
-                            if !registration.active()
-                                || channel.send(WireFrame::from(frame)).is_err()
-                            {
+                            if !registration.send(&channel, frame) {
                                 break;
                             }
                         }
                     } else {
                         let frame = call.unary(timeout.map(tokio::time::sleep)).await;
-                        if registration.active() {
-                            let _ = channel.send(WireFrame::from(frame));
-                        }
+                        registration.send(&channel, frame);
                     }
                     // Release the registration before closing the channel.
                     drop(registration);
@@ -169,89 +199,41 @@ where
     }
 }
 
-struct Registration<R, C, F> {
-    owner: Arc<RpcHandler<R, F, C>>,
+struct Registration<F, C> {
+    owner: Arc<RpcHandler<F, C>>,
     id: CallId,
     token: Arc<()>,
 }
 
-impl<R, C, F> Registration<R, C, F> {
-    fn active(&self) -> bool {
-        self.owner
-            .subscriptions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+impl<F, C> Registration<F, C> {
+    fn active(&self, entries: &HashMap<CallId, Subscription>) -> bool {
+        entries
             .get(&self.id)
             .is_some_and(|s| Arc::ptr_eq(&s.token, &self.token))
     }
+
+    fn send(&self, channel: &Channel<WireFrame>, frame: Frame) -> bool {
+        let active = self.active(&self.owner.subscriptions());
+        active && channel.send(frame.into()).is_ok()
+    }
 }
-impl<R, C, F> Drop for Registration<R, C, F> {
+impl<F, C> Drop for Registration<F, C> {
     fn drop(&mut self) {
-        let mut entries = self
-            .owner
-            .subscriptions
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if entries
-            .get(&self.id)
-            .is_some_and(|s| Arc::ptr_eq(&s.token, &self.token))
-        {
+        let mut entries = self.owner.subscriptions();
+        if self.active(&entries) {
             entries.remove(&self.id);
         }
     }
 }
 
-trait HandleRpc<R: tauri::Runtime>: Send + Sync {
-    fn disconnect(&self, label: &str);
-    fn handle_rpc(
-        self: Arc<Self>,
-        window: tauri::Window<R>,
-        channel: tauri::ipc::Channel<WireFrame>,
-        req: Request,
-    ) -> CommandResult;
-}
-
-impl<R, TCtxFn, TCtx> HandleRpc<R> for RpcHandler<R, TCtxFn, TCtx>
-where
-    R: tauri::Runtime,
-    TCtxFn: Fn(tauri::Window<R>) -> TCtx + Send + Sync + 'static,
-    TCtx: Send + 'static,
-{
-    fn disconnect(&self, label: &str) {
-        // Channel ids are local to the webview. A closed window may never
-        // send an abort, and an idle subscription may never try to send.
-        self.subscriptions().retain(|(owner, _), entry| {
-            if owner != label {
-                return true;
-            }
-            if let Some(task) = &entry.handle {
-                task.abort()
-            }
-            false
-        });
-    }
-
-    fn handle_rpc(
-        self: Arc<Self>,
-        window: tauri::Window<R>,
-        channel: tauri::ipc::Channel<WireFrame>,
-        req: Request,
-    ) -> CommandResult {
-        Self::handle_rpc_impl(self, window, channel, req)
-    }
-}
-
-// Tauri commands can't be generic except for their runtime,
-// so we need to store + access the handler behind a trait.
-// This way handle_rpc_impl has full access to the generics it was instantiated with,
-// while State can be stored a) as a singleton (enforced by the type system!) and b) as type erased Tauri state
+// Tauri commands can only be generic over the runtime.
 struct State<R>(Arc<dyn HandleRpc<R>>);
 
 #[tauri::command]
 fn handle_rpc<R: tauri::Runtime>(
     state: tauri::State<'_, State<R>>,
-    window: tauri::Window<R>,
-    channel: tauri::ipc::Channel<WireFrame>,
+    window: Window<R>,
+    channel: Channel<WireFrame>,
     req: Request,
 ) -> CommandResult {
     state.0.clone().handle_rpc(window, channel, req)
@@ -263,7 +245,7 @@ pub fn init<R, TCtxFn, TCtx>(
 ) -> TauriPlugin<R>
 where
     R: tauri::Runtime,
-    TCtxFn: Fn(tauri::Window<R>) -> TCtx + Send + Sync + 'static,
+    TCtxFn: Fn(Window<R>) -> TCtx + Send + Sync + 'static,
     TCtx: Send + Sync + 'static,
 {
     let procedures = procedures.into();
@@ -283,15 +265,11 @@ where
             }
         })
         .setup(move |app_handle, _| {
-            let handler = RpcHandler {
-                subscriptions: Default::default(),
-                supervised_limit: Arc::new(ConcurrencyLimiter::new(
-                    rspc_protocol::DEFAULT_MAX_CONCURRENT_MUTATIONS,
-                )),
-                ctx_fn,
+            let handler = RpcHandler::new(
                 procedures,
-                phantom: Default::default(),
-            };
+                ctx_fn,
+                rspc_protocol::DEFAULT_MAX_CONCURRENT_MUTATIONS,
+            );
             if !app_handle.manage(State(Arc::new(handler))) {
                 return Err("rspc plugin already mounted".into());
             }
