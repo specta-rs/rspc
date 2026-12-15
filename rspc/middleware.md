@@ -2,8 +2,11 @@
 
 Use `Layer` on a procedure or wrap an entire group before mounting it.
 A router wrapper takes a factory so each procedure gets its own setup hooks.
-It wraps the procedures present at that point. Add public siblings on the
-parent. Apply a wrapper last if it must cover the whole router.
+Register the whole group before calling `Router::with`. Its return type,
+`LayeredRouter<Ctx>`, accepts more layers, policies and setup hooks. Rust
+rejects further calls to `register`, `procedure`, `nest` or `merge` on that
+group, even when the layer preserves the context type. To add public
+siblings, nest or merge the group into a parent router.
 
 ```rust
 use rspc::{middleware::Layer, Procedure, Router};
@@ -58,6 +61,35 @@ stream can still fail later. Return `Ok(next.exec(ctx).await?.hold(guard))`
 from an around layer to retain a permit or other RAII guard until the
 stream ends, fails or is cancelled. A guard held locally while awaiting
 setup also drops if that future is cancelled.
+
+Use `LayerOutput::observe_stream` to follow the stream after setup.
+Each observer's `enter` guard lives for one poll, including polls that return
+`Pending`. Nested observers enter from the outside in. Successful items
+and the final outcome are reported from the inside out. Observers see
+the resolver's output before encoding. A transport's `CallObserver` can
+report a later failure such as a frame exceeding the response limit.
+
+```rust
+use rspc::{CallOutcome, middleware::{Layer, StreamObserver}};
+
+struct Count(u64);
+impl StreamObserver for Count {
+    fn on_item(&mut self) { self.0 += 1; }
+
+    fn on_finish(&mut self, outcome: CallOutcome) {
+        println!("{} items, {}", self.0, outcome.as_str());
+    }
+}
+
+let layer = Layer::<()>::around(|ctx, _, meta, next| async move {
+    let reply = next.exec(ctx).await?;
+    Ok(if meta.kind() == rspc::ProcedureKind::Subscription {
+        reply.observe_stream(Count(0))
+    } else {
+        reply
+    })
+});
+```
 
 ## Migrating from Middleware
 

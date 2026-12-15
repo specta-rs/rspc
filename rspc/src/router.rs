@@ -42,14 +42,17 @@ impl RouterPolicy {
     }
 }
 
-/// TODO: Examples exporting types and with `rspc_axum`
-pub struct Router<TCtx = ()> {
+/// A group of procedures. [Self::with] closes the group to further registration.
+pub struct Router<TCtx = (), const LAYERED: bool = false> {
     setup: Vec<Box<dyn FnOnce(&mut State) + 'static>>,
     types: SpectaTypes,
     procedures: BTreeMap<Vec<Cow<'static, str>>, ErasedProcedure<TCtx>>,
     errors: Vec<RouterBuildError>,
     policy: RouterPolicy,
 }
+
+/// A router with at least one group layer. Mount it on a parent to add siblings.
+pub type LayeredRouter<C = ()> = Router<C, true>;
 
 impl<TCtx> Default for Router<TCtx> {
     fn default() -> Self {
@@ -113,7 +116,9 @@ impl<TCtx> Router<TCtx> {
 
         self
     }
+}
 
+impl<TCtx, const L: bool> Router<TCtx, L> {
     /// Registers a hook which is run when the router is built.
     ///
     /// Every router-level setup hook (registered here, or on a router which is later nested or
@@ -209,9 +214,15 @@ impl<TCtx> Router<TCtx> {
             proc.policy = proc.policy.or_else_from(&policy);
         }
     }
+}
 
+impl<TCtx> Router<TCtx> {
     #[track_caller]
-    pub fn nest(mut self, prefix: impl Into<Cow<'static, str>>, mut other: Self) -> Self {
+    pub fn nest<const L: bool>(
+        mut self,
+        prefix: impl Into<Cow<'static, str>>,
+        mut other: Router<TCtx, L>,
+    ) -> Self {
         let prefix = prefix.into();
         let caller = *Location::caller();
         other.bake_policy();
@@ -251,7 +262,7 @@ impl<TCtx> Router<TCtx> {
     }
 
     #[track_caller]
-    pub fn merge(mut self, mut other: Self) -> Self {
+    pub fn merge<const L: bool>(mut self, mut other: Router<TCtx, L>) -> Self {
         other.bake_policy();
 
         for (k, original) in other.procedures.iter() {
@@ -284,14 +295,24 @@ impl<TCtx> Router<TCtx> {
 
         self
     }
+}
 
-    /// Wrap the procedures currently in this router. The factory supplies one
+impl<TCtx, const L: bool> Router<TCtx, L> {
+    /// Wrap the entire group. The factory supplies one
     /// layer per procedure, including its setup hooks and type information.
     /// Attach the result to a parent with `nest` or `merge`.
+    ///
+    /// Even a same-context layer must cover the whole group.
+    /// ```compile_fail,E0599
+    /// use rspc::{middleware::Layer, Procedure, Router};
+    /// let _ = Router::<()>::new()
+    ///     .with(|| Layer::<()>::map(|ctx, _| async move { Ok(ctx) }))
+    ///     .procedure("late", Procedure::builder::<String>().query(|_: (), _: ()| async { Ok(1) }));
+    /// ```
     pub fn with<B, H, E>(
         self,
         layer: impl Fn() -> crate::middleware::Layer<B, TCtx, H, E>,
-    ) -> Router<B>
+    ) -> LayeredRouter<B>
     where
         TCtx: Send + 'static,
         B: Send + 'static,
@@ -463,7 +484,7 @@ impl<TCtx> Router<TCtx> {
     }
 }
 
-impl<TCtx> fmt::Debug for Router<TCtx> {
+impl<TCtx, const L: bool> fmt::Debug for Router<TCtx, L> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let procedure_keys = |kind: ProcedureKind| {
             self.procedures
@@ -484,7 +505,7 @@ impl<TCtx> fmt::Debug for Router<TCtx> {
     }
 }
 
-impl<'a, TCtx> IntoIterator for &'a Router<TCtx> {
+impl<'a, TCtx, const L: bool> IntoIterator for &'a Router<TCtx, L> {
     type Item = (&'a Vec<Cow<'static, str>>, &'a ErasedProcedure<TCtx>);
     type IntoIter =
         std::collections::btree_map::Iter<'a, Vec<Cow<'static, str>>, ErasedProcedure<TCtx>>;

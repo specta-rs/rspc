@@ -493,3 +493,30 @@ fn router_rejects_invalid_keys_prefix_overlaps_and_flattened_collisions() {
         "expected DuplicateProcedureKey for flattened collision, got {flat_errs:?}"
     );
 }
+
+#[test]
+fn same_context_layers_cover_the_group_and_leave_parent_siblings_alone() {
+    use rspc::{middleware::Layer, LayeredRouter, TestCaller, TestError};
+
+    let read = || Procedure::builder::<String>().query(|_: (), _: ()| async { Ok(7u32) });
+    let group: LayeredRouter = Router::new()
+        .procedure("first", read())
+        .procedure("second", read())
+        .with(|| Layer::<(), (), (), String>::map(|_, _| async { Err("denied".into()) }));
+    let caller = TestCaller::new(Router::new().merge(group).procedure("public", read())).unwrap();
+    futures_executor::block_on(async {
+        for name in ["first", "second"] {
+            assert!(matches!(
+                caller.query::<_, u32, String>((), name, &()).await,
+                Err(TestError::Middleware { .. })
+            ));
+        }
+        assert_eq!(
+            caller
+                .query::<_, u32, String>((), "public", &())
+                .await
+                .unwrap(),
+            7
+        );
+    });
+}

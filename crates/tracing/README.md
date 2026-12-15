@@ -10,5 +10,20 @@ Support for [tracing](https://github.com/tokio-rs/tracing) with rspc to collect 
 ## Example
 
 ```rust
-// Coming soon...
+use rspc::{Procedure, Router};
+
+let router = Router::<()>::new()
+    .procedure("version", Procedure::builder::<String>()
+        .query(|_, _: ()| async { Ok(3) }))
+    .with(rspc_tracing::tracing);
 ```
+
+The default layer works on a router or an individual procedure. It records
+the procedure name, kind, duration and outcome without requiring `Debug` on
+the input or output. For subscriptions the span covers setup and each stream
+poll. The closing event includes the stream lifetime, number of successful
+items and outcome, including cancellation.
+
+Use `tracing_verbose()` or `tracing_with_config(...)` on individual procedure
+builders when you need payload logging. Avoid enabling payload logging for
+procedures handling credentials or personal data.

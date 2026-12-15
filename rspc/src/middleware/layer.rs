@@ -26,10 +26,11 @@ pub(crate) type MiddlewareErrorTypeFn = fn(&mut SpectaTypes) -> Option<DataType>
 pub struct Opaque(Box<dyn Any + Send>);
 
 /// A resolver result and resources held until its response stream is dropped.
-/// Transform the value with [Self::map] to preserve downstream guards.
+/// Transform the value with [Self::map] to preserve downstream guards and observers.
 pub struct LayerOutput<T = Opaque> {
-    pub(crate) value: T,
-    pub(crate) guards: Vec<Box<dyn Send>>,
+    pub(super) value: T,
+    pub(super) guards: Vec<Box<dyn Send>>,
+    pub(super) observers: super::observe::Observers,
 }
 
 impl<T> LayerOutput<T> {
@@ -38,6 +39,7 @@ impl<T> LayerOutput<T> {
         Self {
             value,
             guards: Vec::new(),
+            observers: Default::default(),
         }
     }
 
@@ -49,6 +51,7 @@ impl<T> LayerOutput<T> {
         LayerOutput {
             value: f(self.value),
             guards: self.guards,
+            observers: self.observers,
         }
     }
 
@@ -319,7 +322,11 @@ impl<C: Send + 'static> Root<C> {
             }),
         );
         Box::pin(async move {
-            let LayerOutput { value, guards } = fut.await?;
+            let LayerOutput {
+                value,
+                guards,
+                observers,
+            } = fut.await?;
             let value = value.0.downcast::<R>().map_err(|_| {
                 DownstreamError::middleware(
                     ResolverError::from_value("layer output type mismatch").with_status(500),
@@ -328,6 +335,7 @@ impl<C: Send + 'static> Root<C> {
             Ok(LayerOutput {
                 value: *value,
                 guards,
+                observers,
             })
         })
     }

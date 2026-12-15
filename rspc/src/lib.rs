@@ -39,7 +39,7 @@ pub use procedure::{
 pub use reference::{
     Call, Definition, Mutation, ProcedureExt, ProcedureRef, Query, Subscription, Unary,
 };
-pub use router::{Router, RouterBuildError};
+pub use router::{LayeredRouter, Router, RouterBuildError};
 pub use stream::Stream;
 pub use testing::{TestCaller, TestError};
 pub use types::{ProcedureInfo, Types};

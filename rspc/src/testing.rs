@@ -116,7 +116,7 @@ impl<TCtx> Clone for TestCaller<TCtx> {
 
 impl<TCtx> TestCaller<TCtx> {
     /// Build a [`Router`] and wrap its [`Procedures`] in a [`TestCaller`].
-    pub fn new(router: Router<TCtx>) -> Result<Self, Vec<RouterBuildError>>
+    pub fn new<const L: bool>(router: Router<TCtx, L>) -> Result<Self, Vec<RouterBuildError>>
     where
         TCtx: 'static,
     {
