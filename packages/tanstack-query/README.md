@@ -210,14 +210,39 @@ const pings = createSubscription(utils.pings, () =>
 
 Pass `skipToken` to stay disconnected. The stream reopens when the input or
 context IDs change, or when `useSubscription` is given a different client. It
-closes on unmount, or when the Solid owner is disposed. A stream that completed
-or errored isn't reopened automatically. To retry with the same input, pass
-`skipToken` and then the options again, or remount. The hooks don't take a
-`signal`; use `skipToken` or unmount to close the stream.
+closes on unmount or when the Solid owner is disposed. Pass `skipToken` and then
+the options again for a manual retry. The hooks own cancellation and don't
+take a `signal`.
 Callbacks always see the latest values without reopening the stream. If a
 callback throws, the error is passed to `reportError` and the stream stays open. Read
 `createSubscription`'s result as `pings.data`; destructuring it loses
 reactivity.
+
+### Reconnecting subscriptions
+
+React and Solid reconnect on connection failure, interrupted reads, unexpected
+EOF or `Unavailable`. Other errors and clean completion stop the stream by
+default. The raw client never reconnects. Set `reconnect: false` to opt out.
+
+Each attempt resolves fresh credentials. The delay starts at one second,
+doubles with jitter up to 30 seconds and resets on data. Skipping, switching
+streams or disposing cancels pending retries. The last value stays visible
+during backoff. Events can repeat or go missing, so refresh a snapshot when
+continuity matters.
+
+A custom policy runs after each error or completion callback. It receives
+the zero-based attempt and error (`null` on completion). Return a delay in
+milliseconds or `false` to stop.
+
+```ts
+useSubscription(utils.notifications, {
+    input: null,
+    reconnect: (attempt, error) =>
+        error?.kind === "transport" && error.reconnectable && attempt < 3
+            ? 5000
+            : false,
+});
+```
 
 ## React Context (`@rspc/tanstack-query/react`)
 

@@ -1,4 +1,8 @@
-import type { RspcError, Unsubscribable } from "@rspc/client";
+import type {
+	RspcError,
+	SubscriptionObserver,
+	Unsubscribable,
+} from "@rspc/client";
 import { hashKey, type SkipToken, skipToken } from "@tanstack/query-core";
 
 /**
@@ -54,14 +58,14 @@ export function stateForHash(
 	return hash === null ? IDLE_STATE : CONNECTING_STATE;
 }
 
-type Callbacks = {
-	onStarted?: (() => void) | undefined;
-	onData?: ((value: unknown) => void) | undefined;
-	onError?: ((err: RspcError<unknown, unknown>) => void) | undefined;
-	onComplete?: (() => void) | undefined;
-};
+type StreamError = RspcError<unknown, unknown>;
+export type Reconnect<E> =
+	false | ((attempt: number, error: E | null) => number | false);
 
-export type SubscribeOptions = Callbacks & {
+export type SubscribeOptions = Partial<
+	SubscriptionObserver<unknown, unknown, unknown>
+> & {
+	reconnect?: Reconnect<StreamError>;
 	input?: unknown;
 	context?: unknown;
 	[key: string]: unknown;
@@ -102,25 +106,30 @@ export function subscriptionHash(
 	);
 }
 
-/**
- * Report an error thrown by a caller's callback without letting it reach the
- * transport. The transport closes the stream when a callback throws, but the
- * state would still say `active`.
- */
-function reportCallbackError(err: unknown): void {
-	const reporter = (globalThis as { reportError?: (error: unknown) => void })
-		.reportError;
-	if (typeof reporter === "function") reporter(err);
-	else console.error("rspc: subscription callback threw an error", err);
+/** Keep callback exceptions out of the transport, which would close the stream. */
+function call<A extends unknown[], R>(
+	fn: ((...args: A) => R) | undefined,
+	...args: A
+): R | undefined {
+	try {
+		return fn?.(...args);
+	} catch (err) {
+		const reporter = globalThis.reportError;
+		if (typeof reporter === "function") reporter(err);
+		else console.error("rspc: subscription callback threw an error", err);
+	}
 }
 
-function call(fn: (() => void) | undefined): void {
-	if (!fn) return;
-	try {
-		fn();
-	} catch (err) {
-		reportCallbackError(err);
-	}
+function defaultReconnect(attempt: number, error: StreamError | null) {
+	if (
+		!(error?.kind === "transport" && error.reconnectable) &&
+		!(error?.kind === "framework" && error.code === "Unavailable")
+	)
+		return false;
+
+	// Leave room for jitter even at the 30-second ceiling.
+	const delay = Math.min(1_000 * 2 ** attempt, 25_000);
+	return Math.round(delay * (1 + Math.random() * 0.2));
 }
 
 /**
@@ -134,52 +143,72 @@ export function runSubscription(
 	getOptions: () => SubscribeOptions,
 	setState: (state: SubscriptionState<unknown, unknown>) => void,
 ): () => void {
-	let closed = false;
-	let state: SubscriptionState<unknown, unknown> = {
-		status: "connecting",
-		data: undefined,
-		error: undefined,
-	};
+	let disposed = false;
+	let attempt = 0;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let sub: Unsubscribable | undefined;
+	let state: SubscriptionState<unknown, unknown> = CONNECTING_STATE;
 	const update = (next: Partial<SubscriptionState<unknown, unknown>>) => {
 		state = { ...state, ...next };
 		setState(state);
 	};
-	update({});
 
-	// The handlers below replace the caller's callbacks, which are read fresh per event.
-	// `signal` isn't part of the hook types. Drop it so an abort can't close the
-	// stream without a state change.
-	const { signal: _signal, ...callOptions } = getOptions();
-	const sub = procedure.subscribe({
-		...callOptions,
-		onStarted() {
-			if (closed) return;
-			update({ status: "active" });
-			call(getOptions().onStarted);
-		},
-		onData(value) {
-			if (closed) return;
-			update({ status: "active", data: value });
-			const { onData } = getOptions();
-			call(onData && (() => onData(value)));
-		},
-		onError(err) {
-			if (closed) return;
-			closed = true;
-			update({ status: "error", error: err });
-			const { onError } = getOptions();
-			call(onError && (() => onError(err)));
-		},
-		onComplete() {
-			if (closed) return;
-			closed = true;
-			update({ status: "complete" });
-			call(getOptions().onComplete);
-		},
-	});
+	function connect(customRetry = false) {
+		if (disposed) return;
+		timer = undefined;
+		// A hook owns cancellation. Keep its reconnect policy out of the transport.
+		const { signal: _signal, reconnect, ...options } = getOptions();
+		// A new render may have disabled reconnects or switched keys before cleanup.
+		if (attempt > 0 && (reconnect === false || (customRetry && !reconnect)))
+			return;
+		update({ status: "connecting", error: undefined });
+		let ended = false;
+		function finish(error: StreamError | null) {
+			if (disposed || ended) return;
+			ended = true;
+			if (error === null) {
+				update({ status: "complete" });
+				call(getOptions().onComplete);
+			} else {
+				update({ status: "error", error });
+				call(getOptions().onError, error);
+			}
+			const { reconnect } = getOptions();
+			if (reconnect === false || disposed) return;
+			const delay = call(reconnect ?? defaultReconnect, attempt++, error);
+			if (disposed || typeof delay !== "number") return;
+			if (!Number.isFinite(delay) || delay < 0) return;
+			timer = setTimeout(
+				() => connect(reconnect !== undefined),
+				Math.min(delay, 2_147_483_647),
+			);
+		}
+		const current = procedure.subscribe({
+			...options,
+			onStarted() {
+				if (disposed || ended) return;
+				update({ status: "active" });
+				call(getOptions().onStarted);
+			},
+			onData(value) {
+				if (disposed || ended) return;
+				attempt = 0;
+				update({ status: "active", data: value });
+				call(getOptions().onData, value);
+			},
+			onError: finish,
+			onComplete: () => finish(null),
+		});
+		// A synchronous callback during a retry can dispose the owner before
+		// subscribe returns its handle.
+		if (disposed) current.unsubscribe();
+		else sub = current;
+	}
 
+	connect();
 	return () => {
-		closed = true;
-		sub.unsubscribe();
+		disposed = true;
+		clearTimeout(timer);
+		sub?.unsubscribe();
 	};
 }

@@ -20,11 +20,12 @@ type Procedures = {
 	};
 };
 
-function setup() {
+function setup(offline = false) {
 	const requests: string[] = [];
 	const aborted: string[] = [];
 	const fetch: FetchLike = async (url, init) => {
 		requests.push(url);
+		if (offline) throw new Error("offline");
 		const count = JSON.parse(
 			new URL(url, "http://test").searchParams.get("input")!,
 		) as number;
@@ -70,6 +71,35 @@ function waitFor(check: () => boolean) {
 }
 
 describe("createSubscription", () => {
+	it("cancels a pending reconnect when the input changes", async () => {
+		const { utils, requests } = setup(true);
+		const [input, setInput] = createSignal(1);
+		const errors: number[] = [];
+		const dispose = createRoot((dispose) => {
+			createSubscription(utils.ticks, () => {
+				const value = input();
+				return {
+					input: value,
+					onError: () => errors.push(value),
+					reconnect: () => (value === 1 ? 100 : false),
+				};
+			});
+			return dispose;
+		});
+		try {
+			await waitFor(() => errors.length === 1);
+			setInput(2);
+			await waitFor(() => errors.length === 2);
+			await new Promise((resolve) => setTimeout(resolve, 150));
+			const inputs = requests.map((url) =>
+				new URL(url).searchParams.get("input"),
+			);
+			expect(inputs).toEqual(["1", "2"]);
+			expect(errors).toEqual([1, 2]);
+		} finally {
+			dispose();
+		}
+	});
 	it("follows the reactive input and closes the stream on dispose", async () => {
 		const { utils, requests, aborted } = setup();
 		const [input, setInput] = createSignal<number | typeof skipToken>(
