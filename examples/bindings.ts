@@ -21,7 +21,7 @@ export type Procedures = {
 	sendMsg: { kind: "query", input: string, output: string, error: Error },
 	setMessage: { kind: "mutation", input: string, output: string, error: Error },
 	sfmPost: { kind: "query", input: [string, null], output: string, error: Error },
-	streamInStreamInStreamInStream: { kind: "query", input: null, output: number, error: Error },
+	streamInStreamInStreamInStream: { kind: "subscription", input: null, output: number, error: Error },
 	validator: { kind: "query", input: ValidatedType, output: null, error: Error, middlewareError: {
 	"~rspc.validator": boolean,
 	errors: { [key in string]: ({

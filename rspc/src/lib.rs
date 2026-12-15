@@ -18,6 +18,7 @@ pub mod middleware;
 mod context_header;
 mod error;
 mod extension;
+mod handler;
 mod invalidation;
 mod languages;
 mod procedure;
@@ -30,14 +31,17 @@ mod types;
 pub use context_header::{ContextHeader, ContextHeaderError, FromContextHeader};
 pub use error::Error;
 pub use extension::Extension;
+pub use handler::{mutation, query, subscription, ProcedureTarget, Route};
 pub use invalidation::{InvalidationError, Invalidator};
 #[allow(unused)]
 pub use languages::*;
 pub use procedure::{
-    ErasedProcedure, Procedure, ProcedureBuilder, ProcedureMeta, ResolverInput, ResolverOutput,
+    ErasedProcedure, Many, Procedure, ProcedureBuilder, ProcedureMeta, ResolverInput,
+    ResolverOutput, Single,
 };
 pub use reference::{
-    Call, Definition, Mutation, ProcedureExt, ProcedureRef, Query, Subscription, Unary,
+    Call, Mutation, MutationKind, ProcedureExt, ProcedureRef, Query, QueryKind, Subscription,
+    SubscriptionKind, Unary,
 };
 pub use router::{LayeredRouter, Router, RouterBuildError};
 pub use stream::Stream;

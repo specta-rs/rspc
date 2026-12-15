@@ -4,26 +4,24 @@ use axum::{
     body::{to_bytes, Body},
     http::Request as HttpRequest,
 };
-use rspc::{middleware::Layer, Procedure, ProcedureExt, Router, TestCaller, TestError};
+use rspc::{middleware::Layer, mutation, Procedure, Router, TestCaller, TestError};
 use serde_json::{json, Value};
 use std::sync::mpsc;
 use tauri::test::mock_app;
 use tower::ServiceExt;
 
-fn get() -> rspc::Query<(), (), u32, String> {
-    Procedure::builder::<String>().query(|_, _| async { Ok(7) })
+async fn get(_: ()) -> Result<u32, String> {
+    Ok(7)
 }
-fn write() -> rspc::Mutation<(), (), (), String> {
-    Procedure::builder::<String>()
-        .mutation(|_, _| async { Ok(()) })
-        .invalidates_all(get)
+async fn write(_: ()) -> Result<(), String> {
+    Ok(())
 }
 
 #[test]
 fn same_router_over_axum_tauri_and_test_caller() {
     let (procedures, _) = Router::<()>::new()
-        .register("get", get)
-        .register("write", write)
+        .query("get", get)
+        .procedure("write", mutation(write).invalidates_all(get))
         .procedure(
             "badInput",
             Procedure::builder::<String>().subscription(|_, _: u32| async {
@@ -144,15 +142,15 @@ fn same_router_over_axum_tauri_and_test_caller() {
     );
     assert!(handler.subscriptions().is_empty());
     tauri::async_runtime::block_on(async {
-        assert_eq!(caller.call((), get.at(())).await.unwrap(), 7);
+        assert_eq!(caller.query((), get, ()).await.unwrap(), 7);
         assert!(matches!(
             caller
-                .subscription::<_, u32, String>((), "badInput", &())
+                .subscription_by_key::<_, u32, String>((), "badInput", &())
                 .await,
             Err(TestError::BadInput(_))
         ));
         let (_, hints) = caller
-            .call_with_invalidations((), write.at(()), &[])
+            .call_with_invalidations((), mutation(write).at(()), &[])
             .await
             .unwrap();
         assert_eq!(
@@ -160,14 +158,14 @@ fn same_router_over_axum_tauri_and_test_caller() {
             json!([{"path":["get"]}])
         );
         assert!(
-            matches!(caller.query::<_,(),String>((),"deny",&()).await,Err(TestError::Middleware{status:422,error}) if error=="denied")
+            matches!(caller.query_by_key::<_,(),String>((),"deny",&()).await,Err(TestError::Middleware{status:422,error}) if error=="denied")
         );
         assert!(matches!(
-            caller.query::<_, (), String>((), "boom", &()).await,
+            caller.query_by_key::<_, (), String>((), "boom", &()).await,
             Err(TestError::Internal(_))
         ));
         assert!(
-            matches!(caller.subscription::<_,u32,String>((),"events",&()).await,Err(TestError::Domain(e)) if e=="end")
+            matches!(caller.subscription_by_key::<_,u32,String>((),"events",&()).await,Err(TestError::Domain(e)) if e=="end")
         );
     });
 }

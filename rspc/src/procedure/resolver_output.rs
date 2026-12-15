@@ -5,11 +5,18 @@ use specta::{datatype::DataType, Type, Types as SpectaTypes};
 
 use crate::Error;
 
+/// [ResolverOutput::Cardinality] of a query or mutation.
+pub enum Single {}
+/// [ResolverOutput::Cardinality] of a subscription.
+pub enum Many {}
+
 /// Describes the output of a resolver and turns it into a [`ProcedureStream`].
 ///
 /// A serializable value produces one item. [`crate::Stream`] flattens each
 /// successful output into the stream and converts errors to [`ProcedureError`].
 pub trait ResolverOutput<TError>: Sized + Send + 'static {
+    /// Use [Single] for one result or [Many] for a stream.
+    type Cardinality;
     type T;
 
     /// The type of each output item in the generated bindings.
@@ -29,6 +36,7 @@ where
     T: Serialize + Type + Send + Sync + 'static,
     E: Error,
 {
+    type Cardinality = Single;
     type T = T;
 
     fn data_type(types: &mut SpectaTypes) -> DataType {
@@ -52,6 +60,7 @@ where
     S: Stream<Item = Result<T, TErr>> + Send + 'static,
     T: ResolverOutput<TErr>,
 {
+    type Cardinality = Many;
     type T = T::T;
 
     fn data_type(types: &mut SpectaTypes) -> DataType {

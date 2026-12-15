@@ -69,31 +69,23 @@ fn test_caller_covers_queries_mutations_subscriptions_and_all_error_variants() {
                 #[allow(unreachable_code)]
                 Ok(())
             }),
-        )
-        .procedure(
-            "stream.two",
-            Procedure::builder::<AppError>().query(|_, _: ()| async move {
-                Ok(rspc::Stream(stream::iter(vec![
-                    Ok::<_, AppError>(1u32),
-                    Ok(2u32),
-                ])))
-            }),
         );
 
-    let (procs, types) = router.build().unwrap();
+    let (mut procs, types) = router.build().unwrap();
+    // Only the low-level API can produce a malformed unary response.
+    procs.insert(
+        "stream.two".into(),
+        rspc_procedure::Procedure::new(rspc::ProcedureKind::Query, |_, _| {
+            rspc::ProcedureStream::from_stream(stream::iter([Ok(1u32), Ok(2)]))
+        }),
+    );
 
     // Verify public `Types::procedures()` introspection metadata including source locations.
     let infos = types.procedures();
     let keys: Vec<&str> = infos.iter().map(|p| p.key.as_ref()).collect();
     assert_eq!(
         keys,
-        vec![
-            "events.ticks",
-            "panic.boom",
-            "stream.two",
-            "users.create",
-            "users.get"
-        ]
+        vec!["events.ticks", "panic.boom", "users.create", "users.get"]
     );
     assert!(infos
         .iter()
@@ -103,7 +95,7 @@ fn test_caller_covers_queries_mutations_subscriptions_and_all_error_variants() {
 
     futures_executor::block_on(async {
         let user: User = caller
-            .query::<_, User, AppError>(100, "users.get", &42u32)
+            .query_by_key::<_, User, AppError>(100, "users.get", &42u32)
             .await
             .unwrap();
         assert_eq!(
@@ -115,7 +107,7 @@ fn test_caller_covers_queries_mutations_subscriptions_and_all_error_variants() {
         );
 
         let created: User = caller
-            .mutation::<_, User, AppError>(
+            .mutation_by_key::<_, User, AppError>(
                 0,
                 "users.create",
                 &CreateUser {
@@ -127,19 +119,23 @@ fn test_caller_covers_queries_mutations_subscriptions_and_all_error_variants() {
         assert_eq!(created.name, "Grace");
 
         let domain_err = caller
-            .mutation::<_, User, AppError>(0, "users.create", &CreateUser { name: "".into() })
+            .mutation_by_key::<_, User, AppError>(
+                0,
+                "users.create",
+                &CreateUser { name: "".into() },
+            )
             .await
             .unwrap_err();
         assert!(matches!(domain_err, TestError::Domain(AppError::EmptyName)));
 
         let not_found = caller
-            .query::<_, (), AppError>(0, "missing", &())
+            .query_by_key::<_, (), AppError>(0, "missing", &())
             .await
             .unwrap_err();
         assert!(matches!(not_found, TestError::NotFound(_)));
 
         let wrong_kind = caller
-            .query::<_, User, AppError>(0, "users.create", &CreateUser { name: "x".into() })
+            .query_by_key::<_, User, AppError>(0, "users.create", &CreateUser { name: "x".into() })
             .await
             .unwrap_err();
         assert!(matches!(
@@ -152,13 +148,13 @@ fn test_caller_covers_queries_mutations_subscriptions_and_all_error_variants() {
         ));
 
         let bad_input = caller
-            .query::<_, User, AppError>(0, "users.get", &"not-a-number")
+            .query_by_key::<_, User, AppError>(0, "users.get", &"not-a-number")
             .await
             .unwrap_err();
         assert!(matches!(bad_input, TestError::BadInput(_)));
 
         let panic_err = caller
-            .query::<_, (), AppError>(0, "panic.boom", &())
+            .query_by_key::<_, (), AppError>(0, "panic.boom", &())
             .await
             .unwrap_err();
         match panic_err {
@@ -167,13 +163,13 @@ fn test_caller_covers_queries_mutations_subscriptions_and_all_error_variants() {
         }
 
         let res02_err = caller
-            .query::<_, u32, AppError>(0, "stream.two", &())
+            .query_by_key::<_, u32, AppError>(0, "stream.two", &())
             .await
             .unwrap_err();
         assert!(matches!(res02_err, TestError::Internal(_)));
 
         let ticks: Vec<u32> = caller
-            .subscription::<_, u32, AppError>(0, "events.ticks", &4u32)
+            .subscription_by_key::<_, u32, AppError>(0, "events.ticks", &4u32)
             .await
             .unwrap();
         assert_eq!(ticks, vec![0, 1, 2, 3]);
@@ -213,22 +209,28 @@ fn test_caller_enforces_limits_and_releases_permits_on_cancellation() {
     .unwrap();
     futures_executor::block_on(async {
         assert!(matches!(
-            caller.query::<_, (), String>((), "timeout", &()).await,
+            caller
+                .query_by_key::<_, (), String>((), "timeout", &())
+                .await,
             Err(TestError::Timeout)
         ));
         assert!(matches!(
-            caller.query::<_, String, String>((), "big", &()).await,
+            caller
+                .query_by_key::<_, String, String>((), "big", &())
+                .await,
             Err(TestError::Internal(_))
         ));
-        let mut first = Box::pin(caller.mutation::<_, (), String>((), "write", &true));
+        let mut first = Box::pin(caller.mutation_by_key::<_, (), String>((), "write", &true));
         assert!(first.as_mut().now_or_never().is_none());
         assert!(matches!(
-            caller.mutation::<_, (), String>((), "write", &false).await,
+            caller
+                .mutation_by_key::<_, (), String>((), "write", &false)
+                .await,
             Err(TestError::Unavailable)
         ));
         drop(first);
         caller
-            .mutation::<_, (), String>((), "write", &false)
+            .mutation_by_key::<_, (), String>((), "write", &false)
             .await
             .unwrap();
     });

@@ -664,13 +664,13 @@ fn mounted_devtools_procedures_work_via_test_caller() {
 
     futures_executor::block_on(async {
         let schema: DevtoolsSchema = caller
-            .query::<_, DevtoolsSchema, Value>((), DEVTOOLS_SCHEMA_KEY, &())
+            .query_by_key::<_, DevtoolsSchema, Value>((), DEVTOOLS_SCHEMA_KEY, &())
             .await
             .unwrap();
         assert_eq!(schema.procedure_count, 8);
 
         let proc_bundle: Option<Value> = caller
-            .query::<_, Option<Value>, Value>((), DEVTOOLS_PROCEDURE_KEY, &"users.get")
+            .query_by_key::<_, Option<Value>, Value>((), DEVTOOLS_PROCEDURE_KEY, &"users.get")
             .await
             .unwrap();
         let proc_bundle = proc_bundle.expect("users.get bundle should exist");
@@ -679,20 +679,20 @@ fn mounted_devtools_procedures_work_via_test_caller() {
         assert!(proc_bundle["$defs"].get("TreeNode").is_none());
 
         let missing_bundle: Option<Value> = caller
-            .query::<_, Option<Value>, Value>((), DEVTOOLS_PROCEDURE_KEY, &"missing.key")
+            .query_by_key::<_, Option<Value>, Value>((), DEVTOOLS_PROCEDURE_KEY, &"missing.key")
             .await
             .unwrap();
         assert!(missing_bundle.is_none());
 
         let traces_all: Vec<TraceEntry> = caller
-            .query::<_, Vec<TraceEntry>, Value>((), DEVTOOLS_TRACES_KEY, &())
+            .query_by_key::<_, Vec<TraceEntry>, Value>((), DEVTOOLS_TRACES_KEY, &())
             .await
             .unwrap();
         assert_eq!(traces_all.len(), 1);
         assert_eq!(traces_all[0].trace_id, 7);
 
         let traces_filtered: Vec<TraceEntry> = caller
-            .query::<_, Vec<TraceEntry>, Value>(
+            .query_by_key::<_, Vec<TraceEntry>, Value>(
                 (),
                 DEVTOOLS_TRACES_KEY,
                 &TraceFilter {
@@ -705,7 +705,7 @@ fn mounted_devtools_procedures_work_via_test_caller() {
         assert!(traces_filtered.is_empty());
 
         let stats: Vec<ProcedureStats> = caller
-            .query::<_, Vec<ProcedureStats>, Value>((), DEVTOOLS_STATS_KEY, &())
+            .query_by_key::<_, Vec<ProcedureStats>, Value>((), DEVTOOLS_STATS_KEY, &())
             .await
             .unwrap();
         assert_eq!(stats.len(), 1);
