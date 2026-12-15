@@ -20,11 +20,12 @@ type Procedures = {
 	};
 };
 
-function setup() {
+function setup(offline = false) {
 	const requests: string[] = [];
 	const aborted: string[] = [];
 	const fetch: FetchLike = async (url, init) => {
 		requests.push(url);
+		if (offline) throw new Error("offline");
 		const count = JSON.parse(
 			new URL(url, "http://test").searchParams.get("input")!,
 		) as number;
@@ -71,18 +72,7 @@ function waitFor(check: () => boolean) {
 
 describe("createSubscription", () => {
 	it("cancels a pending reconnect when the input changes", async () => {
-		const calls: string[] = [];
-		const utils = createTanstackQueryUtils(
-			createClient<Procedures>({
-				transport: httpTransport({
-					url: "http://test/rspc",
-					fetch: async (url) => {
-						calls.push(new URL(url).searchParams.get("input")!);
-						throw new Error("offline");
-					},
-				}),
-			}),
-		);
+		const { utils, requests } = setup(true);
 		const [input, setInput] = createSignal(1);
 		const errors: number[] = [];
 		const dispose = createRoot((dispose) => {
@@ -101,7 +91,10 @@ describe("createSubscription", () => {
 			setInput(2);
 			await waitFor(() => errors.length === 2);
 			await new Promise((resolve) => setTimeout(resolve, 150));
-			expect(calls).toEqual(["1", "2"]);
+			const inputs = requests.map((url) =>
+				new URL(url).searchParams.get("input"),
+			);
+			expect(inputs).toEqual(["1", "2"]);
 			expect(errors).toEqual([1, 2]);
 		} finally {
 			dispose();

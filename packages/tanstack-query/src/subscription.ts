@@ -1,4 +1,8 @@
-import type { RspcError, Unsubscribable } from "@rspc/client";
+import type {
+	RspcError,
+	SubscriptionObserver,
+	Unsubscribable,
+} from "@rspc/client";
 import { hashKey, type SkipToken, skipToken } from "@tanstack/query-core";
 
 /**
@@ -54,20 +58,14 @@ export function stateForHash(
 	return hash === null ? IDLE_STATE : CONNECTING_STATE;
 }
 
-type Callbacks = {
-	reconnect?:
-		| false
-		| ((
-				attempt: number,
-				error: RspcError<unknown, unknown> | null,
-		  ) => number | false);
-	onStarted?: (() => void) | undefined;
-	onData?: ((value: unknown) => void) | undefined;
-	onError?: ((err: RspcError<unknown, unknown>) => void) | undefined;
-	onComplete?: (() => void) | undefined;
-};
+type StreamError = RspcError<unknown, unknown>;
+export type Reconnect<E> =
+	false | ((attempt: number, error: E | null) => number | false);
 
-export type SubscribeOptions = Callbacks & {
+export type SubscribeOptions = Partial<
+	SubscriptionObserver<unknown, unknown, unknown>
+> & {
+	reconnect?: Reconnect<StreamError>;
 	input?: unknown;
 	context?: unknown;
 	[key: string]: unknown;
@@ -108,31 +106,21 @@ export function subscriptionHash(
 	);
 }
 
-/**
- * Report an error thrown by a caller's callback without letting it reach the
- * transport. The transport closes the stream when a callback throws, but the
- * state would still say `active`.
- */
-function reportCallbackError(err: unknown): void {
-	const reporter = (globalThis as { reportError?: (error: unknown) => void })
-		.reportError;
-	if (typeof reporter === "function") reporter(err);
-	else console.error("rspc: subscription callback threw an error", err);
-}
-
-function call(fn: (() => void) | undefined): void {
-	if (!fn) return;
+/** Keep callback exceptions out of the transport, which would close the stream. */
+function call<A extends unknown[], R>(
+	fn: ((...args: A) => R) | undefined,
+	...args: A
+): R | undefined {
 	try {
-		fn();
+		return fn?.(...args);
 	} catch (err) {
-		reportCallbackError(err);
+		const reporter = globalThis.reportError;
+		if (typeof reporter === "function") reporter(err);
+		else console.error("rspc: subscription callback threw an error", err);
 	}
 }
 
-function defaultReconnect(
-	attempt: number,
-	error: RspcError<unknown, unknown> | null,
-) {
+function defaultReconnect(attempt: number, error: StreamError | null) {
 	if (
 		!(error?.kind === "transport" && error.reconnectable) &&
 		!(error?.kind === "framework" && error.code === "Unavailable")
@@ -175,7 +163,7 @@ export function runSubscription(
 			return;
 		update({ status: "connecting", error: undefined });
 		let ended = false;
-		function finish(error: RspcError<unknown, unknown> | null) {
+		function finish(error: StreamError | null) {
 			if (disposed || ended) return;
 			ended = true;
 			if (error === null) {
@@ -183,25 +171,17 @@ export function runSubscription(
 				call(getOptions().onComplete);
 			} else {
 				update({ status: "error", error });
-				const { onError } = getOptions();
-				call(onError && (() => onError(error)));
+				call(getOptions().onError, error);
 			}
 			const { reconnect } = getOptions();
 			if (reconnect === false || disposed) return;
-			call(() => {
-				const delay = (reconnect ?? defaultReconnect)(attempt++, error);
-				if (
-					!disposed &&
-					delay !== false &&
-					Number.isFinite(delay) &&
-					delay >= 0
-				) {
-					timer = setTimeout(
-						() => connect(reconnect !== undefined),
-						Math.min(delay, 2_147_483_647),
-					);
-				}
-			});
+			const delay = call(reconnect ?? defaultReconnect, attempt++, error);
+			if (disposed || typeof delay !== "number") return;
+			if (!Number.isFinite(delay) || delay < 0) return;
+			timer = setTimeout(
+				() => connect(reconnect !== undefined),
+				Math.min(delay, 2_147_483_647),
+			);
 		}
 		const current = procedure.subscribe({
 			...options,
@@ -214,8 +194,7 @@ export function runSubscription(
 				if (disposed || ended) return;
 				attempt = 0;
 				update({ status: "active", data: value });
-				const { onData } = getOptions();
-				call(onData && (() => onData(value)));
+				call(getOptions().onData, value);
 			},
 			onError: finish,
 			onComplete: () => finish(null),

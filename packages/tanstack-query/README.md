@@ -220,19 +220,21 @@ reactivity.
 
 ### Reconnecting subscriptions
 
-React and Solid automatically reconnect after a failed connection, an
-interrupted stream, EOF without a terminal frame, or an `Unavailable` failure.
-The delay starts at one second, doubles with jitter and stays within 30 seconds.
-Receiving data resets the backoff. Each attempt resolves current credentials.
+React and Solid reconnect on connection failure, interrupted reads, unexpected
+EOF or `Unavailable`. Other errors and clean completion stop the stream by
+default. The raw client never reconnects. Set `reconnect: false` to opt out.
 
-Clean completion, domain and middleware errors, other framework failures,
-invalid frames and request preparation errors stay terminal by default.
-The raw client never reconnects. To opt out or replace the hook policy, use
-`reconnect` on the subscription.
+Each attempt resolves fresh credentials. The delay starts at one second,
+doubles with jitter up to 30 seconds and resets on data. Skipping, switching
+streams or disposing cancels pending retries. The last value stays visible
+during backoff. Events can repeat or go missing, so refresh a snapshot when
+continuity matters.
+
+A custom policy runs after each error or completion callback. It receives
+the zero-based attempt and error (`null` on completion). Return a delay in
+milliseconds or `false` to stop.
 
 ```ts
-useSubscription(utils.notifications, { input: null, reconnect: false });
-
 useSubscription(utils.notifications, {
     input: null,
     reconnect: (attempt, error) =>
@@ -241,14 +243,6 @@ useSubscription(utils.notifications, {
             : false,
 });
 ```
-
-A policy receives a zero-based attempt and an error, or `null` on clean
-completion. Return a delay in milliseconds or `false` to stop. Error and
-completion callbacks run for each attempt before this decision.
-
-The hook keeps the last value during backoff. Each new stream can miss events
-or repeat earlier ones. Refresh a snapshot on reconnect when continuity matters.
-Skipping, changing subscriptions or disposing cancels pending retries.
 
 ## React Context (`@rspc/tanstack-query/react`)
 

@@ -21,12 +21,13 @@ import {
 	setupE2eServer,
 } from "../../client/test/e2e-server";
 import { createTanstackQueryUtils } from "./index";
-
 import { runSubscription, type SubscribableUtils } from "./subscription";
 
 const server = setupE2eServer();
 
-it("reconnects a truncated HTTP stream by default with fresh headers and stops on done", async () => {
+it("reconnects a truncated HTTP stream by default with fresh headers and stops on done", async ({
+	onTestFinished,
+}) => {
 	let connections = 0;
 	const attempts: string[] = [];
 	const api = createTanstackQueryUtils(
@@ -49,26 +50,22 @@ it("reconnects a truncated HTTP stream by default with fresh headers and stops o
 	);
 	const values: unknown[] = [];
 	const errors: unknown[] = [];
-	let stop: (() => void) | undefined;
-	try {
-		await new Promise<void>((resolve) => {
-			stop = runSubscription(
-				api.events.ticks as unknown as SubscribableUtils,
-				() => ({
-					input: 2,
-					onData: (value) => values.push(value),
-					onError: (error) => errors.push(error),
-					onComplete: resolve,
-				}),
-				() => {},
-			);
-		});
-		expect(errors).toMatchObject([{ kind: "transport", reconnectable: true }]);
-		expect(attempts).toEqual(["1", "2"]);
-		expect(values).toEqual([0, 1, 0, 1]);
-	} finally {
-		stop?.();
-	}
+	const done = Promise.withResolvers<void>();
+	const stop = runSubscription(
+		api.events.ticks as unknown as SubscribableUtils,
+		() => ({
+			input: 2,
+			onData: (value) => values.push(value),
+			onError: (error) => errors.push(error),
+			onComplete: done.resolve,
+		}),
+		() => {},
+	);
+	onTestFinished(stop);
+	await done.promise;
+	expect(errors).toMatchObject([{ kind: "transport", reconnectable: true }]);
+	expect(attempts).toEqual(["1", "2"]);
+	expect(values).toEqual([0, 1, 0, 1]);
 });
 
 describe("E2E: @rspc/tanstack-query + QueryClient against real rspc-axum server", () => {

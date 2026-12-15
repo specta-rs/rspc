@@ -32,6 +32,7 @@ import type {
 	TaggedQueryKey,
 	TaggedStreamedQueryKey,
 } from "./keys";
+import type { Reconnect } from "./subscription";
 
 type IsAny<T> = 0 extends 1 & T ? true : false;
 
@@ -768,12 +769,7 @@ export type SubscribeArgs<P extends Procedure> = CallArgs<
 				 * Return a delay in ms or false to stop. Attempts start at zero and
 				 * reset on data. Each retry opens a new stream without replay.
 				 */
-				reconnect?:
-					| false
-					| ((
-							attempt: number,
-							error: ProcedureTypes<P>["error"] | null,
-					  ) => number | false);
+				reconnect?: Reconnect<ProcedureTypes<P>["error"]>;
 			})
 	| SkipToken
 >;
