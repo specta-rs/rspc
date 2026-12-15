@@ -71,10 +71,15 @@ A later read can see another writer's commit. There is no shared snapshot.
 
 ## Authentication
 
-The [zero-argument factory](../integrations/axum/src/extractors.rs) can build
-a new root context for each call. Consuming Axum extractors, including cookie
-extractors, use ordinary invalidation. Cloning request parts could replay the
-mutation's URI and method or share a transaction through an extension.
+Axum extracts a cloneable root once per admitted request. Pass a factory
+such as `|parts: axum::http::request::Parts| AppContext::from_request(parts)`
+or `|()| ctx.clone()` when no request data is needed.
+
+When both sides opt in, each matched read clones the root captured before
+mutation middleware and runs its own middleware. Clones can share state.
+Keep transactions, writable cookie jars and mutable permissions out of the
+snapshot. Recheck permissions in each query, disable inline reads on session
+changes and partition browser caches by session for ambient credentials.
 
 The [Clerk example](../examples/auth-clerk/web/src/e2e.test.ts) resolves
 Alice's provider once for the POST. Each procedure parses its own declared

@@ -100,6 +100,7 @@ struct User {
     name: String,
 }
 
+#[derive(Clone)]
 struct Ctx {
     auth: Option<String>,
 }

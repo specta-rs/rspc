@@ -72,7 +72,7 @@ async fn main() {
         Todo { id: 1, done: false },
         Todo { id: 2, done: false },
     ]));
-    let app = Endpoint::new(procedures, move || todos.clone())
+    let app = Endpoint::new(procedures, move |()| todos.clone())
         .single_flight(
             SingleFlight::new()
                 .max_reads(2)
