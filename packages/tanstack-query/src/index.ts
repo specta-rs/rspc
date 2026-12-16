@@ -86,8 +86,9 @@ function adapterError(cause: unknown, signal?: AbortSignal): never {
 
 // TanStack may replace a paused mutation's function when its observer changes.
 // Only the issuing client can resume it. A serialized key loses that ownership.
+const mutationMarker = (key: readonly unknown[]) => key.at(-1) as object;
 const mutationOwners = new WeakMap<
-	readonly unknown[],
+	object,
 	{ runtime: ClientRuntime; headers: RspcCallOptions["headers"] }
 >();
 
@@ -168,7 +169,7 @@ export function createTanstackQueryUtils<P extends Procedures>(
 		headers?: RspcCallOptions["headers"],
 	) {
 		const key = buildMutationKey(baseKey, path);
-		mutationOwners.set(key, { runtime, headers });
+		mutationOwners.set(mutationMarker(key), { runtime, headers });
 		return key;
 	}
 
@@ -313,7 +314,8 @@ export function createTanstackQueryUtils<P extends Procedures>(
 						mutation?: MutationFunctionContext,
 					) => {
 						const owner =
-							mutation?.mutationKey && mutationOwners.get(mutation.mutationKey);
+							mutation?.mutationKey &&
+							mutationOwners.get(mutationMarker(mutation.mutationKey));
 						if (
 							mutation &&
 							(owner?.runtime !== runtime ||

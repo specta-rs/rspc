@@ -87,11 +87,17 @@ export function buildInfiniteQueryKey<TOutput, TPageParam, TError>(
 	>;
 }
 
+// Vue Query copies arrays and plain objects. A frozen instance keeps its
+// identity through that copy and still serializes as { type: "mutation" }.
+class MutationMarker {
+	readonly type = "mutation";
+}
+
 export function buildMutationKey(
 	baseKey: readonly unknown[],
 	path: readonly string[],
 ): RspcMutationKey {
-	return [...baseKey, ...path, { type: "mutation" as const }];
+	return [...baseKey, ...path, Object.freeze(new MutationMarker())];
 }
 
 export function buildSubscriptionKey(
