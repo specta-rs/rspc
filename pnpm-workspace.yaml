@@ -1,6 +1,7 @@
 packages:
   - packages/*
   - examples/astro
+  - examples/cursor-recovery
   - examples/invalidation
   - examples/nextjs
   - examples/tauri

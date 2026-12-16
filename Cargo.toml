@@ -5,6 +5,7 @@ members = [
     "./rspc",
     "./integrations/*",
     "./examples/core",
+    "./examples/cursor-recovery",
     "./examples/invalidation",
     "./examples/axum",
     "./examples/client",

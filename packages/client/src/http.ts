@@ -25,12 +25,31 @@ import type {
 	HttpTransportOptions,
 	MutationCallOptions,
 	SingleFlightOptions,
-	SubscriptionOptions,
 	Transport,
+	TransportSubscriptionOptions,
 	Unsubscribable,
 } from "./types";
 
 const DEFAULT_MAX_SSE_BUFFER_SIZE = 16 * 1024 * 1024;
+
+// Feed at most one line at a time so the parser can dispatch only one
+// event per slice. Cap partial lines before decoding an oversized chunk.
+function* sseSlices(bytes: Uint8Array | undefined) {
+	if (!bytes) {
+		yield undefined; // Flush pending UTF-8 at EOF.
+		return;
+	}
+	let offset = 0;
+	while (offset < bytes.length) {
+		const start = offset;
+		const limit = Math.min(start + 16 * 1024, bytes.length);
+		while (offset < limit) {
+			const byte = bytes[offset++];
+			if (byte === 10 || byte === 13) break;
+		}
+		yield bytes.subarray(start, offset);
+	}
+}
 
 function parseEnvelope(
 	rawText: string,
@@ -501,7 +520,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 	function executeSubscription(
 		path: string,
 		input: unknown,
-		opts?: SubscriptionOptions<unknown, unknown, unknown>,
+		opts?: TransportSubscriptionOptions,
 	): Unsubscribable {
 		// PROTOCOL.md CLIENT-07: already-aborted signal delivers nothing and does not fetch.
 		if (opts?.signal?.aborted) {
@@ -519,6 +538,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 			reader = undefined;
 			if (current) {
 				void current.cancel().catch(() => {});
+				current.releaseLock();
 			}
 		};
 
@@ -679,8 +699,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 				}
 
 				let decoder: TextDecoder;
-				let batch: string[] = [];
-				let parserError: RspcTransportError | undefined;
+				let frame: string | undefined;
 				let parser: ReturnType<typeof createParser>;
 				try {
 					reader = response.body.getReader();
@@ -689,13 +708,13 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 						maxBufferSize: maxSseBufferSize,
 						onEvent(event) {
 							// PROTOCOL.md CLIENT-09: ignore event/id/retry; only read data.
-							batch.push(event.data);
+							frame = event.data;
 						},
 						onError(err) {
 							// PROTOCOL.md CLIENT-09: ignore invalid-retry / unknown-field,
 							// but abort if the SSE buffer exceeds maxSseBufferSize.
 							if (err.type === "max-buffer-size-exceeded") {
-								parserError = new RspcTransportError(
+								throw new RspcTransportError(
 									"rspc SSE frame exceeded maximum buffer size",
 									{ cause: err, status: response.status },
 								);
@@ -714,44 +733,6 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 				}
 
 				if (!invokeCallback(opts?.onStarted, true) || stopped) return;
-
-				const processBatch = (): boolean => {
-					const items = batch;
-					batch = [];
-					for (const raw of items) {
-						if (stopped) return true;
-						const envelope = parseEnvelope(raw, response.status, true);
-						if (envelope instanceof Error) {
-							fail(envelope);
-							return true;
-						}
-						switch (envelope.type) {
-							case "ok":
-								if (
-									!invokeCallback(
-										opts?.onData
-											? () => opts.onData!(envelope.data)
-											: undefined,
-										true,
-									) ||
-									stopped
-								) {
-									return true;
-								}
-								break;
-							case "done":
-								// PROTOCOL.md CLIENT-08: cancel reader and ignore any trailing bytes.
-								stop();
-								invokeCallback(opts?.onComplete, false);
-								return true;
-						}
-					}
-					if (parserError) {
-						fail(parserError);
-						return true;
-					}
-					return false;
-				};
 
 				while (!stopped) {
 					let readResult: ReadableStreamReadResult<Uint8Array>;
@@ -775,40 +756,56 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 
 					if (stopped) return;
 
-					// Flush a pending UTF-8 sequence at EOF before checking for truncation.
-					if (!readResult.done && !readResult.value) continue;
-					let decoded: string;
-					try {
-						decoded = readResult.done
-							? decoder.decode()
-							: decoder.decode(readResult.value, { stream: true });
-					} catch (cause) {
-						fail(
-							new RspcTransportError(
-								"rspc SSE stream contained invalid UTF-8",
-								{
-									cause,
-									status: response.status,
-								},
-							),
-						);
-						return;
-					}
-					if (!readResult.done || decoded.length > 0) {
+					for (const slice of sseSlices(readResult.value)) {
+						let decoded: string;
+						try {
+							decoded = decoder.decode(slice, { stream: slice !== undefined });
+						} catch (cause) {
+							fail(
+								new RspcTransportError(
+									"rspc SSE stream contained invalid UTF-8",
+									{
+										cause,
+										status: response.status,
+									},
+								),
+							);
+							return;
+						}
 						try {
 							parser.feed(decoded);
 						} catch (cause) {
 							fail(
-								parserError ??
-									new RspcTransportError("rspc SSE parser failed", {
-										cause,
-										status: response.status,
-									}),
+								cause instanceof RspcTransportError
+									? cause
+									: new RspcTransportError("rspc SSE parser failed", {
+											cause,
+											status: response.status,
+										}),
 							);
 							return;
 						}
+						if (frame === undefined) continue;
+						const envelope = parseEnvelope(frame, response.status, true);
+						frame = undefined;
+						if (envelope instanceof Error) return fail(envelope);
+						if (envelope.type === "done") {
+							// CLIENT-08: ignore all trailing bytes, even invalid UTF-8.
+							stop();
+							invokeCallback(opts?.onComplete, false);
+							return;
+						}
+						if (
+							!invokeCallback(
+								opts?.onData ? () => opts.onData!(envelope.data) : undefined,
+								true,
+							) ||
+							stopped
+						)
+							return;
+						if (opts?.waitForDemand) await opts.waitForDemand();
+						if (stopped) return;
 					}
-					if (processBatch()) return;
 					if (readResult.done) {
 						// PROTOCOL.md SSE-08 / CLIENT-04: EOF without terminal frame is truncation.
 						fail(
@@ -833,7 +830,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 
 		return {
 			unsubscribe() {
-				stop();
+				stop(opts?.signal?.reason);
 			},
 		};
 	}

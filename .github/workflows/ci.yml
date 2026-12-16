@@ -91,7 +91,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile --filter @rspc/client... --filter @rspc/tauri... --filter @rspc/tanstack-query... --filter @rspc/examples-invalidation...
+        run: pnpm install --frozen-lockfile --filter @rspc/client... --filter @rspc/tauri... --filter @rspc/tanstack-query... --filter @rspc/examples-invalidation... --filter @rspc/examples-cursor-recovery...
 
       - name: Build & typecheck TypeScript packages
         run: |
@@ -118,6 +118,14 @@ jobs:
           pnpm --filter @rspc/examples-invalidation test:e2e
           pnpm --filter @rspc/examples-invalidation typecheck
           git diff --exit-code -- examples/invalidation/bindings.ts
+
+      - name: Run the cursor recovery example
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          pnpm --filter @rspc/examples-cursor-recovery test:e2e
+          pnpm --filter @rspc/examples-cursor-recovery typecheck
+          git diff --exit-code -- examples/cursor-recovery/bindings.ts
 
       - name: Verify request-scoped Next.js rendering and subscriptions
         env:

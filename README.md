@@ -213,6 +213,30 @@ the client sent.
 
 </details>
 
+## Subscriptions
+
+Use `.iterate()` on a subscription from `createClient`. The input, required
+context and each yielded value follow the generated procedure types.
+
+```ts
+for await (const event of client.events.watch.iterate({ room }, { signal, capacity: 64 })) {
+  await apply(event);
+}
+```
+
+The first read opens the subscription. Reads settle in order. A setup or
+stream error rejects one read, then the iterator is done. Breaking out of
+the loop, calling `.return()` or aborting the signal cancels the subscription
+and discards pending items. The client never reconnects automatically.
+Use `.subscribe(input, callbacks)` for callback delivery.
+
+HTTP pauses between items, even within a single fetch chunk. The parser
+retains the current chunk and bounds incomplete frame data with
+`maxSseBufferSize`. Push transports such as Tauri buffer up to `capacity`
+undelivered items (a positive integer, default 1,024). Overflow discards
+the queue, cancels the subscription and raises `RspcTransportError`.
+Tauri separately limits [frames awaiting startup](PROTOCOL.md#tauri-ipc).
+
 ## Application errors
 
 Return `Result<T, E>` for public errors. When a handler can also fail
@@ -249,6 +273,7 @@ Use `err.kind` and the original typed `err.error` for application logic.
 | --- | --- |
 | Build a UI with React, Vue, Solid or Svelte | [TanStack Query](packages/tanstack-query/README.md) |
 | Stream updates over Server-Sent Events | [Subscriptions](packages/tanstack-query/README.md#streamed-subscriptions-streamedqueryoptions) |
+| Resume an SSE subscription from the last applied event | [Cursor recovery example](examples/cursor-recovery) |
 | Render on the server | [Next.js App Router](examples/nextjs) |
 | Authenticate requests | [Clerk](examples/auth-clerk) or [WorkOS](examples/auth-workos) |
 | Protect a subrouter or validate inputs | [Middleware and migration](rspc/middleware.md) |

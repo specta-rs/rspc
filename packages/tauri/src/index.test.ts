@@ -1,4 +1,4 @@
-import { RspcFrameworkError } from "@rspc/client";
+import { createClient, RspcFrameworkError } from "@rspc/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { invokeMock, channels, MockChannel } = vi.hoisted(() => {
@@ -78,6 +78,29 @@ function subscribe() {
 }
 
 describe("tauriTransport subscriptions", () => {
+	it("cancels an overflowing iterator once after startup", async () => {
+		const client = createClient<{
+			live: { kind: "subscription"; input: null; output: number; error: never };
+		}>({ transport: tauriTransport() });
+		const stream = client.live.iterate(null, { capacity: 1 });
+		const first = stream.next();
+		const send = (data: number) =>
+			channels[0]!.onmessage({
+				status: 200,
+				envelope: { type: "ok", data },
+			});
+		send(1);
+		expect((await first).value).toBe(1);
+		send(2);
+		expect(invokeMock).toHaveBeenCalledOnce();
+		send(3);
+		send(4);
+		await expect(stream.next()).rejects.toThrow("subscription buffer overflow");
+		expect((await stream.next()).done).toBe(true);
+		expect(invokeMock).toHaveBeenCalledTimes(2);
+		expect(invokeMock.mock.calls[1]?.[1].req.method).toBe("abort");
+	});
+
 	it("delivers an unknown-path failure via onError without onStarted", async () => {
 		invokeMock.mockResolvedValueOnce({
 			type: "failed",

@@ -22,6 +22,7 @@ import {
 	RspcTransportError,
 	u64,
 	withContext,
+	type TransportSubscriptionOptions,
 } from "./index";
 
 type AppError =
@@ -309,6 +310,180 @@ describe("CLIENT-04 / CLIENT-05 / CLIENT-06: Error discrimination and envelope v
 			fetch: async () => jsonResponse({ type: "ok", data: "weird-500" }, 500),
 		});
 		expect(await client.version.query()).toBe("weird-500");
+	});
+});
+
+describe("subscription iterate", () => {
+	const encode = (wire: string) => new TextEncoder().encode(wire);
+	const item = (value: string) => `data: {"type":"ok","data":"${value}"}\n\n`;
+
+	it("rejects invalid queue limits before setup", () => {
+		const client = testClient({ fetch: vi.fn() });
+		for (const capacity of [0, -1, 0.5, Infinity, NaN])
+			expect(() => client.events.ping.iterate(null, { capacity })).toThrow(
+				RangeError,
+			);
+	});
+
+	it("reads one large chunk without filling the push queue or decoding past done", async () => {
+		const values = Array.from({ length: 2048 }, (_, i) => String(i));
+		const chunk = encode(
+			`${values.map(item).join("")}data: {"type":"done"}\n\nx`,
+		);
+		chunk[chunk.length - 1] = 0xff;
+		const client = testClient({ fetch: async () => sseResponse([chunk]) });
+		const stream = client.events.ticks.iterate(2048, { capacity: 1 });
+		expectTypeOf(stream).toExtend<AsyncIterableIterator<string, void>>();
+		expect(await Array.fromAsync(stream)).toEqual(values);
+	});
+
+	it("pauses body reads for a slow consumer and cancels once on break", async () => {
+		const cancel = vi.fn();
+		const pull = vi.fn((c: ReadableStreamDefaultController<Uint8Array>) => {
+			c.enqueue(encode(item("one")));
+		});
+		const body = new ReadableStream({ pull, cancel }, { highWaterMark: 0 });
+		const fetch = vi.fn(
+			async () =>
+				new Response(body, {
+					headers: { "content-type": "text/event-stream" },
+				}),
+		);
+		const controller = new AbortController();
+		const stream = testClient({ fetch }).events.ping.iterate(null, {
+			signal: controller.signal,
+		});
+		expect(fetch).not.toHaveBeenCalled();
+		for await (const value of stream) {
+			expect(value).toBe("one");
+			await new Promise((resolve) => setTimeout(resolve, 0));
+			expect(pull).toHaveBeenCalledOnce();
+			break;
+		}
+		controller.abort();
+		expect(cancel).toHaveBeenCalledOnce();
+		expect(body.locked).toBe(false);
+		expect((await stream.next()).done).toBe(true);
+	});
+
+	it("aborts pending reads and ignores later data", async () => {
+		const controller = new AbortController();
+		const cancel = vi.fn();
+		const body = new ReadableStream({
+			start(c) {
+				c.enqueue(encode(item("one")));
+			},
+			cancel,
+		});
+		const client = testClient({
+			fetch: async () =>
+				new Response(body, {
+					headers: { "content-type": "text/event-stream" },
+				}),
+		});
+		const stream = client.events.ping.iterate(null, {
+			signal: controller.signal,
+		});
+		await stream.next();
+		const pending = Promise.all([stream.next(), stream.next()]);
+		controller.abort();
+		await expect(pending).resolves.toEqual([{ done: true }, { done: true }]);
+		expect(cancel).toHaveBeenCalledOnce();
+		expect(body.locked).toBe(false);
+	});
+
+	it.each([
+		["", "without a terminal frame"],
+		['data: {"type":"ok"', "without a terminal frame"],
+		[item("x".repeat(100_000)), "exceeded maximum buffer size"],
+	])(
+		"rejects one overlapping read on truncation or overflow (%#)",
+		async (tail, message) => {
+			const client = testClient({
+				maxSseBufferSize: 64,
+				fetch: async () => sseResponse([encode(item("a") + item("b") + tail)]),
+			});
+			const stream = client.events.ping.iterate();
+			const reads = [
+				stream.next(),
+				stream.next(),
+				stream.next(),
+				stream.next(),
+			];
+			await expect(reads[0]).resolves.toEqual({ done: false, value: "a" });
+			await expect(reads[1]).resolves.toEqual({ done: false, value: "b" });
+			await expect(reads[2]).rejects.toThrow(message);
+			await expect(reads[3]).resolves.toMatchObject({ done: true });
+			expect((await stream.next()).done).toBe(true);
+		},
+	);
+
+	function push(
+		start: (handlers: TransportSubscriptionOptions) => void,
+		signal?: AbortSignal,
+	) {
+		const unsubscribe = vi.fn();
+		const client = createClient<TestProcedures>({
+			transport: {
+				...httpTransport({ url: "/" }),
+				subscription(_path, _input, opts) {
+					start(opts!);
+					return { unsubscribe };
+				},
+			},
+		});
+		return {
+			iterator: client.events.ping.iterate(null, { signal }),
+			unsubscribe,
+		};
+	}
+
+	it.each([
+		["abort", false],
+		["return", false],
+		["abort", true],
+		["return", true],
+	] as const)(
+		"drops buffered data on %s (already terminal %s)",
+		async (action, terminal) => {
+			const controller = new AbortController();
+			const { iterator, unsubscribe } = push((h) => {
+				h.onData!("one");
+				h.onData!("two");
+				if (terminal) h.onError!(new RspcTransportError("failure"));
+			}, controller.signal);
+			expect((await iterator.next()).value).toBe("one");
+			if (action === "abort") controller.abort();
+			else await iterator.return();
+			expect((await iterator.next()).done).toBe(true);
+			expect(unsubscribe).toHaveBeenCalledOnce();
+		},
+	);
+
+	it("cancels a synchronous overflowing producer exactly once", async () => {
+		const { iterator, unsubscribe } = push(({ onData }) => {
+			for (let i = 0; i < 1026; i++) onData!(String(i));
+		});
+		expect((await iterator.next()).value).toBe("0");
+		await expect(iterator.next()).rejects.toMatchObject({
+			kind: "transport",
+			reconnectable: false,
+		});
+		expect((await iterator.next()).done).toBe(true);
+		expect(unsubscribe).toHaveBeenCalledOnce();
+	});
+
+	it("skips pre-aborted setup and reports a setup failure once", async () => {
+		const start = vi.fn(() => {
+			throw new Error("setup");
+		});
+		expect((await push(start, AbortSignal.abort()).iterator.next()).done).toBe(
+			true,
+		);
+		expect(start).not.toHaveBeenCalled();
+		const { iterator } = push(start);
+		await expect(iterator.next()).rejects.toThrow("setup");
+		expect((await iterator.next()).done).toBe(true);
 	});
 });
 
@@ -1273,6 +1448,13 @@ describe("ContextHeader & RspcMiddlewareError (CTX-06, CTX-07, ENV-01)", () => {
 			// @ts-expect-error context rejected on procedure without context header
 			client.publicPing.query(null, { context: { auth } });
 
+			// @ts-expect-error iteration requires the same context as subscription
+			client.feed.iterate();
+			// @ts-expect-error only subscriptions are iterable
+			client.publicPing.iterate();
+			// @ts-expect-error wrong input
+			client.feed.iterate(1, { context: { auth } });
+
 			// Valid calls compile cleanly
 			void client.profile.query(null, { context: { auth, tenant: null } });
 			void client.update.mutate({ name: "Ada" }, { context: { auth } });
@@ -2142,6 +2324,28 @@ describe("procedure codecs", () => {
 			vi.unstubAllGlobals();
 		}
 	});
+
+	it.each([true, false])(
+		"closes invalid codec streams once (synchronous: %s)",
+		async (sync) => {
+			const unsubscribe = vi.fn();
+			const client = createClient<Routes>({
+				codecs,
+				transport: {
+					...httpTransport({ url: "/rpc" }),
+					subscription(_, __, opts) {
+						const fail = () => opts?.onData?.("00");
+						if (sync) fail();
+						else queueMicrotask(fail);
+						return { unsubscribe };
+					},
+				},
+			});
+			const events = client.events.iterate(1n);
+			await expect(events.next()).rejects.toBeInstanceOf(RspcTransportError);
+			expect(unsubscribe).toHaveBeenCalledOnce();
+		},
+	);
 
 	it("checks required results, typed errors and subscription frames", async () => {
 		await expect(

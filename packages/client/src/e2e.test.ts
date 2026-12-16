@@ -399,6 +399,11 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
 			});
 		});
 		expect(items).toEqual(["alice-0", "alice-1"]);
+		expect(
+			await Array.fromAsync(
+				client.ctx.stream.iterate(2, { context: { auth: alice } }),
+			),
+		).toEqual(items);
 
 		const sseMwErr = await new Promise<unknown>((resolve) => {
 			client.ctx.stream.subscribe(2, {

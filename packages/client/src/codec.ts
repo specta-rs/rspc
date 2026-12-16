@@ -133,7 +133,11 @@ export function subscribe(
 		},
 	});
 	if (failed) sub.unsubscribe();
-	return sub;
+	return {
+		unsubscribe() {
+			if (!failed) sub?.unsubscribe();
+		},
+	};
 }
 
 export function failedSubscription(
