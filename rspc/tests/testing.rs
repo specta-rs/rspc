@@ -1,4 +1,4 @@
-use futures_util::stream;
+use futures_util::stream::{self, FusedStream};
 use rspc::{
     Procedure, ProcedureError, ProcedureKind, ResolverError, Router, TestCaller, TestError,
 };
@@ -391,6 +391,7 @@ fn stream_observers_nest_and_report_one_outcome_per_call() {
             let mut sub = open(mode as u32);
             assert!(log.lock().unwrap().is_empty());
             assert!(matches!(sub.next().await, Some(Ok(1))));
+            assert!(!sub.is_terminated());
             match mode {
                 0 => assert!(sub.next().await.is_none()),
                 1 => assert!(matches!(
@@ -402,6 +403,7 @@ fn stream_observers_nest_and_report_one_outcome_per_call() {
                 ),
                 _ => assert!(sub.next().now_or_never().is_none()),
             }
+            assert_eq!(sub.is_terminated(), mode != 3);
             if mode == 3 {
                 assert_eq!(log.lock().unwrap().len(), 10);
             } else {
@@ -425,8 +427,9 @@ fn stream_observers_nest_and_report_one_outcome_per_call() {
             );
         }
 
+        assert_eq!(open(1).collect_up_to(1).await.unwrap(), [1]);
         assert!(matches!(
-            open(1).collect().await,
+            open(1).collect_up_to(2).await,
             Err(TestError::Domain(AppError::EmptyName))
         ));
         log.lock().unwrap().clear();
@@ -441,6 +444,38 @@ fn stream_observers_nest_and_report_one_outcome_per_call() {
             &log[18..],
             ["inner:cancelled", "outer:cancelled", "released", "released"]
         );
+    });
+}
+
+#[test]
+fn subscription_resumes_after_a_cancelled_read_and_a_borrowed_prefix() {
+    use futures_util::{FutureExt, StreamExt, TryStreamExt};
+
+    async fn events(_: ()) -> Result<impl stream::Stream<Item = Result<u32, String>>, String> {
+        let mut items = [Ok(1), Ok(2), Ok(3), Err("end".into())].into_iter();
+        let mut first = true;
+        Ok(stream::poll_fn(move |cx| {
+            if std::mem::take(&mut first) {
+                cx.waker().wake_by_ref();
+                return std::task::Poll::Pending;
+            }
+            std::task::Poll::Ready(items.next())
+        }))
+    }
+
+    let caller = TestCaller::new(Router::new().subscription("events", events)).unwrap();
+    let mut sub = caller
+        .subscribe((), rspc::subscription(events).at(()))
+        .unwrap();
+    assert!(sub.next().now_or_never().is_none());
+    assert!(!sub.is_terminated());
+    futures_executor::block_on(async {
+        let prefix: Vec<_> = (&mut sub).take(2).try_collect().await.unwrap();
+        assert_eq!(prefix, [1, 2]);
+        let rest = (&mut sub).collect::<Vec<_>>().await;
+        assert!(matches!(rest.as_slice(), [Ok(3), Err(TestError::Domain(e))] if e == "end"));
+        assert!(sub.is_terminated());
+        assert!(sub.next().await.is_none());
     });
 }
 
@@ -472,6 +507,7 @@ fn subscription_rejects_bad_input_at_open_and_bad_output_once() {
             sub.next().await,
             Some(Err(TestError::Internal(_)))
         ));
+        assert!(sub.is_terminated());
         assert!(sub.next().await.is_none());
     });
 }
