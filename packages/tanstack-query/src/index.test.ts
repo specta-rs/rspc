@@ -524,6 +524,26 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 		expect(JSON.stringify({ utils: tenantA })).toBe("{}");
 	});
 
+	it("reduces an SSE chunk larger than the push queue", async () => {
+		const client = testClient(
+			async () =>
+				new Response(
+					'data: {"type":"ok","data":1}\n\n'.repeat(2048) +
+						'data: {"type":"done"}\n\n',
+					{ headers: { "content-type": "text/event-stream" } },
+				),
+		);
+		const options = createTanstackQueryUtils(
+			client,
+		).events.ticks.streamedQueryOptions({
+			input: 2048,
+			reducerKey: "sum",
+			initialValue: 0,
+			reducer: (sum, n) => sum + n,
+		});
+		expect(await new QueryClient().fetchQuery(options)).toBe(2048);
+	});
+
 	it("streams SSE subscriptions via streamedQueryOptions with default array, custom reducer, refetchMode, skipToken, errors, and cancellation", async () => {
 		let abortCount = 0;
 		let callIndex = 0;

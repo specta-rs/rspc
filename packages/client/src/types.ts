@@ -113,6 +113,22 @@ export interface SubscriptionOptions<TValue, TError, TMiddlewareError = never>
 	extends Partial<SubscriptionObserver<TValue, TError, TMiddlewareError>>,
 		CallOptions {}
 
+export interface IterateOptions extends CallOptions {
+	/** Maximum undelivered items from a push transport (default 1024). */
+	capacity?: number | undefined;
+}
+
+export interface SubscriptionIterator<T>
+	extends AsyncIterableIterator<T, void> {
+	return(): Promise<IteratorReturnResult<void>>;
+}
+
+export interface TransportSubscriptionOptions
+	extends SubscriptionOptions<unknown, unknown, unknown> {
+	/** Pull transports await this after each item before parsing or reading more. */
+	waitForDemand?(): Promise<void>;
+}
+
 export interface Transport {
 	query(
 		path: readonly string[],
@@ -127,7 +143,7 @@ export interface Transport {
 	subscription(
 		path: readonly string[],
 		input: unknown,
-		opts?: SubscriptionOptions<unknown, unknown, unknown>,
+		opts?: TransportSubscriptionOptions,
 	): Unsubscribable;
 }
 

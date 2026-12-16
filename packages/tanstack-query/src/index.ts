@@ -25,7 +25,6 @@ import {
 	buildStreamedQueryKey,
 	buildSubscriptionKey,
 } from "./keys";
-import { subscriptionToAsyncIterable } from "./stream";
 import { isSkipToken, UTILS_CLIENT } from "./subscription";
 import type {
 	CreateTanstackQueryUtilsOptions,
@@ -443,19 +442,8 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
 					rest: options,
 				} = prepareRead(path, "streamed", opts);
 				const { refetchMode, reducer, initialValue, ...rest } = options;
-				const streamFn = (ctx: QueryFunctionContext) => {
-					const signal = ctx.signal;
-					return subscriptionToAsyncIterable(
-						(handlers) =>
-							runtime.subscription(request.path, request.input, {
-								...call,
-								...handlers,
-								signal,
-							}),
-						signal,
-					);
-				};
-
+				const streamFn = ({ signal }: QueryFunctionContext) =>
+					runtime.iterate(request.path, request.input, { ...call, signal });
 				const params = { streamFn, refetchMode };
 				const queryFn = reducer
 					? experimental_streamedQuery({ ...params, reducer, initialValue })

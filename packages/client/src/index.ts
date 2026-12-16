@@ -24,11 +24,13 @@ import {
 	type WriteOutcome,
 } from "./outcome";
 import { reportCallbackError } from "./protocol";
+import { subscriptionIterator } from "./stream";
 import type {
 	CallOptions,
 	ContextBindings,
 	ContextField,
 	HasProcedureContext,
+	IterateOptions,
 	inferProcedureContext,
 	inferProcedureMiddlewareError,
 	MutationCallOptions,
@@ -41,6 +43,7 @@ import type {
 	RouterContextKeys,
 	SingleFlight,
 	SingleFlightOptions,
+	SubscriptionIterator,
 	SubscriptionOptions,
 	Transport,
 	Unsubscribable,
@@ -166,7 +169,15 @@ export type ProcedureProxyMethods<
 				outcome: Outcome<P, B>;
 			}
 		: P["kind"] extends "subscription"
-			? { subscribe: SubscriptionResolver<P, B> }
+			? {
+					subscribe: SubscriptionResolver<P, B>;
+					iterate: Resolver<
+						P,
+						B,
+						Omit<IterateOptions, "context" | "contextHeaders">,
+						SubscriptionIterator<P["output"]>
+					>;
+				}
 			: never;
 
 type ClientProceduresProxy<P extends Procedures, B> = {
@@ -259,6 +270,7 @@ const clientMethodMap = {
 	outcome: "outcome",
 	mutate: "mutation",
 	subscribe: "subscription",
+	iterate: "subscription",
 } as const;
 
 function isClientMethod(
@@ -328,6 +340,11 @@ export interface ClientRuntime {
 	encodeInput(path: readonly string[], input: unknown): unknown;
 	query: Transport["query"];
 	subscription: Transport["subscription"];
+	iterate(
+		path: readonly string[],
+		input: unknown,
+		opts?: IterateOptions,
+	): SubscriptionIterator<unknown>;
 	/** The mutation input is an application value. Refresh offers are already encoded. */
 	mutation: Transport["mutation"];
 	singleFlight: SingleFlight | undefined;
@@ -383,6 +400,8 @@ export function createClient<
 						)
 					: result;
 			},
+			iterate: (path, input, opts) =>
+				subscriptionIterator(state, path, input, opts),
 			subscription(path, input, opts) {
 				compiled?.operation(path, "subscription");
 				return subscribe(
@@ -509,11 +528,13 @@ export function createClient<
 						? input
 						: state.encodeInput(target, input);
 				} catch (error) {
+					if (method === "iterate") throw error;
 					return method === "query"
 						? Promise.reject(error)
 						: failedSubscription(opts, error);
 				}
 				if (method === "query") return state.query(target, wire, opts);
+				if (method === "iterate") return state.iterate(target, wire, opts);
 				return state.subscription(target, wire, opts);
 			},
 		);

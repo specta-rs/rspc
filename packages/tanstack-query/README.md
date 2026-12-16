@@ -314,10 +314,11 @@ the typed value with the returned `options.queryKey`. The standalone
 the same accumulator. Old keys miss on hydration so that incompatible stored
 values cannot be reused.
 
-The adapter buffers up to 1,024 undelivered items. On overflow it cancels
-the subscription and reports a transport error. This bounds pending delivery
-only. Default history still retains every consumed item. Use a reducer for
-long-lived streams where the retained result must stay bounded.
+The adapter consumes the [client iterator](../../README.md#subscriptions).
+HTTP reads on demand. Push transports buffer up to 1,024 undelivered items
+and cancel with a transport error on overflow. Default history still retains
+every consumed item. Use a reducer to bound the cached result on long-lived
+streams.
 
 ## Inferring procedure types
 
