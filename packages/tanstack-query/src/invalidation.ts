@@ -151,6 +151,10 @@ function snapshot(
 	}
 }
 
+function isPaused(query: Query) {
+	return query.state.fetchStatus === "paused";
+}
+
 function report(error: unknown) {
 	try {
 		const host = globalThis as { reportError?: (error: unknown) => void };
@@ -224,13 +228,27 @@ export async function executeMutation(
 			const filters: QueryFilters = {
 				predicate: (q) => !applied.has(q) && matches(q),
 			};
-			// Prevent an earlier first fetch from satisfying this refresh.
-			try {
-				await client.cancelQueries(filters);
-			} catch (err) {
-				report(err);
+			// A loader awaiting fetchQuery must follow the replacement. TanStack
+			// forwards silent cancellation only if the new fetch starts synchronously.
+			const cache = client.getQueryCache();
+			const pending: Promise<unknown>[] = [];
+			for (const query of cache.findAll(filters)) {
+				if (query.state.fetchStatus !== "fetching") continue;
+				if (
+					query.getObserversCount() &&
+					(query.isDisabled() || query.isStatic())
+				) {
+					void query.cancel({ revert: true });
+					continue;
+				}
+				void query.cancel({ silent: true, revert: true });
+				query.invalidate();
+				if (cache.get(query.queryHash) !== query) continue;
+				applied.add(query);
+				const refreshed = query.fetch().catch(() => undefined);
+				if (!isPaused(query)) pending.push(refreshed);
 			}
-			await client.invalidateQueries(filters);
+			await Promise.all([...pending, client.invalidateQueries(filters)]);
 		} catch (err) {
 			report(err);
 		}

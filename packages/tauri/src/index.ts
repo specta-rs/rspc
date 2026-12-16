@@ -93,6 +93,10 @@ function startError(raw: unknown): RspcError<unknown, unknown> | undefined {
 	return new RspcTransportError("invalid rspc IPC command result");
 }
 
+// Limit frames racing the start acknowledgement. The producer is cancelled
+// once registration resolves, just like an early caller abort.
+const MAX_PENDING_FRAMES = 1024;
+
 function dispatch(
 	path: string,
 	input: unknown,
@@ -165,8 +169,13 @@ function dispatch(
 	};
 
 	channel.onmessage = (raw) => {
-		if (queue) queue.push(raw);
-		else handle(raw);
+		if (!queue) return handle(raw);
+		if (queue.length >= MAX_PENDING_FRAMES)
+			return fail(
+				new RspcTransportError("rspc IPC startup buffer overflow"),
+				true,
+			);
+		queue.push(raw);
 	};
 	signal?.addEventListener("abort", onAbort, { once: true });
 	invokeCommand(path, input, call.kind, channel).then(

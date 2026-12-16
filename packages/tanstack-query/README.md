@@ -29,7 +29,7 @@ override:
 {
 	"pnpm": {
 		"overrides": {
-			"@tanstack/query-core": "^5.90.1"
+			"@tanstack/query-core": "^5.108.7"
 		}
 	}
 }
@@ -51,7 +51,7 @@ useQuery(utils.post.byId.queryOptions({ input: { id: 1 } }));
 ## Mutation invalidation
 
 Use `useMutation(utils.post.update.mutationOptions())` as usual. With
-`@tanstack/query-core` 5.90.1 or later in v5, the mutation supplies its
+`@tanstack/query-core` 5.108.7 or later in v5, the mutation supplies its
 `QueryClient` to rspc. The HTTP transport delivers the server's invalidation
 hints before your `onSuccess` runs. Calling `mutationFn` directly without the
 TanStack mutation context skips this integration.
@@ -64,10 +64,22 @@ TanStack mutation context skips this integration.
   on a scoped query must be present and equal on the mutation. For example,
   a mutation carrying only `auth` skips a query scoped by both `auth` and
   `tenant`, even when `tenant` is explicitly `null`.
-- rspc cancels matching pending reads, marks matches stale and waits for
-  TanStack to refetch eligible active queries. Inactive entries stay stale.
-  Refetches use the query's own context header providers. A refresh error
-  leaves the mutation successful.
+- rspc replaces matching in-flight reads immediately, including imperative
+  loaders without observers. A pending `fetchQuery` follows the replacement.
+  The minimum supported query-core version handles consecutive replacements
+  when writes overlap. Other inactive entries stay stale. Eligible active
+  queries refetch with their own providers before `onSuccess`. A refresh
+  error leaves the mutation successful.
+- Keep the original client, generated mutation key and any per-call headers
+  object for paused writes. The adapter rejects changes to the client or
+  headers reference and rejects cloned or serialized keys whose original
+  client cannot be verified. Treat header objects as immutable. For account changes
+  use a separate client and cache per account, and ensure credential providers
+  reject after their owner changes. A shared client cannot detect a change
+  in ambient cookies.
+- The raw client preserves exceptions from context providers. The TanStack
+  adapter wraps local unary failures in `RspcTransportError` with the original
+  exception as `cause`. Cancellation and existing rspc errors pass through.
 
 ### Single-flight mutations
 
@@ -157,6 +169,14 @@ runs its own middleware on the mutation request's headers. Disable the
 optimization for credential changes and reads from lagging replicas.
 See the [todo example](../../examples/invalidation) and [protocol](../../PROTOCOL.md#single-flight-mutations).
 
+## Infinite query keys
+
+Use `infiniteQueryOptions(options).queryKey` or
+`infiniteQueryKey({ input: buildInput, initialPageParam })` for exact
+lookups. Both the initial page parameter and its built input participate
+in identity. Keep both JSON-serializable. The form
+`infiniteQueryKey({ input: firstInput })` is a partial filter across pagers.
+
 ## Streamed Subscriptions (`streamedQueryOptions`)
 
 Subscriptions can stream Server-Sent Events straight into TanStack Query cache via `experimental_streamedQuery`:
@@ -171,12 +191,25 @@ const { data } = useQuery(
 const { data: total } = useQuery(
 	utils.events.ticks.streamedQueryOptions({
 		input: 5,
+		reducerKey: "sum-v1-seed-0",
 		initialValue: 0,
 		reducer: (acc, chunk) => acc + chunk,
 		refetchMode: "reset",
 	}),
 );
 ```
+
+Custom reducers require a stable, nonempty `reducerKey`. Include any seed,
+configuration and version that change the meaning of the accumulator. Read
+the typed value with the returned `options.queryKey`. The standalone
+`streamedQueryKey` selects default array history. Refetch modes still share
+the same accumulator. Old keys miss on hydration so that incompatible stored
+values cannot be reused.
+
+The adapter buffers up to 1,024 undelivered items. On overflow it cancels
+the subscription and reports a transport error. This bounds pending delivery
+only. Default history still retains every consumed item. Use a reducer for
+long-lived streams where the retained result must stay bounded.
 
 ## Inferring procedure types
 

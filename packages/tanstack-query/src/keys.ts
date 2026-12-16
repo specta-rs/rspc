@@ -76,8 +76,10 @@ export function buildInfiniteQueryKey<TOutput, TPageParam, TError>(
 	input?: unknown,
 	skipped?: boolean,
 	context?: Record<string, string | null>,
+	page?: { initialPageParam: TPageParam },
 ): TaggedInfiniteQueryKey<TOutput, TPageParam, TError> {
 	const meta = buildKeyMeta("infinite", input, skipped, context);
+	if (page) meta.page = page;
 	return [...baseKey, ...path, meta] as unknown as TaggedInfiniteQueryKey<
 		TOutput,
 		TPageParam,
@@ -108,8 +110,11 @@ export function buildStreamedQueryKey<TData, TError>(
 	input?: unknown,
 	skipped?: boolean,
 	context?: Record<string, string | null>,
+	reducerKey?: string,
 ): TaggedStreamedQueryKey<TData, TError> {
 	const meta = buildKeyMeta("streamed", input, skipped, context);
+	// Even default history must miss legacy entries that could hold any accumulator.
+	if (!skipped) meta.reducerKey = reducerKey ?? null;
 	return [...baseKey, ...path, meta] as unknown as TaggedStreamedQueryKey<
 		TData,
 		TError
