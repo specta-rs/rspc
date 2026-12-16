@@ -63,6 +63,9 @@ pub struct Frame {
     pub invalidations: Vec<Invalidation>,
     /// Private diagnostic. Never include this in a response.
     pub log_error: Option<String>,
+    /// The bounded encoder stopped at its byte limit. A driver may have supplied
+    /// a tighter optional budget than the actual procedure limit.
+    pub limit_exceeded: bool,
 }
 
 impl Frame {
@@ -72,6 +75,7 @@ impl Frame {
             json: json.into(),
             invalidations: Vec::new(),
             log_error: None,
+            limit_exceeded: false,
         }
     }
 
@@ -80,6 +84,32 @@ impl Frame {
             log_error: Some(reason.into()),
             ..Self::new(Outcome::Internal, INTERNAL_FAILURE_JSON)
         }
+    }
+
+    fn encode(outcome: Outcome, label: &str, value: &impl Serialize, limit: Option<usize>) -> Self {
+        let limit = limit.unwrap_or(usize::MAX);
+        let mut writer = BoundedWriter {
+            buf: Vec::with_capacity(limit.min(128)),
+            limit,
+            exceeded: false,
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            serde_json::to_writer(&mut writer, value)
+        }));
+        let reason = match result {
+            Ok(Ok(())) => match String::from_utf8(writer.buf) {
+                Ok(json) => return Self::new(outcome, json),
+                Err(err) => format!("serialized JSON was not UTF-8: {err}"),
+            },
+            Ok(Err(_)) if writer.exceeded => {
+                format!("serialized payload exceeded limit of {limit} bytes")
+            }
+            Ok(Err(err)) => err.to_string(),
+            Err(panic) => format!("Serialize impl panicked: {}", format_panic(panic.as_ref())),
+        };
+        let mut frame = Self::internal(format!("failed to serialize {label}: {reason}"));
+        frame.limit_exceeded = writer.exceeded;
+        frame
     }
 
     pub fn timeout() -> Self {
@@ -116,21 +146,21 @@ impl Frame {
     fn encode_error(err: ProcedureError, limit: Option<usize>) -> Self {
         let (error, kind, label, outcome) = match err {
             ProcedureError::Deserialize(err) => return Self::bad_input(&err.to_string()),
-            ProcedureError::Resolver(err) => (err, "error", "domain", Outcome::Domain),
+            ProcedureError::Resolver(err) | ProcedureError::Middleware(err)
+                if err.status() >= 500 =>
+            {
+                return Self::internal(format!("internal error status {}: {err:?}", err.status()))
+            }
+            ProcedureError::Resolver(err) => (err, "error", "domain error", Outcome::Domain),
             ProcedureError::Middleware(err) => {
                 let status = match err.status() {
                     s @ 400..=499 => s,
-                    s @ 500.. => {
-                        return Self::internal(format!(
-                            "middleware returned internal error status {s}"
-                        ))
-                    }
                     _ => 422,
                 };
                 (
                     err,
                     "middleware_error",
-                    "middleware",
+                    "middleware error",
                     Outcome::Middleware(status),
                 )
             }
@@ -140,10 +170,7 @@ impl Frame {
             kind,
             error: error.value(),
         };
-        match serialize_string_checked(&envelope, limit) {
-            Ok(json) => Self::new(outcome, json),
-            Err(reason) => Self::internal(format!("failed to serialize {label} error: {reason}")),
-        }
+        Self::encode(outcome, label, &envelope, limit)
     }
 
     fn success(out: DynOutput<'_>, invalidations: Vec<Invalidation>, limit: Option<usize>) -> Self {
@@ -155,15 +182,11 @@ impl Frame {
             data,
             invalidations: &invalidations,
         };
-        match serialize_string_checked(&envelope, limit) {
-            Ok(json) => Self {
-                invalidations,
-                ..Self::new(Outcome::Ok, json)
-            },
-            Err(reason) => {
-                Self::internal(format!("failed to serialize procedure output: {reason}"))
-            }
+        let mut frame = Self::encode(Outcome::Ok, "procedure output", &envelope, limit);
+        if frame.outcome == Outcome::Ok {
+            frame.invalidations = invalidations;
         }
+        frame
     }
 }
 
@@ -379,36 +402,6 @@ impl Write for BoundedWriter {
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
-}
-
-fn serialize_string_checked<T: Serialize>(
-    value: &T,
-    max_bytes: Option<usize>,
-) -> Result<String, String> {
-    let bytes = catch_unwind(AssertUnwindSafe(|| {
-        let Some(limit) = max_bytes else {
-            return serde_json::to_vec(value).map_err(|e| e.to_string());
-        };
-        let mut writer = BoundedWriter {
-            buf: Vec::with_capacity(limit.min(128)),
-            limit,
-            exceeded: false,
-        };
-        match serde_json::to_writer(&mut writer, value) {
-            Ok(()) => Ok(writer.buf),
-            Err(_) if writer.exceeded => Err(format!(
-                "serialized payload exceeded limit of {limit} bytes"
-            )),
-            Err(err) => Err(err.to_string()),
-        }
-    }))
-    .map_err(|payload| {
-        format!(
-            "Serialize impl panicked: {}",
-            format_panic(payload.as_ref())
-        )
-    })??;
-    String::from_utf8(bytes).map_err(|err| format!("serialized JSON was not UTF-8: {err}"))
 }
 
 /// Extract a human-readable message from a caught panic payload for server-side logging only

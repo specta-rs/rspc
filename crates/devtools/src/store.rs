@@ -238,7 +238,8 @@ impl DevtoolsStore {
                         .as_ref()
                         .is_none_or(|outcome| entry.outcome == *outcome)
                     && (filter.errors_only != Some(true)
-                        || entry.outcome != CallOutcome::Ok.as_str())
+                        || (entry.outcome != CallOutcome::Ok.as_str()
+                            && entry.outcome != CallOutcome::RefreshSkipped.as_str()))
                     && !filter
                         .min_duration_ms
                         .is_some_and(|min| entry.duration_ms < min)
@@ -318,6 +319,10 @@ impl CallObserver for DevtoolsStore {
         }
         guard.traces.push_back(entry);
 
+        // Preserve the trace, but skipped work has no completed procedure duration.
+        if event.outcome == CallOutcome::RefreshSkipped {
+            return;
+        }
         let bucket = guard.stats.entry(event.key.to_string()).or_insert_with(|| {
             StatsBucket::new(kind_str(event.kind).to_string(), self.config.capacity)
         });

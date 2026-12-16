@@ -39,7 +39,6 @@ struct AnyhowError(
 
 impl rspc::Error for AnyhowError {
     fn into_procedure_error(self) -> rspc::ProcedureError {
-        let message = format!("something bad happened: {}", self);
-        rspc::ResolverError::new(message, Some(self)).into()
+        rspc::ResolverError::internal(self).into()
     }
 }

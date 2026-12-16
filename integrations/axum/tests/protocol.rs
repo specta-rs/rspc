@@ -2529,6 +2529,45 @@ mod single_flight {
     }
 
     #[tokio::test]
+    async fn refresh_budgets_are_distinct_from_procedure_failures() {
+        use rspc::{CallEvent, CallObserver, CallOutcome};
+        #[derive(Default)]
+        struct Events(std::sync::Mutex<Vec<CallEvent>>);
+        impl CallObserver for Events {
+            fn on_call(&self, event: CallEvent) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+        for (input, bytes, outcome, status) in [
+            (5, 12, CallOutcome::RefreshSkipped, None),
+            (4, 1024, CallOutcome::RefreshSkipped, None),
+            (3, 1024, CallOutcome::Internal, Some(500)),
+            (2, 12, CallOutcome::Internal, Some(500)),
+            (5, 1024, CallOutcome::Ok, Some(200)),
+        ] {
+            let events = Arc::new(Events::default());
+            let state = Arc::new(State::default());
+            let app = Endpoint::new(procedures(true), move |()| root(&state))
+                .observer(events.clone())
+                .single_flight(
+                    SingleFlight::new()
+                        .response_limit(bytes)
+                        .timeout(Duration::from_millis(50)),
+                )
+                .mount("/rpc");
+            let post = json!({"input":1,"refresh":[offer(input)]});
+            let res = post_envelope(serve(app).await, "/rpc/write", &post.to_string()).await;
+            assert_eq!(res.status, 200);
+            assert_eq!(res.json()["invalidations"], json!([{"path":["read.list"]}]));
+            let events = events.0.lock().unwrap();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[1].parent_trace_id, Some(events[0].trace_id));
+            assert_eq!(events[1].outcome, outcome);
+            assert_eq!(events[1].http_status, status);
+        }
+    }
+
+    #[tokio::test]
     async fn optional_byte_limit_excludes_framing_overflow_without_losing_hints() {
         let post = json!({"input":1, "refresh":[offer(5),offer(6)]}).to_string();
         let first = r#","refreshed":[{"index":0,"data":"result 5"}]"#.len();

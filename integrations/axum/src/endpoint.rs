@@ -80,7 +80,8 @@ impl ShutdownHandle {
     /// terminal `Unavailable` frame and are dropped (`PROTOCOL.md` LIM-04, SSE-06).
     pub fn begin_shutdown(&self) {
         self.state.shutting_down.store(true, Ordering::SeqCst);
-        let _ = self.state.shutdown_tx.send(true);
+        // An admitted subscription may still be between its last check and subscribe().
+        self.state.shutdown_tx.send_replace(true);
     }
 
     /// Returns `true` once shutdown has been initiated.
@@ -194,6 +195,7 @@ struct CallRecorder {
     input_json: Option<String>,
     items_emitted: u64,
     finished: bool,
+    refresh_exhausted: Option<Arc<AtomicBool>>,
 }
 
 impl CallRecorder {
@@ -244,7 +246,16 @@ impl CallRecorder {
 impl Drop for CallRecorder {
     fn drop(&mut self) {
         if !self.finished {
-            self.emit(None, CallOutcome::Cancelled, None, None);
+            let outcome = if self
+                .refresh_exhausted
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            {
+                CallOutcome::RefreshSkipped
+            } else {
+                CallOutcome::Cancelled
+            };
+            self.emit(None, outcome, None, None);
         }
     }
 }
@@ -773,6 +784,7 @@ where
             input_json: Some(truncate_utf8_preview(&raw_json)),
             items_emitted: 0,
             finished: false,
+            refresh_exhausted: None,
         })
     });
 
@@ -800,6 +812,7 @@ where
             Ok(ctx)
         },
         recorder,
+        None,
     )
     .await;
     let response = match response {
@@ -829,6 +842,7 @@ where
             response.map(Body::from)
         }
         CallResponse::Subscription(response) => response,
+        CallResponse::RefreshSkipped => unreachable!("primary calls have no refresh budget"),
     };
     attach_trace_id(response, trace_id, config.expose_trace_id_header)
 }
@@ -858,6 +872,10 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
     );
     let mut shutdown = config.shutdown.subscribe();
     let deadline = tokio::time::Instant::now() + limits.timeout;
+    let exhausted = config
+        .observer
+        .as_ref()
+        .map(|_| Arc::new(AtomicBool::new(false)));
     let mut reads = FuturesUnordered::new();
     let mut candidates = candidates.peekable();
     if candidates.peek().is_none() {
@@ -912,16 +930,11 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
                 continue;
             };
 
-            let limit = target
-                .policy()
-                .response_limit
-                .unwrap_or(config.response_limit)
-                .unwrap_or(usize::MAX)
-                .min(budget.remaining());
+            let remaining = budget.remaining();
+            let refresh_exhausted = exhausted.clone();
             reads.push(
                 AssertUnwindSafe(async move {
                     let _permit = permit;
-                    let target = target.clone().with_response_limit(Some(limit));
                     let recorder = config.observer.as_ref().map(|observer| CallRecorder {
                         observer: Arc::clone(observer),
                         trace_id: config.alloc_trace_id().unwrap_or(0),
@@ -932,14 +945,16 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
                         input_json: Some(truncate_utf8_preview(&candidate.input)),
                         items_emitted: 0,
                         finished: false,
+                        refresh_exhausted,
                     });
                     let outcome = run_call(
                         config,
-                        &target,
+                        target,
                         Cow::Borrowed(&candidate.input),
                         target.parse_context_header(&HeaderMapLookup(headers)),
                         || std::future::ready(Ok(root.clone())),
                         recorder,
+                        Some(remaining),
                     )
                     .await;
                     (candidate.index, outcome)
@@ -953,6 +968,7 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
             _ = tokio::time::sleep_until(deadline) => break,
             next = reads.next() => match next {
                 None => return,
+                Some(Ok((index, CallResponse::RefreshSkipped))) => refresh_diagnostic(trace_id, Some(index), "response-limit"),
                 Some(Ok((index, CallResponse::Json(read, _)))) => {
                     let reason = if budget.append(response, &read, index) {
                         "included"
@@ -974,6 +990,13 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
     } else {
         "deadline"
     };
+    // Mark pending observers before dropping their futures. A disconnected
+    // request drops this scope earlier and remains a genuine cancellation.
+    if !config.shutdown.is_shutting_down() {
+        if let Some(flag) = exhausted {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
     refresh_diagnostic(trace_id, None, reason);
 }
 
@@ -982,6 +1005,7 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
 enum CallResponse {
     Json(Response<Vec<u8>>, Vec<rspc_procedure::Invalidation>),
     Subscription(Response<Body>),
+    RefreshSkipped,
 }
 
 fn context_failure(
@@ -1011,6 +1035,7 @@ async fn run_call<TCtx, TCtxFn, Fut>(
     headers: Result<ParsedContextHeaders, ContextHeaderFailure>,
     build_context: impl FnOnce() -> Fut,
     recorder: Option<CallRecorder>,
+    refresh_limit: Option<usize>,
 ) -> CallResponse
 where
     Fut: Future<Output = Result<TCtx, ()>>,
@@ -1124,11 +1149,14 @@ where
         ));
     }
 
+    let tighter = refresh_limit
+        .filter(|&remaining| remaining < effective_response_limit.unwrap_or(usize::MAX));
     let unary = run_unary(
-        rspc_protocol::Call::new(stream, kind, effective_response_limit)
+        rspc_protocol::Call::new(stream, kind, tighter.or(effective_response_limit))
             .on_drop_panic(log_drop_panic),
         effective_timeout,
         recorder,
+        tighter.is_some(),
     );
     if let Some(guard) = in_flight_guard {
         let (tx, rx) = oneshot::channel();
@@ -1151,8 +1179,15 @@ async fn run_unary(
     call: rspc_protocol::Call,
     timeout: Option<Duration>,
     recorder: Option<CallRecorder>,
+    optional_limit: bool,
 ) -> CallResponse {
     let mut frame = call.unary(timeout.map(tokio::time::sleep)).await;
+    if optional_limit && frame.limit_exceeded {
+        if let Some(rec) = recorder {
+            rec.finish(None, CallOutcome::RefreshSkipped, None, None);
+        }
+        return CallResponse::RefreshSkipped;
+    }
     let hints = std::mem::take(&mut frame.invalidations);
     let log = frame.log_error.take();
     let response = frame_response(frame);
@@ -1423,6 +1458,7 @@ mod tests {
                 procedure.parse_context_header(&HeaderMapLookup(headers)),
                 || std::future::ready(Ok((config.ctx_fn)(()))),
                 None,
+                None,
             )
             .await;
             let CallResponse::Json(response, _) = response else {
@@ -1442,6 +1478,36 @@ mod tests {
         headers.insert("x-tenant", HeaderValue::from_static("acme"));
         let read = call("read", &headers).await;
         assert_eq!(read.body(), br#"{"type":"ok","data":"acme-1"}"#);
+    }
+
+    #[tokio::test]
+    async fn shutdown_before_sse_subscribe_is_retained_and_terminal() {
+        let state = Arc::new(ShutdownState::new());
+        let handle = ShutdownHandle {
+            state: state.clone(),
+        };
+        assert!(!state.is_shutting_down());
+        handle.shutdown().await;
+        // Force shutdown into the gap after admission, while no receivers exist.
+        let guard = Arc::new(());
+        let held = guard.clone();
+        let stream = ProcedureStream::from_future(async move {
+            let _guard = held;
+            std::future::pending::<Result<(), rspc::ProcedureError>>().await
+        });
+        let response =
+            handle_subscription(stream, DEFAULT_KEEP_ALIVE, None, state.subscribe(), None);
+        let body = response
+            .into_body()
+            .collect()
+            .now_or_never()
+            .unwrap()
+            .unwrap()
+            .to_bytes();
+        let body = std::str::from_utf8(&body).unwrap();
+        assert_eq!(body.matches("data: ").count(), 1);
+        assert!(body.contains("Unavailable"));
+        assert_eq!(Arc::strong_count(&guard), 1);
     }
 
     #[test]

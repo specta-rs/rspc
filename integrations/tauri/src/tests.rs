@@ -10,6 +10,14 @@ use std::sync::mpsc;
 use tauri::test::mock_app;
 use tower::ServiceExt;
 
+#[derive(specta::Type)]
+struct Private;
+impl rspc::Error for Private {
+    fn into_procedure_error(self) -> rspc::ProcedureError {
+        rspc::ResolverError::internal(std::io::Error::other("private cause")).into()
+    }
+}
+
 async fn get(_: ()) -> Result<u32, String> {
     Ok(7)
 }
@@ -21,6 +29,16 @@ async fn write(_: ()) -> Result<(), String> {
 fn same_router_over_axum_tauri_and_test_caller() {
     let (procedures, _) = Router::<()>::new()
         .query("get", get)
+        .query("private", |_: ()| async { Err::<(), _>(Private) })
+        .procedure(
+            "privateMiddleware",
+            rspc::query(|_: ()| async { Ok::<_, String>(7) }).with(
+                Layer::<(), (), (), Private>::map(|_, _| async { Err(Private) }),
+            ),
+        )
+        .subscription("privateStream", |_: ()| async {
+            Ok::<_, Private>(futures_util::stream::iter([Err::<u32, _>(Private), Ok(8)]))
+        })
         .procedure("write", mutation(write).invalidates_all(get))
         .procedure(
             "badInput",
@@ -122,6 +140,25 @@ fn same_router_over_axum_tauri_and_test_caller() {
         ipc("write", "mutation")[0]["envelope"]["invalidations"],
         json!([{"path":["get"]}])
     );
+    let internal = ipc("boom", "query");
+    assert_eq!(internal[0]["status"], 500);
+    assert_eq!(internal[0]["envelope"]["code"], "Internal");
+    for key in ["private", "privateMiddleware"] {
+        assert_eq!(ipc(key, "query"), internal);
+        assert_eq!(request(key), request("boom"));
+        assert!(matches!(
+            tauri::async_runtime::block_on(caller.query_by_key::<_,(),String>((),key,&())),
+            Err(TestError::Internal(diagnostic)) if diagnostic.contains("private cause")
+        ));
+    }
+    assert_eq!(ipc("privateStream", "subscription"), internal);
+    let (_, body) = request("privateStream");
+    let frames: Vec<Value> = body
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap())
+        .collect();
+    assert_eq!(frames, [internal[0]["envelope"].clone()]);
     let events = ipc("events", "subscription");
     let (_, sse) = request("events");
     let envelopes: Vec<Value> = sse
