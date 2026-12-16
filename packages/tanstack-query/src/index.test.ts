@@ -2397,20 +2397,21 @@ it("shares encoded inputs across keys, dispatch and offers and hydrates checked 
 	onTestFinished,
 }) => {
 	type Routes = {
-		get: Route<"query", bigint, bigint>;
-		write: Route<"mutation", bigint, string>;
-		events: Route<"subscription", bigint, bigint>;
+		get: Route<"query", string, string>;
+		write: Route<"mutation", string, string>;
+		events: Route<"subscription", string, string>;
 	};
 	const id = 9007199254740993n;
 	const reads: string[] = [];
 	const offers: unknown[] = [];
+	const codecs = {
+		get: { input: u64, output: u64 },
+		write: { input: u64 },
+		events: { input: u64, output: u64 },
+	};
 	const api = createTanstackQueryUtils(
-		createClient<Routes>({
-			codecs: {
-				get: { input: u64, output: u64 },
-				write: { input: u64 },
-				events: { input: u64, output: u64 },
-			},
+		createClient<Routes, typeof codecs>({
+			codecs,
 			singleFlight: { queries: [["get"]], mutations: [["write"]] },
 			transport: httpTransport({
 				url: "http://test/rpc",

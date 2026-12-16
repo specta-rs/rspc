@@ -108,17 +108,18 @@ Its JSON value is a canonical decimal string. The application uses a
 ```ts
 import { createClient, httpTransport, type ProcedureCodecs, u64 } from "@rspc/client";
 
-type Id<K> = { kind: K; input: bigint; output: bigint; error: never };
-type App = { wide: { get: Id<"query">; write: Id<"mutation"> } };
+import { manifest, type Procedures } from "./bindings";
+
 const id = { input: u64, output: u64 };
-const codecs = { wide: { get: id, write: id } } satisfies ProcedureCodecs<App>;
-const client = createClient<App>({ transport: httpTransport({ url: "/rspc" }), codecs });
+const codecs = { wide: { get: id, write: id } } satisfies ProcedureCodecs<Procedures>;
+const client = createClient({ transport: httpTransport({ url: "/rspc" }), manifest, codecs });
 const value = await client.wide.get.query(9007199254740993n);
 ```
 
-Generated bindings can supply the application types and the same sparse
-`codecs` tree. Use one key per path segment. A `WireCodec<T, Wire>` has a
-pure `encode(value: T): Wire` and a checked `decode(wire: unknown): T`.
+Rust generates the wire types. Declare the conversions in TypeScript with
+one key per path segment. Use `satisfies` so inference preserves the
+application types. A `WireCodec<T, Wire>` has a pure `encode(value: T): Wire`
+and a `decode(wire: Wire): T` that must check received values at runtime.
 Inputs use `encode`. Outputs, subscription items, `error` and
 `middlewareError` use `decode`. For records, compose conversions only at
 declared fields. Unconfigured values pass through, including date-like strings.

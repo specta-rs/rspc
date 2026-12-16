@@ -14,27 +14,34 @@ import type {
 	Unsubscribable,
 } from "./types";
 
-type Json =
-	| null
-	| boolean
-	| number
-	| string
-	| readonly Json[]
-	| { readonly [key: string]: Json | undefined };
-
-/** A pure conversion to JSON and a checked conversion from untrusted JSON. */
-export type WireCodec<T, Wire extends Json = Json> = {
+/** Convert an application value to its declared wire shape and validate received data. */
+export type WireCodec<T, Wire> = {
 	encode: (value: T) => Wire;
-	decode: (wire: unknown) => T;
+	decode: (wire: Wire) => T;
 };
 
-type Decoder<T> = Pick<WireCodec<T>, "decode">;
+type Decoder<Wire> = { decode: (wire: Wire) => unknown };
 
 export type ProcedureCodec<P extends Procedure> = {
-	input?: Pick<WireCodec<P["input"]>, "encode">;
+	input?: { encode: (value: never) => P["input"] };
 	output?: Decoder<P["output"]>;
 	error?: Decoder<P["error"]>;
 	middlewareError?: Decoder<inferProcedureMiddlewareError<P>>;
+};
+
+/** Change only configured fields. Preserve paths, context requirements and operation kinds. */
+export type DecodedProcedures<P, C> = {
+	[K in keyof P]: K extends keyof C
+		? P extends Procedure
+			? K extends "input"
+				? C[K] extends { encode: (value: infer V) => unknown }
+					? V
+					: P[K]
+				: C[K] extends { decode: (wire: never) => infer V }
+					? V
+					: P[K]
+			: DecodedProcedures<P[K], C[K]>
+		: P[K];
 };
 
 /** Sparse tree keyed by procedure segments, just like the generated router. */
@@ -63,7 +70,12 @@ export const u64: WireCodec<bigint, string> = {
 	},
 };
 
-type Codec = ProcedureCodec<Procedure> | undefined;
+// The dynamic proxy has already checked the procedure at the typed API boundary.
+type Codec =
+	| (Omit<ProcedureCodec<Procedure>, "input"> & {
+			input?: { encode: (value: unknown) => unknown };
+	  })
+	| undefined;
 
 export function codecAt(tree: unknown, path: readonly string[]): Codec {
 	for (const segment of path) {

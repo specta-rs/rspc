@@ -2125,6 +2125,68 @@ describe("generated operation manifest", () => {
 		});
 	});
 
+	it("infers application types from codecs on a directional Rust manifest", async () => {
+		type Read = Procedures["todos"]["get.tree"];
+		const transport = httpTransport({
+			url: "/rspc",
+			queryMethod: "POST",
+			async fetch(_, init) {
+				expect(JSON.parse(String(init?.body)).input).toEqual({
+					value: { draft: "9007199254740993" },
+					children: [],
+				});
+				return jsonResponse({ type: "ok", data: response });
+			},
+		});
+		const codecs = {
+			todos: {
+				"get.tree": {
+					input: {
+						encode: (id: bigint): Read["input"] => ({
+							value: { draft: u64.encode(id) },
+							children: [],
+						}),
+					},
+					output: {
+						decode: (tree: Read["output"]) =>
+							tree.children.map((child) => BigInt(child.value.count)),
+					},
+				},
+			},
+		} satisfies ProcedureCodecs<Procedures>;
+		const client = createClient({ transport, manifest, codecs });
+		const read = client.todos["get.tree"];
+		const context = { auth: contextHeader("auth", "alice"), tenant: null };
+		const values = await read.query(9007199254740993n, { context });
+		expectTypeOf(values).toEqualTypeOf<bigint[]>();
+		expect(values).toEqual([255n]);
+		function invalidCalls() {
+			// @ts-expect-error input is the application type
+			read.at(request);
+			// @ts-expect-error the bound codec must preserve required context
+			read.query(1n);
+			createClient({
+				transport,
+				manifest,
+				// @ts-expect-error the server accepts a tree, not a decimal string
+				codecs: { todos: { "get.tree": { input: u64 } } },
+			});
+			createClient({
+				transport,
+				manifest,
+				codecs: {
+					todos: {
+						"get.tree": {
+							// @ts-expect-error the serialized tree has no draft field
+							output: { decode: (tree: Read["input"]) => tree.value.draft },
+						},
+					},
+				},
+			});
+		}
+		expectTypeOf(invalidCalls).toBeFunction();
+	});
+
 	it("projects context before dispatching public subscriptions", () => {
 		const subscription = vi.fn(() => ({ unsubscribe: vi.fn() }));
 		const client = createClient({
@@ -2252,10 +2314,10 @@ describe("withContext", () => {
 
 describe("procedure codecs", () => {
 	type Routes = {
-		id: Route<"query", bigint, bigint> & { middlewareError: bigint };
+		id: Route<"query", string, string> & { middlewareError: string };
 		text: Route<"query", string, string>;
-		write: Route<"mutation", bigint, string>;
-		events: Route<"subscription", bigint, bigint>;
+		write: Route<"mutation", string, string>;
+		events: Route<"subscription", string, string>;
 	};
 	const codecs = {
 		id: { input: u64, output: u64, middlewareError: u64 },
@@ -2263,7 +2325,7 @@ describe("procedure codecs", () => {
 		events: { input: u64, output: u64 },
 	} satisfies ProcedureCodecs<Routes>;
 	const make = (fetch: FetchLike) =>
-		createClient<Routes>({
+		createClient<Routes, typeof codecs>({
 			codecs,
 			transport: httpTransport({ url: "/rpc", fetch }),
 		});
@@ -2271,8 +2333,10 @@ describe("procedure codecs", () => {
 	it("checks application types and rejects invalid IDs before sending", async () => {
 		const fetch = vi.fn();
 		const client = make(fetch);
-		// @ts-expect-error bigint decoder cannot produce a string
-		const bad: ProcedureCodecs<Routes> = { text: { output: u64 } };
+		const bad: ProcedureCodecs<Routes> = {
+			// @ts-expect-error a number decoder cannot handle string wire output
+			text: { output: { decode: (wire: number) => wire } },
+		};
 		expect(bad).toBeDefined();
 		// @ts-expect-error even a decimal string is not an application bigint
 		await expect(client.id.query("1")).rejects.toThrow();
@@ -2329,7 +2393,7 @@ describe("procedure codecs", () => {
 		"closes invalid codec streams once (synchronous: %s)",
 		async (sync) => {
 			const unsubscribe = vi.fn();
-			const client = createClient<Routes>({
+			const client = createClient<Routes, typeof codecs>({
 				codecs,
 				transport: {
 					...httpTransport({ url: "/rpc" }),

@@ -50,3 +50,28 @@ abort value, which may be a primitive. Keep these diagnostics private.
 
 The client never replays a mutation. Retrying safely requires an independent
 application guarantee such as an idempotency key.
+
+## Converting wire values
+
+Rust generates the JSON shapes. Applications choose which fields to convert.
+For example, if both directions of `wide.get` use a decimal string on the wire,
+the client can expose a `bigint` without redefining the router.
+
+```ts
+import { createClient, httpTransport, type ProcedureCodecs, u64 } from "@rspc/client";
+import { manifest, type Procedures } from "./bindings";
+
+const codecs = {
+  wide: { get: { input: u64, output: u64 } },
+} satisfies ProcedureCodecs<Procedures>;
+const transport = httpTransport({ url: "/rspc" });
+const client = createClient({ transport, manifest, codecs });
+const id = await client.wide.get.query(9007199254740993n); // bigint
+```
+
+With compact bindings, import `rpc` and use
+`createClient<Procedures, typeof codecs>({ transport, ...rpc, codecs })`.
+An input encoder must produce the server's deserialization shape. Output
+and error decoders must accept the corresponding serialization shape and
+validate the data they receive. Other fields keep their generated types.
+For cache persistence see [wire codecs and hydration](../tanstack-query/README.md#wire-codecs-and-hydration).
