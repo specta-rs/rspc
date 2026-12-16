@@ -224,7 +224,7 @@ These technical names and technical verbs have fixed meanings in this document:
 
 - **RES-01** For a query or a mutation, the server sends one JSON response. The
   response includes `Content-Type: application/json`, `Cache-Control: no-store`
-  (or `Cache-Control: private, no-store` per CTX-05 or SFM-04), and one envelope in the
+  (or `Cache-Control: private, no-store` per RES-04, CTX-05 or SFM-04), and one envelope in the
   body. The HTTP status is `200` for `ok`, `422` for `error`, `400`–`499`
   (default `422`) for `middleware_error`, and the ENV-04 status for `failure`.
   The server completes serialization of the full body before it sends the
@@ -237,10 +237,22 @@ These technical names and technical verbs have fixed meanings in this document:
     the stream ends, the server sends `200`. If the stream produces a second
     item of any type, the server drops the procedure and sends `500 Internal`.
   - If the stream produces no items, the server sends `500 Internal`.
-- **RES-03** Every failure found before execution (ORD-01 steps 1 to 8) uses
-  the RES-01 format. This applies to every kind, which includes subscriptions.
-  A domain error or middleware error produced before execution starts uses the
-  RES-01 format.
+- **RES-03** Failures in ORD-01 steps 1 to 8 and failures during subscription
+  setup (SSE-01) use the RES-01 JSON format and HTTP statuses.
+- **RES-04** The HTTP driver MAY let a primary query, mutation or subscription setup stage
+  application headers. Validate names and values at assignment. Support
+  replacement and explicit append. Emit each cookie as a separate `Set-Cookie`
+  field. The transport owns status, framing, content type and encoding,
+  cache controls, `Vary`, trace and SSE fields.
+  - For unary calls, publish ordinary fields only on `ok` after serialization,
+    LIM-02 and RES-02 succeed. For subscriptions, publish them when setup
+    succeeds and seal them before polling items.
+  - A field scoped to a middleware rejection applies only to
+    `middleware_error` with that exact 4xx status. Discard all other writes.
+  - Seal the fields before optional reads. Optional reads MUST NOT
+    receive a writable handle. Any `Set-Cookie` requires
+    `Cache-Control: private, no-store`. Skip inline reads on cookie or identity
+    changes and keep all invalidation hints (SFM-04).
 
 ### Mutation invalidation
 
@@ -328,11 +340,12 @@ successful query data in the same response.
 
 ## 6. Subscription responses (SSE)
 
-- **SSE-01** When ORD-01 steps 1 to 8 pass for a subscription, the server sends
-  status `200`. The response headers include `Content-Type: text/event-stream`,
-  `Cache-Control: no-cache, no-transform`, and `X-Accel-Buffering: no`. The
-  server sends the response headers before it gets the first item. The HTTP
-  status is always `200`. The frames contain the result.
+- **SSE-01** After ORD-01 steps 1 to 8, the server awaits subscription
+  middleware and resolver setup (LIM-01). If setup fails, send JSON (RES-03).
+  On success, commit `200` with `Content-Type: text/event-stream` and
+  `X-Accel-Buffering: no` before polling the first item. Use
+  `Cache-Control: no-cache, no-transform`, or `private, no-store, no-transform`
+  when setting a cookie. Once open, the status stays `200`.
 - **SSE-02** Each frame is `data: <envelope>\n\n`, with the JSON envelope on
   one line. The server MUST NOT send `event:`, `id:`, or `retry:` fields. The
   envelope `type` field is the only field that identifies the frame type.
@@ -342,8 +355,7 @@ successful query data in the same response.
 - **SSE-04** The server sends `done` when the procedure stream ends normally.
 - **SSE-05** The first domain error or middleware error is terminal. The server
   sends the `error` or `middleware_error` frame and drops the procedure. The
-  server MUST NOT send `done` after it. This includes an error that occurs
-  before the first value.
+  server MUST NOT send `done` after it. This includes an error from the first item.
 - **SSE-06** A panic, a serialization failure, a middleware error with status
   `>= 500`, an oversized frame (LIM-02), or any other non-domain error after
   the stream starts is terminal. The server sends a `failure` frame with code
@@ -356,8 +368,8 @@ successful query data in the same response.
 - **SSE-08** If a response body ends with no terminal frame, the stream is
   incomplete. An incomplete stream is not a normal completion.
 - **SSE-09** The default keepalive interval is 15 seconds. You can change this
-  interval. When the server sends no bytes for one interval, it sends the
-  comment `: keepalive\n\n`. Comments have no effect on the stream state.
+  interval. After opening SSE, the server sends a keepalive after each idle
+  interval using the comment `: keepalive\n\n`. Comments have no effect on the stream state.
 
 ## 7. Order of checks
 
@@ -373,7 +385,7 @@ successful query data in the same response.
   | 6    | Context headers valid (CTX-03)  | `400`–`499 ContextHeader` or `500 Internal` |
   | 7    | Context build succeeds                 | `500 Internal`                              |
   | 8    | Input deserializes (IN-07)             | `400 BadInput`                              |
-  | 9    | Execute procedure                      | RES-01, RES-02, or Sec. 6                   |
+  | 9    | Execute procedure or set up stream     | RES-01 to RES-03 or Sec. 6                   |
 
 - **ORD-02** Steps 1 to 5 MUST NOT run any application code. Step 6 runs only
   pure context header parsers and runs before mutation concurrency limits and
@@ -408,7 +420,7 @@ successful query data in the same response.
 - **CTX-05** For every non-SSE response of a procedure that declares context
   headers, the server MUST set `Cache-Control: private, no-store` and, on
   `GET`, include every declared context header name in `Vary`. Active
-  SSE responses keep `Cache-Control: no-cache, no-transform` (SSE-01).
+  SSE responses follow SSE-01.
 - **CTX-06** A client MUST resolve transport headers and all non-null context
   header values concurrently (`Promise.all`) once per HTTP request, passing the call's
   `AbortSignal` to each `value({ signal })` callback. The client MUST strip
@@ -420,10 +432,10 @@ successful query data in the same response.
   unary call, the client rethrows that error unchanged (or the abort reason if
   aborted). If `value()` resolves to a non-string or empty string, the client
   rejects locally with `ContextHeader` (status `0`) without sending an HTTP
-  request and without including the value in the error message. Note that on an
-  already-open SSE stream, a `middleware_error` frame carries HTTP status `200`
-  (SSE-01); clients SHOULD branch on `kind === "middleware"` and the typed error
-  payload rather than assuming `status === 401`.
+  request and without including the value in the error message. A middleware
+  rejection during subscription setup uses its HTTP status (RES-03). A later
+  `middleware_error` frame retains the open stream's status `200` (SSE-01). Clients SHOULD inspect
+  `kind === "middleware"` and the typed error payload.
 
 ## 9. Cancellation, limits, and shutdown
 
@@ -432,7 +444,7 @@ successful query data in the same response.
   mutations (at the endpoint, router, or procedure level) to run to completion
   after the client disconnects (supervised mutations).
 - **CANCEL-02** The server detects a closed connection no later than its next
-  write. As a result, the server drops an idle subscription within one
+  write. As a result, the server drops an open idle subscription within one
   keepalive interval.
 - **CANCEL-03** The HTTP profile has no cancel message. To cancel a call, the
   client closes the connection.
@@ -440,6 +452,10 @@ successful query data in the same response.
   router, or procedure level). More specific settings override outer defaults.
   If a query or a mutation does not finish before the timeout, the server drops
   the procedure and sends `504` with code `Timeout`.
+  Subscription setup has a separate finite, cooperative deadline (default
+  15 seconds, configurable). It starts before context construction (ORD-01
+  step 7) and ends when setup succeeds. On expiry, drop pending setup and
+  send `504 Timeout`. This deadline never applies to stream items.
 - **LIM-02** A server MAY enforce a maximum serialized byte size for unary
   responses and SSE event payloads (default 8 MiB, configurable at the
   endpoint, router, or procedure level). If a serialized envelope is larger
@@ -448,9 +464,9 @@ successful query data in the same response.
 - **LIM-03** A server MAY limit the count of concurrent mutations (at the
   endpoint, router, or procedure level). If the count reaches the limit, the
   server does not execute the mutation and sends `503` with code `Unavailable`.
-- **LIM-04** During graceful shutdown, the server rejects new calls with `503`
-  and code `Unavailable`. The server ends active SSE subscriptions with a
-  terminal `Unavailable` frame (SSE-06) and drops them. The server waits for
+- **LIM-04** During graceful shutdown, the server rejects new calls and pending
+  subscription setups with `503 Unavailable`. It ends active SSE subscriptions
+  with a terminal `Unavailable` frame (SSE-06) and drops them. It waits for
   in-flight supervised mutations to finish before shutdown completes.
 
 ## 10. Client rules
@@ -517,8 +533,7 @@ Version 3 excludes the following features.
 - **NG-05** Multipart requests and file uploads.
 - **NG-06** Compatibility with the `rspc-legacy` JSON-RPC protocol.
 - **NG-07** Stream results from queries or mutations (RES-02).
-- **NG-08** Permission for a resolver to set response headers, cookies, or
-  status (`flush`).
+- **NG-08** Application-controlled HTTP status, early `flush` and changes after response commitment. RES-04 covers staged headers and cookies.
 - **NG-09** CORS. Applications put a CORS layer before the transport. That
   layer sends responses to preflight `OPTIONS` requests before HTTP-04 applies.
 

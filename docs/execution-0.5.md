@@ -86,6 +86,18 @@ Keep transactions, writable cookie jars and mutable permissions out of the
 snapshot. Recheck permissions in each query, disable inline reads on session
 changes and partition browser caches by session for ambient credentials.
 
+For unary HTTP replies, initialize a context field with
+`rspc_axum::ResponseMeta::default()` and install the primary handle with
+`Endpoint::new(procedures, make_context).response_meta(|ctx, reply| ctx.reply = reply)`.
+Axum takes the snapshot first. Use `ctx.reply.set("x-request-id", id)?`,
+`append` for repeated values and `append_cookie` for each serialized cookie.
+These writes apply only on success. To clear a revoked session specifically
+on a middleware 401, use
+`ctx.reply.on_middleware_error(401).append_cookie("sid=; Max-Age=0; Path=/")?`.
+Writes through inactive or sealed handles return `ResponseMetaError::Closed`.
+Axum skips inline reads for every committed cookie, including renewals.
+Disable single-flight on other identity-changing writes yourself.
+
 The [Clerk example](../examples/auth-clerk/web/src/e2e.test.ts) resolves
 Alice's provider once for the POST. Each procedure parses its own declared
 headers and runs its own middleware. A denied profile read leaves the write

@@ -379,6 +379,16 @@ fn stream_observers_nest_and_report_one_outcome_per_call() {
 
     futures_executor::block_on(async {
         use futures_util::FutureExt;
+        let mut stream =
+            caller.procedures()["events"].exec_with_deserializer((), serde_json::json!(0));
+        stream.setup().await.unwrap();
+        assert!(log.lock().unwrap().is_empty(), "setup polled an item");
+        drop(stream);
+        assert_eq!(
+            *log.lock().unwrap(),
+            ["inner:cancelled", "outer:cancelled", "released", "released"]
+        );
+        log.lock().unwrap().clear();
         let open = |mode| {
             caller
                 .subscribe((), rspc::subscription(events).at(mode))

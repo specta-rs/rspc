@@ -13,6 +13,7 @@ use serde::Serialize;
 use crate::{DynOutput, ProcedureError};
 
 enum Inner {
+    Setup(Pin<Box<dyn Future<Output = Result<ProcedureStream, ProcedureError>> + Send>>),
     Dyn(Pin<Box<dyn DynReturnValue>>),
     Value(Option<ProcedureError>),
 }
@@ -179,53 +180,51 @@ impl ProcedureStream {
         S: Stream<Item = Result<T, ProcedureError>> + Send + 'static,
         T: Send + Sync + 'static,
     {
-        pin_project! {
-            #[project = ReprProj]
-            enum Repr<F, S> {
-                Future {
-                    #[pin]
-                    inner: F,
-                },
-                Stream {
-                    #[pin]
-                    inner: S,
-                },
-                Done,
-            }
-        }
+        Self::from_setup(async move { Ok(Self::wrap_stream(f.await?, as_value)) })
+    }
 
+    /// Defer construction of the item stream until middleware and resolver setup finish.
+    /// Dropping the stream cancels whichever phase is active.
+    pub fn from_setup(
+        setup: impl Future<Output = Result<ProcedureStream, ProcedureError>> + Send + 'static,
+    ) -> Self {
         Self {
             invalidations: None,
-            inner: Inner::Dyn(Box::pin(GenericDynReturnValue {
-                inner: Repr::<F, S>::Future { inner: f },
-                poll: |mut f, cx| loop {
-                    let this = f.as_mut().project();
-                    match this {
-                        ReprProj::Future { inner } => match ready!(inner.poll(cx)) {
-                            Ok(stream) => {
-                                f.set(Repr::Stream { inner: stream });
-                                continue;
-                            }
-                            Err(err) => {
-                                f.set(Repr::Done);
-                                return Poll::Ready(Some(Err(err)));
-                            }
-                        },
-                        ReprProj::Stream { inner } => return inner.poll_next(cx),
-                        ReprProj::Done => return Poll::Ready(None),
-                    }
-                },
-                size_hint: |f| match f {
-                    Repr::Stream { inner } => inner.size_hint(),
-                    Repr::Future { .. } => (0, None),
-                    Repr::Done => (0, Some(0)),
-                },
-                resolved: |f| !matches!(f, Repr::Future { .. }),
-                as_value,
-                done: false,
-                value: None,
-            })),
+            inner: Inner::Setup(Box::pin(setup)),
         }
+    }
+
+    /// Finish stream setup without polling any items. Consumes an immediate or
+    /// setup error exactly once, leaving the stream exhausted on rejection.
+    /// Plain streams and single-value futures have no separate setup phase.
+    ///
+    /// Optional: [Self::next] also drives setup, yielding rejection as the first
+    /// error or polling the first item in the same poll on success.
+    pub async fn setup(&mut self) -> Result<(), ProcedureError> {
+        poll_fn(|cx| self.poll_setup(cx)).await;
+        match self.take_immediate_error() {
+            Some(err) => Err(err),
+            None => Ok(()),
+        }
+    }
+
+    fn poll_setup(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        while let Inner::Setup(future) = &mut self.inner {
+            let result = catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx)));
+            let next = match result {
+                Ok(Poll::Pending) => return Poll::Pending,
+                Ok(Poll::Ready(Ok(stream))) => stream.inner,
+                Ok(Poll::Ready(Err(err))) => Inner::Value(Some(err)),
+                Err(payload) => Inner::Value(Some(ProcedureError::Unwind(payload))),
+            };
+            // Install the next phase before dropping the completed future so
+            // even a panicking destructor cannot cause a second setup poll.
+            let previous = std::mem::replace(&mut self.inner, next);
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(previous))) {
+                self.inner = Inner::Value(Some(ProcedureError::Unwind(payload)));
+            }
+        }
+        Poll::Ready(())
     }
 
     /// If this stream was created from an immediate error (such as input deserialization
@@ -234,15 +233,14 @@ impl ProcedureStream {
     pub fn take_immediate_error(&mut self) -> Option<ProcedureError> {
         match &mut self.inner {
             Inner::Value(err) => err.take(),
-            Inner::Dyn(_) => None,
+            Inner::Setup(_) | Inner::Dyn(_) => None,
         }
     }
 
-    /// Will return `true` if the future has resolved.
-    ///
-    /// For a stream created via `Self::from_future*` this will be `true` once the future has resolved and for all other streams this will always be `true`.
+    /// True once any setup or single-value future has resolved.
     pub fn resolved(&self) -> bool {
         match &self.inner {
+            Inner::Setup(_) => false,
             Inner::Dyn(stream) => stream.resolved(),
             Inner::Value(_) => true,
         }
@@ -250,13 +248,16 @@ impl ProcedureStream {
 
     pub fn size_hint(&self) -> (usize, Option<usize>) {
         match &self.inner {
+            Inner::Setup(_) => (0, None),
             Inner::Dyn(stream) => stream.size_hint(),
             Inner::Value(err) => err.iter().size_hint(),
         }
     }
 
     fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<Option<()>> {
+        ready!(self.poll_setup(cx));
         match &mut self.inner {
+            Inner::Setup(_) => unreachable!(),
             Inner::Dyn(v) => v.as_mut().poll_next_value(cx),
             Inner::Value(v) => Poll::Ready(v.as_ref().map(|_| ())),
         }
@@ -264,12 +265,13 @@ impl ProcedureStream {
 
     fn take_value(&mut self) -> Result<DynOutput<'_>, ProcedureError> {
         match &mut self.inner {
+            Inner::Setup(_) => unreachable!(),
             Inner::Dyn(s) => s.as_mut().value(),
             Inner::Value(err) => Err(err.take().expect("value already taken")),
         }
     }
 
-    /// TODO
+    /// Poll setup and then the next item.
     pub fn poll_next(
         &mut self,
         cx: &mut Context<'_>,
@@ -277,7 +279,7 @@ impl ProcedureStream {
         self.poll_inner(cx).map(|v| v.map(|()| self.take_value()))
     }
 
-    /// TODO
+    /// Await setup and then the next item.
     pub async fn next(&mut self) -> Option<Result<DynOutput<'_>, ProcedureError>> {
         poll_fn(|cx| self.poll_inner(cx))
             .await
@@ -299,9 +301,7 @@ pub struct ProcedureStreamMap<F: FnMut(Result<DynOutput<'_>, ProcedureError>) ->
 }
 
 impl<F: FnMut(Result<DynOutput<'_>, ProcedureError>) -> T, T> ProcedureStreamMap<F, T> {
-    /// Will return `true` if the future has resolved.
-    ///
-    /// For a stream created via `Self::from_future*` this will be `true` once the future has resolved and for all other streams this will always be `true`.
+    /// True once any setup or single-value future has resolved.
     pub fn resolved(&self) -> bool {
         self.stream.resolved()
     }

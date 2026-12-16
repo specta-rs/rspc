@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use futures_executor::block_on;
-use futures_util::{stream, StreamExt};
+use futures_util::{stream, FutureExt, StreamExt};
 use rspc_procedure::{
     DynInput, Procedure, ProcedureError, ProcedureKind, ProcedureStream, ResolverError,
 };
@@ -72,6 +72,55 @@ fn panic_mid_stream_yields_items_then_unwind_then_ends() {
         assert!(s.next().await.is_none());
         // Polling again after completion stays fused.
         assert!(s.next().await.is_none());
+    });
+}
+
+#[test]
+fn setup_leaves_a_ready_first_item_untouched_and_next_can_drive_both_phases() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    for explicit_setup in [true, false] {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let items = polls.clone();
+        let mut stream = ProcedureStream::from_future_stream_value(async move {
+            Ok(stream::iter([Ok(7u32)]).inspect(move |_| {
+                items.fetch_add(1, Ordering::SeqCst);
+            }))
+        });
+        if explicit_setup {
+            stream.setup().now_or_never().unwrap().unwrap();
+            stream.setup().now_or_never().unwrap().unwrap();
+            assert!(stream.resolved());
+            assert_eq!(polls.load(Ordering::SeqCst), 0);
+        }
+        let item = stream.next().now_or_never().unwrap().unwrap().unwrap();
+        assert_eq!(item.as_value::<u32>(), Some(7));
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert!(stream.next().now_or_never().unwrap().is_none());
+    }
+}
+
+#[test]
+fn setup_consumes_rejections_and_contains_panics_without_repolling() {
+    block_on(async {
+        let mut immediate = ProcedureStream::from(ProcedureError::NotFound);
+        let mut rejected = ProcedureStream::from_setup(async { Err(ProcedureError::NotFound) });
+        for stream in [&mut immediate, &mut rejected] {
+            assert!(matches!(
+                stream.setup().await,
+                Err(ProcedureError::NotFound)
+            ));
+            assert!(stream.next().await.is_none());
+        }
+        let mut panicked = ProcedureStream::from_setup(async { panic!("setup panic") });
+        assert!(matches!(
+            panicked.setup().await,
+            Err(ProcedureError::Unwind(_))
+        ));
+        assert!(panicked.next().await.is_none());
     });
 }
 

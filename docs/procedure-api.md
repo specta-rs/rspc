@@ -55,6 +55,40 @@ Put that builder in a named zero-argument factory and use
 invalidating the public input. Calling `.procedure("read", read())` mounts
 only the anonymous result and loses the factory identity.
 
+### Waiting for subscription setup in Axum
+
+[Axum opens SSE](../PROTOCOL.md#6-subscription-responses-sse) once middleware
+and the resolver accept the subscription. An expired token can return HTTP
+401 and clear a cookie without triggering `onStarted`. The default
+setup deadline is 15 seconds. To change it, configure the endpoint.
+
+```rust
+let app = rspc_axum::Endpoint::new(procedures, |()| ())
+    .subscription_setup_timeout(std::time::Duration::from_secs(5))
+    .mount("/rpc");
+```
+
+One cooperative deadline starts after admission and covers context extraction,
+middleware (including work after `next.exec`) and the resolver future. Acquire
+resources in that future. Work inside the returned stream starts with body
+polling. Keepalives start only after setup, so keep setup within the proxy’s
+response header timeout. Waiting for the first item during setup can deadlock a producer that
+depends on the client seeing the headers.
+
+- **Before opening**, middleware and resolver errors use the usual JSON
+  envelopes and HTTP statuses. Timeout returns 504, shutdown returns 503,
+  and a panic or oversized rejection returns a sanitized 500.
+- **After opening**, HTTP status stays 200. The setup timer is gone. An
+  error on any item, including the first, ends SSE with a single error frame.
+  Shutdown sends a terminal `Unavailable` failure. Disconnect drops the
+  pending setup or the live stream.
+
+Drivers can await `ProcedureStream::setup()` before committing a response.
+A rejection consumes the error and exhausts the stream. Drivers that call
+`next()` directly receive a setup error as the first item. Low-level producers
+can use `from_future_stream` or `from_future_stream_value` for separate setup.
+Plain streams and single-value futures have no separate setup.
+
 ### Reusing middleware with short registrations
 
 Return a [router with middleware](../rspc/middleware.md#reusing-layers)

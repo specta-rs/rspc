@@ -16,7 +16,7 @@ use std::{
 use axum::{
     body::Body,
     extract::{Request, State},
-    http::{HeaderName, HeaderValue, Method, Response, StatusCode},
+    http::{header, HeaderName, HeaderValue, Method, Response, StatusCode},
     response::{
         sse::{Event, KeepAlive},
         IntoResponse, Sse,
@@ -29,28 +29,29 @@ use futures_util::{stream::FuturesUnordered, FutureExt, StreamExt};
 use http_body_util::BodyExt;
 use rspc_http::{
     apply_context_headers, apply_sse_headers, context_header_error_response, evaluate_head,
-    format_panic, frame_response, handle_immediate_error_with_limit, internal_error_response,
-    lookup_procedure, lookup_procedure_with_key, normalize_prefix, unavailable_response,
-    HeadDecision, HeaderMapLookup, SseFramer,
+    format_panic, frame_response, internal_error_response, lookup_procedure,
+    lookup_procedure_with_key, normalize_prefix, unavailable_response, HeadDecision,
+    HeaderMapLookup, SseFramer,
 };
 use rspc_procedure::{
     CallEvent, CallObserver, CallOutcome, ConcurrencyLimiter, ContextHeaderFailure,
     ParsedContextHeaders, Procedure, ProcedureKind, ProcedureStream, Procedures,
 };
+use rspc_protocol::Frame;
 use tokio::sync::{oneshot, watch, Notify};
 
-use crate::extractors::TCtxFunc;
+use crate::{extractors::TCtxFunc, response_meta::PendingResponse, ResponseMeta};
 
 pub use rspc_http::{
     DEFAULT_BODY_LIMIT, DEFAULT_KEEP_ALIVE, DEFAULT_MAX_CONCURRENT_MUTATIONS,
-    DEFAULT_RESPONSE_LIMIT,
+    DEFAULT_RESPONSE_LIMIT, DEFAULT_SUBSCRIPTION_SETUP_TIMEOUT,
 };
 
 const TRACE_ID_HEADER: HeaderName = HeaderName::from_static("x-rspc-trace-id");
 const MAX_OBSERVED_PAYLOAD_BYTES: usize = 4096;
 
 /// Mount an rspc `Procedures` router at `prefix` (e.g. `"/rspc"` or `"/"`) with default settings
-/// (2 MiB body limit, 8 MiB response limit, 15s SSE keepalive), ready to pass to
+/// (2 MiB body limit, 8 MiB response limit, 15s subscription setup deadline, 15s SSE keepalive), ready to pass to
 /// [`axum::Router::merge`].
 pub fn endpoint<TCtx, TCtxFnMarker, TCtxFn, S>(
     prefix: &str,
@@ -412,13 +413,17 @@ impl SingleFlight {
     }
 }
 
+type InstallResponseMeta<TCtx> = Box<dyn Fn(&mut TCtx, ResponseMeta) + Send + Sync>;
+
 /// Configurable builder for an Axum router serving rspc procedures over HTTP + SSE.
 pub struct Endpoint<TCtx, TCtxFn, TCtxFnMarker, S> {
     procedures: Procedures<TCtx>,
     ctx_fn: TCtxFn,
+    response_meta: Option<InstallResponseMeta<TCtx>>,
     body_limit: usize,
     response_limit: Option<usize>,
     keep_alive: Duration,
+    subscription_setup_timeout: Duration,
     timeout: Option<Duration>,
     supervise_mutations: bool,
     max_concurrent_mutations: Option<Option<usize>>,
@@ -432,9 +437,11 @@ struct EndpointConfig<TCtx, TCtxFn> {
     prefix: Arc<str>,
     procedures: Procedures<TCtx>,
     ctx_fn: TCtxFn,
+    response_meta: Option<InstallResponseMeta<TCtx>>,
     body_limit: usize,
     response_limit: Option<usize>,
     keep_alive: Duration,
+    subscription_setup_timeout: Duration,
     timeout: Option<Duration>,
     supervise_mutations: bool,
     mutation_limiter: EndpointMutationLimiter,
@@ -480,9 +487,11 @@ where
         Self {
             procedures: procedures.borrow().clone(),
             ctx_fn,
+            response_meta: None,
             body_limit: DEFAULT_BODY_LIMIT,
             response_limit: Some(DEFAULT_RESPONSE_LIMIT),
             keep_alive: DEFAULT_KEEP_ALIVE,
+            subscription_setup_timeout: DEFAULT_SUBSCRIPTION_SETUP_TIMEOUT,
             timeout: None,
             supervise_mutations: false,
             max_concurrent_mutations: None,
@@ -530,6 +539,23 @@ where
         self
     }
 
+    /// Set the subscription setup deadline (default 15 seconds). It covers context
+    /// extraction, middleware and the resolver future. Rejections use HTTP JSON
+    /// errors, including 504 on timeout and 503 on shutdown. Once setup succeeds,
+    /// SSE opens before the first item is polled and the deadline no longer applies.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `duration` is zero.
+    pub fn subscription_setup_timeout(mut self, duration: Duration) -> Self {
+        assert!(
+            !duration.is_zero(),
+            "subscription setup timeout must be greater than zero"
+        );
+        self.subscription_setup_timeout = duration;
+        self
+    }
+
     /// Configure a default unary execution timeout for queries and mutations (`PROTOCOL.md`
     /// LIM-01). Router-level and procedure-level timeouts override this default. Defaults to
     /// `None` (no timeout).
@@ -573,6 +599,18 @@ where
             );
         }
         self.max_concurrent_mutations = Some(limit);
+        self
+    }
+
+    /// Install a fresh [`ResponseMeta`] on each eligible primary call, after
+    /// cloning the single-flight snapshot. Assign it to a context field initialized
+    /// with `ResponseMeta::default()`, e.g. `.response_meta(|ctx, reply| ctx.reply = reply)`.
+    /// Subscription headers are sealed before the first item. Optional reads never receive a writable handle.
+    pub fn response_meta(
+        mut self,
+        install: impl Fn(&mut TCtx, ResponseMeta) + Send + Sync + 'static,
+    ) -> Self {
+        self.response_meta = Some(Box::new(install));
         self
     }
 
@@ -633,9 +671,11 @@ where
             prefix: Arc::from(normalized_prefix),
             procedures: self.procedures,
             ctx_fn: self.ctx_fn,
+            response_meta: self.response_meta,
             body_limit: self.body_limit,
             response_limit: self.response_limit,
             keep_alive: self.keep_alive,
+            subscription_setup_timeout: self.subscription_setup_timeout,
             timeout: self.timeout,
             supervise_mutations: self.supervise_mutations,
             mutation_limiter,
@@ -817,7 +857,16 @@ where
     .await;
     let response = match response {
         CallResponse::Json(mut response, hints) => {
-            if let Some(source) = snapshot.filter(|_| !hints.is_empty()) {
+            if response.headers().contains_key(header::SET_COOKIE) {
+                // Reads would run with the previous session or workspace.
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static(rspc_http::JSON_PRIVATE_CACHE_CONTROL),
+                );
+                if !candidates.is_empty() {
+                    refresh_diagnostic(trace_id, None, "set-cookie");
+                }
+            } else if let Some(source) = snapshot.filter(|_| !hints.is_empty()) {
                 let matches = rspc_http::matching_candidates(&candidates, &hints);
                 let reads = refresh_queries(
                     &config,
@@ -1008,14 +1057,15 @@ enum CallResponse {
     RefreshSkipped,
 }
 
-fn context_failure(
-    recorder: Option<CallRecorder>,
-    message: impl FnOnce() -> String,
-) -> CallResponse {
-    if let Some(rec) = recorder {
-        rec.finish(Some(500), CallOutcome::Internal, None, Some(message()));
+/// Keep the same panic-safe drop behavior while awaiting setup as in the SSE body.
+struct PendingSubscription(Option<ProcedureStream>);
+
+impl Drop for PendingSubscription {
+    fn drop(&mut self) {
+        if let Some(stream) = self.0.take() {
+            drop_procedure_stream(stream);
+        }
     }
-    CallResponse::Json(internal_error_response(), Vec::new())
 }
 
 fn unavailable(recorder: Option<CallRecorder>) -> CallResponse {
@@ -1100,39 +1150,78 @@ where
         None
     };
 
-    // ORD-01 step 7 / ORD-03: catch both synchronous and asynchronous factory panics.
-    let ctx = match AssertUnwindSafe(async { build_context().await })
+    let mut pending = None;
+    let prepare = async {
+        // ORD-01 step 7 / ORD-03: catch both synchronous and asynchronous factory panics.
+        let ctx = match AssertUnwindSafe(async {
+            let mut ctx = build_context().await?;
+            if refresh_limit.is_none() {
+                if let Some(install) = &config.response_meta {
+                    let (owner, reply) = PendingResponse::new();
+                    install(&mut ctx, reply);
+                    pending = Some(owner);
+                }
+            }
+            Ok(ctx)
+        })
         .catch_unwind()
         .await
-    {
-        Ok(Ok(ctx)) => ctx,
-        Ok(Err(())) => {
-            tracing::error!("context construction failed");
-            return context_failure(recorder, || "context construction failed".into());
-        }
-        Err(payload) => {
-            let panic = format_panic(payload.as_ref());
-            tracing::error!(panic = %panic, "context construction panicked");
-            return context_failure(recorder, || {
-                format!("context construction panicked: {panic}")
-            });
-        }
-    };
+        {
+            Ok(Ok(ctx)) => ctx,
+            Ok(Err(())) => return Err(Frame::internal("context construction failed")),
+            Err(payload) => {
+                return Err(Frame::internal(format!(
+                    "context construction panicked: {}",
+                    format_panic(payload.as_ref())
+                )))
+            }
+        };
 
-    // ORD-01 step 8 / IN-07: deserialize directly from the validated JSON text and drop input
-    // immediately so slow calls do not retain up to `body_limit` bytes in memory.
-    let mut stream = {
-        let mut deserializer = serde_json::Deserializer::from_str(&raw_json);
-        procedure.exec_with_deserializer_and_context(ctx, &mut deserializer, parsed_context_headers)
-    };
-    drop(raw_json);
+        // ORD-01 step 8 / IN-07: release the input before awaiting any middleware.
+        let mut stream = {
+            let mut deserializer = serde_json::Deserializer::from_str(&raw_json);
+            procedure.exec_with_deserializer_and_context(
+                ctx,
+                &mut deserializer,
+                parsed_context_headers,
+            )
+        };
+        drop(raw_json);
 
-    if let Some(err) = stream.take_immediate_error() {
-        let (resp, log_err) = handle_immediate_error_with_limit(err, effective_response_limit);
-        record_json_response(recorder, &resp, log_err);
-        drop_procedure_stream(stream);
-        return CallResponse::Json(resp, Vec::new());
-    }
+        if kind == ProcedureKind::Subscription {
+            let mut pending = PendingSubscription(None);
+            pending
+                .0
+                .insert(stream)
+                .setup()
+                .await
+                .map_err(|err| Frame::error(err, effective_response_limit))?;
+            return pending
+                .0
+                .take()
+                .ok_or_else(|| Frame::internal("missing subscription after setup"));
+        }
+        if let Some(err) = stream.take_immediate_error() {
+            drop_procedure_stream(stream);
+            return Err(Frame::error(err, effective_response_limit));
+        }
+        Ok(stream)
+    };
+    let prepared = if kind == ProcedureKind::Subscription {
+        let mut shutdown = config.shutdown.subscribe();
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|&stopping| stopping) => return unavailable(recorder),
+            _ = tokio::time::sleep(config.subscription_setup_timeout) => Err(Frame::timeout()),
+            result = prepare => result,
+        }
+    } else {
+        prepare.await
+    };
+    let stream = match prepared {
+        Ok(stream) => stream,
+        Err(frame) => return finish_json(frame, recorder, pending),
+    };
 
     // ORD-01 step 9: supervised mutations already hold their shutdown guard.
     if in_flight_guard.is_none() && config.shutdown.is_shutting_down() {
@@ -1140,24 +1229,33 @@ where
         return unavailable(recorder);
     }
     if kind == ProcedureKind::Subscription {
-        return CallResponse::Subscription(handle_subscription(
+        let mut response = handle_subscription(
             stream,
             config.keep_alive,
             effective_response_limit,
             config.shutdown.subscribe(),
             recorder,
-        ));
+        );
+        if let Some(fields) = pending.and_then(|owner| owner.seal(rspc_protocol::Outcome::Ok)) {
+            if fields.contains_key(header::SET_COOKIE) {
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("private, no-store, no-transform"),
+                );
+            }
+            response.headers_mut().extend(fields);
+        }
+        return CallResponse::Subscription(response);
     }
 
     let tighter = refresh_limit
         .filter(|&remaining| remaining < effective_response_limit.unwrap_or(usize::MAX));
-    let unary = run_unary(
-        rspc_protocol::Call::new(stream, kind, tighter.or(effective_response_limit))
-            .on_drop_panic(log_drop_panic),
-        effective_timeout,
-        recorder,
-        tighter.is_some(),
-    );
+    let call = rspc_protocol::Call::new(stream, kind, tighter.or(effective_response_limit))
+        .on_drop_panic(log_drop_panic);
+    let unary = async move {
+        let frame = call.unary(effective_timeout.map(tokio::time::sleep)).await;
+        finish_unary(frame, recorder, tighter.is_some(), pending)
+    };
     if let Some(guard) = in_flight_guard {
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
@@ -1175,22 +1273,33 @@ where
     }
 }
 
-async fn run_unary(
-    call: rspc_protocol::Call,
-    timeout: Option<Duration>,
+fn finish_unary(
+    frame: rspc_protocol::Frame,
     recorder: Option<CallRecorder>,
     optional_limit: bool,
+    pending: Option<PendingResponse>,
 ) -> CallResponse {
-    let mut frame = call.unary(timeout.map(tokio::time::sleep)).await;
     if optional_limit && frame.limit_exceeded {
         if let Some(rec) = recorder {
             rec.finish(None, CallOutcome::RefreshSkipped, None, None);
         }
         return CallResponse::RefreshSkipped;
     }
+    finish_json(frame, recorder, pending)
+}
+
+fn finish_json(
+    mut frame: rspc_protocol::Frame,
+    recorder: Option<CallRecorder>,
+    pending: Option<PendingResponse>,
+) -> CallResponse {
+    let fields = pending.and_then(|owner| owner.seal(frame.outcome));
     let hints = std::mem::take(&mut frame.invalidations);
     let log = frame.log_error.take();
-    let response = frame_response(frame);
+    let mut response = frame_response(frame);
+    if let Some(fields) = fields {
+        response.headers_mut().extend(fields);
+    }
     record_json_response(recorder, &response, log);
     CallResponse::Json(response, hints)
 }
@@ -1374,7 +1483,7 @@ mod tests {
             .mutation("write", write)
             .build()
             .unwrap();
-        let (config, _) = Endpoint::<_, _, _, ()>::new(procedures, |()| ())
+        let (config, shutdown) = Endpoint::<_, _, _, ()>::new(procedures, |()| ())
             .supervise_mutations(false)
             .single_flight(SingleFlight::new().max_concurrent_reads(1))
             .build_config("/rpc");
@@ -1405,6 +1514,19 @@ mod tests {
         assert!(pending.as_mut().now_or_never().is_none());
         assert_eq!(config.refresh_limiter.active(), 1);
         drop(pending);
+        assert_eq!(config.refresh_limiter.active(), 0);
+
+        // A completed mutation must still reach the caller when shutdown cancels its read.
+        let mut pending = Box::pin(handle_request(request(), (), config.clone()));
+        assert!(pending.as_mut().now_or_never().is_none());
+        assert_eq!(config.refresh_limiter.active(), 1);
+        shutdown.begin_shutdown();
+        let response = pending.await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.into_body().collect().await.unwrap().to_bytes(),
+            body
+        );
         assert_eq!(config.refresh_limiter.active(), 0);
     }
 
@@ -1478,6 +1600,48 @@ mod tests {
         headers.insert("x-tenant", HeaderValue::from_static("acme"));
         let read = call("read", &headers).await;
         assert_eq!(read.body(), br#"{"type":"ok","data":"acme-1"}"#);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn setup_deadline_covers_context_and_contains_pending_drop_panics() {
+        let (procedures, _) = rspc::Router::<()>::new()
+            .subscription("events", |()| async {
+                let _guard = PendingPanicOnDrop;
+                std::future::pending::<
+                    Result<futures_util::stream::Empty<Result<u32, String>>, String>,
+                >()
+                .await
+            })
+            .build()
+            .unwrap();
+        let (config, _shutdown) =
+            Endpoint::<_, _, _, ()>::new(procedures, |()| ()).build_config("");
+        for stall_context in [true, false] {
+            let start = tokio::time::Instant::now();
+            let response = run_call(
+                &config,
+                &config.procedures["events"],
+                Cow::Borrowed("null"),
+                Ok(ParsedContextHeaders::default()),
+                || async {
+                    if stall_context {
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(())
+                },
+                None,
+                None,
+            );
+            let CallResponse::Json(response, _) =
+                tokio::time::timeout(Duration::from_secs(16), response)
+                    .await
+                    .unwrap()
+            else {
+                panic!("expected a pre-open timeout");
+            };
+            assert_eq!(start.elapsed(), Duration::from_secs(15));
+            assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        }
     }
 
     #[tokio::test]

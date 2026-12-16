@@ -31,7 +31,7 @@ tracing = { workspace = true }
 rspc = { path = "../../rspc" }
 serde = { workspace = true, features = ["derive", "std"] }
 specta = { workspace = true, features = ["derive"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "sync", "test-util"] }
 
 [lints]
 workspace = true
