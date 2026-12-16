@@ -137,7 +137,34 @@ executes the mounted route and deserializes its output and error. Use
 `query(get).at(id)` for a first-class call, for example with
 `caller.call_with_headers`. Use `mutation(complete).at(id)` with
 `caller.call_with_invalidations` to inspect the hints. For a finite stream,
-`caller.collect(db, subscription(updates).at(()))` collects the items.
+`caller.collect(db, subscription(updates).at(())).await?` collects the items.
+
+### Testing live subscriptions
+
+`subscribe` checks the input and headers immediately. Async setup starts on the
+first poll. When testing a broadcast, drive the subscription until the listener
+signals readiness before publishing. A Tokio test can bound the wait for an item.
+
+```rust
+let mut sub = caller.subscribe(db, subscription(updates).at(()))?;
+let first = tokio::time::timeout(std::time::Duration::from_secs(1), sub.next())
+    .await?.transpose()?;
+```
+
+Timing out a pending `next()` leaves the handle open. `sub.collect_up_to(2).await?`
+consumes the handle and stops after two more items, even if an error follows.
+To keep reading, borrow the stream instead.
+
+```rust
+use futures_util::{StreamExt, TryStreamExt};
+
+let pair: Vec<_> = (&mut sub).take(2).try_collect().await?;
+let next = sub.next().await.transpose()?;
+```
+
+On a finite stream, `sub.collect::<Vec<_>>().await` preserves each result,
+including a terminal error. `try_collect` returns the first error and discards
+earlier items.
 
 ### Identity and migration
 

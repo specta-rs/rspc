@@ -8,8 +8,14 @@ use std::{
     fmt,
     marker::PhantomData,
     panic::{catch_unwind, AssertUnwindSafe},
+    pin::Pin,
+    task::{ready, Context, Poll},
 };
 
+use futures_util::{
+    stream::{FusedStream, Next},
+    Stream, StreamExt, TryStreamExt,
+};
 use rspc_procedure::{
     ContextHeaderFailure, HeaderLookup, HeaderLookupResult, ProcedureKind, Procedures,
 };
@@ -117,37 +123,42 @@ impl<O, E> fmt::Debug for TestSubscription<O, E> {
     }
 }
 
-impl<O: DeserializeOwned, E: DeserializeOwned> TestSubscription<O, E> {
-    /// Read one item. After EOF or the first error, further reads return `None`.
-    /// Dropping a pending read leaves the subscription open.
-    pub async fn next(&mut self) -> Option<Result<O, TestError<E>>> {
-        let frame = self.started.as_mut()?.call.next_frame().await?;
-        if frame.outcome == Outcome::Done {
-            self.started = None;
-            return None;
-        }
-        let item = decode(&frame);
-        if item.is_err() {
+impl<O: DeserializeOwned, E: DeserializeOwned> Stream for TestSubscription<O, E> {
+    type Item = Result<O, TestError<E>>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let Some(started) = self.started.as_mut() else {
+            return Poll::Ready(None);
+        };
+        let item = ready!(started.call.poll_next_frame(cx))
+            .filter(|frame| frame.outcome != Outcome::Done)
+            .map(|frame| decode(&frame));
+        if !matches!(item, Some(Ok(_))) {
             // A local decoding failure can leave the producer open.
             self.started = None;
         }
-        Some(item)
+        Poll::Ready(item)
     }
+}
 
-    /// Collect the remaining items of a finite subscription.
-    pub async fn collect(self) -> Result<Vec<O>, TestError<E>> {
-        self.collect_up_to(usize::MAX).await
+impl<O: DeserializeOwned, E: DeserializeOwned> FusedStream for TestSubscription<O, E> {
+    fn is_terminated(&self) -> bool {
+        self.started.is_none()
+    }
+}
+
+impl<O: DeserializeOwned, E: DeserializeOwned> TestSubscription<O, E> {
+    /// Read one item. After EOF or the first error, further reads return `None`.
+    /// Dropping a pending read leaves the subscription open.
+    #[allow(clippy::should_implement_trait, reason = "Forwards to StreamExt::next")]
+    pub fn next(&mut self) -> Next<'_, Self> {
+        StreamExt::next(self)
     }
 
     /// Collect at most `limit` more items, then cancel without polling again.
-    /// A zero limit never polls the producer.
-    pub async fn collect_up_to(mut self, limit: usize) -> Result<Vec<O>, TestError<E>> {
-        let mut items = Vec::new();
-        while items.len() < limit {
-            let Some(item) = self.next().await else { break };
-            items.push(item?);
-        }
-        Ok(items)
+    /// A zero limit never polls the producer. Each read can wait indefinitely.
+    pub async fn collect_up_to(self, limit: usize) -> Result<Vec<O>, TestError<E>> {
+        self.take(limit).try_collect().await
     }
 }
 
@@ -294,7 +305,7 @@ impl<TCtx> TestCaller<TCtx> {
         ctx: TCtx,
         call: Call<SubscriptionKind, I, O, E>,
     ) -> Result<Vec<O>, TestError<E>> {
-        self.subscribe(ctx, call)?.collect().await
+        self.subscribe(ctx, call)?.try_collect().await
     }
 
     unary_caller!(query, QueryKind, Query, query_by_key, query_with_headers);
@@ -345,7 +356,7 @@ impl<TCtx> TestCaller<TCtx> {
         headers: &[(&str, &str)],
     ) -> Result<Vec<O>, TestError<E>> {
         self.start_subscription(ctx, key, input, headers)?
-            .collect()
+            .try_collect()
             .await
     }
 
