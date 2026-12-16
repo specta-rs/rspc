@@ -465,7 +465,12 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
         }
 
         for (path, procedure) in &self.procedures {
-            for &(id, target, location) in &procedure.families {
+            for &(id, target, location) in procedure.families.iter().chain(
+                procedure
+                    .created_detail
+                    .as_ref()
+                    .map(|detail| &detail.target),
+            ) {
                 if !targets.contains_key(&id) {
                     self.errors
                         .push(RouterBuildError::UnregisteredInvalidationTarget {
@@ -488,6 +493,11 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
         let mut procedure_types = BTreeMap::new();
         let mut procedures = Vec::with_capacity(self.procedures.len());
         for (mut key, p) in self.procedures {
+            for register in p.events {
+                let path = key.iter().map(ToString::to_string).collect();
+                self.setup
+                    .push(Box::new(move |state| register(state, path)));
+            }
             let full_key = get_flattened_name(&key);
             let mut policy = p.policy;
             if !(p.kind == ProcedureKind::Query
@@ -501,7 +511,12 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
                 .filter_map(|f| f(&mut types))
                 .collect();
             let (input, output, error) = (p.signature)(&mut types);
+            let detail = p
+                .created_detail
+                .filter(|_| policy.single_flight == Some(true))
+                .map(|d| (targets[&d.target.0].path.clone(), d.input));
             let ty = ProcedureType {
+                created_detail: detail.as_ref().map(|(path, _)| path.clone()),
                 single_flight: policy.single_flight == Some(true),
                 invalidates: p.invalidates,
                 invalidates_all: p
@@ -532,6 +547,7 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
             current.insert(name, TypesOrType::Type(ty));
 
             procedures.push(PlannedProcedure {
+                detail,
                 key: full_key,
                 kind: p.kind,
                 policy,
@@ -542,6 +558,7 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
                         .into_iter()
                         .map(|(id, _, _)| Invalidation {
                             path: targets[&id].path.clone(),
+                            collection: None,
                             input: None,
                         })
                         .collect()
@@ -573,6 +590,7 @@ pub struct RouterPlan<TCtx = ()> {
 }
 
 struct PlannedProcedure<TCtx> {
+    detail: Option<(Vec<String>, Box<rspc_procedure::DetailInput>)>,
     key: Cow<'static, str>,
     kind: ProcedureKind,
     policy: ProcedurePolicy,
@@ -630,7 +648,7 @@ impl<TCtx> RouterPlan<TCtx> {
             .map(|p| {
                 let meta = ProcedureMeta::new(p.key.clone(), p.kind, state.clone());
                 let handler = (p.bind)(meta, p.invalidations);
-                let procedure = rspc_procedure::Procedure::new_with_context_headers(
+                let mut procedure = rspc_procedure::Procedure::new_with_context_headers(
                     p.kind,
                     p.context_headers,
                     move |ctx, input, parsed| {
@@ -638,6 +656,9 @@ impl<TCtx> RouterPlan<TCtx> {
                     },
                 )
                 .with_policy(p.policy);
+                if let Some((path, input)) = p.detail {
+                    procedure = procedure.with_created_detail(path, input);
+                }
                 (p.key, procedure)
             })
             .collect();

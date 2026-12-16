@@ -36,7 +36,7 @@ pub use context_header::{ContextHeader, ContextHeaderError, FromContextHeader};
 pub use error::{internal, Error, Failure, Fault, Internal};
 pub use extension::Extension;
 pub use handler::{mutation, query, subscription, ProcedureTarget, Route};
-pub use invalidation::{InvalidationError, Invalidator};
+pub use invalidation::{Affected, CollectionInput, InvalidationError, Invalidator};
 #[allow(unused)]
 pub use languages::*;
 #[cfg(feature = "specta-serde")]

@@ -20,9 +20,9 @@ import {
 	RspcFrameworkError,
 	RspcMiddlewareError,
 	RspcTransportError,
+	type TransportSubscriptionOptions,
 	u64,
 	withContext,
-	type TransportSubscriptionOptions,
 } from "./index";
 
 type AppError =
@@ -1637,6 +1637,29 @@ describe("single-flight mutations", () => {
 		expect(result.data).toEqual({ id: 1, name: "Ada" });
 	});
 
+	it("requires a complete collection match for inline refreshes", async () => {
+		const client = testClient({
+			fetch: async () =>
+				jsonResponse({
+					type: "ok",
+					data: null,
+					invalidations: [
+						{ path: ["users", "get"], collectionV1: { id: 2 } },
+						{ path: ["users", "get"], collectionV1: { broken: [] } },
+					],
+					refreshed: [0, 1, 2].map((index) => ({ index, data: null })),
+				}),
+		});
+		const result = await client.users.create.execute(input, {
+			refresh: [
+				client.users.get.at({ id: 1 }),
+				client.users.get.at({ id: 2 }),
+				client.users.get.at(null),
+			],
+		});
+		expect(result.refreshed).toStrictEqual([undefined, null, undefined]);
+	});
+
 	it("ignores malformed, duplicate and unhinted results without losing good slots", async () => {
 		const client = testClient({
 			fetch: async () =>
@@ -1674,6 +1697,56 @@ describe("single-flight mutations", () => {
 			undefined,
 		]);
 		expect(result.invalidations).toHaveLength(2);
+	});
+
+	it("accepts only exact, correlated createdDetail replies, including null", async () => {
+		type Routes = {
+			create: Route<"mutation", null, number> & {
+				createdDetail: Route<"query", number, string | null>;
+			};
+		};
+		const path = ["users", "get"];
+		const slot = { index: 0, input: 7, data: null };
+		const exact = { path, input: 7 };
+		for (const [hint, refreshed, accepted] of [
+			[exact, [slot], true],
+			[{ path }, [slot], false],
+			[{ path: ["users.get"], input: 7 }, [slot], false],
+			[exact, [{ ...slot, input: 8 }], false],
+			[exact, [{ index: 0, data: null }], false],
+			[exact, [slot, slot], false],
+		] as const) {
+			const client = createClient<Routes>({
+				singleFlight: {
+					queries: [path],
+					mutations: [["create"]],
+					createdDetails: [[["create"], path]],
+				},
+				transport: httpTransport({
+					url: "/rpc",
+					fetch: async (_, init) => {
+						expect(JSON.parse(String(init?.body))).toEqual({
+							input: null,
+							refresh: [{ path, from: "createdDetail" }],
+						});
+						return jsonResponse({
+							type: "ok",
+							data: 7,
+							invalidations: [hint],
+							refreshed,
+						});
+					},
+				}),
+			});
+			const result = await client.create.execute(null, {
+				refresh: ["createdDetail"],
+			});
+			expect(result).toStrictEqual({
+				data: 7,
+				invalidations: [hint],
+				refreshed: [accepted ? { input: 7, data: null } : undefined],
+			});
+		}
 	});
 
 	it("rejects a copied descriptor whose path no longer matches its output type", () => {
@@ -1717,6 +1790,8 @@ describe("single-flight mutations", () => {
 			void c.profile.outcome(null);
 			// @ts-expect-error a refresh cannot require context the mutation lacks
 			void c.update.outcome(input, { context, refresh: [c.profile.at(null)] });
+			// @ts-expect-error no named detail declared on this mutation
+			void a.users.create.execute(input, { refresh: ["createdDetail"] });
 			// @ts-expect-error only queries have descriptors
 			a.users.create.at(input);
 			// @ts-expect-error wrong external input

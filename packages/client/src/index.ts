@@ -22,7 +22,7 @@ import {
 	WriteAttempt,
 	type WriteOutcome,
 } from "./outcome";
-import { reportCallbackError } from "./protocol";
+import { equalJson, reportCallbackError } from "./protocol";
 import { subscriptionIterator } from "./stream";
 import type {
 	CallOptions,
@@ -61,6 +61,7 @@ export type { OperationDescriptor, OperationManifest } from "./manifest";
 export type { WriteFailure, WriteOutcome } from "./outcome";
 export {
 	decodeEnvelope,
+	matchesCollection,
 	mutationResult,
 	reportCallbackError,
 } from "./protocol";
@@ -115,31 +116,45 @@ export type QueryRequest<Output, C = unknown> = RefreshRequest & {
 	readonly [descriptor]: (context: C) => Output;
 };
 
+type Detail<P extends Procedure> = P extends {
+	createdDetail: infer Q extends ProcedureWithKind<"query">;
+}
+	? Context<P> extends Context<Q>
+		? Q
+		: never
+	: never;
+
+type RefreshValue<P extends Procedure, R> = R extends "createdDetail"
+	? { input: Detail<P>["input"]; data: Detail<P>["output"] }
+	: R extends QueryRequest<infer O, Context<P>>
+		? O
+		: never;
+
+type Offers<P extends Procedure> = readonly (
+	| QueryRequest<unknown, Context<P>>
+	| ([Detail<P>] extends [never] ? never : "createdDetail")
+)[];
 type ExecuteOptions<P extends Procedure, R, B> = Omit<
 	CallOptions,
 	"context" | "contextHeaders"
 > &
 	SingleFlightOptions & { refresh?: R } & ContextField<P, B>;
 
-type ExecuteResult<
-	P extends Procedure,
-	R extends readonly QueryRequest<unknown, Context<P>>[],
-> = Omit<MutationResult<P["output"]>, "refreshed"> & {
+type ExecuteResult<P extends Procedure, R extends Offers<P>> = Omit<
+	MutationResult<P["output"]>,
+	"refreshed"
+> & {
 	refreshed: {
-		[K in keyof R]: ReturnType<R[K][typeof descriptor]> | undefined;
+		[K in keyof R]: RefreshValue<P, R[K]> | undefined;
 	};
 };
 
-type Execute<P extends Procedure, B> = <
-	const R extends readonly QueryRequest<unknown, Context<P>>[] = [],
->(
+type Execute<P extends Procedure, B> = <const R extends Offers<P> = []>(
 	input: P["input"],
 	options: ExecuteOptions<P, R, B>,
 ) => Promise<ExecuteResult<P, R>>;
 
-type Outcome<P extends Procedure, B> = <
-	const R extends readonly QueryRequest<unknown, Context<P>>[] = [],
->(
+type Outcome<P extends Procedure, B> = <const R extends Offers<P> = []>(
 	input: P["input"],
 	...args: ContextField<P, B> extends { context: unknown }
 		? [options: ExecuteOptions<P, R, B>]
@@ -428,10 +443,20 @@ export function createClient<P extends Procedures>(
 					const target = refresh?.[index];
 					if (!target) continue;
 					try {
-						refreshed.push({
-							index,
-							data: decode(codecAt(codecs, target.path)?.output, data),
-						});
+						const read = codecAt(codecs, target.path);
+						if ("from" in target) {
+							const detail = data as { input: unknown; data: unknown };
+							if (read?.input && !read.input.decode) continue;
+							refreshed.push({
+								index,
+								data: {
+									input: read?.input?.decode
+										? read.input.decode(detail.input)
+										: detail.input,
+									data: decode(read?.output, detail.data),
+								},
+							});
+						} else refreshed.push({ index, data: decode(read?.output, data) });
 					} catch (error) {
 						// Drop just this slot. Its invalidation still drives a normal refetch.
 						reportCallbackError(error);
@@ -456,20 +481,39 @@ export function createClient<P extends Procedures>(
 			input: unknown,
 			opts?: TrackedOptions,
 		) {
-			const refresh = opts?.refresh?.slice() ?? [];
+			const refresh = (opts?.refresh ?? []) as readonly (
+				| RefreshRequest
+				| "createdDetail"
+			)[];
 			const size = refresh.length;
-			if (refresh.some((request) => !descriptors.has(request))) {
-				throw new TypeError(
-					"Pass .at() results from this rspc client directly to refresh",
-				);
-			}
-			opts = resolve(target, opts);
-			if (opts?.refresh) opts = { ...opts, refresh };
-			return state.mutation(target, input, opts).then((result) => {
-				const slots = new Array(size).fill(undefined);
-				for (const { index, data } of result.refreshed) slots[index] = data;
-				return { ...result, refreshed: slots };
+			const requests = refresh.map((request) => {
+				if (request === "createdDetail") {
+					const path = state.singleFlight?.createdDetails?.find(([source]) =>
+						equalJson(source, target),
+					)?.[1];
+					if (!path)
+						throw new TypeError(
+							"createdDetail requires generated rpc metadata for this mutation",
+						);
+					return { path, from: request } as const;
+				}
+				if (!descriptors.has(request)) {
+					throw new TypeError(
+						"Pass .at() results from this rspc client directly to refresh",
+					);
+				}
+				return request;
 			});
+			return state
+				.mutation(target, input, {
+					...resolve(target, opts),
+					refresh: requests,
+				})
+				.then((result) => {
+					const slots = new Array(size).fill(undefined);
+					for (const { index, data } of result.refreshed) slots[index] = data;
+					return { ...result, refreshed: slots };
+				});
 		}
 
 		async function outcome(

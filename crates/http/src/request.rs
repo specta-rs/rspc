@@ -57,6 +57,10 @@ pub struct BodyReader {
     buf: Vec<u8>,
 }
 
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<&'de RawValue>, D::Error> {
+    <&RawValue>::deserialize(d).map(Some)
+}
+
 impl BodyReader {
     /// Create a new bounded body accumulator with maximum capacity `limit` bytes (`IN-05`).
     pub fn new(limit: usize) -> Self {
@@ -105,11 +109,6 @@ impl BodyReader {
             #[serde(default, borrow, rename = "timeoutMs", deserialize_with = "present")]
             timeout_ms: Option<&'a RawValue>,
         }
-        fn present<'de, D: serde::Deserializer<'de>>(
-            d: D,
-        ) -> Result<Option<&'de RawValue>, D::Error> {
-            <&RawValue>::deserialize(d).map(Some)
-        }
         let bad = || bad_input_response("invalid POST envelope");
         let text = std::str::from_utf8(&self.buf).map_err(|_| bad())?;
         if !text.trim_start().starts_with('{') {
@@ -130,6 +129,7 @@ impl BodyReader {
             .min(MAX_REFRESH_CANDIDATES as u64) as usize;
         let timeout_ms = limit(envelope.timeout_ms, r#","timeoutMs":"#)?;
         let mut candidates = Vec::new();
+        let mut created_detail = None;
         let extra = if let Some(raw) = envelope.refresh {
             if !self.mutation || !raw.get().starts_with('[') {
                 return Err(bad());
@@ -144,7 +144,9 @@ impl BodyReader {
                     .into_iter()
                     .take(MAX_REFRESH_CANDIDATES)
                     .enumerate()
-                    .filter_map(|(index, item)| Candidate::parse(index, item.get()))
+                    .filter_map(|(index, item)| {
+                        Candidate::parse(index, item.get(), &mut created_detail)
+                    })
                     .collect();
             }
             bytes
@@ -157,6 +159,7 @@ impl BodyReader {
         Ok(Post {
             input: envelope.input.get().to_owned(),
             candidates,
+            created_detail,
             max_reads,
             timeout_ms,
         })
@@ -172,6 +175,7 @@ pub const MAX_REFRESH_CANDIDATES: usize = 32;
 pub struct Post {
     pub input: String,
     pub candidates: Vec<Candidate>,
+    pub created_detail: Option<CreatedDetailOffer>,
     /// Client budget for matching reads, bounded by the protocol's offer ceiling.
     pub max_reads: usize,
     /// Optional client deadline for all follow-up work after the write.
@@ -184,25 +188,40 @@ pub struct Candidate {
     pub path: Vec<String>,
     pub input: String,
     value: serde_json::Value,
+    pub(crate) derived: bool,
 }
 
 impl Candidate {
-    fn parse(index: usize, text: &str) -> Option<Self> {
+    fn parse(index: usize, text: &str, detail: &mut Option<CreatedDetailOffer>) -> Option<Self> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
         struct Descriptor<'a> {
             path: Vec<String>,
-            #[serde(borrow)]
-            input: &'a RawValue,
+            #[serde(default, borrow, deserialize_with = "present")]
+            input: Option<&'a RawValue>,
+            #[serde(default, borrow, deserialize_with = "present")]
+            from: Option<&'a RawValue>,
         }
         if !text.starts_with('{') {
             return None;
         }
-        let Descriptor { path, input } = serde_json::from_str(text).ok()?;
+        let Descriptor { path, input, from } = serde_json::from_str(text).ok()?;
         if path.is_empty() || path.iter().any(String::is_empty) {
             return None;
         }
-        let input = input.get().to_owned();
+        match (input, from) {
+            (Some(input), None) => Self::new(index, path, input.get().to_owned(), false),
+            (None, Some(from)) if detail.is_none() => {
+                if serde_json::from_str::<String>(from.get()).ok()? == "createdDetail" {
+                    *detail = Some(CreatedDetailOffer { index, path });
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn new(index: usize, path: Vec<String>, input: String, derived: bool) -> Option<Self> {
         let value = serde_json::from_str(&input).ok()?;
         if !unambiguous(&input, &value) {
             return None;
@@ -212,7 +231,55 @@ impl Candidate {
             path,
             input,
             value,
+            derived,
         })
+    }
+}
+
+/// A single named offer. It has no client-supplied input.
+#[derive(Debug)]
+pub struct CreatedDetailOffer {
+    index: usize,
+    path: Vec<String>,
+}
+
+impl CreatedDetailOffer {
+    /// Resolve once, after success. Keep the original order for deduplication and admission.
+    pub fn resolve<C>(
+        self,
+        procedure: &Procedure<C>,
+        response: &Response<Vec<u8>>,
+        hints: &[rspc_procedure::Invalidation],
+        candidates: &mut Vec<Candidate>,
+    ) {
+        let Some(map) = procedure.created_detail(&self.path) else {
+            return;
+        };
+        let Some(data) = crate::response::success_data(response) else {
+            return;
+        };
+        let mut bytes = vec![0; MAX_REFRESH_BYTES];
+        let mut writer = bytes.as_mut_slice();
+        if !map(data, &mut writer) {
+            return;
+        }
+        let len = MAX_REFRESH_BYTES - writer.len();
+        bytes.truncate(len);
+        let Ok(input) = String::from_utf8(bytes) else {
+            return;
+        };
+        if let Some(candidate) = Candidate::new(self.index, self.path, input, true) {
+            // Reject before deduplication so a family-only hint can still
+            // match an ordinary offer for the same query.
+            if !hints
+                .iter()
+                .any(|h| h.path == candidate.path && h.input.as_ref() == Some(&candidate.value))
+            {
+                return;
+            }
+            let at = candidates.partition_point(|c| c.index < self.index);
+            candidates.insert(at, candidate);
+        }
     }
 }
 
@@ -276,7 +343,7 @@ pub fn matching_candidates<'a>(
     candidates.iter().enumerate().filter_map(move |(i, c)| {
         let matches = hints
             .iter()
-            .any(|h| h.path == c.path && h.input.as_ref().is_none_or(|v| *v == c.value));
+            .any(|h| h.path == c.path && h.matches_input(&c.value));
         let duplicate = candidates[..i]
             .iter()
             .any(|prev| prev.path == c.path && prev.value == c.value);

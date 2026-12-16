@@ -70,7 +70,8 @@ pnpm --filter @rspc/examples-invalidation test:e2e
 
 The [test](examples/invalidation/todos.test.ts) starts a local Axum server,
 completes todo 1 and checks that it moves from the open list to the completed
-list. You should see one passing test. The server stops automatically.
+list. A second test moves a todo between projects and checks page refetches.
+Both servers stop automatically.
 
 <details>
 <summary><strong>How does the Rust query work?</strong></summary>
@@ -236,6 +237,56 @@ retains the current chunk and bounds incomplete frame data with
 undelivered items (a positive integer, default 1,024). Overflow discards
 the queue, cancels the subscription and raises `RspcTransportError`.
 Tauri separately limits [frames awaiting startup](PROTOCOL.md#tauri-ipc).
+
+<details>
+<summary><strong>Can queries declare which changes affect them?</strong></summary>
+
+When several mutations change the same data, give the change a Rust type.
+For a move, capture both the old and new buckets so both counts update,
+even if the destination was empty. Use `None` for the missing side of a
+creation or deletion.
+
+```rust
+use rspc::{query, Affected, Router};
+
+type Bucket = (u32, bool); // project ID and completion state
+struct TodoChanged {
+    id: u32,
+    before: Option<Bucket>,
+    after: Option<Bucket>,
+}
+
+let todos = Router::new()
+    .procedure("get", query(get).invalidated_by(|e: &TodoChanged| Affected::One(e.id)))
+    .procedure("count", query(count).invalidated_by(|e: &TodoChanged| {
+        Affected::Many(e.before.into_iter().chain(e.after).collect())
+    }))
+    .procedure("list", query(list).invalidated_by_all::<TodoChanged>());
+```
+
+Inside a mutation, prepare the hints before committing the write.
+
+```rust
+changes.emit(TodoChanged { id, before, after }).map_err(|e| e.to_string())?;
+```
+
+The router uses the final mounted paths and checks mapper outputs against
+each query's input before middleware transforms it. Events stay in Rust.
+Only successful writes send the usual exact and whole-query hints to the
+caller. Emitting an event runs no queries. It returns an error if no query
+subscribes or an input fails to serialize, and queues nothing for that event.
+
+Return `Affected::Many(vec![])` to skip a query or `Affected::All` to cover
+every input. For paginated lists, `invalidated_by_all` covers every page
+across all projects and needs no input serializer. Duplicate hints coalesce.
+If another event input would take the mutation past 64 distinct exact hints,
+rspc replaces that query's exact hints with one whole-query hint. Other paths
+stay covered. The usual response byte limit still applies.
+
+See the [Rust tests](rspc/tests/invalidation_events.rs) for nested routers
+and a query with an input transform.
+
+</details>
 
 ## Application errors
 

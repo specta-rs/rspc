@@ -193,6 +193,8 @@ pub struct Route<K, H: Handler<K, M>, M, C = <H as Handler<K, M>>::Context> {
     // Compose layers at registration. The initial identity closure is zero-sized.
     wrap: Wrap<K, H, M, C>,
     policy: rspc_procedure::ProcedurePolicy,
+    events: Vec<crate::invalidation::EventRegistration>,
+    created_detail: Option<crate::invalidation::CreatedDetail>,
     families: Vec<(TypeId, &'static str, Location<'static>)>,
 }
 
@@ -230,6 +232,8 @@ impl<K: 'static, H: Handler<K, M>, M, C: 'static> Route<K, H, M, C> {
                 layer.wrap(meta, inner)
             }),
             policy: self.policy,
+            events: self.events,
+            created_detail: self.created_detail,
             families: self.families,
         }
     }
@@ -269,8 +273,57 @@ impl<K: 'static, H: Handler<K, M>, M, C: 'static> Route<K, H, M, C> {
     }
 }
 
+impl<H: Handler<QueryKind, M>, M, C> Route<QueryKind, H, M, C> {
+    /// Map a mutation event to this query's public inputs. Chain for more events.
+    /// See [Invalidator::emit]. Exact inputs are visible to the calling client.
+    ///
+    /// ```compile_fail
+    /// async fn get(_: (), id: u32) -> Result<u32, String> { Ok(id) }
+    /// let _ = rspc::query(get).invalidated_by(|_: &bool| rspc::Affected::One("wrong"));
+    /// ```
+    pub fn invalidated_by<E: 'static>(
+        mut self,
+        map: impl Fn(&E) -> crate::Affected<H::Input> + Send + Sync + 'static,
+    ) -> Self
+    where
+        H::Input: serde::Serialize,
+    {
+        self.events.push(crate::invalidation::subscribe(map));
+        self
+    }
+
+    /// Invalidate all inputs on every event of type `E`, without serializing inputs.
+    pub fn invalidated_by_all<E: 'static>(mut self) -> Self {
+        self.events.push(crate::invalidation::subscribe_all::<E>());
+        self
+    }
+}
+
 impl<H: Handler<MutationKind, M>, M, C> Route<MutationKind, H, M, C> {
-    /// Declare a query to invalidate on success. Checked by [Router::compile].
+    /// Offer one `createdDetail` query derived from the serialized success result.
+    /// Both routes must enable single-flight and the write must emit the exact hint.
+    /// The mapping should be cheap and pure. A failed round trip skips the read.
+    ///
+    /// ```compile_fail
+    /// async fn get(_: (), id: u32) -> Result<u32, String> { Ok(id) }
+    /// async fn create(_: (), _: rspc::Invalidator) -> Result<String, String> { todo!() }
+    /// let _ = rspc::mutation(create).created_detail(get, |id| id.clone());
+    /// ```
+    #[track_caller]
+    pub fn created_detail<Q: ProcedureTarget<QueryKind, N>, N>(
+        mut self,
+        query: Q,
+        input: impl Fn(&Item<MutationKind, H, M>) -> Q::Input + Send + Sync + 'static,
+    ) -> Self
+    where
+        Item<MutationKind, H, M>: serde::de::DeserializeOwned,
+        Q::Input: serde::Serialize,
+    {
+        self.created_detail = Some(crate::invalidation::CreatedDetail::new(query, input));
+        self
+    }
+
+    /// Declare a query to invalidate on success. Checked by [Router::build].
     #[track_caller]
     pub fn invalidates_all<Q: ProcedureTarget<QueryKind, N>, N>(mut self, query: Q) -> Self {
         let target = query.into_ref();
@@ -311,7 +364,9 @@ where
         let mut erased = (builder.build)(H::Result::KIND, layers, wrapped);
         erased.policy = route.policy;
         erased.invalidates = H::HINTS || !route.families.is_empty();
+        erased.events = route.events;
         erased.families = route.families;
+        erased.created_detail = route.created_detail;
         // Captures and coerced fn pointers can share a type across different
         // values. They can still be mounted anonymously and called by path.
         if std::mem::size_of::<H>() == 0 {
@@ -326,6 +381,8 @@ fn route<K, H: Handler<K, M>, M>(handler: H) -> Route<K, H, M> {
         handler,
         wrap: Box::new(|_, next| next),
         policy: Default::default(),
+        events: Vec::new(),
+        created_detail: None,
         families: Vec::new(),
     }
 }

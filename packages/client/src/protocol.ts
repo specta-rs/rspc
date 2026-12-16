@@ -5,7 +5,12 @@ import {
 	RspcMiddlewareError,
 	RspcTransportError,
 } from "./error";
-import type { Invalidation, MutationResult, RefreshRequest } from "./types";
+import type {
+	CreatedDetailRequest,
+	Invalidation,
+	MutationResult,
+	RefreshRequest,
+} from "./types";
 export type Success = {
 	type: "ok";
 	data: unknown;
@@ -129,7 +134,43 @@ export function equalJson(a: unknown, b: unknown): boolean {
 	);
 }
 
-export type Offer = RefreshRequest & { slots: number[] };
+/** Undefined means widen cache invalidation, but decline inline refreshes. */
+export function matchesCollection(
+	key: unknown,
+	input: unknown,
+): boolean | undefined {
+	if (
+		!key ||
+		typeof key !== "object" ||
+		Array.isArray(key) ||
+		!input ||
+		typeof input !== "object" ||
+		Array.isArray(input)
+	)
+		return;
+	const fields = Object.entries(key);
+	if (!fields.length) return;
+	let matches = true;
+	for (const [field, expected] of fields) {
+		if (!Object.hasOwn(input, field)) return;
+		const actual = Reflect.get(input, field);
+		if (
+			typeof actual !== typeof expected ||
+			!(
+				typeof expected === "string" ||
+				typeof expected === "boolean" ||
+				(Number.isSafeInteger(expected) && Number.isSafeInteger(actual))
+			)
+		)
+			return;
+		if (expected !== actual) matches = false;
+	}
+	return matches;
+}
+
+export type Offer = (RefreshRequest | CreatedDetailRequest) & {
+	slots: number[];
+};
 
 export function mutationResult(
 	envelope: Success,
@@ -149,26 +190,36 @@ export function mutationResult(
 	}
 	const refreshed: { index: number; data: unknown }[] = [];
 	if (offers?.length && Array.isArray(envelope.refreshed)) {
-		const results = new Map<number, unknown>();
+		const results = new Map<
+			number,
+			{ data?: unknown; input?: unknown } | undefined
+		>();
 		for (const entry of envelope.refreshed) {
 			const index = entry?.index;
 			if (!Number.isInteger(index) || index < 0 || index >= offers.length)
 				continue;
 			// A repeated index invalidates every copy, even if one lacked data.
-			results.set(index, results.has(index) ? undefined : entry.data);
+			results.set(index, results.has(index) ? undefined : entry);
 		}
-		for (const [index, data] of results) {
+		for (const [index, entry] of results) {
 			const offer = offers[index];
+			if (!offer || entry?.data === undefined) continue;
+			const derived = "from" in offer;
+			if (derived !== Object.hasOwn(entry, "input")) continue;
+			const input = derived ? entry.input : offer.input;
 			if (
-				!offer ||
-				data === undefined ||
 				!invalidations.some(
 					(h) =>
 						equalJson(h.path, offer.path) &&
-						(!Object.hasOwn(h, "input") || equalJson(h.input, offer.input)),
+						(Object.hasOwn(h, "input")
+							? equalJson(h.input, input)
+							: !derived &&
+								(!Object.hasOwn(h, "collectionV1") ||
+									matchesCollection(h.collectionV1, input) === true)),
 				)
 			)
 				continue;
+			const data = derived ? { input, data: entry.data } : entry.data;
 			for (const slot of offer.slots) refreshed.push({ index: slot, data });
 		}
 	}

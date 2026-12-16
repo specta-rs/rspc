@@ -266,14 +266,29 @@ These technical names and technical verbs have fixed meanings in this document:
 - **INV-02** Each entry identifies one query. Its `path` is a nonempty array
   of nonempty router segments in order. A literal dot stays in its segment.
   An `input` value selects that exact JSON input, including `null`. Without
-  `input`, the entry selects all inputs for that query. The server MUST NOT
-  send credentials or context headers in a hint. It SHOULD combine duplicate
-  entries and omit exact inputs covered by a whole-query entry.
+  `input`, the entry selects all inputs unless narrowed by INV-04. The server
+  MUST NOT send credentials or context headers in a hint. It SHOULD combine
+  duplicate entries and omit exact inputs covered by a whole-query entry.
 - **INV-03** Clients MAY ignore hints. A client that uses them MUST restrict
   them to the calling API and matching cache identities. A hint grants no
   permission to read data. Each refetch is a new query with its own context.
   A malformed hint or a failed refresh MUST NOT turn a successful mutation
   into an error or cause the client to retry the mutation.
+- **INV-04** A server MAY narrow a family hint with `collectionV1`, a
+  nonempty object mapping top-level JSON input fields to strings, booleans
+  or integers in the range ±(2^53 − 1). Omit `input`. The segmented query
+  path names the family. For example, the following hint covers every
+  cursor in one list, even pages that previously returned no items.
+
+  ```json
+  {"path":["todos","list"],"collectionV1":{"project":"B","done":true}}
+  ```
+
+  Match all named fields by equality, ignoring extra input fields. If the
+  projection or any required field is unavailable or malformed, clients
+  MUST conservatively include that cache entry within INV-03's scope.
+  Older clients see an ordinary family hint. Rust deduplicates keys and
+  widens to the family above 32 distinct collection keys per path.
 
 ### Single-flight mutations
 
@@ -288,8 +303,9 @@ successful query data in the same response.
 {"type":"ok","data":null,"invalidations":[{"path":["todos","list"]}],"refreshed":[{"index":0,"data":[]}]}
 ```
 
-- **SFM-01** The client opts in by sending `refresh`. Each offer has a
-  segmented path (INV-02) and an explicit `input`. Credentials stay in HTTP
+- **SFM-01** The client opts in by sending `refresh`. Each ordinary offer has a
+  segmented path (INV-02) and an explicit `input`. SFM-06 defines an optional
+  named offer for a server-assigned input. Credentials stay in HTTP
   headers. Only a mutation with `refresh` MAY include `maxReads` (maximum
   matching reads to attempt) and `timeoutMs` (total optional read time in
   milliseconds after the write). Both are optional unsigned 64-bit JSON
@@ -305,7 +321,9 @@ successful query data in the same response.
 - **SFM-02** Run reads only after a successful mutation passes RES-02, its
   response including hints fits LIM-02, and mutation permits and supervision
   have ended. Both procedures MUST opt in. Require an INV-02 match on all
-  path segments and, for exact hints, the JSON input. Object member order
+  path segments and, for exact hints, the JSON input. For INV-04 require
+  a positive match on every projected field on both server and client.
+  Never use uncertain cache matches for inline data. Object member order
   has no effect. Missing members and explicit nulls differ. Skip ambiguous
   inputs and use only the first index of identical offers.
 - **SFM-03** Each read MUST be a query with a fresh context. Require every
@@ -336,6 +354,21 @@ successful query data in the same response.
   generated metadata explicitly identifies a non-invalidating mutation.
   Always honor received hints even if metadata is stale. Apply INV-03 to
   every match that did not receive data.
+- **SFM-06** The optional `createdDetail` extension uses one existing slot.
+  Only a client explicitly requesting a declared mutation-to-query mapping
+  sends `{"path":["todos","get"],"from":"createdDetail"}` in `refresh`.
+  No `input` or extra fields are allowed. Older servers skip this offer.
+  Consider only the first well-formed named offer within SFM-01. Its path
+  MUST match the registered target. After SFM-02 success, derive the query
+  input from the public mutation data using the server mapping. Skip on
+  conversion failure, ambiguity, more than 8192 UTF-8 bytes of derived JSON,
+  or absence of an **exact** emitted hint for that path and input. A family
+  hint never suffices. Apply ordinary deduplication in offer order and all
+  SFM-03 admission checks. Only this slot includes the resolved `input`,
+  for example `{"index":0,"input":7,"data":{"id":7,"done":false}}`.
+  Charge the full slot to SFM-04. The client MUST verify this input against
+  the exact hint for the offered path and expose it with the value to the
+  imperative caller. Do not populate a cache entry from this slot.
 
 ## 6. Subscription responses (SSE)
 

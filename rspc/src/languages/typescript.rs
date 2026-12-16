@@ -453,6 +453,7 @@ struct RuntimeMetadata<'a> {
     queries: Vec<Vec<&'a str>>,
     mutations: Vec<Vec<&'a str>>,
     non_invalidating: Vec<Vec<&'a str>>,
+    created_details: Vec<(Vec<&'a str>, &'a [String])>,
 }
 
 impl<'a> RuntimeMetadata<'a> {
@@ -470,6 +471,9 @@ impl<'a> RuntimeMetadata<'a> {
                         .map(|h| (h.key, h.required))
                         .collect(),
                 ));
+            }
+            if let Some(detail) = &ty.created_detail {
+                metadata.created_details.push((path.to_vec(), detail));
             }
             match ty.kind {
                 ProcedureKind::Mutation if !ty.invalidates => {
@@ -520,6 +524,9 @@ impl<'a> RuntimeMetadata<'a> {
             json!(self.queries),
             json!(self.mutations)
         );
+        if !self.created_details.is_empty() {
+            *out += &format!(", createdDetails: {}", json!(self.created_details));
+        }
         if !self.non_invalidating.is_empty() {
             *out += &format!(
                 ", nonInvalidatingMutations: {}",
@@ -589,6 +596,13 @@ fn generate_bindings(
 
                     *out += ", error: ";
                     *out += &error;
+
+                    if let Some(path) = &procedure_type.created_detail {
+                        *out += ", createdDetail: Procedures";
+                        for segment in path {
+                            *out += &format!("[{}]", json!(segment));
+                        }
+                    }
 
                     if !procedure_type.context_headers.is_empty() {
                         *out += ", context: { ";

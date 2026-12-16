@@ -50,6 +50,7 @@ pub(crate) type SetupHook = Box<dyn FnOnce(&mut State, ProcedureMeta)>;
 #[derive(Clone)]
 pub(crate) struct ProcedureType {
     pub(crate) single_flight: bool,
+    pub(crate) created_detail: Option<Vec<String>>,
     pub(crate) invalidates: bool,
     pub(crate) invalidates_all: Vec<Vec<String>>,
     pub(crate) kind: ProcedureKind,
@@ -94,6 +95,8 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                 kind,
                 factory: None,
                 invalidates: false,
+                events: Vec::new(),
+                created_detail: None,
                 families: Vec::new(),
                 setup: layers.setup,
                 location,
@@ -211,7 +214,44 @@ impl<C, I, O, E, K> From<Procedure<C, I, O, E, K>> for ErasedProcedure<C> {
     }
 }
 
+impl<C, I, O, E> crate::Query<C, I, O, E> {
+    /// Like [crate::Route::invalidated_by], using the input before middleware transforms.
+    pub fn invalidated_by<Event: 'static>(
+        mut self,
+        map: impl Fn(&Event) -> crate::Affected<I> + Send + Sync + 'static,
+    ) -> Self
+    where
+        I: serde::Serialize,
+    {
+        self.erased.events.push(crate::invalidation::subscribe(map));
+        self
+    }
+
+    /// Like [crate::Route::invalidated_by_all], without requiring serializable inputs.
+    pub fn invalidated_by_all<Event: 'static>(mut self) -> Self {
+        self.erased
+            .events
+            .push(crate::invalidation::subscribe_all::<Event>());
+        self
+    }
+}
+
 impl<C: 'static, I, O, E> crate::Mutation<C, I, O, E> {
+    /// Offer a typed read after creation. See [crate::Route::created_detail].
+    #[track_caller]
+    pub fn created_detail<Q: crate::ProcedureTarget<crate::QueryKind, M>, M>(
+        mut self,
+        query: Q,
+        input: impl Fn(&O) -> Q::Input + Send + Sync + 'static,
+    ) -> Self
+    where
+        O: serde::de::DeserializeOwned,
+        Q::Input: serde::Serialize,
+    {
+        self.erased.created_detail = Some(crate::invalidation::CreatedDetail::new(query, input));
+        self
+    }
+
     /// Invalidate every input of a named query on success. Chain for more targets.
     /// The router resolves and validates the target after nesting and merging.
     /// Use [`crate::Invalidator`] for conditional or exact-input hints.

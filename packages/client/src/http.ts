@@ -143,25 +143,34 @@ function prepareOffers(
 	let remaining =
 		Math.min(8192, available) - ',"refresh":[]'.length - limit.length;
 	if (!(remaining > 0)) return;
-	refresh.forEach(({ path, input }, slot) => {
+	refresh.forEach((request, slot) => {
+		const { path } = request;
 		try {
-			const raw = JSON.stringify(input ?? null);
-			if (raw === undefined || raw.length > 8192) return;
-			const value: unknown = JSON.parse(raw);
+			const derived = "from" in request;
+			const raw = derived ? undefined : JSON.stringify(request.input ?? null);
+			if (!derived && (raw === undefined || raw.length > 8192)) return;
+			const value: unknown = raw === undefined ? undefined : JSON.parse(raw);
 			const same = offers.find(
-				(o) => equalJson(o.path, path) && equalJson(o.input, value),
+				(o) =>
+					equalJson(o.path, path) &&
+					("from" in o ? derived : !derived && equalJson(o.input, value)),
 			);
 			if (same) {
 				same.slots.push(slot);
 				return;
 			}
 			if (offers.length >= count) return;
-			const item = `{"path":${JSON.stringify(path)},"input":${raw}}`;
+			const field = derived ? '"from":"createdDetail"' : `"input":${raw}`;
+			const item = `{"path":${JSON.stringify(path)},${field}}`;
 			const bytes = encoder.encode(item).length + (items.length ? 1 : 0);
 			if (bytes > remaining) return;
 			remaining -= bytes;
 			items.push(item);
-			offers.push({ path, input: value, slots: [slot] });
+			offers.push(
+				derived
+					? { path, from: "createdDetail", slots: [slot] }
+					: { path, input: value, slots: [slot] },
+			);
 		} catch {
 			// Optional, unserializable inputs cannot fail the write.
 		}

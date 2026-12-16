@@ -31,7 +31,7 @@ export type WireCodec<T, Wire extends Json = Json> = {
 type Decoder<T> = Pick<WireCodec<T>, "decode">;
 
 export type ProcedureCodec<P extends Procedure> = {
-	input?: Pick<WireCodec<P["input"]>, "encode">;
+	input?: Pick<WireCodec<P["input"]>, "encode"> & Partial<Decoder<P["input"]>>;
 	output?: Decoder<P["output"]>;
 	error?: Decoder<P["error"]>;
 	middlewareError?: Decoder<inferProcedureMiddlewareError<P>>;

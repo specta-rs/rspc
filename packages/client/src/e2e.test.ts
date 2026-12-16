@@ -38,11 +38,29 @@ async function expectStreamDropped(
 describe("E2E: @rspc/client against real rspc-axum server", () => {
 	it("round trips canonical wide IDs through Serde, exact hints and optional reads", async () => {
 		type Id<K> = { kind: K; input: bigint; output: bigint; error: never };
-		type Routes = { wide: { get: Id<"query">; write: Id<"mutation"> } };
+		type Routes = {
+			wide: {
+				get: Id<"query">;
+				write: Id<"mutation"> & { createdDetail: Id<"query"> };
+			};
+		};
 		const transport = httpTransport({ url: server.url });
 		const id = { input: u64, output: u64 };
 		const { wide } = createClient<Routes>({
 			transport,
+			manifest: {
+				schemaVersion: 1,
+				operations: [
+					{ kind: "query", path: ["wide", "get"], singleFlight: true },
+					{
+						kind: "mutation",
+						path: ["wide", "write"],
+						invalidates: true,
+						singleFlight: true,
+						createdDetail: ["wide", "get"],
+					},
+				],
+			},
 			codecs: { wide: { get: id, write: id } },
 		});
 		for (const value of [0n, 9007199254740993n, 18446744073709551615n]) {
@@ -53,6 +71,12 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
 				data: value,
 				invalidations: [{ path: ["wide", "get"], input: String(value) }],
 				refreshed: [value],
+			});
+			expect(
+				await wide.write.outcome(value, { refresh: ["createdDetail"] }),
+			).toMatchObject({
+				write: "acknowledged",
+				result: { data: value, refreshed: [{ input: value, data: value }] },
 			});
 		}
 		for (const invalid of [

@@ -3,9 +3,11 @@ name = "example-invalidation"
 version = "0.0.0"
 edition = "2021"
 publish = false
+default-run = "example-invalidation"
 
 [dependencies]
 axum = "0.8"
+futures-util = { workspace = true }
 rspc = { path = "../../rspc", features = ["typescript"] }
 rspc-axum = { path = "../../integrations/axum" }
 serde = { workspace = true, features = ["derive"] }

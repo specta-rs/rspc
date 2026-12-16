@@ -979,6 +979,7 @@ fn mutation_hints_include_explicit_null_and_obey_the_final_envelope_limit() {
             UnaryCollector::with_response_limit(limit).with_invalidations(Some(queue.clone()));
         queue.push(rspc_procedure::Invalidation {
             path: vec!["me".into(), "profile".into()],
+            collection: None,
             input: Some(Value::Null),
         });
         let mut data = "updated";
@@ -1078,6 +1079,7 @@ fn sfm_02_matching_preserves_exact_input_shapes() {
             &post.candidates,
             &[Invalidation {
                 path: vec!["list".into()],
+                collection: None,
                 input,
             }],
         )

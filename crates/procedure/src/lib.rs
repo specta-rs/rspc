@@ -41,7 +41,8 @@ pub use invalidation::{Invalidation, Invalidations};
 pub use kind::ProcedureKind;
 pub use logger::{CallEvent, CallObserver, CallOutcome};
 pub use procedure::{
-    ConcurrencyLimit, ConcurrencyLimiter, ConcurrencyPermit, Procedure, ProcedurePolicy,
+    ConcurrencyLimit, ConcurrencyLimiter, ConcurrencyPermit, DetailInput, Procedure,
+    ProcedurePolicy,
 };
 pub use procedures::Procedures;
 pub use state::State;

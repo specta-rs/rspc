@@ -2472,6 +2472,97 @@ mod single_flight {
     }
 
     #[tokio::test]
+    async fn event_hints_select_only_matching_offers_and_survive_refresh() {
+        struct Changed(u32);
+        async fn edit(_: Root, id: u32, changes: rspc::Invalidator) -> Result<(), String> {
+            changes.emit(Changed(id)).map_err(|e| e.to_string())
+        }
+
+        let (procedures, _) = Router::new()
+            .single_flight(true)
+            .procedure(
+                "read.list",
+                read().invalidated_by(|e: &Changed| rspc::Affected::One(e.0)),
+            )
+            .mutation("edit", edit)
+            .build()
+            .unwrap();
+        let state = Arc::new(State::default());
+        let factory = state.clone();
+        let app = Endpoint::new(procedures, move |()| root(&factory))
+            .single_flight(SingleFlight::new())
+            .mount("/rpc");
+        let addr = serve(app).await;
+        let post = json!({"input":5,"refresh":[offer(6),offer(5)]});
+        let response = post_envelope(addr, "/rpc/edit", &post.to_string()).await;
+        assert_eq!(
+            response.json(),
+            json!({
+                "type":"ok", "data":null, "invalidations":[offer(5)],
+                "refreshed":[{"index":1,"data":"result 5"}]
+            })
+        );
+        assert_eq!(state.reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn created_detail_requires_an_exact_hint_and_preserves_every_write() {
+        let state = Arc::new(State::default());
+        let next = AtomicUsize::new(1);
+        let create = move |_: Root, changes: rspc::Invalidator| {
+            let id = next.fetch_add(1, Ordering::SeqCst) as u32;
+            async move {
+                match id {
+                    6 => changes.invalidate_all(read).unwrap(),
+                    7 => changes.invalidate(read, 17).unwrap(),
+                    _ => changes.invalidate(read, id).unwrap(),
+                }
+                Ok::<_, String>(id)
+            }
+        };
+        let procedures = Router::new()
+            .single_flight(true)
+            .register("read.list", read)
+            .procedure(
+                "create",
+                rspc::mutation(create).created_detail(read, |id| *id),
+            )
+            .build()
+            .unwrap()
+            .0;
+        let factory = state.clone();
+        let limit = r#","refreshed":[{"index":1,"input":5,"data":"result 5"}]"#.len();
+        let app = Endpoint::new(procedures, move |()| root(&factory))
+            .single_flight(SingleFlight::new().response_limit(limit))
+            .mount("/rpc");
+        let addr = serve(app).await;
+        let detail = json!({"path":["read.list"],"from":"createdDetail"});
+        for id in 1..=10 {
+            let refresh = match id {
+                8 => json!([{"path":["read","list"],"from":"createdDetail"}]),
+                9 => json!([{"path":["read.list"],"from":"createdDetail","input":9}]),
+                _ => json!([null, detail, detail]),
+            };
+            let post = json!({"input":null,"refresh":refresh,"timeoutMs":25});
+            let res = post_envelope(addr, "/rpc/create", &post.to_string()).await;
+            assert_eq!(res.status, 200);
+            let hint = match id {
+                6 => json!({"path":["read.list"]}),
+                7 => json!({"path":["read.list"],"input":17}),
+                _ => offer(id),
+            };
+            let mut expected = json!({"type":"ok","data":id,"invalidations":[hint]});
+            // 1–4 deny, panic, exceed the query limit, or time out. 5 fits
+            // exactly. 6–9 never dispatch. 10 exceeds the shared slot budget.
+            if id == 5 {
+                expected["refreshed"] = json!([{"index":1,"input":5,"data":"result 5"}]);
+            }
+            assert_eq!(res.json(), expected);
+        }
+        assert_eq!(state.reads.load(Ordering::SeqCst), 6);
+    }
+
+    #[tokio::test]
     async fn ambiguous_candidates_are_ignored_and_do_not_consume_read_slots() {
         let (addr, state) = server(true, SingleFlight::new(), rspc_axum::DEFAULT_BODY_LIMIT).await;
         let post = r#"{"input":5,"refresh":[
@@ -2771,10 +2862,10 @@ async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
         Ok(name)
     }
 
-    async fn write(_: Identity, changes: rspc::Invalidator) -> Result<(), String> {
+    async fn write(_: Identity, changes: rspc::Invalidator) -> Result<u32, String> {
         changes.invalidate(protected, None).unwrap();
         changes.invalidate(protected, Some(1)).unwrap();
-        Ok(())
+        Ok(1)
     }
 
     let read_access = Layer::<Identity, String, Account, String>::map(|ctx, account| async move {
@@ -2792,10 +2883,17 @@ async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
     let (procedures, _) = Router::new()
         .single_flight(true)
         .procedure("protected", rspc::query(protected).with(read_access))
-        .procedure("write", rspc::mutation(write).with(write_access))
-        .mutation("unscoped", |ctx, changes: rspc::Invalidator| {
-            write(ctx, changes)
-        })
+        .procedure(
+            "write",
+            rspc::mutation(write)
+                .created_detail(protected, |id| Some(*id))
+                .with(write_access),
+        )
+        .procedure(
+            "unscoped",
+            rspc::mutation(|ctx, changes: rspc::Invalidator| write(ctx, changes))
+                .created_detail(protected, |id| Some(*id)),
+        )
         .build()
         .unwrap();
     let extractions = Arc::new(AtomicUsize::new(0));
@@ -2817,7 +2915,7 @@ async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
     .mount_with_shutdown("/rpc");
     let addr = serve(app).await;
     let request = |path: &str, role: &str, user: &str| {
-        let body = r#"{"input":null,"refresh":[{"path":["protected"],"input":2},{"path":["protected"],"input":null},{"path":["protected"],"input":1}]}"#;
+        let body = r#"{"input":null,"refresh":[{"path":["protected"],"input":2},{"path":["protected"],"input":null},{"path":["protected"],"from":"createdDetail"}]}"#;
         format!("POST /rpc/{path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Account: {role}\r\nCookie: demo={user}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())
     };
     for (path, role, user, allowed) in [
@@ -2839,9 +2937,8 @@ async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
         if allowed {
             let reads = body["refreshed"].as_array().unwrap();
             assert_eq!(reads.len(), 2);
-            for index in [1, 2] {
-                assert!(reads.contains(&json!({"index":index,"data":format!("demo={user}")})));
-            }
+            assert!(reads.contains(&json!({"index":1,"data":format!("demo={user}")})));
+            assert!(reads.contains(&json!({"index":2,"input":1,"data":format!("demo={user}")})));
         } else {
             assert!(body.get("refreshed").is_none());
         }

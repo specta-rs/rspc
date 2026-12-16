@@ -36,6 +36,8 @@ pub struct ProcedureInfo {
     pub invalidates: bool,
     /// Query families always invalidated on success. Dynamic hints are additional.
     pub invalidates_all: Vec<Vec<String>>,
+    /// Query selected for an optional read using the assigned ID.
+    pub created_detail: Option<Vec<String>>,
     /// Rust source location where the procedure builder was constructed (`#[track_caller]`).
     pub location: Location<'static>,
 }
@@ -71,6 +73,7 @@ impl Types {
                 single_flight: ty.single_flight,
                 invalidates: ty.invalidates,
                 invalidates_all: ty.invalidates_all.clone(),
+                created_detail: ty.created_detail.clone(),
                 kind: ty.kind,
                 input: ty.input.clone(),
                 output: ty.output.clone(),

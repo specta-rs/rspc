@@ -5,7 +5,7 @@
 	"type": "module",
 	"scripts": {
 		"typecheck": "tsc --noEmit",
-		"test:e2e": "vitest run todos.test.ts"
+		"test:e2e": "vitest run todos.test.ts collections.test.ts live.test.ts"
 	},
 	"dependencies": {
 		"@rspc/client": "workspace:*",

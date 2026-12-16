@@ -59,6 +59,9 @@ impl OperationManifest {
             }
             if op.kind == ProcedureKind::Mutation {
                 descriptor["invalidates"] = op.invalidates.into();
+                if let Some(path) = &op.created_detail {
+                    descriptor["createdDetail"] = json!(path);
+                }
                 if !op.invalidates_all.is_empty() {
                     descriptor["invalidatesAll"] = json!(op.invalidates_all);
                 }

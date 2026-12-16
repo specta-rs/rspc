@@ -32,6 +32,19 @@ async fn list(todos: Todos, done: bool) -> Result<Vec<Todo>, String> {
         .collect())
 }
 
+#[derive(serde::Serialize, serde::Deserialize, specta::Type)]
+struct Created {
+    id: u32,
+}
+
+async fn create(todos: Todos, changes: Invalidator) -> Result<Created, String> {
+    let mut todos = todos.write().await;
+    let id = todos.last().map_or(1, |todo| todo.id + 1);
+    changes.invalidate(get, id).map_err(|e| e.to_string())?;
+    todos.push(Todo { id, done: false });
+    Ok(Created { id })
+}
+
 async fn complete(todos: Todos, id: u32, changes: Invalidator) -> Result<(), String> {
     let mut todos = todos.write().await;
     let todo = todos
@@ -50,6 +63,12 @@ async fn main() {
         .single_flight(true)
         .query("get", get)
         .query("list", list)
+        .procedure(
+            "create",
+            mutation(create)
+                .created_detail(get, |created| created.id)
+                .invalidates_all(list),
+        )
         .procedure("complete", mutation(complete).invalidates_all(list));
     let (procedures, types) = Router::new().nest("todos", router).build().unwrap();
     rspc::Typescript::default()

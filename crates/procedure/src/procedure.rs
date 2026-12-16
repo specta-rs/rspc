@@ -144,12 +144,16 @@ impl ProcedurePolicy {
 type ProcedureHandler<TCtx> =
     Arc<dyn Fn(TCtx, DynInput, ParsedContextHeaders) -> ProcedureStream + Send + Sync>;
 
+/// Maps the public success data to a query input using the driver's bounded writer.
+pub type DetailInput = dyn Fn(&str, &mut dyn std::io::Write) -> bool + Send + Sync;
+
 /// A single type-erased operation that the server can execute.
 pub struct Procedure<TCtx> {
     kind: ProcedureKind,
     policy: ProcedurePolicy,
     context_headers: Arc<[RegisteredContextHeader]>,
     handler: ProcedureHandler<TCtx>,
+    created_detail: Option<Arc<(Vec<String>, Box<DetailInput>)>>,
 
     #[cfg(debug_assertions)]
     handler_name: &'static str,
@@ -176,9 +180,22 @@ impl<TCtx> Procedure<TCtx> {
             policy: ProcedurePolicy::default(),
             context_headers: Arc::from(context_headers),
             handler: Arc::new(handler),
+            created_detail: None,
             #[cfg(debug_assertions)]
             handler_name: type_name::<F>(),
         }
+    }
+
+    /// Bind one read-after-create target after router nesting.
+    pub fn with_created_detail(mut self, path: Vec<String>, input: Box<DetailInput>) -> Self {
+        self.created_detail = Some(Arc::new((path, input)));
+        self
+    }
+
+    /// Only a declared target may derive input from the serialized mutation result.
+    pub fn created_detail(&self, path: &[String]) -> Option<&DetailInput> {
+        let (target, input) = self.created_detail.as_deref()?;
+        (target == path).then_some(input.as_ref())
     }
 
     pub fn kind(&self) -> ProcedureKind {
@@ -305,6 +322,7 @@ impl<TCtx> Clone for Procedure<TCtx> {
             policy: self.policy.clone(),
             context_headers: Arc::clone(&self.context_headers),
             handler: self.handler.clone(),
+            created_detail: self.created_detail.clone(),
             #[cfg(debug_assertions)]
             handler_name: self.handler_name,
         }

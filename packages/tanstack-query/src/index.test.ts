@@ -37,6 +37,7 @@ import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { effectScope, nextTick, shallowRef } from "vue";
 import {
 	type CreateTanstackQueryUtilsOptions,
+	createChangeFeed,
 	createTanstackQueryUtils,
 } from "./index";
 
@@ -1432,6 +1433,87 @@ describe("server-directed invalidation", () => {
 		);
 	});
 
+	it("checks later pages and widens missing projections after hydration", async () => {
+		const api = createTanstackQueryUtils(
+			testClient(
+				reply(true, [
+					{ path: ["anyInput"], collectionV1: { project: "B", done: true } },
+					{ path: ["anyInput"], input: { project: "C", done: true } },
+				]),
+			),
+		);
+		const mutate = (cache: QueryClient) =>
+			new MutationObserver(cache, api.users.reset.mutationOptions()).mutate(
+				undefined,
+			);
+		const cache = freshCache();
+		const pager = (next: string) =>
+			api.anyInput.infiniteQueryOptions({
+				input: (cursor: number) => ({
+					project: cursor ? next : "A",
+					done: true,
+					cursor,
+					next,
+				}),
+				initialPageParam: 0,
+				getNextPageParam: () => 1,
+			});
+		const mixed = pager("B");
+		const unrelated = pager("D");
+		for (const opts of [mixed, unrelated])
+			await cache.fetchInfiniteQuery({ ...opts, pages: 2 });
+		const restored = freshCache();
+		hydrate(restored, JSON.parse(JSON.stringify(dehydrate(cache))));
+		await mutate(cache);
+		expect(cache.getQueryState(mixed.queryKey)?.isInvalidated).toBe(true);
+		expect(cache.getQueryState(unrelated.queryKey)?.isInvalidated).toBe(false);
+		const key = (project: string, done?: boolean) =>
+			api.anyInput.queryKey({ input: { project, done } });
+		await checkInvalidation(
+			restored,
+			[key("A"), key("C", true)],
+			[key("A", true)],
+			() => mutate(restored),
+		);
+		expect(restored.getQueryState(unrelated.queryKey)?.isInvalidated).toBe(
+			true,
+		);
+	});
+
+	it("replaces a pending infinite read even without page metadata", async () => {
+		const pending = Promise.withResolvers<Response>();
+		let reads = 0;
+		const api = createTanstackQueryUtils(
+			testClient(async (url) => {
+				if (url.endsWith("/users.reset"))
+					return jsonResponse({
+						type: "ok",
+						data: true,
+						invalidations: [
+							{ path: ["anyInput"], collectionV1: { project: "B" } },
+						],
+					});
+				return ++reads === 1
+					? pending.promise
+					: jsonResponse({ type: "ok", data: "fresh" });
+			}),
+		);
+		const cache = freshCache();
+		const loader = cache.fetchInfiniteQuery(
+			api.anyInput.infiniteQueryOptions({
+				input: (cursor: number) => ({ cursor, project: "A" }),
+				initialPageParam: 0,
+				getNextPageParam: () => undefined,
+			}),
+		);
+		await vi.waitFor(() => expect(reads).toBe(1));
+		await new MutationObserver(cache, api.users.reset.mutationOptions()).mutate(
+			undefined,
+		);
+		pending.resolve(jsonResponse({ type: "ok", data: "old" }));
+		expect((await loader).pages).toEqual(["fresh"]);
+	});
+
 	it("matches public and same-user queries and skips missing or different identities", async () => {
 		const client = createClient<ContextTestProcedures>({
 			contextHeaders: testContextHeaders,
@@ -1439,7 +1521,7 @@ describe("server-directed invalidation", () => {
 				url: "/rspc",
 				fetch: reply("saved", [
 					{ path: ["publicInfo"] },
-					{ path: ["ctx", "feed"] },
+					{ path: ["ctx", "feed"], collectionV1: { cursor: "first" } },
 					{ path: ["ctx", "profile"] },
 				]),
 			}),
@@ -1449,7 +1531,7 @@ describe("server-directed invalidation", () => {
 		const auth = contextHeader("auth", "alice");
 		const feed = (user: typeof auth) =>
 			rspc.ctx.feed.queryKey({
-				input: { cursor: null },
+				input: { cursor: "first" },
 				context: { auth: user },
 			});
 		const stale = [rspc.publicInfo.queryKey(), feed(auth)];
@@ -1528,8 +1610,83 @@ describe("single-flight cache reconciliation", () => {
 				cache,
 				api.newsletter.subscribe.mutationOptions(),
 			).mutate({ input: { email: "user@example.org" } });
-		return { writes, cache, key, stop, write, subscribe };
+		return { writes, cache, key, stop, write, subscribe, api };
 	}
+
+	it.each(["deadline", "remote"])(
+		"supersedes a delayed inline result on %s",
+		async (cause) => {
+			const { writes, cache, key, stop, api } = setup();
+			const feed = createChangeFeed(cache, {
+				paths: [["version"]],
+				receiptTimeoutMs: cause === "deadline" ? 0 : 1000,
+			});
+			await feed.receive({ type: "ready", revision: 0 });
+			const write = new MutationObserver(
+				cache,
+				api.users.reset.mutationOptions({
+					correlate: () => feed.expect("local"),
+				}),
+			).mutate();
+			await vi.waitFor(() => expect(writes).toHaveLength(1));
+			expect(writes[0]?.body.refresh).toHaveLength(1);
+			const changes = [{ path: ["version"] }];
+			const echo = feed.receive({
+				type: "change",
+				revision: 1,
+				id: "local",
+				changes,
+			});
+			if (cause === "deadline") await echo;
+			else await feed.receive({ type: "change", revision: 2, changes });
+			expect(cache.getQueryData(key)).toBe("refetch-2");
+			writes[0]?.finish(reply("older snapshot"));
+			await Promise.all([write, echo]);
+			expect(cache.getQueryData(key)).toBe("refetch-3");
+			stop();
+			feed.close();
+			cache.clear();
+		},
+	);
+
+	it("suppresses only entries covered by a receipt in the feed scope", async () => {
+		const { writes, cache, key, stop, api } = setup();
+		const feed = createChangeFeed(cache, {
+			paths: [["version"], ["users", "get"]],
+		});
+		await feed.receive({ type: "ready", revision: 0 });
+		const extra = api.users.get.queryKey({ input: { id: 1 } });
+		const outside = api.users.list.queryKey({
+			input: { limit: 1, cursor: null },
+		});
+		cache.setQueryData(extra, { id: 1, name: "old" });
+		cache.setQueryData(outside, { items: [], nextCursor: null });
+		const write = new MutationObserver(
+			cache,
+			api.users.reset.mutationOptions({
+				correlate: () => feed.expect("local"),
+			}),
+		).mutate();
+		await vi.waitFor(() => expect(writes).toHaveLength(1));
+		writes[0]?.finish(reply("fresh"));
+		await write;
+		await feed.receive({
+			type: "change",
+			revision: 1,
+			id: "local",
+			changes: [
+				{ path: ["version"] },
+				{ path: ["users", "get"] },
+				{ path: ["users", "list"] },
+			],
+		});
+		expect(cache.getQueryData(key)).toBe("fresh");
+		expect(cache.getQueryState(extra)?.isInvalidated).toBe(true);
+		expect(cache.getQueryState(outside)?.isInvalidated).toBe(false);
+		stop();
+		feed.close();
+		cache.clear();
+	});
 
 	it("requires both manifest and adapter consent and keeps ordinary refetches", async () => {
 		for (const [metadata, policy, inline] of [

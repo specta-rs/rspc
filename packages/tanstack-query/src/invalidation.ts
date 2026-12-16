@@ -3,11 +3,13 @@ import {
 	type ClientRuntime,
 	extractContextIds,
 	type Invalidation,
+	matchesCollection,
 	type RefreshRequest,
 	type SingleFlightOptions,
 } from "@rspc/client";
 import {
 	hashKey,
+	type InfiniteData,
 	type Query,
 	type QueryClient,
 	type QueryFilters,
@@ -15,25 +17,55 @@ import {
 
 type Ids = Record<string, string | null>;
 
+// A pager may vary more than its cursor. Check every retained page, even
+// when its result was empty. Hydration can leave us without the input builder.
+export const pageInputs = new WeakMap<object, (param: unknown) => unknown>();
+
+function matchesPages(query: Query, matches: (input: unknown) => boolean) {
+	const build = pageInputs.get(query.options.queryFn as object);
+	const data = query.state.data as InfiniteData<unknown> | undefined;
+	if (
+		!build ||
+		query.state.fetchStatus !== "idle" ||
+		!data?.pageParams?.length ||
+		data.pageParams.length !== data.pages?.length
+	)
+		return true;
+	try {
+		return data.pageParams.some((param) => matches(build(param)));
+	} catch {
+		return true;
+	}
+}
+
 // Keep segment boundaries, including literal dots. TanStack's partial key
 // matcher would treat {id: 1} as a match for {id: 1, page: 2}.
-function hintPredicate(
+export function hintPredicate(
 	baseKey: readonly unknown[],
 	ids: Ids | undefined,
 	hints: readonly Invalidation[],
 ): (query: Query) => boolean {
-	const targets = new Map<string, Set<string> | "all">();
+	type Target = { exact: Set<string>; collections: unknown[] };
+	const targets = new Map<string, Target | "all">();
 	for (const hint of hints) {
 		const path = hashKey([...baseKey, ...hint.path]);
-		const inputs = targets.get(path) ?? new Set<string>();
-		if (inputs === "all") continue;
-		targets.set(
-			path,
-			Object.hasOwn(hint, "input") ? inputs.add(hashKey([hint.input])) : "all",
-		);
+		const target = targets.get(path) ?? {
+			exact: new Set<string>(),
+			collections: [],
+		};
+		if (target === "all") continue;
+		if (Object.hasOwn(hint, "input")) target.exact.add(hashKey([hint.input]));
+		else if (Object.hasOwn(hint, "collectionV1"))
+			target.collections.push(hint.collectionV1);
+		else {
+			targets.set(path, "all");
+			continue;
+		}
+		targets.set(path, target);
 	}
 
-	return ({ queryKey }) => {
+	return (query) => {
+		const { queryKey } = query;
 		const meta = queryKey.at(-1) as
 			| { type?: string; skipped?: boolean; input?: unknown; context?: Ids }
 			| undefined;
@@ -54,10 +86,18 @@ function hintPredicate(
 			)
 		)
 			return false;
-		return (
-			inputs === "all" ||
-			(meta.type === "query" && inputs.has(hashKey([meta.input ?? null])))
-		);
+		if (inputs === "all") return true;
+		if (
+			meta.type === "query" &&
+			inputs.exact.has(hashKey([meta.input ?? null]))
+		)
+			return true;
+		if (!inputs.collections.length) return false;
+		const matches = (input: unknown) =>
+			inputs.collections.some((key) => matchesCollection(key, input) !== false);
+		return meta.type === "query"
+			? matches(meta.input)
+			: matchesPages(query, matches);
 	};
 }
 
@@ -149,7 +189,7 @@ function isPaused(query: Query) {
 	return query.state.fetchStatus === "paused";
 }
 
-function report(error: unknown) {
+export function report(error: unknown) {
 	try {
 		const host = globalThis as { reportError?: (error: unknown) => void };
 		if (typeof host.reportError === "function") host.reportError(error);
@@ -157,6 +197,40 @@ function report(error: unknown) {
 	} catch {
 		// Throwing here would let TanStack retry a write that already succeeded.
 	}
+}
+
+export async function reconcile(
+	client: QueryClient,
+	matches: (query: Query) => boolean,
+	applied = new Set<Query>(),
+) {
+	const filters: QueryFilters = {
+		predicate: (q) => !applied.has(q) && matches(q),
+	};
+	// A loader awaiting fetchQuery must follow the replacement. TanStack
+	// forwards silent cancellation only if the new fetch starts synchronously.
+	const cache = client.getQueryCache();
+	const pending: Promise<unknown>[] = [];
+	for (const query of cache.findAll(filters)) {
+		if (query.state.fetchStatus !== "fetching") continue;
+		if (query.getObserversCount() && (query.isDisabled() || query.isStatic())) {
+			void query.cancel({ revert: true });
+			continue;
+		}
+		void query.cancel({ silent: true, revert: true });
+		query.invalidate();
+		if (cache.get(query.queryHash) !== query) continue;
+		applied.add(query);
+		const refreshed = query.fetch().catch(() => undefined);
+		if (!isPaused(query)) pending.push(refreshed);
+	}
+	await Promise.all([...pending, client.invalidateQueries(filters)]);
+}
+
+export interface ChangeReceipt {
+	client: QueryClient;
+	scope: string;
+	finish: (covered?: WeakSet<Query>) => void;
 }
 
 /** Only generated, explicitly non-invalidating mutations may skip overlap tracking. */
@@ -168,9 +242,21 @@ export async function executeMutation(
 	path: readonly string[],
 	input: unknown,
 	call?: CallOptions,
+	correlate?: () => ChangeReceipt,
 ) {
 	const providers = call?.context && { ...call.context };
 	const ids = extractContextIds(providers);
+	const receipt = correlate?.();
+	if (
+		receipt &&
+		(receipt.client !== client || receipt.scope !== hashKey([baseKey, ids]))
+	) {
+		receipt.finish();
+		throw new Error(
+			"Change feed does not match the mutation cache and context",
+		);
+	}
+	let covered: WeakSet<Query> | undefined;
 	const writes = runtime.writes.get(client) ?? { generation: 0, active: 0 };
 	runtime.writes.set(client, writes);
 	const tracked = mode !== "nonInvalidating";
@@ -199,6 +285,8 @@ export async function executeMutation(
 		if (!tracked) writes.generation++;
 		try {
 			const matches = hintPredicate(baseKey, ids, invalidations);
+			const affected =
+				receipt && client.getQueryCache().findAll({ predicate: matches });
 			const applied = new Set<Query>();
 			for (const { index, data: value } of refreshed) {
 				const entry = entries[index];
@@ -219,35 +307,26 @@ export async function executeMutation(
 					report(err);
 				}
 			}
-			const filters: QueryFilters = {
-				predicate: (q) => !applied.has(q) && matches(q),
-			};
-			// A loader awaiting fetchQuery must follow the replacement. TanStack
-			// forwards silent cancellation only if the new fetch starts synchronously.
-			const cache = client.getQueryCache();
-			const pending: Promise<unknown>[] = [];
-			for (const query of cache.findAll(filters)) {
-				if (query.state.fetchStatus !== "fetching") continue;
-				if (
-					query.getObserversCount() &&
-					(query.isDisabled() || query.isStatic())
-				) {
-					void query.cancel({ revert: true });
-					continue;
-				}
-				void query.cancel({ silent: true, revert: true });
-				query.invalidate();
-				if (cache.get(query.queryHash) !== query) continue;
-				applied.add(query);
-				const refreshed = query.fetch().catch(() => undefined);
-				if (!isPaused(query)) pending.push(refreshed);
-			}
-			await Promise.all([...pending, client.invalidateQueries(filters)]);
+			await reconcile(client, matches, applied);
+			// A later echo may also cover other entries or rescue a failed read.
+			if (affected)
+				covered = new WeakSet(
+					affected.filter(
+						(q) =>
+							(q.state.isInvalidated && !q.isActive()) ||
+							(q.state.status === "success" && !q.state.isInvalidated),
+					),
+				);
 		} catch (err) {
 			report(err);
 		}
 		return data;
 	} finally {
 		if (tracked) writes.active--;
+		try {
+			receipt?.finish(covered);
+		} catch (error) {
+			report(error);
+		}
 	}
 }

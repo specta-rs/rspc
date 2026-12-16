@@ -62,6 +62,14 @@ fn a_mutation_alone_cannot_satisfy_a_query_reference() {
     });
     let result = Router::new()
         .mutation("write", echo)
+        .procedure("create", mutation(touch).created_detail(echo, |_| 1))
+        .build();
+    assert!(matches!(
+        result.unwrap_err().as_slice(),
+        [RouterBuildError::UnregisteredInvalidationTarget { .. }]
+    ));
+    let result = Router::new()
+        .mutation("write", echo)
         .procedure("touch", mutation(touch).invalidates_all(echo))
         .build();
     assert!(matches!(
@@ -288,4 +296,59 @@ fn handler_bindings_match_the_builder() {
         .unwrap();
     let ts = Typescript::default();
     assert_eq!(ts.export(&plain).unwrap(), ts.export(&built).unwrap());
+}
+
+#[test]
+fn collection_hints_deduplicate_and_widen_only_their_own_path() {
+    #[derive(serde::Serialize, serde::Deserialize, specta::Type)]
+    struct Project {
+        project: u64,
+    }
+    impl rspc::CollectionInput for Project {
+        type Key = Project;
+    }
+    async fn list(_: Db, _: Project) -> Result<(), String> {
+        Ok(())
+    }
+    async fn write(_: Db, projects: Vec<u64>, changes: Invalidator) -> Result<(), String> {
+        changes.invalidate(echo, 7).unwrap();
+        for project in projects {
+            changes
+                .invalidate_collection(list, Project { project })
+                .unwrap();
+        }
+        Ok(())
+    }
+
+    let caller = TestCaller::new(Router::new().query("echo", echo).nest(
+        "a",
+        Router::new().query("b.c", list).mutation("write", write),
+    ))
+    .unwrap();
+    let hints = |ids| {
+        let (_, hints) = futures_executor::block_on(caller.call_with_invalidations(
+            Db(0),
+            mutation(write).at(ids),
+            &[],
+        ))
+        .unwrap();
+        serde_json::to_value(hints).unwrap()
+    };
+    assert_eq!(
+        hints(vec![1, 1, 2]),
+        serde_json::json!([
+            {"path":["echo"],"input":7},
+            {"path":["a","b.c"],"collectionV1":{"project":1}},
+            {"path":["a","b.c"],"collectionV1":{"project":2}}
+        ])
+    );
+    assert_eq!(hints((0..32).collect()).as_array().unwrap().len(), 33);
+    for ids in [(0..34).collect(), vec![1, 1 << 53, 2]] {
+        assert_eq!(
+            hints(ids),
+            serde_json::json!([
+                {"path":["echo"],"input":7}, {"path":["a","b.c"]}
+            ])
+        );
+    }
 }

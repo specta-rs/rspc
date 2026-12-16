@@ -298,29 +298,47 @@ impl RefreshBudget {
         read: &Response<Vec<u8>>,
         index: usize,
     ) -> bool {
-        #[derive(serde::Deserialize)]
-        struct Success<'a> {
-            #[serde(rename = "type")]
-            kind: &'a str,
-            #[serde(borrow)]
-            data: &'a serde_json::value::RawValue,
-        }
-        if read.status() != StatusCode::OK || base.status() != StatusCode::OK {
+        self.append_slot(base, read, index, None)
+    }
+
+    /// A derived slot also carries its actual query input, charged to the same budget.
+    pub fn append_candidate(
+        &mut self,
+        base: &mut Response<Vec<u8>>,
+        read: &Response<Vec<u8>>,
+        candidate: &crate::Candidate,
+    ) -> bool {
+        self.append_slot(
+            base,
+            read,
+            candidate.index,
+            candidate.derived.then_some(&candidate.input),
+        )
+    }
+
+    fn append_slot(
+        &mut self,
+        base: &mut Response<Vec<u8>>,
+        read: &Response<Vec<u8>>,
+        index: usize,
+        input: Option<&str>,
+    ) -> bool {
+        if base.status() != StatusCode::OK {
             return false;
         }
-        let Ok(result) = serde_json::from_slice::<Success>(read.body()) else {
+        let Some(data) = success_data(read) else {
             return false;
         };
-        if result.kind != "ok" {
-            return false;
-        }
         let first = self.first;
         if !base.body().ends_with(if first { b"}" } else { b"]}" }) {
             return false;
         }
         let prefix = if first { r#","refreshed":["# } else { "," };
-        let entry = format!(r#"{prefix}{{"index":{index},"data":"#);
-        let extra = entry.len() + result.data.get().len() + 1 + usize::from(first);
+        let input = input
+            .map(|v| format!(r#","input":{v}"#))
+            .unwrap_or_default();
+        let entry = format!(r#"{prefix}{{"index":{index}{input},"data":"#);
+        let extra = entry.len() + data.len() + 1 + usize::from(first);
         if extra > self.remaining {
             return false;
         }
@@ -329,7 +347,7 @@ impl RefreshBudget {
         let bytes = base.body_mut();
         bytes.truncate(bytes.len() - if first { 1 } else { 2 });
         bytes.extend_from_slice(entry.as_bytes());
-        bytes.extend_from_slice(result.data.get().as_bytes());
+        bytes.extend_from_slice(data.as_bytes());
         bytes.extend_from_slice(b"}]}");
         let len = bytes.len();
         base.headers_mut()
@@ -340,4 +358,24 @@ impl RefreshBudget {
         );
         true
     }
+}
+
+pub(crate) fn success_data(read: &Response<Vec<u8>>) -> Option<&str> {
+    #[derive(serde::Deserialize)]
+    struct Success<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        #[serde(borrow)]
+        data: &'a serde_json::value::RawValue,
+    }
+    if read.status() != StatusCode::OK {
+        return None;
+    }
+    let Ok(result) = serde_json::from_slice::<Success>(read.body()) else {
+        return None;
+    };
+    if result.kind != "ok" {
+        return None;
+    }
+    Some(result.data.get())
 }

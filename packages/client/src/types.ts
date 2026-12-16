@@ -61,15 +61,21 @@ export interface CallOptions {
 	contextHeaders?: Readonly<Record<string, string>> | undefined;
 }
 
-/** An absent input selects every input. An explicit null selects only the unit input. */
+/** Without either selector the whole query matches. An explicit null selects the unit input. */
 export interface Invalidation {
 	readonly path: readonly string[];
 	readonly input?: unknown;
+	readonly collectionV1?: Readonly<Record<string, string | boolean | number>>;
 }
 
 export interface RefreshRequest {
 	readonly path: readonly string[];
 	readonly input: unknown;
+}
+
+export interface CreatedDetailRequest {
+	readonly path: readonly string[];
+	readonly from: "createdDetail";
 }
 
 export interface SingleFlightOptions {
@@ -82,7 +88,7 @@ export interface SingleFlightOptions {
 }
 
 export interface MutationCallOptions extends CallOptions, SingleFlightOptions {
-	refresh?: readonly RefreshRequest[];
+	refresh?: readonly (RefreshRequest | CreatedDetailRequest)[];
 }
 
 export interface MutationResult<T = unknown> {
@@ -92,6 +98,11 @@ export interface MutationResult<T = unknown> {
 }
 
 export interface SingleFlight {
+	/** Generated pairs of mutation path and declared detail query path. */
+	readonly createdDetails?: readonly (readonly [
+		readonly string[],
+		readonly string[],
+	])[];
 	readonly queries: readonly (readonly string[])[];
 	readonly mutations: readonly (readonly string[])[];
 	/** Only explicit entries may bypass overlap tracking. */

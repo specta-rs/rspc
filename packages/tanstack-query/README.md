@@ -157,7 +157,13 @@ TanStack mutation context skips this integration.
 
 - An exact hint selects an ordinary query by its full path and JSON input.
   A whole-query hint includes all ordinary and infinite variants at that path.
-  Neither affects descendants, skipped queries or streams.
+  Collection hints match the named input fields on ordinary queries and
+  every retained infinite page, including empty results. Keep page input
+  builders pure and stable because rspc can replay them with cached page
+  parameters. Missing fields, pending infinite reads or hydrated pages
+  without a builder fall back to invalidation within the same scope.
+  See the [move example](../../examples/invalidation#moving-between-projects).
+  All three hints exclude descendants, skipped queries and streams.
 - Only entries under the same `baseKey` qualify. Use distinct base keys for
   different APIs sharing a cache. Public queries are shared. Each context ID
   on a scoped query must be present and equal on the mutation. For example,
@@ -271,6 +277,54 @@ Axum [clones the extracted root context](../../docs/execution-0.5.md#authenticat
 runs its own middleware on the mutation request's headers. Disable the
 optimization for credential changes and reads from lagging replicas.
 See the [todo example](../../examples/invalidation) and [protocol](../../PROTOCOL.md#single-flight-mutations).
+
+### Live invalidation
+
+An application can publish a safe subset of the writer's exact and family
+hints through an ordinary rspc subscription. Create one feed per cache,
+API namespace and authorized context. Use the same `baseKey` as the query
+builders and give the feed an explicit list of procedure paths.
+
+```ts
+import { createChangeFeed } from "@rspc/tanstack-query";
+
+const feed = createChangeFeed(cache, {
+  context,
+  paths: [["todos", "get"], ["todos", "list"]],
+});
+const sub = api.todos.watch.subscribe({
+  context,
+  onData: event => { void feed.receive(event); },
+  onError: handleFeedError,
+});
+const edit = api.todos.edit.mutationOptions({
+  correlate: ({ input }) => feed.expect(input.nonce),
+});
+```
+
+The [live example](../../examples/invalidation/README.md#live-invalidation)
+uses a fresh random nonce for each write. Correlation is optional. Only
+include the ID on events for the originating writer. The adapter holds
+that echo for up to `receiptTimeoutMs` (default 1000 ms) while ordinary
+mutation reconciliation runs. It skips only entries already refreshed or
+marked stale by that receipt. Failure, timeout or eviction from the last
+128 outstanding IDs falls back to ordinary reconciliation. A late receipt
+can cost another read. Never use the ID to authorize or replay a write.
+
+Send `ready` after registering the receiver. Use contiguous integer revisions
+within each scope. A `change` carries a revision, optional ID and
+`changes: Invalidation[]`. Duplicate or older changes are ignored. A gap,
+`ready` or `resync` refreshes all listed families with exactly the configured
+context IDs, including optional nulls. Active queries use their own providers.
+Inactive entries go stale. The feed replaces pending loaders and coalesces
+changes arriving during a refresh into a trailing pass.
+
+The application owns reconnect and revocation. After disconnect, reopen
+the subscription and wait for another `ready`. On sign-out or access loss,
+unsubscribe, stop rendering protected queries and call
+`feed.close({ evict: true })`. Create a new feed for a new identity.
+The in-memory revision tracks received events, so it cannot serve as a
+durable resume cursor. Handle failed reads through the normal query policy.
 
 ## Infinite query keys
 

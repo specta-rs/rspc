@@ -679,7 +679,7 @@ where
     let method = parts.method.clone();
 
     // ORD-01 steps 1 to 5 (pure sans-I/O check via rspc-http; runs no application code).
-    let (procedure, raw_json, candidates, limits) = match evaluate_head(
+    let (procedure, raw_json, candidates, detail, limits) = match evaluate_head(
         &config.prefix,
         &parts,
         &config.procedures,
@@ -696,7 +696,7 @@ where
         HeadDecision::Ready {
             procedure,
             raw_json,
-        } => (procedure, raw_json, Vec::new(), config.single_flight),
+        } => (procedure, raw_json, Vec::new(), None, config.single_flight),
         HeadDecision::ReadBody {
             procedure,
             body: mut reader,
@@ -728,7 +728,13 @@ where
             let limits = config
                 .single_flight
                 .for_request(post.max_reads, post.timeout_ms);
-            (procedure, Cow::Owned(post.input), post.candidates, limits)
+            (
+                procedure,
+                Cow::Owned(post.input),
+                post.candidates,
+                post.created_detail,
+                limits,
+            )
         }
     };
 
@@ -751,10 +757,9 @@ where
     });
 
     let mut snapshot = None;
-    let refresh = !candidates.is_empty()
-        && limits.max_reads > 0
-        && !limits.timeout.is_zero()
-        && limits.response_limit > 0;
+    let offered = !candidates.is_empty() || detail.is_some();
+    let refresh =
+        offered && limits.max_reads > 0 && !limits.timeout.is_zero() && limits.response_limit > 0;
     let response = run_call(
         &config,
         procedure,
@@ -785,15 +790,14 @@ where
                     header::CACHE_CONTROL,
                     HeaderValue::from_static(rspc_http::JSON_PRIVATE_CACHE_CONTROL),
                 );
-                if !candidates.is_empty() {
+                if offered {
                     refresh_diagnostic(trace_id, None, "set-cookie");
                 }
             } else if let Some(source) = snapshot.filter(|_| !hints.is_empty()) {
-                let matches = rspc_http::matching_candidates(&candidates, &hints);
                 let reads = refresh_queries(
                     &config,
                     procedure,
-                    matches,
+                    (candidates, detail, &hints),
                     limits,
                     &source,
                     trace_id,
@@ -802,7 +806,7 @@ where
                 if AssertUnwindSafe(reads).catch_unwind().await.is_err() {
                     tracing::error!("single-flight processing panicked");
                 }
-            } else if response.status().is_success() && !candidates.is_empty() {
+            } else if response.status().is_success() && offered {
                 if !refresh {
                     refresh_diagnostic(trace_id, None, "disabled-budget");
                 } else if hints.is_empty() {
@@ -824,10 +828,14 @@ fn refresh_diagnostic(trace_id: Option<u64>, index: Option<usize>, reason: &'sta
 }
 
 /// Reuse ordinary call admission and authorization after the write has completed.
-async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
+async fn refresh_queries<TCtx: Clone, TCtxFn>(
     config: &EndpointConfig<TCtx, TCtxFn>,
     procedure: &Procedure<TCtx>,
-    candidates: impl Iterator<Item = &'a rspc_http::Candidate>,
+    (mut candidates, detail, hints): (
+        Vec<rspc_http::Candidate>,
+        Option<rspc_http::CreatedDetailOffer>,
+        &[rspc_procedure::Invalidation],
+    ),
     limits: SingleFlight,
     (root, headers): &(TCtx, axum::http::HeaderMap),
     trace_id: Option<u64>,
@@ -848,7 +856,12 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
         .as_ref()
         .map(|_| Arc::new(AtomicBool::new(false)));
     let mut reads = FuturesUnordered::new();
-    let mut candidates = candidates.peekable();
+    if let Some(detail) = detail {
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            detail.resolve(procedure, response, hints, &mut candidates);
+        }));
+    }
+    let mut candidates = rspc_http::matching_candidates(&candidates, hints).peekable();
     if candidates.peek().is_none() {
         refresh_diagnostic(trace_id, None, "no-match");
         return;
@@ -928,7 +941,7 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
                         Some(remaining),
                     )
                     .await;
-                    (candidate.index, outcome)
+                    (candidate, outcome)
                 })
                 .catch_unwind(),
             );
@@ -939,16 +952,16 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
             _ = tokio::time::sleep_until(deadline) => break,
             next = reads.next() => match next {
                 None => return,
-                Some(Ok((index, CallResponse::RefreshSkipped))) => refresh_diagnostic(trace_id, Some(index), "response-limit"),
-                Some(Ok((index, CallResponse::Json(read, _)))) => {
-                    let reason = if budget.append(response, &read, index) {
+                Some(Ok((candidate, CallResponse::RefreshSkipped))) => refresh_diagnostic(trace_id, Some(candidate.index), "response-limit"),
+                Some(Ok((candidate, CallResponse::Json(read, _)))) => {
+                    let reason = if budget.append_candidate(response, &read, candidate) {
                         "included"
                     } else if read.status().is_success() {
                         "response-limit"
                     } else {
                         "read-failed"
                     };
-                    refresh_diagnostic(trace_id, Some(index), reason);
+                    refresh_diagnostic(trace_id, Some(candidate.index), reason);
                 }
                 Some(_) => tracing::warn!(target: "rspc::single_flight", trace_id, reason = "read-failed", "single-flight query failed"),
             }

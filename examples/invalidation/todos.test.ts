@@ -5,9 +5,9 @@ import {
 	QueryClient,
 	QueryObserver,
 } from "@tanstack/query-core";
-import { expect, it } from "vitest";
+import { expect, expectTypeOf, it } from "vitest";
 import { setupRustServer } from "../../packages/client/test/rust-server";
-import { rpc, type Procedures } from "./bindings";
+import { rpc, type Procedures, type Todo } from "./bindings";
 
 let url: string;
 setupRustServer({
@@ -20,7 +20,7 @@ setupRustServer({
 	},
 });
 
-it("completing a todo refreshes its detail and invalidates both lists", async () => {
+it("refreshes visible todos and reads a new detail by its assigned ID", async () => {
 	const requests: string[] = [];
 	const client = createClient<Procedures>({
 		...rpc,
@@ -107,4 +107,37 @@ it("completing a todo refreshes its detail and invalidates both lists", async ()
 		]);
 		expect(result.invalidations).toHaveLength(2);
 	}
+
+	// Only the server knows the next ID. The imperative caller owns this
+	// value even when an unrelated detail is already cached.
+	cache.setQueryData(first.queryKey, { id: 1, done: true });
+	// With one read, the list consumes the budget before the named slot.
+	for (const maxReads of [2, 1]) {
+		requests.length = 0;
+		const result = await client.todos.create.execute(null, {
+			refresh: [client.todos.list.at(false), "createdDetail"],
+			maxReads,
+		});
+		expect(requests).toEqual([`POST ${url}/todos.create`]);
+		const { id } = result.data;
+		expect(result.invalidations).toContainEqual({
+			path: ["todos", "get"],
+			input: id,
+		});
+		expect(result.refreshed[0]).toContainEqual({ id, done: false });
+		const detail = result.refreshed[1];
+		expectTypeOf(detail).toEqualTypeOf<
+			{ input: number; data: Todo } | undefined
+		>();
+		expect(detail).toEqual(
+			maxReads === 2 ? { input: id, data: { id, done: false } } : undefined,
+		);
+		expect(cache.getQueryData(first.queryKey)).toEqual({ id: 1, done: true });
+		expect(
+			cache.getQueryData(todos.get.queryOptions({ input: id }).queryKey),
+		).toBeUndefined();
+		if (!detail)
+			expect(await client.todos.get.query(id)).toEqual({ id, done: false });
+	}
+	cache.clear();
 });

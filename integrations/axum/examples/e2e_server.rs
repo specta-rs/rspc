@@ -175,12 +175,12 @@ async fn main() {
         .register("get", wide_id)
         .procedure(
             "write",
-            Procedure::builder::<AppError>().mutation_with_invalidation(
-                |_, id: WideId, changes| async move {
+            Procedure::builder::<AppError>()
+                .mutation_with_invalidation(|_, id: WideId, changes| async move {
                     changes.invalidate(wide_id, id).unwrap();
                     Ok(id)
-                },
-            ),
+                })
+                .created_detail(wide_id, |id| *id),
         );
 
     let users = Router::<Ctx>::new()

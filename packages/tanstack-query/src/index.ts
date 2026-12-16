@@ -16,7 +16,12 @@ import {
 	type MutationFunctionContext,
 	type QueryFunctionContext,
 } from "@tanstack/query-core";
-import { executeMutation, markQuery } from "./invalidation";
+import {
+	type ChangeReceipt,
+	executeMutation,
+	markQuery,
+	pageInputs,
+} from "./invalidation";
 import {
 	buildInfiniteQueryKey,
 	buildMutationKey,
@@ -33,6 +38,7 @@ import type {
 	TanstackQueryUtils,
 } from "./types";
 
+export { type ChangeEvent, createChangeFeed } from "./changeFeed";
 export * from "./keys";
 export * from "./types";
 
@@ -62,6 +68,7 @@ type CallFields = {
 };
 
 type BuilderOptions = CallFields & {
+	correlate?: (variables?: CallFields) => ChangeReceipt;
 	rspc?: RspcCallOptions | undefined;
 	refetchMode?: StreamedQueryRefetchMode | undefined;
 	reducerKey?: string;
@@ -357,6 +364,7 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
 						adapterError(cause, signal);
 					}
 				};
+				if (infinite) pageInputs.set(queryFn, inputFor);
 				if (refresh)
 					markQuery(queryFn, {
 						runtime,
@@ -371,7 +379,13 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
 				return mutationKey(path);
 
 			case "mutationOptions": {
-				const { rspc, context: _ignoredContext, singleFlight, ...rest } = opts;
+				const {
+					rspc,
+					context: _ignoredContext,
+					correlate,
+					singleFlight,
+					...rest
+				} = opts;
 				const headers = rspc?.headers;
 				const rspcOpts = {
 					method: rspc?.method,
@@ -420,6 +434,7 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
 								path,
 								input,
 								call,
+								correlate && (() => correlate(variables)),
 							);
 						} catch (cause) {
 							adapterError(cause);

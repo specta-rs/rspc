@@ -14,6 +14,7 @@ fn unary_requires_one_item_and_only_commits_hints_on_success() {
         let hints = Invalidations::default();
         hints.push(Invalidation {
             path: vec!["get".to_owned()],
+            collection: None,
             input: None,
         });
         let mut encoder = Encoder::unary(None, Some(hints));

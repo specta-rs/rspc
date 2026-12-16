@@ -25,6 +25,8 @@ pub(crate) type BindHandler<C> =
 pub struct ErasedProcedure<TCtx> {
     pub(crate) factory: Option<(std::any::TypeId, Location<'static>)>,
     pub(crate) invalidates: bool,
+    pub(crate) events: Vec<crate::invalidation::EventRegistration>,
+    pub(crate) created_detail: Option<crate::invalidation::CreatedDetail>,
     pub(crate) families: Vec<(std::any::TypeId, &'static str, Location<'static>)>,
     pub(crate) setup: Vec<super::SetupHook>,
     pub(crate) location: Location<'static>,
@@ -52,6 +54,8 @@ impl<C: Send + 'static> ErasedProcedure<C> {
         ErasedProcedure {
             factory: self.factory,
             invalidates: self.invalidates,
+            events: self.events,
+            created_detail: self.created_detail,
             families: self.families,
             setup,
             location: self.location,

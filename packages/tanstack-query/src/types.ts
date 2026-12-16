@@ -23,6 +23,7 @@ import type {
 	QueryObserverOptions,
 	SkipToken,
 } from "@tanstack/query-core";
+import type { ChangeReceipt } from "./invalidation";
 import type {
 	RspcInfiniteQueryKey,
 	RspcMutationKey,
@@ -294,7 +295,11 @@ export type RspcMutationInputOptions<
 	Vars,
 	Ctx,
 	M = never,
-> = MutationBase<Out, Err, Vars, Ctx, M> & RspcOptionExtension;
+> = MutationBase<Out, Err, Vars, Ctx, M> &
+	RspcOptionExtension & {
+		/** Associate this invocation with an application-issued change ID. */
+		correlate?: (variables: Vars) => ChangeReceipt;
+	};
 
 export type RspcMutationOptionsResult<
 	Out,

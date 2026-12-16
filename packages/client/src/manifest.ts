@@ -27,6 +27,7 @@ export type OperationDescriptor = {
 			readonly kind: "mutation";
 			readonly singleFlight?: boolean;
 			readonly invalidates: boolean;
+			readonly createdDetail?: readonly string[];
 			readonly invalidatesAll?: readonly (readonly string[])[];
 	  }
 	| { readonly kind: "subscription" }
@@ -42,6 +43,7 @@ export function compileManifest(manifest: OperationManifest<Procedures>) {
 	// HTTP must strip all declared header names, even on public operations.
 	const contextHeaders: Record<string, string> = Object.create(null);
 	const procedureContext: ProcedureContext[number][] = [];
+	const createdDetails: [readonly string[], readonly string[]][] = [];
 	const queries: (readonly string[])[] = [];
 	const mutations: (readonly string[])[] = [];
 	const nonInvalidatingMutations: (readonly string[])[] = [];
@@ -61,6 +63,7 @@ export function compileManifest(manifest: OperationManifest<Procedures>) {
 		}
 		if (op.kind === "query" && op.singleFlight) queries.push(op.path);
 		if (op.kind === "mutation") {
+			if (op.createdDetail) createdDetails.push([op.path, op.createdDetail]);
 			if (op.invalidates === false) nonInvalidatingMutations.push(op.path);
 			else if (op.singleFlight) mutations.push(op.path);
 		}
@@ -78,6 +81,7 @@ export function compileManifest(manifest: OperationManifest<Procedures>) {
 		contextHeaders,
 		procedureContext,
 		singleFlight: {
+			...(createdDetails.length && { createdDetails }),
 			queries,
 			mutations,
 			nonInvalidatingMutations,
