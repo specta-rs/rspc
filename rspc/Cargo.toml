@@ -19,7 +19,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = []
 
-typescript = ["dep:specta-typescript", "dep:specta-serde"]
+typescript = ["dep:specta-typescript", "specta-serde"]
 rust = [] # TODO: "dep:specta-rust"]
 
 [dependencies]
