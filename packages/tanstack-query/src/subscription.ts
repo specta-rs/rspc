@@ -72,7 +72,7 @@ export type SubscribeOptions = Partial<
 };
 
 /**
- * Reads the `@rspc/client` instance behind a utils proxy. `Symbol.for` keeps it
+ * Reads the root `@rspc/client` instance shared by sibling views. `Symbol.for` keeps it
  * the same symbol across the separately bundled entry points.
  */
 export const UTILS_CLIENT: unique symbol = Symbol.for(
@@ -139,7 +139,7 @@ function defaultReconnect(attempt: number, error: StreamError | null) {
  * keeps running. Returns a function that closes the subscription.
  */
 export function runSubscription(
-	procedure: SubscribableUtils,
+	procedure: Pick<SubscribableUtils, "subscribe">,
 	getOptions: () => SubscribeOptions,
 	setState: (state: SubscriptionState<unknown, unknown>) => void,
 ): () => void {

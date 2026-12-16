@@ -1,7 +1,5 @@
-import { isContextHeaderValue } from "./context";
 import type {
-	CallOptions,
-	MutationCallOptions,
+	ProcedureContext,
 	ProcedureKind,
 	Procedures,
 	SingleFlight,
@@ -43,6 +41,7 @@ export function compileManifest(manifest: OperationManifest<Procedures>) {
 	const operations = new Map<string, OperationDescriptor>();
 	// HTTP must strip all declared header names, even on public operations.
 	const contextHeaders: Record<string, string> = Object.create(null);
+	const procedureContext: ProcedureContext[number][] = [];
 	const queries: (readonly string[])[] = [];
 	const mutations: (readonly string[])[] = [];
 	const nonInvalidatingMutations: (readonly string[])[] = [];
@@ -51,7 +50,15 @@ export function compileManifest(manifest: OperationManifest<Procedures>) {
 		if (operations.has(key))
 			throw new TypeError(`Duplicate rspc operation ${key}`);
 		operations.set(key, op);
-		for (const spec of op.context ?? []) contextHeaders[spec.key] = spec.header;
+		if (op.context?.length) {
+			procedureContext.push([
+				op.path,
+				op.context.map(({ key, header, required }) => {
+					contextHeaders[key] = header;
+					return [key, required] as const;
+				}),
+			]);
+		}
 		if (op.kind === "query" && op.singleFlight) queries.push(op.path);
 		if (op.kind === "mutation") {
 			if (op.invalidates === false) nonInvalidatingMutations.push(op.path);
@@ -66,34 +73,10 @@ export function compileManifest(manifest: OperationManifest<Procedures>) {
 		return op;
 	}
 
-	function prepare(
-		path: readonly string[],
-		kind: ProcedureKind,
-		opts?: MutationCallOptions,
-	) {
-		const op = operation(path, kind);
-		const context: NonNullable<CallOptions["context"]> = Object.create(null);
-		for (const { key, required } of op.context ?? []) {
-			const entry = opts?.context?.[key];
-			if (
-				entry == null
-					? required
-					: !isContextHeaderValue(entry) || entry.key !== key
-			) {
-				throw new TypeError(`Missing or invalid rspc context "${key}"`);
-			}
-			context[key] = entry ?? null;
-		}
-		return {
-			...opts,
-			contextHeaders,
-			context: op.context ? context : undefined,
-		};
-	}
-
 	return {
 		operation,
-		prepare,
+		contextHeaders,
+		procedureContext,
 		singleFlight: {
 			queries,
 			mutations,

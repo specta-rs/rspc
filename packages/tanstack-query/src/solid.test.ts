@@ -1,4 +1,11 @@
-import { createClient, type FetchLike, httpTransport } from "@rspc/client";
+import {
+	type ContextHeaderValue,
+	contextHeader,
+	createClient,
+	type FetchLike,
+	httpTransport,
+	withContext,
+} from "@rspc/client";
 import { skipToken } from "@tanstack/query-core";
 import { createRoot, createSignal } from "solid-js";
 import { describe, expect, it } from "vitest";
@@ -190,4 +197,58 @@ describe("createSubscription", () => {
 		expect(seen).toEqual(["a20", "a21"]);
 		dispose();
 	});
+});
+
+it("tracks a bound procedure accessor by root and ID, reading the latest provider on reconnect", async () => {
+	const requests: string[] = [];
+	const closes: (() => void)[] = [];
+	const root = createClient<{
+		ticks: Procedures["ticks"] & {
+			context: { auth: ContextHeaderValue<"auth"> };
+		};
+	}>({
+		contextHeaders: { auth: "authorization" },
+		procedureContext: [[["ticks"], [["auth", true]]]],
+		transport: httpTransport({
+			url: "/rpc",
+			fetch: async (_, init) => {
+				requests.push(new Headers(init?.headers).get("authorization")!);
+				return new Response(
+					new ReadableStream({
+						start(controller) {
+							closes.push(() => controller.close());
+						},
+					}),
+					{ headers: { "content-type": "text/event-stream" } },
+				);
+			},
+		}),
+	});
+	const view = (id: string, value: string) =>
+		createTanstackQueryUtils(
+			withContext(root, {
+				auth: contextHeader("auth", { id, value: () => value }),
+			}),
+		);
+	const [api, setApi] = createSignal({ utils: view("alice", "one") });
+	const dispose = createRoot((dispose) => {
+		createSubscription(
+			() => api().utils.ticks,
+			() => ({ input: 1, reconnect: () => 0 }),
+		);
+		return dispose;
+	});
+	try {
+		await waitFor(() => requests.length === 1);
+		setApi({ utils: view("alice", "two") });
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		expect(requests).toEqual(["one"]);
+		closes[0]!();
+		await waitFor(() => requests.length === 2);
+		setApi({ utils: view("bob", "three") });
+		await waitFor(() => requests.length === 3);
+		expect(requests).toEqual(["one", "two", "three"]);
+	} finally {
+		dispose();
+	}
 });

@@ -12,6 +12,7 @@ import {
 } from "@rspc/client";
 import {
 	experimental_streamedQuery,
+	hashKey,
 	type MutationFunctionContext,
 	type QueryFunctionContext,
 } from "@tanstack/query-core";
@@ -65,14 +66,12 @@ type BuilderOptions = CallFields & {
 	rspc?: RspcCallOptions | undefined;
 	refetchMode?: StreamedQueryRefetchMode | undefined;
 	reducerKey?: string;
+	pagerKey?: string;
 	reducer?: ((acc: unknown, chunk: unknown) => unknown) | undefined;
 	initialValue?: unknown;
 	[key: string]: unknown;
 };
 
-type QueryMethod = {
-	query: (input: unknown, callOpts?: unknown) => Promise<unknown>;
-};
 type SubscriptionMethod = {
 	subscribe: (input: unknown, opts?: unknown) => { unsubscribe: () => void };
 };
@@ -89,23 +88,36 @@ function adapterError(cause: unknown, signal?: AbortSignal): never {
 const mutationMarker = (key: readonly unknown[]) => key.at(-1) as object;
 const mutationOwners = new WeakMap<
 	object,
-	{ runtime: ClientRuntime; headers: RspcCallOptions["headers"] }
+	{
+		runtime: ClientRuntime;
+		operation: string;
+		headers: RspcCallOptions["headers"];
+	}
 >();
 
-// Empty options and empty header collections do not change the request.
-function hasOverrides(opts?: RspcCallOptions) {
-	if (opts?.method !== undefined) return true;
-	const headers = opts?.headers;
-	if (!headers) return false;
-	if (Array.isArray(headers)) return headers.length > 0;
-	if (typeof headers.forEach === "function") {
-		let present = false;
-		headers.forEach(() => {
-			present = true;
-		});
-		return present;
-	}
-	return Object.keys(headers).length > 0;
+// Use the same JSON value for the key, transport and refresh request. Reading
+// a reactive object or invoking toJSON again at fetch time can change it.
+function snapshotInput(input: unknown): unknown {
+	if (input === null || typeof input !== "object") return input;
+	const json = JSON.stringify(input);
+	return json === undefined ? undefined : JSON.parse(json);
+}
+
+// Keep duplicate tuple headers and support structural Headers implementations.
+function copyHeaders(headers: RspcCallOptions["headers"]) {
+	if (!headers) return;
+	if (Array.isArray(headers))
+		return headers.map(([key, value]): [string, string] => [key, value]);
+	if (typeof headers.forEach !== "function") return { ...headers };
+	const entries: [string, string][] = [];
+	headers.forEach((value, key) => {
+		entries.push([key, value]);
+	});
+	return Object.fromEntries(entries);
+}
+
+function hasOverrides({ method, headers }: RspcCallOptions) {
+	return method !== undefined || (headers && Object.keys(headers).length > 0);
 }
 
 /**
@@ -116,10 +128,10 @@ function hasOverrides(opts?: RspcCallOptions) {
  * Works with `@tanstack/react-query`, `@tanstack/solid-query`, `@tanstack/vue-query`,
  * `@tanstack/svelte-query`, and standalone `QueryClient` during SSR / RSC.
  */
-export function createTanstackQueryUtils<P extends Procedures>(
-	client: Client<P>,
+export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
+	client: Client<P, B>,
 	options?: CreateTanstackQueryUtilsOptions,
-): TanstackQueryUtils<P> {
+): TanstackQueryUtils<P, B> {
 	const runtime = clientRuntime(client);
 	const policy = options?.singleFlight;
 	const { maxReads, maxCandidates, timeoutMs } =
@@ -143,33 +155,101 @@ export function createTanstackQueryUtils<P extends Procedures>(
 		);
 	const baseKey = [...(options?.baseKey ?? DEFAULT_BASE_KEY)];
 
-	function readKey(
+	function prepareRead(
 		path: readonly string[],
+		kind: "query" | "infinite" | "streamed",
 		opts: BuilderOptions,
-		infinite = false,
 	) {
-		const { input, context, initialPageParam } = opts;
+		const {
+			input,
+			context: providers,
+			rspc,
+			singleFlight,
+			pagerKey,
+			reducerKey,
+			...rest
+		} = opts;
+		if (
+			kind === "streamed" &&
+			rest.reducer !== undefined &&
+			(typeof reducerKey !== "string" || !reducerKey.trim())
+		) {
+			throw new TypeError(
+				"Custom streamed query reducers require a nonempty reducerKey",
+			);
+		}
+		const context = providers && { ...providers };
 		const ids = extractContextIds(context);
-		if (!infinite) return buildQueryKey(baseKey, path, input, false, ids);
-		if (!("initialPageParam" in opts))
-			return buildInfiniteQueryKey(baseKey, path, input, false, ids);
-		const build = input as (page: unknown) => unknown;
-		return buildInfiniteQueryKey(
-			baseKey,
+		const call = {
+			context,
+			method: rspc?.method,
+			headers: copyHeaders(rspc?.headers),
+		};
+		// Without a page, infiniteQueryKey is a partial filter on raw input.
+		const page =
+			kind === "infinite" && "initialPageParam" in rest
+				? {
+						initialPageParam: snapshotInput(rest.initialPageParam),
+						...(pagerKey !== undefined && { pagerKey }),
+					}
+				: undefined;
+		const initial = page?.initialPageParam;
+		if (page) rest.initialPageParam = initial;
+		const build = page ? (input as (param: unknown) => unknown) : undefined;
+		const request = {
 			path,
-			build(initialPageParam),
-			false,
-			ids,
-			{ initialPageParam },
-		);
+			input: snapshotInput(
+				runtime.encodeInput(path, build ? build(initial) : input),
+			),
+		};
+		const queryKey =
+			kind === "infinite"
+				? buildInfiniteQueryKey(baseKey, path, request.input, false, ids, page)
+				: kind === "streamed"
+					? buildStreamedQueryKey(
+							baseKey,
+							path,
+							request.input,
+							false,
+							ids,
+							rest.reducer === undefined ? undefined : reducerKey,
+						)
+					: buildQueryKey(baseKey, path, request.input, false, ids);
+
+		// Hydration and framework adapters can copy an object page parameter.
+		function inputFor(param: unknown) {
+			if (
+				!build ||
+				param === initial ||
+				(param !== null &&
+					typeof param === "object" &&
+					hashKey([param]) === hashKey([initial]))
+			)
+				return request.input;
+			return snapshotInput(runtime.encodeInput(path, build(param)));
+		}
+
+		const refresh =
+			kind === "query" &&
+			singleFlight !== false &&
+			includes(manifest?.queries, path) &&
+			!hasOverrides(call);
+		return { queryKey, request, call, inputFor, rest, refresh };
 	}
 
 	function mutationKey(
 		path: readonly string[],
 		headers?: RspcCallOptions["headers"],
 	) {
-		const key = buildMutationKey(baseKey, path);
-		mutationOwners.set(mutationMarker(key), { runtime, headers });
+		const ids = extractContextIds(
+			runtime.resolveContext(path, undefined, true),
+		);
+		const key = buildMutationKey(baseKey, path, ids);
+		mutationOwners.set(mutationMarker(key), {
+			runtime,
+			headers,
+			operation: hashKey([baseKey, path]),
+		});
 		return key;
 	}
 
@@ -181,7 +261,7 @@ export function createTanstackQueryUtils<P extends Procedures>(
 			get(_, key) {
 				if (typeof key !== "string") {
 					if (key === Symbol.toStringTag) return "rspcTanstackQueryUtils";
-					if (key === UTILS_CLIENT) return client;
+					if (key === UTILS_CLIENT) return runtime.root;
 					return undefined;
 				}
 				if (key === "then" || key === "toJSON") {
@@ -210,7 +290,15 @@ export function createTanstackQueryUtils<P extends Procedures>(
 		method: MethodName,
 		arg: unknown,
 	): unknown {
-		const opts = (arg ?? {}) as BuilderOptions;
+		const raw = (arg ?? {}) as BuilderOptions;
+		const opts =
+			isSkipToken(arg) ||
+			method === "pathKey" ||
+			method === "pathFilter" ||
+			method === "mutationKey" ||
+			method === "mutationOptions"
+				? raw
+				: { ...raw, context: runtime.resolveContext(path, raw.context) };
 		switch (method) {
 			case "pathKey":
 				return buildPathKey(baseKey, path);
@@ -219,28 +307,22 @@ export function createTanstackQueryUtils<P extends Procedures>(
 				return { ...opts, queryKey: buildPathKey(baseKey, path) };
 
 			case "queryFilter": {
-				const { input, context, ...filters } = opts;
-				return { ...filters, queryKey: readKey(path, { input, context }) };
+				const { queryKey, rest } = prepareRead(path, "query", opts);
+				return { ...rest, queryKey };
 			}
 
 			case "queryKey":
+				return prepareRead(path, "query", opts).queryKey;
 			case "infiniteQueryKey":
-				return readKey(path, opts, method === "infiniteQueryKey");
-
+				return prepareRead(path, "infinite", opts).queryKey;
 			case "streamedQueryKey":
-				return buildStreamedQueryKey(
-					baseKey,
-					path,
-					opts.input,
-					false,
-					extractContextIds(opts.context),
-				);
+				return prepareRead(path, "streamed", opts).queryKey;
 
 			case "subscriptionKey":
 				return buildSubscriptionKey(
 					baseKey,
 					path,
-					opts.input,
+					runtime.encodeInput(path, opts.input),
 					extractContextIds(opts.context),
 				);
 
@@ -264,27 +346,25 @@ export function createTanstackQueryUtils<P extends Procedures>(
 						`infiniteQueryOptions at "${path.join(".")}" requires an options object`,
 					);
 				}
-				const { input, rspc, context, singleFlight, ...rest } = opts;
-				const buildInput = input as (pageParam: unknown) => unknown;
-				const queryKey = readKey(path, opts, infinite);
-				const queryFn = (ctx: QueryFunctionContext) => {
-					const proc = traverseClient(client, path) as QueryMethod;
-					return proc
-						.query(infinite ? buildInput(ctx.pageParam) : input, {
-							...rspc,
-							context,
-							signal: ctx.signal,
-						})
-						.catch((cause) => adapterError(cause, ctx.signal));
+				const { queryKey, request, call, inputFor, rest, refresh } =
+					prepareRead(path, infinite ? "infinite" : "query", opts);
+				const queryFn = async ({ signal, pageParam }: QueryFunctionContext) => {
+					try {
+						return await runtime.query(request.path, inputFor(pageParam), {
+							...call,
+							signal,
+						});
+					} catch (cause) {
+						adapterError(cause, signal);
+					}
 				};
-				if (
-					!infinite &&
-					singleFlight !== false &&
-					includes(manifest?.queries, path) &&
-					!hasOverrides(rspc)
-				) {
-					markQuery(queryFn, { runtime, key: queryKey, context, path });
-				}
+				if (refresh)
+					markQuery(queryFn, {
+						runtime,
+						queryHash: hashKey(queryKey),
+						context: call.context,
+						request,
+					});
 				return { ...rest, queryKey, queryFn };
 			}
 
@@ -292,12 +372,12 @@ export function createTanstackQueryUtils<P extends Procedures>(
 				return mutationKey(path);
 
 			case "mutationOptions": {
-				const {
-					rspc: rspcOpts,
-					context: _ignoredContext,
-					singleFlight,
-					...rest
-				} = opts;
+				const { rspc, context: _ignoredContext, singleFlight, ...rest } = opts;
+				const headers = rspc?.headers;
+				const rspcOpts = {
+					method: rspc?.method,
+					headers: copyHeaders(headers),
+				};
 				const mode =
 					singleFlight !== false &&
 					includes(manifest?.mutations, path) &&
@@ -308,8 +388,8 @@ export function createTanstackQueryUtils<P extends Procedures>(
 							: "invalidate";
 				return {
 					...rest,
-					mutationKey: mutationKey(path, rspcOpts?.headers),
-					mutationFn: (
+					mutationKey: mutationKey(path, headers),
+					mutationFn: async (
 						variables?: CallFields,
 						mutation?: MutationFunctionContext,
 					) => {
@@ -319,31 +399,32 @@ export function createTanstackQueryUtils<P extends Procedures>(
 						if (
 							mutation &&
 							(owner?.runtime !== runtime ||
-								owner.headers !== rspcOpts?.headers)
+								owner.operation !== hashKey([baseKey, path]) ||
+								owner.headers !== headers)
 						) {
-							return Promise.reject(
-								new RspcTransportError(
-									"Cannot resume a mutation without its original rspc client and headers",
-								),
+							throw new RspcTransportError(
+								"Cannot resume a mutation without its original rspc client, operation and headers",
 							);
 						}
-						const { input, context } = variables ?? {};
-						const call =
-							context !== undefined ? { ...rspcOpts, context } : rspcOpts;
-						if (!mutation)
-							return runtime
-								.mutation(path, input, call)
-								.then((result) => result.data)
-								.catch(adapterError);
-						return executeMutation(
-							runtime,
-							mutation.client,
-							baseKey,
-							mode,
-							path,
-							input,
-							call,
-						).catch(adapterError);
+						try {
+							const input = variables?.input;
+							const context = runtime.resolveContext(path, variables?.context);
+							const call =
+								context || rspcOpts ? { ...rspcOpts, context } : undefined;
+							if (!mutation)
+								return (await runtime.mutation(path, input, call)).data;
+							return await executeMutation(
+								runtime,
+								mutation.client,
+								baseKey,
+								mode,
+								path,
+								input,
+								call,
+							);
+						} catch (cause) {
+							adapterError(cause);
+						}
 					},
 				};
 			}
@@ -356,41 +437,18 @@ export function createTanstackQueryUtils<P extends Procedures>(
 					};
 				}
 				const {
-					input,
-					rspc: rspcOpts,
-					context,
-					refetchMode,
-					reducer,
-					reducerKey,
-					initialValue,
-					...rest
-				} = opts;
-				if (
-					reducer !== undefined &&
-					(typeof reducerKey !== "string" || !reducerKey.trim())
-				) {
-					throw new TypeError(
-						"Custom streamed query reducers require a nonempty reducerKey",
-					);
-				}
-				const contextIds = extractContextIds(context);
-				const queryKey = buildStreamedQueryKey(
-					baseKey,
-					path,
-					input,
-					false,
-					contextIds,
-					reducer === undefined ? undefined : reducerKey,
-				);
-
+					queryKey,
+					request,
+					call,
+					rest: options,
+				} = prepareRead(path, "streamed", opts);
+				const { refetchMode, reducer, initialValue, ...rest } = options;
 				const streamFn = (ctx: QueryFunctionContext) => {
 					const signal = ctx.signal;
-					const proc = traverseClient(client, path) as SubscriptionMethod;
 					return subscriptionToAsyncIterable(
 						(handlers) =>
-							proc.subscribe(input, {
-								...rspcOpts,
-								context,
+							runtime.subscription(request.path, request.input, {
+								...call,
 								...handlers,
 								signal,
 							}),
@@ -416,5 +474,5 @@ export function createTanstackQueryUtils<P extends Procedures>(
 		}
 	}
 
-	return createProxy([]) as TanstackQueryUtils<P>;
+	return createProxy([]) as TanstackQueryUtils<P, B>;
 }

@@ -8,6 +8,8 @@ import {
 	isRspcError,
 	type RspcError,
 	RspcMiddlewareError,
+	u64,
+	withContext,
 } from "@rspc/client";
 import {
 	dehydrate,
@@ -354,6 +356,66 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 		cache.clear();
 	});
 
+	it("prepares the first page once, including copied parameters on refetch", async () => {
+		const inputs: unknown[] = [];
+		const api = createTanstackQueryUtils(
+			testClient(async (url) => {
+				inputs.push(JSON.parse(new URL(url).searchParams.get("input")!));
+				return jsonResponse({ type: "ok", data: "page" });
+			}),
+		).unknownInput;
+		const initialPageParam = { cursor: 1 };
+		const first = { filter: ["a"], cursor: 1 };
+		const input = vi.fn(({ cursor }: typeof initialPageParam) =>
+			cursor === 1 ? first : { cursor },
+		);
+		const options = api.infiniteQueryOptions({
+			input,
+			initialPageParam,
+			pagerKey: "next",
+			getNextPageParam: () => ({ cursor: 2 }),
+		});
+		initialPageParam.cursor = 3;
+		first.filter.push("b");
+		const pager = {
+			input: () => ({ filter: ["a"], cursor: 1 }),
+			initialPageParam: { cursor: 1 },
+		};
+		const key = api.infiniteQueryKey({ ...pager, pagerKey: "next" });
+		expect(options.queryKey).toEqual(key);
+		expect(options).not.toHaveProperty("pagerKey");
+		const cache = freshCache();
+		const data = await cache.fetchInfiniteQuery({ ...options, pages: 2 });
+		expect(data.pageParams).toEqual([{ cursor: 1 }, { cursor: 2 }]);
+		expectTypeOf(cache.getQueryData(key)).toEqualTypeOf<
+			InfiniteData<string, { cursor: number }> | undefined
+		>();
+		expect(
+			cache.getQueryData(
+				api.infiniteQueryKey({ ...pager, pagerKey: "previous" }),
+			),
+		).toBeUndefined();
+		const partial = api.infiniteQueryKey({ input: pager.input() });
+		expectTypeOf(cache.getQueryData(partial)).toBeUnknown();
+		expect(cache.getQueriesData({ queryKey: partial })).toHaveLength(1);
+		const restored = freshCache();
+		hydrate(restored, JSON.parse(JSON.stringify(dehydrate(cache))));
+		await restored.fetchInfiniteQuery({ ...options, staleTime: 0 });
+		expect(inputs).toEqual([
+			pager.input(),
+			{ cursor: 2 },
+			pager.input(),
+			{ cursor: 2 },
+		]);
+		expect(input.mock.calls).toEqual([
+			[{ cursor: 1 }],
+			[{ cursor: 2 }],
+			[{ cursor: 2 }],
+		]);
+		cache.clear();
+		restored.clear();
+	});
+
 	it.each([true, false])(
 		"isolates concurrent and hydrated stream shapes, reducer first %s",
 		async (first) => {
@@ -677,6 +739,12 @@ function useTypeChecks(
 		InfiniteData<PostPage, string | null> | undefined
 	>();
 	expectTypeOf(iq.error).toEqualTypeOf<RspcError<AppError> | null>();
+	// @ts-expect-error a pager variant needs an exact page builder and parameter
+	rspc.users.list.infiniteQueryKey({ pagerKey: "recent" });
+	rspc.users.list.infiniteQueryKey({
+		// @ts-expect-error a partial filter cannot supply a page builder
+		input: (cursor: string) => ({ limit: 1, cursor }),
+	});
 
 	const siq = useSuspenseInfiniteQuery(
 		rspc.users.list.infiniteQueryOptions({
@@ -792,6 +860,51 @@ const testContextHeaders = {
 } as const;
 
 describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
+	it("uses the prepared input, headers and provider for streamed reductions", async () => {
+		const fetch = vi.fn<FetchLike>(
+			async () =>
+				new Response(
+					'data: {"type":"ok","data":2}\n\ndata: {"type":"done"}\n\n',
+					{ headers: { "Content-Type": "text/event-stream" } },
+				),
+		);
+		const stream = createTanstackQueryUtils(
+			createClient<{
+				stream: AuthProcedure<"subscription", { ids: number[] }, number>;
+			}>({
+				contextHeaders: testContextHeaders,
+				transport: httpTransport({ url: "/rpc", fetch }),
+			}),
+		).stream;
+		const input = { ids: [1] };
+		const context = { auth: contextHeader("auth", "alice") };
+		const headers: [string, string][] = [["x-role", "reader"]];
+		const options = stream.streamedQueryOptions({
+			input,
+			context,
+			rspc: { method: "POST", headers },
+			initialValue: 1,
+			reducerKey: "sum-1",
+			reducer: (a, b) => a + b,
+		});
+		input.ids.push(2);
+		context.auth = contextHeader("auth", "bob");
+		headers[0]![1] = "editor";
+		expect(options.queryKey.at(-1)).toEqual({
+			type: "streamed",
+			input: { ids: [1] },
+			context: { auth: "alice" },
+			reducerKey: "sum-1",
+		});
+		const cache = freshCache();
+		expect(await cache.fetchQuery(options)).toBe(3);
+		const init = fetch.mock.calls[0]![1]!;
+		expect(JSON.parse(String(init.body))).toEqual({ input: { ids: [1] } });
+		expect(init.headers?.get("authorization")).toBe("alice");
+		expect(init.headers?.get("x-role")).toBe("reader");
+		cache.clear();
+	});
+
 	it("preserves provider exceptions as local causes on TanStack unary calls", async () => {
 		const cause = new Error("provider failed");
 		const auth = contextHeader("auth", {
@@ -1573,6 +1686,100 @@ describe("single-flight cache reconciliation", () => {
 		}
 	});
 
+	it("keeps the key, fetch and offer together and rechecks the owner on reply", async () => {
+		const posted = Promise.withResolvers<unknown>();
+		const response = Promise.withResolvers<Response>();
+		const reads: unknown[] = [];
+		const client = createClient<ContextTestProcedures>({
+			contextHeaders: testContextHeaders,
+			singleFlight: {
+				queries: [["ctx", "feed"]],
+				mutations: [["ctx", "ping"]],
+			},
+			transport: httpTransport({
+				url: "/rpc",
+				fetch: async (url, init) => {
+					if (url.endsWith("/ctx.ping")) {
+						posted.resolve(JSON.parse(String(init?.body)));
+						return response.promise;
+					}
+					const auth = init?.headers?.get("authorization");
+					reads.push([
+						init?.method,
+						auth,
+						init?.headers?.get("x-role"),
+						JSON.parse(new URL(url, "http://local").searchParams.get("input")!),
+					]);
+					return jsonResponse({
+						type: "ok",
+						data: { items: [auth], nextCursor: null },
+					});
+				},
+			}),
+		});
+		const api = createTanstackQueryUtils(client, { singleFlight: true }).ctx;
+		const auth = contextHeader("auth", { id: "alice", value: () => "first" });
+		const context = { auth };
+		const input = { cursor: "original" };
+		const getInput = vi.fn(() => input);
+		const rspc = {
+			headers: new Headers(),
+			method: undefined as "POST" | undefined,
+		};
+		const options = api.feed.queryOptions({
+			get input() {
+				return getInput();
+			},
+			context,
+			rspc,
+		});
+		input.cursor = "changed";
+		context.auth = contextHeader("auth", {
+			id: "alice",
+			value: () => "second",
+		});
+		rspc.headers.set("x-role", "other");
+		rspc.method = "POST";
+		const original = { cursor: "original" };
+		expect(options.queryKey).toEqual(
+			api.feed.queryKey({ input: original, context: { auth } }),
+		);
+		const cache = freshCache();
+		await cache.fetchQuery(options);
+		const observer = new QueryObserver(cache, options);
+		const stop = observer.subscribe(() => {});
+		try {
+			const pending = new MutationObserver(
+				cache,
+				api.ping.mutationOptions(),
+			).mutate({ context: { auth } });
+			const request = { path: ["ctx", "feed"], input: original };
+			expect(await posted.promise).toEqual({ input: null, refresh: [request] });
+			// Same public ID and cache key, different provider while the write is pending.
+			observer.setOptions(api.feed.queryOptions({ input: original, context }));
+			response.resolve(
+				jsonResponse({
+					type: "ok",
+					data: "done",
+					invalidations: [request],
+					refreshed: [
+						{ index: 0, data: { items: ["inline"], nextCursor: null } },
+					],
+				}),
+			);
+			await pending;
+			expect(getInput).toHaveBeenCalledOnce();
+			expect(reads).toEqual([
+				["GET", "first", null, original],
+				["GET", "second", null, original],
+			]);
+			expect(cache.getQueryData(options.queryKey)?.items).toEqual(["second"]);
+		} finally {
+			stop();
+			cache.clear();
+		}
+	});
+
 	it("uses provider identity, query ownership and opt-outs when offering reads", async () => {
 		const offers: unknown[] = [];
 		const transport = httpTransport({
@@ -1893,4 +2100,370 @@ describe("loader reconciliation", () => {
 		reads[0]?.resolve(jsonResponse({ type: "ok", data: "old" }));
 		cache.clear();
 	});
+});
+
+describe("bound context", () => {
+	function root(fetch: FetchLike) {
+		const auth = [["auth", true]] as const;
+		return createClient<ContextTestProcedures>({
+			contextHeaders: testContextHeaders,
+			procedureContext: [
+				[
+					["ctx", "profile"],
+					[...auth, ["tenant", false]],
+				],
+				[["ctx", "feed"], auth],
+				[["ctx", "stream"], auth],
+				[["ctx", "update"], auth],
+				[["ctx", "ping"], auth],
+			],
+			singleFlight: {
+				queries: [["ctx", "feed"]],
+				mutations: [["ctx", "ping"]],
+			},
+			transport: httpTransport({ url: "/rpc", fetch }),
+		});
+	}
+
+	it("projects a snapshot before keys and dispatch, including explicit null and undefined", async () => {
+		const requests: Headers[] = [];
+		const client = root(async (_, init) => {
+			requests.push(new Headers(init?.headers));
+			return jsonResponse({ type: "ok", data: "done" });
+		});
+		const value = vi.fn(() => "secret");
+		const bindings = { auth: contextHeader("auth", { id: "alice", value }) };
+		const session = withContext(client, bindings);
+		const view = withContext(session, {
+			tenant: contextHeader("tenant", "org"),
+		});
+		const api = createTanstackQueryUtils(view);
+		const unbound = createTanstackQueryUtils(client);
+		const cache = freshCache();
+		bindings.auth = contextHeader("auth", "bob");
+		const opts = api.ctx.profile.queryOptions({
+			context: { auth: undefined, tenant: null },
+		});
+		expect(opts.queryKey.at(-1)).toEqual({
+			type: "query",
+			context: { auth: "alice", tenant: null },
+		});
+		expect(api.publicInfo.queryKey()).toEqual(unbound.publicInfo.queryKey());
+		expect(api.ctx.profile.queryFilter().queryKey).toEqual(
+			api.ctx.profile.queryOptions().queryKey,
+		);
+		for (const key of [
+			api.ctx.stream.subscriptionKey(),
+			api.ctx.stream.streamedQueryOptions().queryKey,
+			api.ctx.feed.infiniteQueryKey(),
+			api.ctx.ping.mutationKey(),
+		]) {
+			expect(key.at(-1)).toMatchObject({ context: { auth: "alice" } });
+		}
+		expect(value).not.toHaveBeenCalled();
+		await view.publicInfo.query();
+		await cache.fetchQuery(opts);
+		await view.ctx.profile.query();
+		await new MutationObserver(cache, api.ctx.ping.mutationOptions()).mutate({
+			context: bindings,
+		});
+		expect(
+			requests.map((h) => [h.get("authorization"), h.get("x-tenant-id")]),
+		).toEqual([
+			[null, null],
+			["secret", null],
+			["secret", "org"],
+			["bob", null],
+		]);
+		expect(value).toHaveBeenCalledTimes(2);
+		expect(value).toHaveBeenCalledWith({ signal: expect.any(AbortSignal) });
+		cache.clear();
+	});
+
+	it("keeps a bound mutation marker through Vue Query option copying", async () => {
+		const client = root(async (_, init) =>
+			jsonResponse({
+				type: "ok",
+				data: new Headers(init?.headers).get("authorization"),
+			}),
+		);
+		const view = withContext(client, { auth: contextHeader("auth", "alice") });
+		const options = createTanstackQueryUtils(view).ctx.ping.mutationOptions();
+		const scope = effectScope();
+		const cache = new VueQueryClient();
+		try {
+			const mutation = scope.run(() => useVueMutation(options, cache))!;
+			await expect(mutation.mutateAsync(undefined)).resolves.toBe("alice");
+		} finally {
+			scope.stop();
+			cache.clear();
+		}
+	});
+
+	it("rejects a marker from another operation on the same view", async () => {
+		const fetch = vi.fn();
+		const client = root(fetch);
+		// @ts-expect-error auth is required everywhere on this router
+		expect(() => withContext(client, { auth: null })).toThrow("never optional");
+		const api = createTanstackQueryUtils(
+			withContext(client, { auth: contextHeader("auth", "alice") }),
+		);
+		const cache = freshCache();
+		const observer = new MutationObserver(cache, {
+			...api.ctx.ping.mutationOptions(),
+			mutationKey: api.ctx.update.mutationKey(),
+		});
+		await expect(observer.mutate()).rejects.toThrow("original rspc client");
+		expect(fetch).not.toHaveBeenCalled();
+		cache.clear();
+	});
+
+	it("isolates concurrent server renders and restores data only for matching public IDs", async () => {
+		const client = root(async (_, init) => {
+			const user = new Headers(init?.headers)
+				.get("authorization")
+				?.split(" ")[1];
+			return jsonResponse({ type: "ok", data: user });
+		});
+		const api = (id: string) =>
+			createTanstackQueryUtils(
+				withContext(client, {
+					auth: contextHeader("auth", {
+						id,
+						value: async () => `secret ${id}`,
+					}),
+					tenant: null,
+				}),
+			);
+		const render = async (id: string) => {
+			const cache = freshCache();
+			await cache.prefetchQuery(api(id).ctx.profile.queryOptions());
+			const payload = JSON.stringify(dehydrate(cache));
+			cache.clear();
+			expect(payload).not.toContain("secret");
+			const browser = freshCache();
+			hydrate(browser, JSON.parse(payload));
+			expect(browser.getQueryData(api(id).ctx.profile.queryKey())).toBe(id);
+			expect(
+				browser.getQueryData(api("other").ctx.profile.queryKey()),
+			).toBeUndefined();
+			browser.clear();
+			return payload;
+		};
+		const [alice, bob] = await Promise.all([render("alice"), render("bob")]);
+		expect(alice).not.toContain("bob");
+		expect(bob).not.toContain("alice");
+	});
+
+	it("shares sibling write generations, but requires the same provider for inline refresh", async () => {
+		const writes: { refresh?: unknown; resolve: (r: Response) => void }[] = [];
+		const client = root(async (_, init) => {
+			if (init?.method !== "POST")
+				return jsonResponse({ type: "ok", data: "refetched" });
+			return new Promise<Response>((resolve) =>
+				writes.push({ ...JSON.parse(String(init.body)), resolve }),
+			);
+		});
+		const auth = contextHeader("auth", "alice");
+		const cache = freshCache();
+		const policy = { singleFlight: true };
+		const api = createTanstackQueryUtils(withContext(client, { auth }), policy);
+		const input = { cursor: null };
+		const query = api.ctx.feed.queryOptions({ input });
+		cache.setQueryData(query.queryKey, { items: [], nextCursor: null });
+		const stop = new QueryObserver(cache, query).subscribe(() => {});
+		const write = (provider = auth) => {
+			const sibling = createTanstackQueryUtils(
+				withContext(client, { auth: provider, tenant: null }),
+				policy,
+			);
+			return new MutationObserver(
+				cache,
+				sibling.ctx.ping.mutationOptions(),
+			).mutate();
+		};
+		const reply = () =>
+			jsonResponse({
+				type: "ok",
+				data: "saved",
+				invalidations: [{ path: ["ctx", "feed"] }],
+				refreshed: [{ index: 0, data: "inline" }],
+			});
+		try {
+			const pending = write();
+			await vi.waitFor(() => expect(writes).toHaveLength(1));
+			expect(writes[0]?.refresh).toEqual([{ path: ["ctx", "feed"], input }]);
+			writes[0]!.resolve(reply());
+			await pending;
+			expect(cache.getQueryData(query.queryKey)).toBe("inline");
+			const first = write();
+			await vi.waitFor(() => expect(writes).toHaveLength(2));
+			expect(writes[1]?.refresh).toBeDefined();
+			const second = write();
+			await vi.waitFor(() => expect(writes).toHaveLength(3));
+			expect(writes[2]?.refresh).toBeUndefined();
+			writes[2]!.resolve(jsonResponse({ type: "ok", data: "saved" }));
+			await second;
+			writes[1]!.resolve(reply());
+			await first;
+			expect(cache.getQueryData(query.queryKey)).toBe("refetched");
+			const other = write(contextHeader("auth", "alice"));
+			await vi.waitFor(() => expect(writes).toHaveLength(4));
+			expect(writes[3]?.refresh).toBeUndefined();
+			writes[3]!.resolve(jsonResponse({ type: "ok", data: "saved" }));
+			await other;
+		} finally {
+			stop();
+			cache.clear();
+		}
+	});
+
+	it.each(["alice", "bob"])(
+		"pins paused writes to the original view and rejects restored defaults for %s",
+		async (id) => {
+			const sent: string[] = [];
+			const client = root(async (_, init) => {
+				sent.push(new Headers(init?.headers).get("authorization")!);
+				return jsonResponse({ type: "ok", data: "saved" });
+			});
+			const options = (id: string, token: string) =>
+				createTanstackQueryUtils(
+					withContext(client, {
+						auth: contextHeader("auth", { id, value: () => token }),
+					}),
+				).ctx.update.mutationOptions<undefined>();
+			const original = options("alice", "original");
+			const next = options(id, "replacement");
+			const cache = freshCache();
+			const restored = freshCache();
+			onlineManager.setOnline(false);
+			try {
+				const observer = new MutationObserver(cache, original);
+				const pending = observer.mutate({ input: { name: "private" } });
+				await vi.waitFor(() =>
+					expect(observer.getCurrentResult().isPaused).toBe(true),
+				);
+				const payload = JSON.stringify(dehydrate(cache));
+				expect(payload).not.toContain("original");
+				restored.setMutationDefaults([], { mutationFn: next.mutationFn });
+				hydrate(restored, JSON.parse(payload));
+				observer.setOptions(next);
+				// Different IDs detach the observer. Equal IDs replace the function,
+				// so the original marker must still reject the new provider.
+				const check =
+					id === "alice"
+						? expect(pending).rejects.toThrow("original rspc client")
+						: expect(pending).resolves.toBe("saved");
+				onlineManager.setOnline(true);
+				await Promise.all([
+					check,
+					cache.resumePausedMutations(),
+					restored.resumePausedMutations(),
+				]);
+				expect(
+					restored.getMutationCache().getAll()[0]?.state.error,
+				).toMatchObject({ kind: "transport" });
+				expect(sent).toEqual(id === "alice" ? [] : ["original"]);
+			} finally {
+				onlineManager.setOnline(true);
+				cache.clear();
+				restored.clear();
+			}
+		},
+	);
+});
+
+it("shares encoded inputs across keys, dispatch and offers and hydrates checked results", async ({
+	onTestFinished,
+}) => {
+	type Routes = {
+		get: Route<"query", string, string>;
+		write: Route<"mutation", string, string>;
+		events: Route<"subscription", string, string>;
+	};
+	const id = 9007199254740993n;
+	const reads: string[] = [];
+	const offers: unknown[] = [];
+	const codecs = {
+		get: { input: u64, output: u64 },
+		write: { input: u64 },
+		events: { input: u64, output: u64 },
+	};
+	const api = createTanstackQueryUtils(
+		createClient<Routes, typeof codecs>({
+			codecs,
+			singleFlight: { queries: [["get"]], mutations: [["write"]] },
+			transport: httpTransport({
+				url: "http://test/rpc",
+				async fetch(url, init) {
+					if (!init?.body) {
+						reads.push(JSON.parse(new URL(url).searchParams.get("input")!));
+						return jsonResponse({ type: "ok", data: String(reads.length) });
+					}
+					const body = JSON.parse(init.body);
+					offers.push(body);
+					return jsonResponse({
+						type: "ok",
+						data: "123",
+						invalidations: body.refresh,
+						refreshed: [
+							{ index: 0, data: offers.length === 1 ? "123" : "0123" },
+						],
+					});
+				},
+			}),
+		}),
+		{ singleFlight: true },
+	);
+	const cache = new QueryClient();
+	const opts = api.get.queryOptions({ input: id, staleTime: Infinity });
+	expect(opts.queryKey).toEqual(api.get.queryFilter({ input: id }).queryKey);
+	expect(opts.queryKey.at(-1)).toMatchObject({ input: String(id) });
+	expect(
+		api.get
+			.infiniteQueryOptions({
+				input: () => id,
+				initialPageParam: 0,
+				getNextPageParam: () => undefined,
+			})
+			.queryKey.at(-1),
+	).toMatchObject({ input: String(id) });
+	expect(api.events.subscriptionKey({ input: id }).at(-1)).toMatchObject({
+		input: String(id),
+	});
+	expect(api.events.streamedQueryOptions({ input: id }).queryKey).toEqual(
+		api.events.streamedQueryKey({ input: id }),
+	);
+	expect(await cache.fetchQuery(opts)).toBe(1n);
+	const stop = new QueryObserver(cache, opts).subscribe(() => {});
+	onTestFinished(() => {
+		stop();
+		cache.clear();
+		vi.unstubAllGlobals();
+	});
+	const write = new MutationObserver(cache, api.write.mutationOptions());
+	expect(await write.mutate({ input: id })).toBe("123");
+	expect(cache.getQueryData(opts.queryKey)).toBe(123n);
+	expect(reads).toEqual([String(id)]);
+
+	const snapshot = dehydrate(cache, {
+		serializeData: u64.encode,
+		shouldDehydrateMutation: () => false,
+	});
+	const restored = new QueryClient();
+	hydrate(restored, JSON.parse(JSON.stringify(snapshot)), {
+		defaultOptions: { deserializeData: u64.decode },
+	});
+	expect(restored.getQueryData(api.get.queryKey({ input: id }))).toBe(123n);
+	restored.clear();
+
+	vi.stubGlobal("reportError", vi.fn());
+	expect(await write.mutate({ input: id })).toBe("123");
+	expect(cache.getQueryData(opts.queryKey)).toBe(2n);
+	expect(reads).toEqual([String(id), String(id)]);
+	const body = {
+		input: String(id),
+		refresh: [{ path: ["get"], input: String(id) }],
+	};
+	expect(offers).toEqual([body, body]);
 });

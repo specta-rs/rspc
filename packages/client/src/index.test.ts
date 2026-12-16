@@ -14,11 +14,14 @@ import {
 	type HttpTransportOptions,
 	httpTransport,
 	isRspcError,
+	type ProcedureCodecs,
 	RspcDomainError,
 	RspcError,
 	RspcFrameworkError,
 	RspcMiddlewareError,
 	RspcTransportError,
+	u64,
+	withContext,
 } from "./index";
 
 type AppError =
@@ -1526,6 +1529,12 @@ describe("single-flight mutations", () => {
 				// @ts-expect-error the mutation requires context
 				{ refresh: [c.publicPing.at(null)] },
 			);
+			// @ts-expect-error outcomes require the same context as execution
+			void c.update.outcome(input);
+			// @ts-expect-error a query cannot issue a write
+			void c.profile.outcome(null);
+			// @ts-expect-error a refresh cannot require context the mutation lacks
+			void c.update.outcome(input, { context, refresh: [c.profile.at(null)] });
 			// @ts-expect-error only queries have descriptors
 			a.users.create.at(input);
 			// @ts-expect-error wrong external input
@@ -1537,6 +1546,299 @@ describe("single-flight mutations", () => {
 			);
 		}
 		expect(typeof types).toBe("function");
+	});
+});
+
+describe("typed write outcomes", () => {
+	const input = { name: "Ada" };
+
+	it("keeps the original provider failure even if it looks like a server error", async () => {
+		const cause = Object.freeze(
+			new RspcFrameworkError("Internal", "local", 500),
+		);
+		const fetch = vi.fn<FetchLike>();
+		const fail = async (): Promise<never> => {
+			throw cause;
+		};
+		const update = contextClient({ fetch }).update;
+		const context = {
+			auth: contextHeader("auth", { id: "alice", value: fail }),
+		};
+		const outcomes = await Promise.all([
+			update.outcome(input, { context }),
+			testClient({ fetch, headers: fail }).users.create.outcome(input),
+		]);
+		for (const outcome of outcomes) {
+			expect(outcome.write).toBe("rejected");
+			if (outcome.write === "acknowledged") expect.unreachable();
+			expect(outcome.failure.kind).toBe("provider");
+			expect(outcome.failure.cause).toBe(cause);
+		}
+		await expect(update.mutate(input, { context })).rejects.toBe(cause);
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
+	it("rejects local validation and serialization before dispatch", async () => {
+		const fetch = vi.fn<FetchLike>();
+		const a = testClient({ fetch });
+		const b = testClient({ fetch });
+		const cause = new TypeError("cannot serialize");
+		const unserializable = {
+			...input,
+			toJSON() {
+				throw cause;
+			},
+		};
+		const outcome = await a.users.create.outcome(unserializable);
+		if (outcome.write !== "rejected") expect.unreachable();
+		expect(outcome.failure.kind).toBe("local");
+		expect(outcome.failure.cause).toBe(cause);
+		await expect(
+			a.users.create.outcome(input, { refresh: [b.version.at(null)] }),
+		).resolves.toMatchObject({
+			write: "rejected",
+			failure: { kind: "local", cause: expect.any(TypeError) },
+		});
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["NotFound", 404, "rejected"],
+		["MethodNotAllowed", 405, "rejected"],
+		["UnsupportedMediaType", 415, "rejected"],
+		["PayloadTooLarge", 413, "rejected"],
+		["BadInput", 400, "rejected"],
+		["ContextHeader", 401, "rejected"],
+		["Unavailable", 503, "rejected"],
+		["Internal", 500, "unknown"],
+		["Timeout", 504, "unknown"],
+		["FutureCode", 400, "unknown"],
+		["BadInput", 500, "unknown"],
+	] as const)(
+		"classifies %s (%i) from a decoded HTTP envelope",
+		async (code, status, write) => {
+			const fetch = vi.fn(async () =>
+				jsonResponse({ type: "failure", code, message: "opaque" }, status),
+			);
+			await expect(
+				testClient({ fetch }).users.create.outcome(input),
+			).resolves.toMatchObject({
+				write,
+				failure: { kind: "framework", code, status },
+			});
+			expect(fetch).toHaveBeenCalledOnce();
+		},
+	);
+
+	it("preserves typed application failures without assuming rollback", async () => {
+		const domain = await testClient({
+			fetch: async () =>
+				jsonResponse({ type: "error", error: { code: "EmptyName" } }, 422),
+		}).users.create.outcome(input);
+		expect(domain.write).toBe("unknown");
+		if (domain.write === "acknowledged" || domain.failure.kind !== "domain")
+			expect.unreachable();
+		expectTypeOf(domain.failure.error).toEqualTypeOf<AppError>();
+		expect(domain.failure.error).toEqual({ code: "EmptyName" });
+
+		const middleware = await contextClient({
+			fetch: async () =>
+				jsonResponse(
+					{ type: "middleware_error", error: { code: "Expired" } },
+					401,
+				),
+		}).update.outcome(input, {
+			context: { auth: contextHeader("auth", "alice") },
+		});
+		expect(middleware.write).toBe("unknown");
+		if (
+			middleware.write === "acknowledged" ||
+			middleware.failure.kind !== "middleware"
+		)
+			expect.unreachable();
+		expectTypeOf(middleware.failure.error).toEqualTypeOf<AuthMwError>();
+		expect(middleware.failure.error).toEqual({ code: "Expired" });
+	});
+
+	it("never replays when the write runs and the reply is lost", async () => {
+		let writes = 0;
+		const cause = new Error("disconnected");
+		const client = testClient({
+			fetch: async () => {
+				writes++;
+				throw cause;
+			},
+		});
+		const outcome = await client.users.create.outcome(input);
+		expect(outcome.write).toBe("unknown");
+		if (outcome.write === "acknowledged") expect.unreachable();
+		expect(outcome.failure.kind).toBe("transport");
+		expect(outcome.failure.cause).toBe(cause);
+		expect(writes).toBe(1);
+	});
+
+	it("treats a failed body read as transport loss and a malformed envelope as a protocol failure", async () => {
+		const cause = new Error("stream reset");
+		const responses = [
+			new Response(
+				new ReadableStream({
+					start(c) {
+						c.error(cause);
+					},
+				}),
+			),
+			jsonResponse("{", 503),
+			jsonResponse({ type: "ok" }),
+			jsonResponse({ type: "failure", code: "BadInput" }, 400),
+			sseResponse([]),
+		];
+		const fetch = vi.fn(async () => responses.shift()!);
+		const create = testClient({ fetch }).users.create;
+		const lost = await create.outcome(input);
+		if (lost.write !== "unknown") expect.unreachable();
+		expect(lost.failure.kind).toBe("transport");
+		expect(lost.failure.cause).toBe(cause);
+		for (let i = 0; i < 4; i++) {
+			const invalid = await create.outcome(input);
+			if (invalid.write !== "unknown") expect.unreachable();
+			expect(invalid.failure.kind).toBe("protocol");
+			expect(invalid.failure.cause).toBeInstanceOf(RspcTransportError);
+		}
+		expect(fetch).toHaveBeenCalledTimes(5);
+	});
+
+	it("keeps cancellation identity on either side of dispatch", async () => {
+		const reason = Object.freeze({ reason: "stop" });
+		const fetch = vi.fn<FetchLike>();
+		const ac = new AbortController();
+		const resolving = testClient({
+			fetch,
+			headers: () => new Promise(() => {}),
+		}).users.create;
+		const pending = resolving.outcome(input, { signal: ac.signal });
+		ac.abort(reason);
+		for (const cancelled of [
+			await pending,
+			await resolving.outcome(input, { signal: ac.signal }),
+		]) {
+			if (cancelled.write !== "rejected") expect.unreachable();
+			expect(cancelled.failure.kind).toBe("cancelled");
+			expect(cancelled.failure.cause).toBe(reason);
+		}
+		expect(fetch).not.toHaveBeenCalled();
+
+		for (const duringRead of [false, true]) {
+			const controller = new AbortController();
+			const abort = () => {
+				controller.abort("caller reason");
+				throw reason;
+			};
+			const client = testClient({
+				fetch: async () => {
+					if (!duringRead) return abort();
+					const response = jsonResponse("unused");
+					response.text = async () => abort();
+					return response;
+				},
+			});
+			const cancelled = await client.users.create.outcome(input, {
+				signal: controller.signal,
+			});
+			if (cancelled.write !== "unknown") expect.unreachable();
+			expect(cancelled.failure.kind).toBe("cancelled");
+			expect(cancelled.failure.cause).toBe(reason);
+		}
+	});
+
+	it("does not infer admission from a custom transport exception", async () => {
+		const cause = new RspcFrameworkError("Unavailable", "custom", 503);
+		const mutation = vi.fn(() => {
+			throw cause;
+		});
+		const client = createClient<TestProcedures>({
+			transport: { ...httpTransport({ url: "/rspc" }), mutation },
+		});
+		const outcome = await client.users.create.outcome(input);
+		if (outcome.write !== "unknown") expect.unreachable();
+		expect(outcome.failure).toBe(cause);
+		expect(mutation).toHaveBeenCalledOnce();
+	});
+
+	it("skips a pre-cancelled custom transport and accepts a resolved write", async () => {
+		const data = { ...input, id: 1 };
+		const mutation = vi.fn(async () => ({
+			data,
+			invalidations: [],
+			refreshed: [],
+		}));
+		const client = createClient<TestProcedures>({
+			transport: { ...httpTransport({ url: "/rspc" }), mutation },
+		});
+		const signal = AbortSignal.abort("cancelled");
+		await expect(
+			client.users.create.outcome(input, { signal }),
+		).resolves.toEqual({
+			write: "rejected",
+			failure: { kind: "cancelled", cause: signal.reason },
+		});
+		expect(mutation).not.toHaveBeenCalled();
+		await expect(client.users.create.outcome(input)).resolves.toMatchObject({
+			write: "acknowledged",
+			result: { data },
+		});
+		expect(mutation).toHaveBeenCalledOnce();
+	});
+
+	it("does not use a wrapped HTTP call to prove the whole custom mutation was rejected", async () => {
+		const http = httpTransport({
+			url: "/rspc",
+			fetch: async () =>
+				jsonResponse(
+					{ type: "failure", code: "Unavailable", message: "busy" },
+					503,
+				),
+		});
+		const client = createClient<TestProcedures>({
+			transport: {
+				...http,
+				mutation: (...args) => http.mutation(...args),
+			},
+		});
+		await expect(client.users.create.outcome(input)).resolves.toMatchObject({
+			write: "unknown",
+			failure: { kind: "framework", code: "Unavailable" },
+		});
+	});
+
+	it("keeps a confirmed write and hints when optional reads fail or return duplicate slots", async () => {
+		const data = { ...input, id: 1 };
+		const invalidations = [{ path: ["version"] }, { path: ["users", "get"] }];
+		const fetch = vi.fn(async () =>
+			jsonResponse({
+				type: "ok",
+				data,
+				invalidations,
+				refreshed: [
+					{ index: 0, data: "old" },
+					{ index: 0, data: "new" },
+				],
+			}),
+		);
+		const client = testClient({ fetch });
+		const outcome = await client.users.create.outcome(input, {
+			refresh: [client.version.at(null), client.users.get.at({ id: 1 })],
+		});
+		if (outcome.write !== "acknowledged") expect.unreachable();
+		expectTypeOf(outcome.result.data).toEqualTypeOf<typeof data>();
+		expectTypeOf(outcome.result.refreshed).toEqualTypeOf<
+			readonly [string | undefined, typeof data | null | undefined]
+		>();
+		expect(outcome.result).toStrictEqual({
+			data,
+			invalidations,
+			refreshed: [undefined, undefined],
+		});
+		expect(fetch).toHaveBeenCalledOnce();
 	});
 });
 
@@ -1641,6 +1943,68 @@ describe("generated operation manifest", () => {
 		});
 	});
 
+	it("infers application types from codecs on a directional Rust manifest", async () => {
+		type Read = Procedures["todos"]["get.tree"];
+		const transport = httpTransport({
+			url: "/rspc",
+			queryMethod: "POST",
+			async fetch(_, init) {
+				expect(JSON.parse(String(init?.body)).input).toEqual({
+					value: { draft: "9007199254740993" },
+					children: [],
+				});
+				return jsonResponse({ type: "ok", data: response });
+			},
+		});
+		const codecs = {
+			todos: {
+				"get.tree": {
+					input: {
+						encode: (id: bigint): Read["input"] => ({
+							value: { draft: u64.encode(id) },
+							children: [],
+						}),
+					},
+					output: {
+						decode: (tree: Read["output"]) =>
+							tree.children.map((child) => BigInt(child.value.count)),
+					},
+				},
+			},
+		} satisfies ProcedureCodecs<Procedures>;
+		const client = createClient({ transport, manifest, codecs });
+		const read = client.todos["get.tree"];
+		const context = { auth: contextHeader("auth", "alice"), tenant: null };
+		const values = await read.query(9007199254740993n, { context });
+		expectTypeOf(values).toEqualTypeOf<bigint[]>();
+		expect(values).toEqual([255n]);
+		function invalidCalls() {
+			// @ts-expect-error input is the application type
+			read.at(request);
+			// @ts-expect-error the bound codec must preserve required context
+			read.query(1n);
+			createClient({
+				transport,
+				manifest,
+				// @ts-expect-error the server accepts a tree, not a decimal string
+				codecs: { todos: { "get.tree": { input: u64 } } },
+			});
+			createClient({
+				transport,
+				manifest,
+				codecs: {
+					todos: {
+						"get.tree": {
+							// @ts-expect-error the serialized tree has no draft field
+							output: { decode: (tree: Read["input"]) => tree.value.draft },
+						},
+					},
+				},
+			});
+		}
+		expectTypeOf(invalidCalls).toBeFunction();
+	});
+
 	it("projects context before dispatching public subscriptions", () => {
 		const subscription = vi.fn(() => ({ unsubscribe: vi.fn() }));
 		const client = createClient({
@@ -1675,5 +2039,202 @@ describe("generated operation manifest", () => {
 		// @ts-expect-error the serialized output lacks the input-only draft
 		expect(() => client.todos["get.tree"].at(response)).not.toThrow();
 		expect(fetch).not.toHaveBeenCalled();
+	});
+});
+
+describe("withContext", () => {
+	const transport = httpTransport({ url: "/rspc" });
+	const options = { transport, contextHeaders: ctxHeaders };
+	const root = createClient<
+		ContextProcedures & {
+			withContext: AuthProcedure<"query">;
+			"feed.latest": Route<"query", null, string> & {
+				context: { auth: ContextHeaderValue<"auth"> | null };
+			};
+		}
+	>({
+		...options,
+		procedureContext: [
+			[
+				["profile"],
+				[
+					["auth", true],
+					["tenant", false],
+				],
+			],
+			[["update"], [["auth", true]]],
+			[["feed"], [["auth", true]]],
+			[["withContext"], [["auth", true]]],
+			[["feed.latest"], [["auth", false]]],
+		],
+	});
+	const auth = contextHeader("auth", "alice");
+	const tenant = contextHeader("tenant", "org");
+
+	it("validates the manifest and provider names before dispatch", () => {
+		expect(() =>
+			withContext(createClient<ContextProcedures>(options), { auth }),
+		).toThrow("procedureContext");
+		// @ts-expect-error unknown binding
+		expect(() => withContext(root, { auth, other: tenant })).toThrow(
+			"Unknown context",
+		);
+		// @ts-expect-error wrong provider key
+		expect(() => withContext(root, { auth: tenant })).toThrow("contextHeader");
+		const view = withContext(root, { auth, tenant });
+		// @ts-expect-error required even when overriding a bound key
+		expect(() => view.profile.query(null, { context: { auth: null } })).toThrow(
+			"required",
+		);
+		expect(() =>
+			view.update.execute(
+				{ name: "test" },
+				{
+					refresh: [withContext(root, { auth }).withContext.at(null)],
+				},
+			),
+		).toThrow("this rspc client");
+	});
+
+	it("keeps required arguments and full server refresh constraints", () => {
+		function check(
+			maybe: typeof auth | null,
+			loading: typeof auth | undefined,
+		) {
+			const partial = withContext(root, { auth });
+			// @ts-expect-error nullable tenant still needs an explicit choice
+			partial.profile.query();
+			partial.profile.query(null, { context: { tenant: null } });
+			const view = withContext(partial, { auth: undefined, tenant });
+			view.profile.query();
+			view.feed.subscribe();
+			view.update.mutate({ name: "test" });
+			view.update.execute(
+				{ name: "test" },
+				{ refresh: [view.withContext.at(null)] },
+			);
+			view.update.execute(
+				{ name: "test" },
+				// @ts-expect-error the server's update does not supply tenant
+				{ refresh: [view.profile.at(null)] },
+			);
+			withContext(root, { auth: maybe })["feed.latest"].query();
+			// @ts-expect-error nullable provider cannot satisfy required auth
+			withContext(root, { auth: maybe }).feed.subscribe();
+			// @ts-expect-error possibly undefined provider does not bind auth
+			withContext(root, { auth: loading }).feed.subscribe();
+			// @ts-expect-error undeclared context is not a valid override
+			view.withContext.query(null, { context: { tenant } });
+		}
+		expect(typeof check).toBe("function");
+	});
+});
+
+describe("procedure codecs", () => {
+	type Routes = {
+		id: Route<"query", string, string> & { middlewareError: string };
+		text: Route<"query", string, string>;
+		write: Route<"mutation", string, string>;
+		events: Route<"subscription", string, string>;
+	};
+	const codecs = {
+		id: { input: u64, output: u64, middlewareError: u64 },
+		write: { input: u64 },
+		events: { input: u64, output: u64 },
+	} satisfies ProcedureCodecs<Routes>;
+	const make = (fetch: FetchLike) =>
+		createClient<Routes, typeof codecs>({
+			codecs,
+			transport: httpTransport({ url: "/rpc", fetch }),
+		});
+
+	it("checks application types and rejects invalid IDs before sending", async () => {
+		const fetch = vi.fn();
+		const client = make(fetch);
+		const bad: ProcedureCodecs<Routes> = {
+			// @ts-expect-error a number decoder cannot handle string wire output
+			text: { output: { decode: (wire: number) => wire } },
+		};
+		expect(bad).toBeDefined();
+		// @ts-expect-error even a decimal string is not an application bigint
+		await expect(client.id.query("1")).rejects.toThrow();
+		await expect(client.write.mutate(1n << 64n)).rejects.toThrow();
+		expect(() => client.id.at(-1n)).toThrow();
+		await new Promise<void>((resolve) => {
+			const sub = client.events.subscribe(-1n, {
+				onError(error) {
+					expect(error.kind).toBe("transport");
+					sub.unsubscribe();
+					resolve();
+				},
+			});
+		});
+		expect(fetch).not.toHaveBeenCalled();
+	});
+
+	it("keeps ordinary strings and valid slots when another slot fails to decode", async () => {
+		const date = "2030-01-01T00:00:00Z";
+		const client = make(async (_, init) => {
+			const { input, refresh } = JSON.parse(String(init?.body));
+			expect(input).toBe("42");
+			return jsonResponse({
+				type: "ok",
+				data: date,
+				invalidations: refresh,
+				refreshed: [
+					{ index: 0, data: "-1" },
+					{ index: 1, data: "42" },
+					{ index: 2, data: "42" },
+				],
+			});
+		});
+		const report = vi.fn();
+		vi.stubGlobal("reportError", report);
+		try {
+			const requests = [
+				client.id.at(1n),
+				client.text.at(date),
+				client.id.at(42n),
+			];
+			const pending = client.write.execute(42n, { refresh: requests });
+			requests.length = 0;
+			const result = await pending;
+			expect(result.data).toBe(date);
+			expect(result.refreshed).toStrictEqual([undefined, "42", 42n]);
+			expect(report).toHaveBeenCalledOnce();
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it("checks required results, typed errors and subscription frames", async () => {
+		await expect(
+			make(async () => jsonResponse({ type: "ok", data: 1 })).id.query(1n),
+		).rejects.toBeInstanceOf(RspcTransportError);
+		await expect(
+			make(async () =>
+				jsonResponse({ type: "middleware_error", error: "1" }, 403),
+			).id.query(1n),
+		).rejects.toMatchObject({ kind: "middleware", status: 403, error: 1n });
+		const values: bigint[] = [];
+		const client = make(async (url) => {
+			expect(decodeURIComponent(url)).toContain('input="1"');
+			return sseResponse([
+				new TextEncoder().encode(
+					'data: {"type":"ok","data":"2"}\n\ndata: {"type":"ok","data":"02"}\n\ndata: {"type":"ok","data":"3"}\n\ndata: {"type":"done"}\n\n',
+				),
+			]);
+		});
+		await new Promise<void>((resolve, reject) => {
+			client.events.subscribe(1n, {
+				onData: (v) => values.push(v),
+				onComplete: () => reject(new Error("expected invalid frame")),
+				onError: (e) => {
+					expect(e.kind).toBe("transport");
+					resolve();
+				},
+			});
+		});
+		expect(values).toEqual([2n]);
 	});
 });
