@@ -2,6 +2,7 @@ packages:
   - packages/*
   - examples/astro
   - examples/cursor-recovery
+  - examples/dependent-reads
   - examples/invalidation
   - examples/nextjs
   - examples/tauri

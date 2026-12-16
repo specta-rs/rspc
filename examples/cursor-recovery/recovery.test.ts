@@ -10,21 +10,12 @@ import { setupRustServer } from "../../packages/client/test/rust-server";
 import { contextHeaders, type Procedures, type Watch } from "./bindings";
 import { counterFeed } from "./recovery";
 
-let url: string;
-setupRustServer({
-	packageName: "example-cursor-recovery",
-	target: "--bin",
-	binary: "example-cursor-recovery",
-	timeoutMs: 10_000,
-	onReady(address) {
-		url = address;
-	},
-});
+const server = setupRustServer({ packageName: "example-cursor-recovery" });
 
 function client(fetch?: FetchLike) {
 	return createClient<Procedures>({
 		contextHeaders,
-		transport: httpTransport({ url, fetch }),
+		transport: httpTransport({ url: server.url, fetch }),
 	});
 }
 
@@ -138,7 +129,7 @@ it("resnapshots after the retained window expires and tails from the replacement
 	const room = "expiry";
 	const watches: Watch[] = [];
 	const api = client(async (target, init) => {
-		if (target.startsWith(`${url}/watch?`)) {
+		if (target.startsWith(`${server.url}/watch?`)) {
 			watches.push(watchInput(target));
 			if (watches.length === 1) return sse(""); // EOF before the first frame
 		}
@@ -207,7 +198,7 @@ it("leaves a failed event unapplied and retries it only on explicit restart", as
 it("cancels backoff and discards the old checkpoint when switching viewer or room", async () => {
 	const watches: Watch[] = [];
 	const api = client(async (target, init) => {
-		if (!target.startsWith(`${url}/watch?`)) return fetch(target, init);
+		if (!target.startsWith(`${server.url}/watch?`)) return fetch(target, init);
 		watches.push(watchInput(target));
 		return sse("");
 	});
@@ -258,7 +249,7 @@ it("rejects foreign cursors even if a caller bypasses the feed", async () => {
 it("drains bounded work on overflow and reopens from the last accepted event", async () => {
 	const watches: Watch[] = [];
 	const api = client(async (target, init) => {
-		if (!target.startsWith(`${url}/watch?`)) return fetch(target, init);
+		if (!target.startsWith(`${server.url}/watch?`)) return fetch(target, init);
 		watches.push(watchInput(target));
 		const frame = (value: number) => {
 			const data = { value, cursor: `event-${value}` };
@@ -281,7 +272,7 @@ it("drains bounded work on overflow and reopens from the last accepted event", a
 it("stops on malformed frames without retrying", async () => {
 	let attempts = 0;
 	const api = client(async (target, init) => {
-		if (!target.startsWith(`${url}/watch?`)) return fetch(target, init);
+		if (!target.startsWith(`${server.url}/watch?`)) return fetch(target, init);
 		attempts++;
 		return sse("data: invalid\n\n");
 	});

@@ -57,8 +57,16 @@ rspc uses [Specta](https://github.com/specta-rs/specta) to generate
 [TypeScript bindings](examples/invalidation/bindings.ts) from your router.
 When you change a field in Rust, regenerate the bindings and TypeScript
 shows you which callers need updating.
+Use [cargo rspc](crates/cli) to check generated files in CI or regenerate
+them and restart your server during development.
 
 ## Try it
+
+For a copy you can edit, follow the [Axum and plain TypeScript starter](examples/starter).
+It runs outside both workspaces using packages from this checkout until
+matching alpha releases are available on crates.io and npm.
+
+### Query invalidation
 
 This example uses the **0.5 alpha** on `main`. You'll need Rust, Node.js 22+
 and pnpm 9. Run these commands from the repository root.
@@ -275,6 +283,7 @@ Use `err.kind` and the original typed `err.error` for application logic.
 | Stream updates over Server-Sent Events | [Subscriptions](packages/tanstack-query/README.md#streamed-subscriptions-streamedqueryoptions) |
 | Resume an SSE subscription from the last applied event | [Cursor recovery example](examples/cursor-recovery) |
 | Render on the server | [Next.js App Router](examples/nextjs) |
+| Fetch posts and authors in one request | [Dependent reads](examples/dependent-reads) |
 | Authenticate requests | [Clerk](examples/auth-clerk) or [WorkOS](examples/auth-workos) |
 | Protect a subrouter or validate inputs | [Middleware and migration](rspc/middleware.md) |
 | Test procedures without a server | [TestCaller examples](rspc/tests/references.rs) |

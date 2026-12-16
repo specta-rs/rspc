@@ -1,0 +1,15 @@
+[package]
+name = "rspc-starter"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+axum = "0.8"
+rspc = { version = "=0.5.0-alpha.0", features = ["typescript"] }
+rspc-axum = "=0.5.0-alpha.0"
+serde = { version = "1", features = ["derive"] }
+specta = { version = "=2.0.0-rc.29", features = ["derive"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync"] }

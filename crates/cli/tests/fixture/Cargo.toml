@@ -1,0 +1,10 @@
+[package]
+name = "fixture"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+rspc = { path = "../../../../rspc", features = ["typescript"] }
