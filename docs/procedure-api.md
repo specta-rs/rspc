@@ -130,6 +130,9 @@ executes the mounted route and deserializes its output and error. Use
 - `ProcedureRef` and `Call` now take kind, input, emitted item and error.
   They keep their types across context changes. Generic helpers can use
   `ProcedureTarget<K, M>`. The old `Definition` trait is gone.
+- Generic factory helpers that call `.reference()` can use `E: rspc::Error`
+  for ordinary errors. To support `Fault<E>` too, use `E: rspc::Failure`
+  and return `ProcedureRef<K, I, O, E::Public>`.
 - Custom `ResolverOutput` implementations declare `type Cardinality = rspc::Single`
   or `rspc::Many`. The public item type is `ResolverOutput::T`. Protocol v3
   still checks the number of items a unary implementation actually produces.
