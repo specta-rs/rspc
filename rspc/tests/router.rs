@@ -87,7 +87,7 @@ fn setup_runs_router_first_then_procedures_in_key_order() {
     let plan = router.compile().unwrap();
     assert_eq!(plan.contract().procedures().len(), 2);
     assert!(seen.lock().unwrap().is_empty());
-    let _ = plan.bind(Default::default());
+    let _ = plan.bind();
 
     assert_eq!(
         *seen.lock().unwrap(),
@@ -198,7 +198,7 @@ fn policy_precedence_root_nested_merged_and_procedure() {
         panic!("expected inherited cap before binding");
     };
     let planned_cap = Arc::clone(planned_cap);
-    let (procs, _) = plan.bind(Default::default());
+    let (procs, _) = plan.bind();
 
     // Each group shares one limiter. Check the effective settings and the
     // limiter identity independently, including explicit opt-outs.
@@ -376,7 +376,7 @@ fn middleware_extension_and_builder_setup_hooks_all_run_in_registration_order() 
 
     let plan = router.compile().unwrap();
     assert!(log.lock().unwrap().is_empty());
-    let _ = plan.bind(Default::default());
+    let _ = plan.bind();
 
     assert_eq!(
         *log.lock().unwrap(),
@@ -500,7 +500,7 @@ fn same_context_layers_cover_the_group_and_leave_parent_siblings_alone() {
 }
 
 #[test]
-fn bind_shares_initial_state_with_setup_and_calls() {
+fn bind_with_state_shares_initial_values_with_setup_and_calls() {
     use rspc::{middleware::Layer, mutation, query, State, TestCaller};
 
     async fn read(value: u32) -> Result<u32, String> {
@@ -538,7 +538,7 @@ fn bind_shares_initial_state_with_setup_and_calls() {
 
     let mut state = State::default();
     state.insert(40u32);
-    let (procedures, _) = plan.bind(state);
+    let (procedures, _) = plan.bind_with_state(state);
     let caller = TestCaller::from_procedures(procedures);
     futures_executor::block_on(async {
         assert_eq!(caller.query((), read, ()).await.unwrap(), 42);
@@ -586,7 +586,7 @@ fn exporting_a_plan_needs_no_setup_and_matches_build() {
     let plan = routes().compile().unwrap();
     assert_eq!(ts.export(plan.contract()).unwrap(), bindings);
     assert_eq!(setups.get(), 0);
-    let (_, types) = plan.bind(Default::default());
+    let (_, types) = plan.bind();
     assert_eq!(setups.get(), 2);
     assert_eq!(ts.export(&types).unwrap(), bindings);
     let (_, built) = routes().build().unwrap();
