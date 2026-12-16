@@ -2211,13 +2211,6 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
 
     let (procs, _) = router.build().unwrap();
     let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
-    let early = serve(
-        Endpoint::new(&procs, |()| ())
-            .subscription_setup_timeout(Duration::from_secs(2))
-            .observer(observer.clone())
-            .mount("/rspc"),
-    )
-    .await;
     let app = Endpoint::new(procs, move |()| {
         ctx_fn_calls_c.fetch_add(1, Ordering::SeqCst);
     })
@@ -2324,7 +2317,7 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
     assert_eq!(res.status, 500);
     assert_eq!(res.json()["code"], "Internal");
 
-    // 7. Subscription: valid SSE keeps `no-cache, no-transform`; middleware error sends terminal frame
+    // 7. Subscription: only open SSE after authentication succeeds
     let res = send_raw(
         addr,
         "GET /rspc/ctx.stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer alice\r\nConnection: close\r\n\r\n",
@@ -2340,19 +2333,6 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
 
     let res = send_raw(
         addr,
-        "GET /rspc/ctx.stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer expired\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    assert_eq!(res.status, 200);
-    assert_eq!(res.header("content-type"), Some("text/event-stream"));
-    assert_eq!(
-        std::str::from_utf8(&res.body).unwrap(),
-        "data: {\"type\":\"middleware_error\",\"error\":{\"code\":\"Expired\"}}\n\n"
-    );
-
-    // The opt-in setup boundary returns the same rejection as an HTTP error.
-    let res = send_raw(
-        early,
         "GET /rspc/ctx.stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer expired\r\nConnection: close\r\n\r\n",
     )
     .await;
@@ -2382,7 +2362,7 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
             .count(),
         1
     );
-    assert!(events.iter().any(|e| e.key == "ctx.stream"
+    assert!(!events.iter().any(|e| e.key == "ctx.stream"
         && e.outcome == CallOutcome::MiddlewareError
         && e.http_status == Some(200)));
 }

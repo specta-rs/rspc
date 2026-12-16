@@ -57,9 +57,10 @@ only the anonymous result and loses the factory identity.
 
 ### Waiting for subscription setup in Axum
 
-By default, [v3](../PROTOCOL.md#6-subscription-responses-sse) opens SSE before
-asynchronous middleware and resolver setup. To reject a subscription over
-HTTP during setup, opt in on the endpoint.
+[Axum opens SSE](../PROTOCOL.md#6-subscription-responses-sse) once middleware
+and the resolver accept the subscription. An expired token can return HTTP
+401 and clear a cookie without triggering `onStarted`. The default
+setup deadline is 15 seconds. To change it, configure the endpoint.
 
 ```rust
 let app = rspc_axum::Endpoint::new(procedures, |()| ())
@@ -70,7 +71,8 @@ let app = rspc_axum::Endpoint::new(procedures, |()| ())
 One cooperative deadline starts after admission and covers context extraction,
 middleware (including work after `next.exec`) and the resolver future. Acquire
 resources in that future. Work inside the returned stream starts with body
-polling. Waiting for the first item during setup can deadlock a producer that
+polling. Keepalives start only after setup, so keep setup within the proxy’s
+response header timeout. Waiting for the first item during setup can deadlock a producer that
 depends on the client seeing the headers.
 
 - **Before opening**, middleware and resolver errors use the usual JSON
