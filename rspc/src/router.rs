@@ -351,7 +351,7 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
     where
         TCtx: 'static,
     {
-        Ok(self.compile()?.bind(State::default()))
+        Ok(self.compile()?.bind())
     }
 
     /// Validate routes and collect their types without running setup hooks.
@@ -361,14 +361,14 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
     /// Registration still calls procedure and layer factories.
     ///
     /// ```
-    /// use rspc::{Router, State};
+    /// use rspc::Router;
     ///
     /// async fn ping(_: ()) -> Result<String, String> { Ok("pong".into()) }
     /// let plan = Router::new().query("ping", ping).compile().unwrap();
     /// assert_eq!(plan.contract().procedures()[0].key, "ping");
     /// # #[cfg(feature = "typescript")]
     /// let bindings = rspc::Typescript::default().export(plan.contract()).unwrap();
-    /// let (procedures, types) = plan.bind(State::default());
+    /// let (procedures, types) = plan.bind();
     /// ```
     pub fn compile(mut self) -> Result<RouterPlan<TCtx>, Vec<RouterBuildError>> {
         if !self.errors.is_empty() {
@@ -565,9 +565,18 @@ impl<TCtx> RouterPlan<TCtx> {
 
     /// Consume the plan, run setup once and return the runnable procedures and original contract.
     ///
-    /// Insert application services into the initial [State] before binding. All setup
-    /// hooks share this state, in the order documented by [Router::setup].
-    pub fn bind(mut self, mut state: State) -> (Procedures<TCtx>, Types)
+    /// Use [Self::bind_with_state] if an extension needs values before setup begins.
+    pub fn bind(self) -> (Procedures<TCtx>, Types)
+    where
+        TCtx: 'static,
+    {
+        self.bind_with_state(State::default())
+    }
+
+    /// Like [Self::bind], with initial router-wide [State] available to all setup
+    /// hooks in the order documented by [Router::setup]. The transport supplies
+    /// the request context separately.
+    pub fn bind_with_state(mut self, mut state: State) -> (Procedures<TCtx>, Types)
     where
         TCtx: 'static,
     {

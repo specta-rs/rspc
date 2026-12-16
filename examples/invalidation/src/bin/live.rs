@@ -236,7 +236,7 @@ async fn main() {
             &plan.contract().operation_manifest().unwrap(),
         )
         .unwrap();
-    let (procedures, _) = plan.bind(Default::default());
+    let (procedures, _) = plan.bind();
     let accounts = [Account::new(), Account::new()];
     let app = Endpoint::new(procedures, move |()| accounts.clone())
         .single_flight(SingleFlight::new())
