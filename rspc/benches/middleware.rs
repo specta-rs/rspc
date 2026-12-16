@@ -80,7 +80,7 @@ async fn read(ctx: u32, n: u32) -> Result<u32, String> {
 }
 
 fn build(depth: usize, router_maps: bool) -> Procedures<u32> {
-    let mut router = rspc::Prefix::new();
+    let mut router = Router::new();
     let mut query = Procedure::builder::<String>();
     for _ in 0..depth {
         if router_maps {
@@ -113,7 +113,7 @@ fn stack<O: ResolverOutput<String>>(
 }
 
 fn mixed(depth: usize) -> Procedures<u32> {
-    let router = (0..depth).fold(rspc::Prefix::new(), |r, _| r.then(map));
+    let router = (0..depth).fold(Router::new(), |r, _| r.then(map));
     let events = stack(depth).subscription(|ctx, n| async move {
         Ok(stream::iter((0..n).map(move |i| Ok(ctx + i)))
             .chain(stream::pending().take(usize::from(n == 0))))
