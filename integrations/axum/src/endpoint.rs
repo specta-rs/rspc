@@ -6,7 +6,7 @@ use std::{
     panic::AssertUnwindSafe,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
     },
     task::{Context, Poll},
@@ -38,17 +38,9 @@ use rspc_procedure::{
     ParsedContextHeaders, Procedure, ProcedureKind, ProcedureStream, Procedures,
 };
 use rspc_protocol::Frame;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{oneshot, watch, Notify};
 
-use crate::{
-    extractors::TCtxFunc,
-    response_meta::PendingResponse,
-    shutdown::{InFlightGuard, ShutdownHandle, ShutdownState},
-    ResponseMeta,
-};
-
-mod replacement;
-pub use replacement::{IncompatibleMutations, ReplacementHandle};
+use crate::{extractors::TCtxFunc, response_meta::PendingResponse, ResponseMeta};
 
 pub use rspc_http::{
     DEFAULT_BODY_LIMIT, DEFAULT_KEEP_ALIVE, DEFAULT_MAX_CONCURRENT_MUTATIONS,
@@ -73,6 +65,125 @@ where
     TCtxFn: TCtxFunc<TCtx, S, TCtxFnMarker>,
 {
     Endpoint::new(procedures, ctx_fn).mount(prefix)
+}
+
+/// Handle for initiating and awaiting graceful shutdown of a mounted rspc Axum [`Endpoint`]
+/// (`PROTOCOL.md` LIM-04).
+#[derive(Clone, Debug)]
+pub struct ShutdownHandle {
+    state: Arc<ShutdownState>,
+}
+
+impl ShutdownHandle {
+    /// Begin graceful shutdown without waiting.
+    ///
+    /// New requests are rejected with `503 Unavailable`, and active SSE subscriptions receive a
+    /// terminal `Unavailable` frame and are dropped (`PROTOCOL.md` LIM-04, SSE-06).
+    pub fn begin_shutdown(&self) {
+        self.state.shutting_down.store(true, Ordering::SeqCst);
+        // An admitted subscription may still be between its last check and subscribe().
+        self.state.shutdown_tx.send_replace(true);
+    }
+
+    /// Returns `true` once shutdown has been initiated.
+    pub fn is_shutting_down(&self) -> bool {
+        self.state.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Returns the number of currently running supervised mutations.
+    pub fn in_flight_mutations(&self) -> usize {
+        self.state.in_flight_mutations.load(Ordering::SeqCst)
+    }
+
+    /// Begin graceful shutdown and wait until all in-flight supervised mutations finish.
+    pub async fn shutdown(&self) {
+        self.begin_shutdown();
+        self.wait_in_flight().await;
+    }
+
+    /// Begin graceful shutdown and wait up to `timeout` for all in-flight supervised mutations to
+    /// finish.
+    ///
+    /// Returns `true` if all in-flight supervised mutations finished before `timeout` elapsed, or
+    /// `false` if the timeout expired while mutations were still running.
+    pub async fn shutdown_timeout(&self, timeout: Duration) -> bool {
+        self.begin_shutdown();
+        tokio::time::timeout(timeout, self.wait_in_flight())
+            .await
+            .is_ok()
+    }
+
+    async fn wait_in_flight(&self) {
+        loop {
+            let notified = self.state.notify.notified();
+            tokio::pin!(notified);
+            // Register the waiter before loading the atomic count so a concurrent decrement to
+            // zero cannot lose the wakeup.
+            notified.as_mut().enable();
+            if self.state.in_flight_mutations.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ShutdownState {
+    shutting_down: AtomicBool,
+    in_flight_mutations: AtomicUsize,
+    notify: Notify,
+    shutdown_tx: watch::Sender<bool>,
+}
+
+impl ShutdownState {
+    fn new() -> Self {
+        let (shutdown_tx, _) = watch::channel(false);
+        Self {
+            shutting_down: AtomicBool::new(false),
+            in_flight_mutations: AtomicUsize::new(0),
+            notify: Notify::new(),
+            shutdown_tx,
+        }
+    }
+
+    fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    /// Dekker-ordered registration of an in-flight supervised mutation: increment before checking
+    /// `shutting_down` so `shutdown()` either sees the increment or we observe `shutting_down`.
+    fn try_enter_supervised_mutation(self: &Arc<Self>) -> Option<InFlightMutationGuard> {
+        self.in_flight_mutations.fetch_add(1, Ordering::SeqCst);
+        let guard = InFlightMutationGuard {
+            state: Arc::clone(self),
+        };
+        if self.shutting_down.load(Ordering::SeqCst) {
+            drop(guard);
+            return None;
+        }
+        Some(guard)
+    }
+}
+
+struct InFlightMutationGuard {
+    state: Arc<ShutdownState>,
+}
+
+impl Drop for InFlightMutationGuard {
+    fn drop(&mut self) {
+        let prev = self
+            .state
+            .in_flight_mutations
+            .fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 {
+            self.state.notify.notify_waiters();
+        }
+    }
 }
 
 struct CallRecorder {
@@ -323,21 +434,8 @@ pub struct Endpoint<TCtx, TCtxFn, TCtxFnMarker, S> {
 }
 
 struct EndpointConfig<TCtx, TCtxFn> {
-    procedures: Procedures<TCtx>,
-    shutdown: Arc<ShutdownState>,
-    shared: Arc<EndpointResources<TCtx, TCtxFn>>,
-}
-
-impl<TCtx, TCtxFn> std::ops::Deref for EndpointConfig<TCtx, TCtxFn> {
-    type Target = EndpointResources<TCtx, TCtxFn>;
-
-    fn deref(&self) -> &Self::Target {
-        &self.shared
-    }
-}
-
-struct EndpointResources<TCtx, TCtxFn> {
     prefix: Arc<str>,
+    procedures: Procedures<TCtx>,
     ctx_fn: TCtxFn,
     response_meta: Option<InstallResponseMeta<TCtx>>,
     body_limit: usize,
@@ -349,6 +447,7 @@ struct EndpointResources<TCtx, TCtxFn> {
     mutation_limiter: EndpointMutationLimiter,
     refresh_limiter: Arc<ConcurrencyLimiter>,
     single_flight: SingleFlight,
+    shutdown: Arc<ShutdownState>,
     observer: Option<Arc<dyn CallObserver>>,
     expose_trace_id_header: bool,
     next_trace_id: AtomicU64,
@@ -568,8 +667,9 @@ where
         let handle = ShutdownHandle {
             state: Arc::clone(&shutdown),
         };
-        let shared = Arc::new(EndpointResources {
+        let config = Arc::new(EndpointConfig {
             prefix: Arc::from(normalized_prefix),
+            procedures: self.procedures,
             ctx_fn: self.ctx_fn,
             response_meta: self.response_meta,
             body_limit: self.body_limit,
@@ -583,14 +683,10 @@ where
                 self.single_flight.max_concurrent_reads,
             )),
             single_flight: self.single_flight,
+            shutdown,
             observer: self.observer,
             expose_trace_id_header: self.expose_trace_id_header,
             next_trace_id: AtomicU64::new(1),
-        });
-        let config = Arc::new(EndpointConfig {
-            procedures: self.procedures,
-            shutdown,
-            shared,
         });
         (config, handle)
     }
@@ -601,30 +697,15 @@ where
         let normalized = normalize_prefix(prefix);
         let (config, handle) = self.build_config(&normalized);
 
-        (Self::routes(normalized, move || config.clone()), handle)
-    }
-
-    /// Mount once and replace the procedures served by every clone of this router.
-    /// The context factory, endpoint limits, trace counter and observer are shared.
-    /// See [ReplacementHandle::replace] for compatibility and drain semantics.
-    pub fn mount_replaceable(self, prefix: &str) -> (Router<S>, ReplacementHandle<TCtx, TCtxFn>) {
-        let normalized = normalize_prefix(prefix);
-        let (config, _) = self.build_config(&normalized);
-        let (current, rx) = watch::channel(config);
-        let router = Self::routes(normalized, move || rx.borrow().clone());
-        (router, ReplacementHandle { current })
-    }
-
-    fn routes(
-        normalized: String,
-        current: impl Fn() -> Arc<EndpointConfig<TCtx, TCtxFn>> + Clone + Send + Sync + 'static,
-    ) -> Router<S> {
         let make_handler = || {
-            let current = current.clone();
-            move |State(state): State<S>, req: Request| handle_request(req, state, current())
+            let config = Arc::clone(&config);
+            move |State(state): State<S>, req: Request| {
+                let config = Arc::clone(&config);
+                async move { handle_request(req, state, config).await }
+            }
         };
 
-        if normalized.is_empty() {
+        let router = if normalized.is_empty() {
             Router::<S>::new()
                 .route("/", any(make_handler()))
                 .fallback(make_handler())
@@ -636,7 +717,9 @@ where
                 .route(&exact, any(make_handler()))
                 .route(&trailing, any(make_handler()))
                 .route(&wildcard, any(make_handler()))
-        }
+        };
+
+        (router, handle)
     }
 }
 
@@ -662,7 +745,7 @@ where
 
     // LIM-04: reject new calls immediately during graceful shutdown without reading body or
     // running application code.
-    let Some(_request) = config.shutdown.try_enter_request() else {
+    if config.shutdown.is_shutting_down() {
         let mut resp = unavailable_for_method(req.method());
         if let Some(matched) =
             lookup_procedure(&config.prefix, req.uri().path(), &config.procedures)
@@ -670,7 +753,7 @@ where
             apply_context_headers(resp.headers_mut(), req.method(), matched.context_headers());
         }
         return resp;
-    };
+    }
 
     let (parts, mut body) = req.into_parts();
     let method = parts.method.clone();
@@ -702,25 +785,23 @@ where
                 apply_context_headers(resp.headers_mut(), &method, procedure.context_headers());
                 resp.map(Body::from)
             };
-            let read = async {
-                while let Some(frame) = body.frame().await {
-                    let frame = match frame {
-                        Ok(frame) => frame,
-                        Err(err) => {
-                            tracing::warn!(error = %err, "failed reading request body");
-                            return Err(reader.fail_io());
-                        }
-                    };
-                    if let Ok(data) = frame.into_data() {
-                        reader.push(&data)?;
+            while let Some(frame) = body.frame().await {
+                let frame = match frame {
+                    Ok(frame) => frame,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed reading request body");
+                        return reject_body(reader.fail_io());
+                    }
+                };
+                if let Ok(data) = frame.into_data() {
+                    if let Err(resp) = reader.push(&data) {
+                        return reject_body(resp);
                     }
                 }
-                reader.finish()
-            };
-            let post = match config.shutdown.until_drained(read).await {
-                Some(Ok(post)) => post,
-                Some(Err(resp)) => return reject_body(resp),
-                None => return reject_body(unavailable_response()),
+            }
+            let post = match reader.finish() {
+                Ok(post) => post,
+                Err(resp) => return reject_body(resp),
             };
             let limits = config
                 .single_flight
@@ -1148,10 +1229,7 @@ where
             result = prepare => result,
         }
     } else {
-        let Some(result) = config.shutdown.until_drained(prepare).await else {
-            return unavailable(recorder);
-        };
-        result
+        prepare.await
     };
     let stream = match prepared {
         Ok(stream) => stream,
@@ -1168,7 +1246,7 @@ where
             stream,
             config.keep_alive,
             effective_response_limit,
-            &config.shutdown,
+            config.shutdown.subscribe(),
             recorder,
         );
         if let Some(fields) = pending.and_then(|owner| owner.seal(rspc_protocol::Outcome::Ok)) {
@@ -1187,11 +1265,14 @@ where
         .filter(|&remaining| remaining < effective_response_limit.unwrap_or(usize::MAX));
     let call = rspc_protocol::Call::new(stream, kind, tighter.or(effective_response_limit))
         .on_drop_panic(log_drop_panic);
-    let unary = async move { call.unary(effective_timeout.map(tokio::time::sleep)).await };
+    let unary = async move {
+        let frame = call.unary(effective_timeout.map(tokio::time::sleep)).await;
+        finish_unary(frame, recorder, tighter.is_some(), pending)
+    };
     if let Some(guard) = in_flight_guard {
         let (tx, rx) = oneshot::channel();
         tokio::spawn(async move {
-            let response = finish_unary(unary.await, recorder, tighter.is_some(), pending);
+            let response = unary.await;
             drop(mutation_permit);
             drop(guard);
             let _ = tx.send(response);
@@ -1199,15 +1280,7 @@ where
         rx.await
             .unwrap_or_else(|_| CallResponse::Json(internal_error_response(), Vec::new()))
     } else {
-        let frame = if kind == ProcedureKind::Query {
-            let Some(frame) = config.shutdown.until_drained(unary).await else {
-                return unavailable(recorder);
-            };
-            frame
-        } else {
-            unary.await
-        };
-        let response = finish_unary(frame, recorder, tighter.is_some(), pending);
+        let response = unary.await;
         drop(mutation_permit);
         response
     }
@@ -1263,10 +1336,9 @@ fn handle_subscription(
     stream: ProcedureStream,
     keep_alive: Duration,
     response_limit: Option<usize>,
-    shutdown: &ShutdownState,
+    mut shutdown_rx: watch::Receiver<bool>,
     recorder: Option<CallRecorder>,
 ) -> Response<Body> {
-    let mut shutdown_rx = shutdown.subscribe();
     let shutdown_wait: Pin<Box<dyn Future<Output = bool> + Send>> = Box::pin(async move {
         shutdown_rx
             .wait_for(|&shutting_down| shutting_down)
@@ -1274,7 +1346,7 @@ fn handle_subscription(
             .is_ok()
     });
     let sse = Sse::new(SseEnvelopeStream {
-        stream: Some((stream, shutdown.track_subscription())),
+        stream: Some(stream),
         framer: SseFramer::with_frame_limit(response_limit),
         shutdown_wait: Some(shutdown_wait),
         recorder,
@@ -1288,7 +1360,7 @@ fn handle_subscription(
 }
 
 struct SseEnvelopeStream {
-    stream: Option<(ProcedureStream, InFlightGuard)>,
+    stream: Option<ProcedureStream>,
     framer: SseFramer,
     shutdown_wait: Option<Pin<Box<dyn Future<Output = bool> + Send>>>,
     recorder: Option<CallRecorder>,
@@ -1309,7 +1381,7 @@ impl Stream for SseEnvelopeStream {
                 if triggered {
                     // LIM-04 / SSE-06: graceful shutdown emits terminal Unavailable and drops
                     // the procedure stream (containing any application Drop panic).
-                    let _active = this.take_stream();
+                    this.take_stream();
                     if let Some(rec) = this.recorder.take() {
                         rec.finish(Some(200), CallOutcome::Unavailable, None, None);
                     }
@@ -1321,7 +1393,7 @@ impl Stream for SseEnvelopeStream {
             }
         }
 
-        let Some((stream, _)) = this.stream.as_mut() else {
+        let Some(stream) = this.stream.as_mut() else {
             return Poll::Ready(None);
         };
 
@@ -1331,7 +1403,7 @@ impl Stream for SseEnvelopeStream {
         };
 
         let Some(frame) = this.framer.on_next(item) else {
-            let _active = this.take_stream();
+            this.take_stream();
             return Poll::Ready(None);
         };
 
@@ -1342,7 +1414,7 @@ impl Stream for SseEnvelopeStream {
             // SSE-05 / SSE-06 / SSE-07: drop procedure immediately on terminal frame. The drop is
             // contained (`ORD-03`) so a panicking application `Drop` impl cannot swallow the
             // terminal frame.
-            let _active = this.take_stream();
+            this.take_stream();
             if let Some(rec) = this.recorder.take() {
                 let (outcome, out_preview) = if frame.log_error.is_some()
                     || frame.data.starts_with(r#"{"type":"failure""#)
@@ -1373,11 +1445,10 @@ impl Stream for SseEnvelopeStream {
 impl SseEnvelopeStream {
     /// Drop the procedure stream, containing any panic from an application `Drop` impl so a
     /// terminal frame is still delivered (`ORD-03`, `SSE-07`).
-    /// The caller holds the guard through the terminal observer callback.
-    fn take_stream(&mut self) -> Option<InFlightGuard> {
-        let (stream, guard) = self.stream.take()?;
-        drop_procedure_stream(stream);
-        Some(guard)
+    fn take_stream(&mut self) {
+        if let Some(stream) = self.stream.take() {
+            drop_procedure_stream(stream);
+        }
     }
 }
 
@@ -1385,8 +1456,7 @@ impl Drop for SseEnvelopeStream {
     fn drop(&mut self) {
         // `CANCEL-01`: the client closed the connection, so the procedure is dropped. Contain
         // application `Drop` panics so they cannot unwind through the connection task.
-        let _active = self.take_stream();
-        drop(self.recorder.take());
+        self.take_stream();
     }
 }
 
@@ -1394,7 +1464,6 @@ impl Drop for SseEnvelopeStream {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
 
     struct PendingPanicOnDrop;
 
@@ -1460,19 +1529,17 @@ mod tests {
         drop(pending);
         assert_eq!(config.refresh_limiter.active(), 0);
 
-        // A completed mutation must still reach the caller when drain cancels its read.
+        // A completed mutation must still reach the caller when shutdown cancels its read.
         let mut pending = Box::pin(handle_request(request(), (), config.clone()));
         assert!(pending.as_mut().now_or_never().is_none());
         assert_eq!(config.refresh_limiter.active(), 1);
-        let mut drain = Box::pin(shutdown.drain_timeout(Duration::from_secs(1)));
-        assert!(drain.as_mut().now_or_never().is_none());
+        shutdown.begin_shutdown();
         let response = pending.await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.into_body().collect().await.unwrap().to_bytes(),
             body
         );
-        assert!(drain.await);
         assert_eq!(config.refresh_limiter.active(), 0);
     }
 
@@ -1596,21 +1663,17 @@ mod tests {
         let handle = ShutdownHandle {
             state: state.clone(),
         };
-        let admitted = state.try_enter_request().unwrap();
-        // Force shutdown into the gap after admission, while no receivers exist.
+        assert!(!state.is_shutting_down());
         handle.shutdown().await;
-        let mut drain = Box::pin(handle.drain_timeout(Duration::from_secs(1)));
-        assert!(drain.as_mut().now_or_never().is_none());
-        assert!(state.try_enter_request().is_none());
+        // Force shutdown into the gap after admission, while no receivers exist.
         let guard = Arc::new(());
         let held = guard.clone();
         let stream = ProcedureStream::from_future(async move {
             let _guard = held;
             std::future::pending::<Result<(), rspc::ProcedureError>>().await
         });
-        let response = handle_subscription(stream, DEFAULT_KEEP_ALIVE, None, &state, None);
-        drop(admitted);
-        assert!(drain.as_mut().now_or_never().is_none());
+        let response =
+            handle_subscription(stream, DEFAULT_KEEP_ALIVE, None, state.subscribe(), None);
         let body = response
             .into_body()
             .collect()
@@ -1622,7 +1685,6 @@ mod tests {
         assert_eq!(body.matches("data: ").count(), 1);
         assert!(body.contains("Unavailable"));
         assert_eq!(Arc::strong_count(&guard), 1);
-        assert!(drain.await);
     }
 
     #[test]
@@ -1669,7 +1731,7 @@ mod tests {
     fn sse_envelope_stream_drop_contains_application_drop_panic() {
         let stream = ProcedureStream::from_stream(PendingPanicOnDrop);
         let envelope_stream = SseEnvelopeStream {
-            stream: Some((stream, ShutdownState::new().track_subscription())),
+            stream: Some(stream),
             framer: SseFramer::new(),
             shutdown_wait: None,
             recorder: None,
