@@ -7,7 +7,7 @@ use std::{
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue};
 use rspc_protocol::Outcome;
 
-/// Staged HTTP fields for primary calls and opt-in subscription setup. Install with
+/// Staged HTTP fields for primary calls, including subscription setup. Install with
 /// [`crate::Endpoint::response_meta`]. The default handle is inactive.
 #[derive(Clone, Debug, Default)]
 pub struct ResponseMeta {

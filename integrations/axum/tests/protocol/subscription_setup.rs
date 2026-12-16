@@ -238,20 +238,12 @@ async fn resolver_rejection_is_json_but_ready_item_error_is_terminal_sse() {
         })
         .build()
         .unwrap();
-    let default = serve(Endpoint::new(&procedures, |()| ()).mount("/rpc")).await;
     let addr = serve(
-        Endpoint::new(&procedures, |()| ())
-            .subscription_setup_timeout(WAIT)
+        Endpoint::new(procedures, |()| ())
             .response_limit(Some(128))
             .mount("/rpc"),
     )
     .await;
-    let response = request(default, "GET /rpc/events?input=0").await;
-    assert_eq!(response.status, 200);
-    assert_eq!(
-        response.body,
-        b"data: {\"type\":\"error\",\"error\":\"rejected\"}\n\n"
-    );
     let response = post_json(addr, "/rpc/events", "0").await;
     assert_eq!(response.status, 422);
     assert_eq!(response.json(), json!({"type":"error","error":"rejected"}));
