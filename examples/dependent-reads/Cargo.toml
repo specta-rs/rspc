@@ -1,0 +1,13 @@
+[package]
+name = "example-dependent-reads"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+axum = "0.8"
+rspc = { path = "../../rspc", features = ["typescript"] }
+rspc-axum = { path = "../../integrations/axum" }
+serde = { workspace = true, features = ["derive"] }
+specta = { workspace = true, features = ["derive"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync"] }

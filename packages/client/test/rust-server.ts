@@ -22,20 +22,21 @@ function resolveTargetDir(): string {
 export function setupRustServer({
 	packageName,
 	features,
-	target,
-	binary,
+	target = "--bin",
+	binary = packageName,
 	label = binary,
-	timeoutMs,
+	timeoutMs = 10_000,
 	onReady,
 }: {
 	packageName: string;
 	features?: string;
-	target: "--example" | "--bin";
-	binary: string;
+	target?: "--example" | "--bin";
+	binary?: string;
 	label?: string;
-	timeoutMs: number;
-	onReady: (line: string) => void;
+	timeoutMs?: number;
+	onReady?: (line: string) => void;
 }) {
+	const server = { url: "" };
 	let serverProc: ChildProcess | undefined;
 
 	beforeAll(async () => {
@@ -75,7 +76,8 @@ export function setupRustServer({
 				reject(new Error(`${label} exited early with code ${code}`));
 			});
 		});
-		onReady(line);
+		if (onReady) onReady(line);
+		else server.url = line;
 	}, 180_000);
 
 	afterAll(() => {
@@ -83,4 +85,5 @@ export function setupRustServer({
 		serverProc?.kill("SIGTERM");
 		serverProc = undefined;
 	});
+	return server;
 }

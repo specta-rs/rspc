@@ -22,7 +22,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Check formatting
-        run: cargo fmt -p rspc-procedure -p rspc-protocol -p rspc-http -p rspc -p rspc-axum -p rspc-tracing -p rspc-devtools -- --check
+        run: cargo fmt -p rspc-procedure -p rspc-protocol -p rspc-http -p rspc -p rspc-axum -p rspc-tracing -p rspc-devtools -p rspc-json-schema -p rspc-openapi -p cargo-rspc -- --check
 
       - name: Check feature combinations (without dev-deps)
         run: |
@@ -46,9 +46,13 @@ jobs:
         run: cargo test -p rspc --all-features
 
       - name: Test rspc-axum
+        run: cargo test -p rspc-axum
+
+      - name: Test file transfers, exports, CLI and examples
         run: |
           cargo test -p rspc-axum --all-features
           cargo test -p rspc-axum --all-features --examples
+          cargo test -p rspc-openapi -p rspc-json-schema -p cargo-rspc -p example-dependent-reads -p example-projections -p example-invalidation
 
       - name: Test rspc-tracing
         run: cargo test -p rspc-tracing
@@ -57,7 +61,7 @@ jobs:
         run: cargo test -p rspc-devtools
 
       - name: Clippy (strict on rspc-procedure, rspc-protocol, rspc-http, rspc-axum, rspc-tracing & rspc-devtools)
-        run: cargo clippy --no-deps -p rspc-procedure -p rspc-protocol -p rspc-http -p rspc-axum -p rspc-tracing -p rspc-devtools --all-features --all-targets -- -D warnings -A clippy::cargo_common_metadata -A clippy::multiple_crate_versions
+        run: cargo clippy --no-deps -p rspc-procedure -p rspc-protocol -p rspc-http -p rspc-axum -p rspc-tracing -p rspc-devtools -p rspc-json-schema -p rspc-openapi -p cargo-rspc --all-features --all-targets -- -D warnings -A clippy::cargo_common_metadata -A clippy::multiple_crate_versions
 
       - name: Clippy (rspc)
         run: cargo clippy -p rspc --all-features --all-targets -- -A clippy::cargo_common_metadata -A clippy::multiple_crate_versions
@@ -93,7 +97,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile --filter @rspc/client... --filter @rspc/tauri... --filter @rspc/tanstack-query... --filter @rspc/examples-invalidation... --filter @rspc/examples-cursor-recovery...
+        run: pnpm install --frozen-lockfile --filter @rspc/client... --filter @rspc/tauri... --filter @rspc/tanstack-query... --filter @rspc/examples-invalidation... --filter @rspc/examples-cursor-recovery... --filter @rspc/examples-dependent-reads...
 
       - name: Build & typecheck TypeScript packages
         run: |
@@ -115,19 +119,21 @@ jobs:
           pnpm --filter @rspc/client test:e2e
           pnpm --filter @rspc/tanstack-query test:e2e
 
-      - name: Run the query invalidation example
-        run: |
-          pnpm --filter @rspc/examples-invalidation test:e2e
-          pnpm --filter @rspc/examples-invalidation typecheck
-          git diff --exit-code -- examples/invalidation/bindings.ts
+      - name: Test the standalone Axum and TypeScript starter
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: scripts/check-starter.sh
 
-      - name: Run the cursor recovery example
+      - name: Run examples and check generated bindings
         env:
           CARGO_BUILD_JOBS: "2"
         run: |
-          pnpm --filter @rspc/examples-cursor-recovery test:e2e
-          pnpm --filter @rspc/examples-cursor-recovery typecheck
-          git diff --exit-code -- examples/cursor-recovery/bindings.ts
+          for example in invalidation cursor-recovery dependent-reads; do
+            pnpm --filter "@rspc/examples-$example" test:e2e
+            pnpm --filter "@rspc/examples-$example" typecheck
+            git diff --exit-code -- "examples/$example"
+          done
+          packages/client/node_modules/.bin/tsc --strict --noEmit examples/projections/typecheck.ts
 
       - name: Verify request-scoped Next.js rendering and subscriptions
         env:

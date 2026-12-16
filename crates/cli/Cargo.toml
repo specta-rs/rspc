@@ -1,0 +1,12 @@
+[package]
+name = "cargo-rspc"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ctrlc = { version = "3", features = ["termination"] }
+tempfile = "3"
+walkdir = "2"

@@ -72,15 +72,9 @@ export type E2eProcedures = {
 
 /** Register a fresh Axum server for the importing test suite. */
 export function setupE2eServer() {
-	const server = { url: "" };
-	setupRustServer({
+	return setupRustServer({
 		packageName: "rspc-axum",
 		target: "--example",
 		binary: "e2e_server",
-		timeoutMs: 10_000,
-		onReady(url) {
-			server.url = url;
-		},
 	});
-	return server;
 }

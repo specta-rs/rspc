@@ -30,6 +30,10 @@ The context comes first. Omit the input for a unit request, as in
 Only mutations may take a final `Invalidator`. Queries and mutations return
 `Result<T, E>`. A subscription returns `Result<impl Stream<Item = Result<T, E>>, E>`.
 
+When callers need different fields, return a named struct for each view.
+The [project example](../examples/projections) shows how to reuse a summary
+in a detail response and skip reading notes for summary queries.
+
 ### Layers and policies
 
 `.query("get", get)` is shorthand for `.procedure("get", query(get))`.
