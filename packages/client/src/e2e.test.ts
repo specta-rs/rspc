@@ -37,13 +37,14 @@ async function expectStreamDropped(
 
 describe("E2E: @rspc/client against real rspc-axum server", () => {
 	it("round trips canonical wide IDs through Serde, exact hints and optional reads", async () => {
-		type Id<K> = { kind: K; input: bigint; output: bigint; error: never };
+		type Id<K> = { kind: K; input: string; output: string; error: never };
 		type Routes = { wide: { get: Id<"query">; write: Id<"mutation"> } };
 		const transport = httpTransport({ url: server.url });
 		const id = { input: u64, output: u64 };
-		const { wide } = createClient<Routes>({
+		const codecs = { wide: { get: id, write: id } };
+		const { wide } = createClient<Routes, typeof codecs>({
 			transport,
-			codecs: { wide: { get: id, write: id } },
+			codecs,
 		});
 		for (const value of [0n, 9007199254740993n, 18446744073709551615n]) {
 			expect(await wide.get.query(value)).toBe(value);
@@ -66,6 +67,7 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
 			"1e2",
 			"18446744073709551616",
 		]) {
+			// @ts-expect-error exercise non-string values from an untrusted response
 			expect(() => u64.decode(invalid)).toThrow();
 			await expect(
 				transport.query(["wide", "get"], invalid),
