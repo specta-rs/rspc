@@ -59,9 +59,27 @@ impl rspc::Error for AccessError {
     }
 }
 
+#[test]
+fn around_infers_its_public_error_from_question_mark() {
+    let layer = Layer::around(|user: u32, (), _, next| async move {
+        (user != 0).then_some(()).ok_or(AccessError::Denied)?;
+        Ok(next.exec(()).await?)
+    });
+    let caller = TestCaller::new(Router::new().procedure("read", query(read).with(layer))).unwrap();
+    futures_executor::block_on(async {
+        assert!(matches!(
+            caller.query(0, read, 2).await,
+            Err(TestError::Middleware { status: 403, error }) if error == "Denied"
+        ));
+        assert_eq!(caller.query(1, read, 2).await.unwrap(), 2);
+    });
+}
+
 fn access() -> Layer<u32, (), (), Fault<AccessError>> {
     Layer::around(|user, (), _, next| async move {
-        lookup(user).map_err(internal)?.ok_or(AccessError::Denied)?;
+        lookup(user)
+            .map_err(internal)?
+            .ok_or(Fault::Public(AccessError::Denied))?;
         Ok(next.exec(()).await?)
     })
 }
