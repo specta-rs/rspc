@@ -177,6 +177,44 @@ fn maps_extract_headers_on_first_poll_at_both_registration_sites() {
 }
 
 #[test]
+fn cancelling_a_pending_map_releases_its_guard_at_both_registration_sites() {
+    use futures_util::FutureExt;
+
+    type Log = Arc<Mutex<Vec<&'static str>>>;
+    struct Guard(Log);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push("dropped");
+        }
+    }
+
+    let layer = || {
+        Layer::<Log>::map(|log, ()| async move {
+            log.lock().unwrap().push("entered");
+            let _guard = Guard(log);
+            std::future::pending().await
+        })
+    };
+    async fn read(log: Log) -> Result<(), String> {
+        log.lock().unwrap().push("resolver");
+        Ok(())
+    }
+    for router in [
+        Router::new().procedure("read", rspc::query(read).with(layer())),
+        Router::new().then(layer).query("read", read),
+    ] {
+        let (routes, _) = router.build().unwrap();
+        let log = Log::default();
+        let mut call = routes["read"].exec_with_deserializer(log.clone(), serde_json::Value::Null);
+        assert!(log.lock().unwrap().is_empty());
+        assert!(call.next().now_or_never().is_none());
+        assert_eq!(*log.lock().unwrap(), ["entered"]);
+        drop(call);
+        assert_eq!(*log.lock().unwrap(), ["entered", "dropped"]);
+    }
+}
+
+#[test]
 fn async_router_middleware_preserves_required_and_optional_headers() {
     async fn who(ctx: AuthedCtx) -> Result<String, String> {
         Ok(format!("{}:{}", ctx.user, ctx.tenant.unwrap_or_default()))
