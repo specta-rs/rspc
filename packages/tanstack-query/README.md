@@ -48,6 +48,105 @@ const utils = createTanstackQueryUtils(client);
 useQuery(utils.post.byId.queryOptions({ input: { id: 1 } }));
 ```
 
+## Bind context once per identity
+
+Pass the generated `rpc` object to the root client. It contains each procedure’s
+header requirements, even on routers without single-flight reads. Regenerate
+older bindings before using `withContext`.
+
+```ts
+import { contextHeader, createClient, httpTransport, withContext } from "@rspc/client";
+import { createTanstackQueryUtils } from "@rspc/tanstack-query";
+import { rpc, type Procedures } from "./bindings";
+
+const root = createClient<Procedures>({ ...rpc, transport: httpTransport({ url: "/rspc" }) });
+const workosAuth = contextHeader("workosAuth", {
+  id: JSON.stringify([userId, orgId]),
+  value: async ({ signal }) => `Bearer ${await tokenFor(userId, orgId, signal)}`,
+});
+const session = withContext(root, { workosAuth });
+const workspace = withContext(session, { organization: contextHeader("organization", orgId) });
+const api = createTanstackQueryUtils(workspace);
+
+api.public.status.queryKey(); // identical to the root key
+api.me.session.queryOptions(); // only workosAuth
+api.catalog.list.queryOptions({ context: { workosAuth: null } }); // anonymous
+api.projects.list.queryOptions(); // both headers
+const create = useMutation(api.projects.create.mutationOptions());
+const onSave = (name: string) => create.mutate({ input: { name } });
+```
+
+Each view snapshots its bindings and shares the transport and write tracking
+with its siblings. Later bindings and call overrides win. An `undefined` entry
+inherits the previous value. A nullable binding satisfies only procedures that
+allow absence. Pass any missing keys in `context`. Use `skipToken` while loading.
+Path filters still span all identities. Keep `.at()` descriptors on the same
+view as `.execute()`.
+
+Use only nonsecret IDs. The application’s `tokenFor` must resolve a fresh token
+for the captured account and organization on every attempt and reject if that
+owner is no longer available. An ambient getter that silently follows a login
+switch can send a queued write as the wrong user. Reuse providers across views
+for automatic refresh. In React, memoize the view and use
+`createRspcContext<Procedures, typeof bindings>()` for a provider with those bindings.
+For SSR, derive a view and create a fresh `QueryClient` per request. Recreate
+providers locally with matching IDs to hydrate query data.
+
+Query options capture the JSON input, context providers and per-call transport
+overrides when you build them. Rebuild the options to change any of these.
+Each fetch still resolves fresh provider values with its own abort signal.
+Use the returned `queryKey` for lookups to reuse the same prepared input.
+
+## Wire codecs and hydration
+
+Declare conversions on the client by procedure path. The
+[Axum example](../../integrations/axum/examples/e2e_server.rs) uses
+`#[serde(try_from = "String", into = "String")]` on a Rust `WideId(u64)`.
+Its JSON value is a canonical decimal string. The application uses a
+`bigint`, including for IDs above `Number.MAX_SAFE_INTEGER`.
+
+```ts
+import { createClient, httpTransport, type ProcedureCodecs, u64 } from "@rspc/client";
+
+type Id<K> = { kind: K; input: bigint; output: bigint; error: never };
+type App = { wide: { get: Id<"query">; write: Id<"mutation"> } };
+const id = { input: u64, output: u64 };
+const codecs = { wide: { get: id, write: id } } satisfies ProcedureCodecs<App>;
+const client = createClient<App>({ transport: httpTransport({ url: "/rspc" }), codecs });
+const value = await client.wide.get.query(9007199254740993n);
+```
+
+Generated bindings can supply the application types and the same sparse
+`codecs` tree. Use one key per path segment. A `WireCodec<T, Wire>` has a
+pure `encode(value: T): Wire` and a checked `decode(wire: unknown): T`.
+Inputs use `encode`. Outputs, subscription items, `error` and
+`middlewareError` use `decode`. For records, compose conversions only at
+declared fields. Unconfigured values pass through, including date-like strings.
+
+Keys, exact invalidations and refresh offers use wire inputs. Each inline
+result uses the target query's decoder. A bad slot becomes `undefined` in
+`.execute()` and leaves the query eligible for normal refetch. The write
+still succeeds. A malformed required result raises `RspcTransportError`.
+
+The live cache contains decoded data. Before JSON persistence, scope the
+snapshot to results with a common codec. For a cache of successful
+`wide.get` queries only, use TanStack's matching hooks.
+
+```ts
+const snapshot = dehydrate(cache, {
+  serializeData: u64.encode,
+  shouldDehydrateMutation: () => false,
+});
+hydrate(restored, JSON.parse(JSON.stringify(snapshot)), {
+  defaultOptions: { deserializeData: u64.decode },
+});
+```
+
+For mixed caches, filter with `shouldDehydrateQuery` and store each result
+shape separately, or provide a serializer for the complete cache. Infinite
+pages and stream accumulators need codecs for their full cached shapes.
+Keep a distinct cache namespace for incompatible application types.
+
 ## Mutation invalidation
 
 Use `useMutation(utils.post.update.mutationOptions())` as usual. With
@@ -70,14 +169,17 @@ TanStack mutation context skips this integration.
   when writes overlap. Other inactive entries stay stale. Eligible active
   queries refetch with their own providers before `onSuccess`. A refresh
   error leaves the mutation successful.
-- Keep the original client, generated mutation key and any per-call headers
-  object for paused writes. Vue Query can copy the options safely. A JSON
-  round trip loses the key’s in-memory ownership, so restored writes are
-  rejected. Changing the client or headers reference also blocks replay.
-  Treat header objects as immutable. For account changes use a separate
-  client and cache per account, and ensure credential providers
-  reject after their owner changes. A shared client cannot detect a change
-  in ambient cookies.
+- Mutation keys include the procedure’s bound IDs. Overrides in mutation
+  variables affect dispatch and invalidation. Use a distinct view to give a
+  different owner its own mutation key. A paused write can run only through
+  its original view, operation and headers object. Vue Query can copy options
+  safely. A JSON round trip loses proof of ownership, so restored writes fail
+  even with matching IDs or broad defaults. Keep headers and variables immutable.
+  Sign-out, cache eviction and dropping queued writes are application policy.
+  Persist writes only under an explicit application policy that stores encoded
+  input, operation version and exact owner, then verifies them against locally
+  rebuilt providers before issuing a new call. A shared client cannot detect
+  changes in ambient cookies.
 - The raw client preserves exceptions from context providers. The TanStack
   adapter wraps local unary failures in `RspcTransportError` with the original
   exception as `cause`. Cancellation and existing rspc errors pass through.
@@ -175,7 +277,11 @@ See the [todo example](../../examples/invalidation) and [protocol](../../PROTOCO
 Use `infiniteQueryOptions(options).queryKey` or
 `infiniteQueryKey({ input: buildInput, initialPageParam })` for exact
 lookups. Both the initial page parameter and its built input participate
-in identity. Keep both JSON-serializable. The form
+in identity. Use page parameters that round-trip through JSON. The builder
+runs once for the initial parameter when you build the options. Keep it
+deterministic for later pages. When two pagers start identically but fetch
+different pages, pass a distinct stable `pagerKey` string to each pager's
+options and exact key helper. The form
 `infiniteQueryKey({ input: firstInput })` is a partial filter across pagers.
 
 ## Streamed Subscriptions (`streamedQueryOptions`)
@@ -252,8 +358,10 @@ const pings = createSubscription(utils.pings, () =>
 ```
 
 Pass `skipToken` to stay disconnected. The stream reopens when the input or
-context IDs change, or when `useSubscription` is given a different client. It
-closes on unmount or when the Solid owner is disposed. Pass `skipToken` and then
+context IDs change, or when the root client changes. A new provider with the
+same ID takes effect on the next connection. In Solid, pass an accessor such as
+`createSubscription(() => api().pings, () => ({ input: 10 }))` for changing views.
+The stream closes on unmount or when the Solid owner is disposed. Pass `skipToken` and then
 the options again for a manual retry. The hooks own cancellation and don't
 take a `signal`.
 Callbacks always see the latest values without reopening the stream. If a

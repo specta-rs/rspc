@@ -63,3 +63,8 @@ export const contextHeaders = {
 	organization: "x-organization-id",
 	workosAuth: "authorization",
 } as const;
+
+export const rpc = {
+	contextHeaders,
+	procedureContext: [[["catalog","list"],[["workosAuth",false]]],[["me","session"],[["workosAuth",true]]],[["projects","create"],[["workosAuth",true],["organization",true]]],[["projects","events"],[["workosAuth",true],["organization",true]]],[["projects","list"],[["workosAuth",true],["organization",true]]]],
+} as const;

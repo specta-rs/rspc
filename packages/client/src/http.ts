@@ -5,6 +5,7 @@ import {
 	RspcFrameworkError,
 	RspcTransportError,
 } from "./error";
+import { attemptKey, type TrackedOptions, type WriteAttempt } from "./outcome";
 import {
 	decodeEnvelope,
 	equalJson,
@@ -401,6 +402,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 		method: "GET" | "POST",
 		opts?: CallOptions,
 		postBody?: string,
+		attempt?: WriteAttempt,
 	): Promise<Success> {
 		const signal = opts?.signal;
 		// PROTOCOL.md CLIENT-07: already-aborted signal rejects with its abort reason immediately.
@@ -410,6 +412,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 		const body =
 			method === "POST" ? (postBody ?? postEnvelope(input)) : undefined;
 
+		if (attempt) attempt.phase = "provider";
 		let headers: Headers;
 		try {
 			headers = await resolveHeadersAndContextOrAbort(
@@ -422,6 +425,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 			// PROTOCOL.md CLIENT-07: an abort during header or context resolution rejects with the exact abort value.
 			throwIfAborted(signal);
 			if (cause instanceof HeaderResolutionError) {
+				if (attempt) throw cause.cause;
 				throw new RspcTransportError("failed to resolve request headers", {
 					cause: cause.cause,
 				});
@@ -431,6 +435,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 		}
 		throwIfAborted(signal);
 
+		if (attempt) attempt.phase = "local";
 		const fetchFn = getFetch();
 		let response: Response;
 		try {
@@ -443,10 +448,14 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 			if (options.credentials !== undefined) {
 				init.credentials = options.credentials;
 			}
+			if (attempt) attempt.phase = "transport";
 			response = await fetchFn(url, init);
 		} catch (cause) {
 			// PROTOCOL.md CLIENT-07: rethrow the exact abort value, never wrap in RspcError.
-			if (signal?.aborted) throw cause;
+			if (signal?.aborted) {
+				if (attempt) attempt.phase = "cancelled";
+				throw cause;
+			}
 			throw new RspcTransportError("rspc request failed", { cause });
 		}
 		if (signal?.aborted) {
@@ -456,6 +465,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 
 		// PROTOCOL.md CLIENT-03: an SSE response on a unary call must not hang on response.text().
 		if (isEventStream(response.headers)) {
+			if (attempt) attempt.phase = "protocol";
 			void response.body?.cancel().catch(() => {});
 			throw new RspcTransportError(
 				"expected JSON envelope for unary call, got text/event-stream",
@@ -467,7 +477,10 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 		try {
 			text = await response.text();
 		} catch (cause) {
-			if (signal?.aborted) throw cause;
+			if (signal?.aborted) {
+				if (attempt) attempt.phase = "cancelled";
+				throw cause;
+			}
 			throw new RspcTransportError("failed to read rspc response body", {
 				cause,
 				status: response.status,
@@ -476,7 +489,12 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 		throwIfAborted(signal);
 
 		const envelope = parseEnvelope(text, response.status, false);
-		if (envelope instanceof Error) throw envelope;
+		if (envelope instanceof Error) {
+			if (attempt)
+				attempt.phase =
+					envelope instanceof RspcTransportError ? "protocol" : "response";
+			throw envelope;
+		}
 		return envelope;
 	}
 
@@ -820,6 +838,28 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 		};
 	}
 
+	async function mutation(
+		path: readonly string[],
+		input: unknown,
+		opts?: TrackedOptions,
+	) {
+		const tracker = opts?.[attemptKey];
+		const attempt = tracker?.mutation === mutation ? tracker : undefined;
+		if (attempt) attempt.phase = "local";
+		throwIfAborted(opts?.signal);
+		const baseBody = postEnvelope(input);
+		const prepared = prepareOffers(baseBody, opts, options);
+		const envelope = await executeUnary(
+			path.join("."),
+			input,
+			"POST",
+			opts,
+			prepared?.body ?? baseBody,
+			attempt,
+		);
+		return mutationResult(envelope, prepared?.offers);
+	}
+
 	return {
 		query(path, input, opts) {
 			return executeUnary(
@@ -829,19 +869,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 				opts,
 			).then((result) => result.data);
 		},
-		async mutation(path, input, opts) {
-			throwIfAborted(opts?.signal);
-			const baseBody = postEnvelope(input);
-			const prepared = prepareOffers(baseBody, opts, options);
-			const envelope = await executeUnary(
-				path.join("."),
-				input,
-				"POST",
-				opts,
-				prepared?.body ?? baseBody,
-			);
-			return mutationResult(envelope, prepared?.offers);
-		},
+		mutation,
 		subscription(path, input, opts) {
 			return executeSubscription(path.join("."), input, opts);
 		},

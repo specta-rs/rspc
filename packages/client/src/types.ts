@@ -168,12 +168,53 @@ export type HasProcedureContext<P extends Procedure> = [
 		? false
 		: true;
 
-export type RouterContextKeys<P extends Procedures> = {
+type NullableKeys<C> = {
+	[K in keyof C]: null extends C[K] ? K : never;
+}[keyof C];
+export type RouterContextKeys<
+	P extends Procedures,
+	NullableOnly extends boolean = false,
+> = {
 	[K in keyof P]: P[K] extends Procedure
 		? [inferProcedureContext<P[K]>] extends [never]
 			? never
-			: keyof inferProcedureContext<P[K]> & string
+			: NullableOnly extends true
+				? NullableKeys<inferProcedureContext<P[K]>> & string
+				: keyof inferProcedureContext<P[K]> & string
 		: P[K] extends Procedures
-			? RouterContextKeys<P[K]>
+			? RouterContextKeys<P[K], NullableOnly>
 			: never;
 }[keyof P];
+
+/** Generated context requirements keyed by path segments, including literal dots. */
+export type ProcedureContext = readonly (readonly [
+	path: readonly string[],
+	headers: readonly (readonly [key: string, required: boolean])[],
+])[];
+
+export type ContextBindings<P extends Procedures> = {
+	readonly [K in RouterContextKeys<P>]?:
+		| ContextHeaderValue<K>
+		| (K extends RouterContextKeys<P, true> ? null : never)
+		| undefined;
+};
+
+type Satisfied<C, B> = {
+	[K in keyof C]: [B] extends [Record<K, C[K]>] ? K : never;
+}[keyof C];
+
+type Overrides<C, B> = Omit<C, Satisfied<C, B>> & {
+	[K in Satisfied<C, B>]?: C[K] | undefined;
+};
+
+/** Binding affects call arguments only. References keep the full procedure context. */
+export type ContextField<
+	P extends Procedure,
+	B = unknown,
+	C = inferProcedureContext<P>,
+> =
+	HasProcedureContext<P> extends false
+		? { context?: never }
+		: [B] extends [C]
+			? { context?: Overrides<C, B> }
+			: { context: Overrides<C, B> };

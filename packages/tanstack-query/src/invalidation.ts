@@ -3,6 +3,7 @@ import {
 	type ClientRuntime,
 	extractContextIds,
 	type Invalidation,
+	type RefreshRequest,
 	type SingleFlightOptions,
 } from "@rspc/client";
 import {
@@ -60,18 +61,21 @@ function hintPredicate(
 	};
 }
 
-const ownership = Symbol("rspc.query");
 type Providers = CallOptions["context"];
 type Owner = {
 	runtime: ClientRuntime;
-	key: readonly unknown[];
+	queryHash: string;
 	context: Providers;
-	path: readonly string[];
+	request: RefreshRequest;
 };
-type Owned = { [ownership]?: Owner };
+const owners = new WeakMap<object, Owner>();
 
 export function markQuery(fn: object, owner: Owner) {
-	Object.defineProperty(fn, ownership, { value: owner });
+	owners.set(fn, owner);
+}
+
+function ownerOf(fn: unknown) {
+	return typeof fn === "function" ? owners.get(fn) : undefined;
 }
 
 function eligible(
@@ -80,8 +84,9 @@ function eligible(
 	baseKey: readonly unknown[],
 	context: Providers,
 ) {
+	const current = ownerOf(query.options.queryFn);
 	if (
-		!(query.options.queryFn as Owned | undefined)?.[ownership] ||
+		!current ||
 		!query.isActive() ||
 		query.isStatic() ||
 		query.state.status !== "success" ||
@@ -90,31 +95,22 @@ function eligible(
 		query.queryHash !== hashKey(query.queryKey)
 	)
 		return false;
-	const belongs = (fn: unknown) => {
-		const owner = (fn as Owned | undefined)?.[ownership];
-		if (
-			!owner ||
-			owner.runtime !== runtime ||
-			hashKey(owner.key) !== query.queryHash ||
-			hashKey([...baseKey, ...owner.path]) !==
-				hashKey(query.queryKey.slice(0, -1))
-		)
-			return false;
-		const meta = owner.key.at(-1) as { context?: Ids };
-		return (
-			hashKey([extractContextIds(owner.context)]) === hashKey([meta.context]) &&
-			Object.entries(owner.context ?? {}).every(
-				([k, provider]) =>
-					provider !== undefined &&
-					context &&
-					Object.hasOwn(context, k) &&
-					context[k] === provider,
-			)
+	const belongs = (owner: Owner | undefined) =>
+		owner?.runtime.root === runtime.root &&
+		owner.queryHash === query.queryHash &&
+		hashKey([...baseKey, ...owner.request.path]) ===
+			hashKey(query.queryKey.slice(0, -1)) &&
+		Object.entries(owner.context ?? {}).every(
+			([k, provider]) =>
+				provider !== undefined &&
+				context &&
+				Object.hasOwn(context, k) &&
+				context[k] === provider,
 		);
-	};
 	return (
-		belongs(query.options.queryFn) &&
-		query.observers.every((o) => belongs(o.options.queryFn))
+		belongs(current) &&
+		query.observers.every((o) => belongs(ownerOf(o.options.queryFn))) &&
+		current.request
 	);
 }
 
@@ -129,22 +125,20 @@ function snapshot(
 		return client
 			.getQueryCache()
 			.getAll()
-			.filter((q) => eligible(q, runtime, baseKey, context))
+			.flatMap((query) => {
+				const request = eligible(query, runtime, baseKey, context);
+				return request ? [{ query, state: query.state, request }] : [];
+			})
 			.sort(
 				(a, b) =>
 					b.state.dataUpdatedAt - a.state.dataUpdatedAt ||
-					(a.queryHash < b.queryHash ? -1 : a.queryHash > b.queryHash ? 1 : 0),
+					(a.query.queryHash < b.query.queryHash
+						? -1
+						: a.query.queryHash > b.query.queryHash
+							? 1
+							: 0),
 			)
-			.slice(0, maxCandidates)
-			.map((query) => {
-				const meta = query.queryKey.at(-1) as { input?: unknown };
-				const path = query.queryKey.slice(baseKey.length, -1) as string[];
-				return {
-					query,
-					state: query.state,
-					request: { path, input: meta.input ?? null },
-				};
-			});
+			.slice(0, maxCandidates);
 	} catch (err) {
 		report(err);
 		return [];

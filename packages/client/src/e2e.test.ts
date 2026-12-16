@@ -16,6 +16,7 @@ import {
 	RspcError,
 	RspcFrameworkError,
 	RspcMiddlewareError,
+	u64,
 } from "./index";
 
 const server = setupE2eServer();
@@ -35,6 +36,43 @@ async function expectStreamDropped(
 }
 
 describe("E2E: @rspc/client against real rspc-axum server", () => {
+	it("round trips canonical wide IDs through Serde, exact hints and optional reads", async () => {
+		type Id<K> = { kind: K; input: bigint; output: bigint; error: never };
+		type Routes = { wide: { get: Id<"query">; write: Id<"mutation"> } };
+		const transport = httpTransport({ url: server.url });
+		const id = { input: u64, output: u64 };
+		const { wide } = createClient<Routes>({
+			transport,
+			codecs: { wide: { get: id, write: id } },
+		});
+		for (const value of [0n, 9007199254740993n, 18446744073709551615n]) {
+			expect(await wide.get.query(value)).toBe(value);
+			expect(
+				await wide.write.execute(value, { refresh: [wide.get.at(value)] }),
+			).toEqual({
+				data: value,
+				invalidations: [{ path: ["wide", "get"], input: String(value) }],
+				refreshed: [value],
+			});
+		}
+		for (const invalid of [
+			1,
+			"",
+			"00",
+			"+1",
+			"-1",
+			" 1",
+			"1.0",
+			"1e2",
+			"18446744073709551616",
+		]) {
+			expect(() => u64.decode(invalid)).toThrow();
+			await expect(
+				transport.query(["wide", "get"], invalid),
+			).rejects.toMatchObject({ code: "BadInput" });
+		}
+	});
+
 	it("delivers mutation hints once and discards queued hints on failure", async () => {
 		const client = createClient<E2eProcedures>({
 			transport: httpTransport({ url: server.url }),
@@ -48,6 +86,34 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
 			{ path: ["users", "get"], input: 7 },
 			{ path: ["users", "list"] },
 		]);
+	});
+
+	it("distinguishes HTTP admission from middleware with the same status", async () => {
+		const client = createClient<ContextE2eProcedures>({
+			contextHeaders: e2eContextHeaders,
+			transport: httpTransport({ url: server.url }),
+		});
+		const update = (value: string) =>
+			client.ctx.update.outcome(
+				{ name: "Ada" },
+				{
+					context: {
+						auth: contextHeader("auth", { id: "alice", value: () => value }),
+					},
+				},
+			);
+		await expect(update("invalid")).resolves.toMatchObject({
+			write: "rejected",
+			failure: { kind: "framework", code: "ContextHeader", status: 401 },
+		});
+		await expect(update("Bearer expired")).resolves.toMatchObject({
+			write: "unknown",
+			failure: { kind: "middleware", error: { code: "Expired" }, status: 401 },
+		});
+		await expect(update("Bearer alice")).resolves.toMatchObject({
+			write: "acknowledged",
+			result: { data: "alice:Ada" },
+		});
 	});
 
 	it("executes GET/POST queries, percent-encoded keys, async headers, and mutations", async () => {

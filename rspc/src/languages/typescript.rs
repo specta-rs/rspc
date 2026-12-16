@@ -449,6 +449,7 @@ struct RenderedProcedure<'a> {
 #[derive(Default)]
 struct RuntimeMetadata<'a> {
     headers: BTreeMap<&'static str, &'static str>,
+    context: Vec<(Vec<&'a str>, Vec<(&'static str, bool)>)>,
     queries: Vec<Vec<&'a str>>,
     mutations: Vec<Vec<&'a str>>,
     non_invalidating: Vec<Vec<&'a str>>,
@@ -461,6 +462,15 @@ impl<'a> RuntimeMetadata<'a> {
             metadata
                 .headers
                 .extend(ty.context_headers.iter().map(|h| (h.key, h.header)));
+            if !ty.context_headers.is_empty() {
+                metadata.context.push((
+                    path.to_vec(),
+                    ty.context_headers
+                        .iter()
+                        .map(|h| (h.key, h.required))
+                        .collect(),
+                ));
+            }
             match ty.kind {
                 ProcedureKind::Mutation if !ty.invalidates => {
                     metadata.non_invalidating.push(path.to_vec())
@@ -491,12 +501,19 @@ impl<'a> RuntimeMetadata<'a> {
             }
             *out += "} as const;";
         }
-        if self.queries.is_empty() && self.mutations.is_empty() {
+        if self.headers.is_empty() && self.queries.is_empty() && self.mutations.is_empty() {
             return;
         }
         *out += "\n\nexport const rpc = {\n";
         if !self.headers.is_empty() {
-            *out += "\tcontextHeaders,\n";
+            *out += &format!(
+                "\tcontextHeaders,\n\tprocedureContext: {},\n",
+                json!(self.context)
+            );
+            if self.queries.is_empty() && self.mutations.is_empty() {
+                *out += "} as const;";
+                return;
+            }
         }
         *out += &format!(
             "\tsingleFlight: {{ queries: {}, mutations: {}",

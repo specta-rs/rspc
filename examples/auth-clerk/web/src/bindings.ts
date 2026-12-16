@@ -66,5 +66,6 @@ export const contextHeaders = {
 
 export const rpc = {
 	contextHeaders,
+	procedureContext: [[["feed","list"],[["clerkAuth",false]]],[["me","notifications"],[["clerkAuth",true]]],[["me","profile"],[["clerkAuth",true]]],[["me","updateBio"],[["clerkAuth",true]]],[["org","members"],[["clerkAuth",true]]]],
 	singleFlight: { queries: [["me","profile"]], mutations: [["me","updateBio"]] },
 } as const;

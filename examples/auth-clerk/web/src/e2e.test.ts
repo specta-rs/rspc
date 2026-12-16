@@ -3,7 +3,9 @@ import {
 	RspcDomainError,
 	RspcFrameworkError,
 	RspcMiddlewareError,
+	withContext,
 } from "@rspc/client";
+import { createTanstackQueryUtils } from "@rspc/tanstack-query";
 import {
 	MutationObserver,
 	QueryClient,
@@ -70,8 +72,11 @@ describe("E2E: Clerk RS256 JWKS + ContextHeader + TanStack Query", () => {
 		expect(await client.public.health.query()).toBe("ok");
 
 		// 2. Optional auth: anonymous (`null`) vs signed-in Alice cached separately.
+		const anonymous = createTanstackQueryUtils(
+			withContext(client, { clerkAuth: null }),
+		);
 		const anonFeed = await queryClient.fetchQuery(
-			rspc.feed.list.queryOptions({ context: { clerkAuth: null } }),
+			anonymous.feed.list.queryOptions(),
 		);
 		expect(anonFeed).toEqual({
 			viewer_id: null,

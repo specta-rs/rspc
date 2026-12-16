@@ -615,6 +615,8 @@ fn typescript_export_emits_context_middleware_error_headers_and_source_maps() {
         exported.contains("export const contextHeaders = {\n\tauth: \"authorization\",\n\ttenant: \"x-tenant-id\",\n} as const;"),
         "expected contextHeaders const:\n{exported}"
     );
+    let requirements = r#"procedureContext: [[["protected"],[["auth",true],["tenant",false]]]]"#;
+    assert!(exported.contains(requirements), "{exported}");
     // Directional serde (Phase::Serialize) strips `skip_serializing` fields from middleware errors!
     assert!(
         !exported.contains("internal_bucket"),
@@ -635,6 +637,7 @@ fn typescript_export_emits_context_middleware_error_headers_and_source_maps() {
     let _ = std::fs::remove_dir_all(&dir);
 
     assert!(main_ts.contains("export const contextHeaders = {"));
+    assert!(main_ts.contains(requirements));
     assert!(!main_ts.contains("ContextHeaderValue"));
     assert!(d_ts.contains(r#"import type { ContextHeaderValue } from "@rspc/client";"#));
     assert!(d_ts.contains("AuthError"));

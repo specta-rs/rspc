@@ -34,25 +34,25 @@ import type {
 
 export type { SubscriptionState, SubscriptionStatus } from "./subscription";
 
-export interface RspcProviderProps<P extends Procedures>
+export interface RspcProviderProps<P extends Procedures, B = unknown>
 	extends CreateTanstackQueryUtilsOptions {
 	/** The `@rspc/client` instance scoped to this React subtree. */
-	client: Client<P>;
+	client: Client<P, B>;
 	children: ReactNode;
 }
 
-export interface RspcContext<P extends Procedures> {
+export interface RspcContext<P extends Procedures, B = unknown> {
 	/** React provider supplying `client` and its memoized TanStack Query utils to descendants. */
-	RspcProvider: (props: RspcProviderProps<P>) => ReactElement;
-	/** Read the memoized `TanstackQueryUtils<P>` from the nearest `<RspcProvider>`. */
-	useRspc: () => TanstackQueryUtils<P>;
-	/** Read the underlying `@rspc/client` `Client<P>` from the nearest `<RspcProvider>`. */
-	useRspcClient: () => Client<P>;
+	RspcProvider: (props: RspcProviderProps<P, B>) => ReactElement;
+	/** Read the memoized `TanstackQueryUtils<P, B>` from the nearest `<RspcProvider>`. */
+	useRspc: () => TanstackQueryUtils<P, B>;
+	/** Read the underlying `@rspc/client` `Client<P, B>` from the nearest `<RspcProvider>`. */
+	useRspcClient: () => Client<P, B>;
 }
 
-interface InternalRspcContextValue<P extends Procedures> {
-	client: Client<P>;
-	utils: TanstackQueryUtils<P>;
+interface InternalRspcContextValue<P extends Procedures, B = unknown> {
+	client: Client<P, B>;
+	utils: TanstackQueryUtils<P, B>;
 }
 
 /**
@@ -62,8 +62,11 @@ interface InternalRspcContextValue<P extends Procedures> {
  * Each call creates an isolated React context with no module-level mutable state,
  * so concurrent SSR renders and multiple rspc routers can coexist safely.
  */
-export function createRspcContext<P extends Procedures>(): RspcContext<P> {
-	const Context = createContext<InternalRspcContextValue<P> | null>(null);
+export function createRspcContext<
+	P extends Procedures,
+	B = unknown,
+>(): RspcContext<P, B> {
+	const Context = createContext<InternalRspcContextValue<P, B> | null>(null);
 	Context.displayName = "RspcContext";
 
 	// biome-ignore lint/correctness/noComponentHookFactories: createRspcContext is a module-level context factory called once per router.
@@ -72,12 +75,12 @@ export function createRspcContext<P extends Procedures>(): RspcContext<P> {
 		baseKey,
 		singleFlight,
 		children,
-	}: RspcProviderProps<P>): ReactElement {
+	}: RspcProviderProps<P, B>): ReactElement {
 		const baseKeyHash = baseKey !== undefined ? hashKey(baseKey) : undefined;
 		const policyKey =
 			typeof singleFlight === "object" ? hashKey([singleFlight]) : singleFlight;
 		// biome-ignore lint/correctness/useExhaustiveDependencies: compare inline keys and read limits by value.
-		const value = useMemo<InternalRspcContextValue<P>>(
+		const value = useMemo<InternalRspcContextValue<P, B>>(
 			() => ({
 				client,
 				utils: createTanstackQueryUtils(client, { baseKey, singleFlight }),
@@ -90,7 +93,7 @@ export function createRspcContext<P extends Procedures>(): RspcContext<P> {
 	RspcProvider.displayName = "RspcProvider";
 
 	// biome-ignore lint/correctness/noComponentHookFactories: createRspcContext is a module-level context factory called once per router.
-	function useRspc(): TanstackQueryUtils<P> {
+	function useRspc(): TanstackQueryUtils<P, B> {
 		const ctx = useContext(Context);
 		if (ctx === null) {
 			throw new Error(
@@ -101,7 +104,7 @@ export function createRspcContext<P extends Procedures>(): RspcContext<P> {
 	}
 
 	// biome-ignore lint/correctness/noComponentHookFactories: createRspcContext is a module-level context factory called once per router.
-	function useRspcClient(): Client<P> {
+	function useRspcClient(): Client<P, B> {
 		const ctx = useContext(Context);
 		if (ctx === null) {
 			throw new Error(
@@ -128,19 +131,19 @@ export function createRspcContext<P extends Procedures>(): RspcContext<P> {
  * ```
  *
  * Pass `skipToken` to stay disconnected. The hook resubscribes when the input,
- * the context IDs or the client changes and closes the stream on unmount.
+ * the context IDs or the root client changes and closes the stream on unmount.
  * Connection loss and Unavailable trigger backoff unless `reconnect: false`.
  * Normal completion and other failures are terminal by default.
  * Callbacks always see the latest render without resubscribing.
  */
-export function useSubscription<P extends Procedure>(
-	procedure: SubscriptionProcedureUtils<P>,
-	...args: SubscribeArgs<P>
+export function useSubscription<P extends Procedure, B = unknown>(
+	procedure: SubscriptionProcedureUtils<P, B>,
+	...args: SubscribeArgs<P, B>
 ): SubscriptionState<ProcedureTypes<P>["output"], ProcedureTypes<P>["error"]> {
 	const opts = args[0] as SubscribeOptions | symbol | undefined;
 	const proc = procedure as unknown as SubscribableUtils;
 	const hash = subscriptionHash(proc, opts as SubscribeOptions | undefined);
-	// The hash doesn't cover the client, so a new client in <RspcProvider> reopens the stream too.
+	// Views of the same root can replace a provider without reopening a live stream.
 	const client = proc[UTILS_CLIENT];
 
 	// The utils proxy is a new object on every access, so read it through a ref.
@@ -164,7 +167,7 @@ export function useSubscription<P extends Procedure>(
 			return;
 		}
 		return runSubscription(
-			latest.current.proc,
+			{ subscribe: (options) => latest.current.proc.subscribe(options) },
 			() => {
 				// A commit for a new input lands before this effect's cleanup closes the old
 				// stream. Don't hand the old stream's events to the new render's callbacks.

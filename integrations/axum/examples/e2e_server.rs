@@ -100,6 +100,34 @@ struct User {
     name: String,
 }
 
+// Only canonical decimal strings cross the JSON boundary.
+#[derive(Clone, Copy, Deserialize, Serialize, Type)]
+#[serde(try_from = "String", into = "String")]
+#[specta(type = String)]
+struct WideId(u64);
+
+impl TryFrom<String> for WideId {
+    type Error = &'static str;
+
+    fn try_from(raw: String) -> Result<Self, Self::Error> {
+        raw.parse::<u64>()
+            .ok()
+            .filter(|id| id.to_string() == raw)
+            .map(Self)
+            .ok_or("expected a canonical u64 decimal string")
+    }
+}
+
+impl From<WideId> for String {
+    fn from(id: WideId) -> Self {
+        id.0.to_string()
+    }
+}
+
+fn wide_id() -> rspc::Query<Ctx, WideId, WideId, AppError> {
+    Procedure::builder::<AppError>().query(|_, id| async move { Ok(id) })
+}
+
 #[derive(Clone)]
 struct Ctx {
     auth: Option<String>,
@@ -141,6 +169,19 @@ async fn main() {
     let sub_drops = Arc::new(AtomicU32::new(0));
     let sub_drops_sub = Arc::clone(&sub_drops);
     let sub_drops_read = Arc::clone(&sub_drops);
+
+    let wide = Router::<Ctx>::new()
+        .single_flight(true)
+        .register("get", wide_id)
+        .procedure(
+            "write",
+            Procedure::builder::<AppError>().mutation_with_invalidation(
+                |_, id: WideId, changes| async move {
+                    changes.invalidate(wide_id, id).unwrap();
+                    Ok(id)
+                },
+            ),
+        );
 
     let users = Router::<Ctx>::new()
         .register("get", user)
@@ -277,6 +318,7 @@ async fn main() {
                 Ok(())
             }),
         )
+        .nest("wide", wide)
         .nest("users", users)
         .nest("events", events)
         .nest("ctx", ctx_routes);

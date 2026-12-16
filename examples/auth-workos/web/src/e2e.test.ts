@@ -3,7 +3,9 @@ import {
 	RspcDomainError,
 	RspcFrameworkError,
 	RspcMiddlewareError,
+	withContext,
 } from "@rspc/client";
+import { createTanstackQueryUtils } from "@rspc/tanstack-query";
 import { MutationObserver, QueryClient } from "@tanstack/react-query";
 import { describe, expect, it } from "vitest";
 import { setupRustServer } from "../../../../packages/client/test/rust-server";
@@ -91,15 +93,23 @@ describe("E2E: WorkOS AuthKit RS256 JWKS + Multi-Key ContextHeader + RBAC + TanS
 
 		const acme = { workosAuth: aliceOrgAAuth, organization: orgA };
 		const beta = { workosAuth: aliceOrgBAuth, organization: orgB };
+		const session = withContext(client, { workosAuth: aliceOrgAAuth });
+		const workspace = createTanstackQueryUtils(
+			withContext(session, { organization: orgA }),
+		);
+		expect(workspace.public.status.queryKey()).toEqual(
+			rspc.public.status.queryKey(),
+		);
+		expect(workspace.me.session.queryKey()).toEqual(
+			createTanstackQueryUtils(session).me.session.queryKey(),
+		);
 		const fetchSession = (workosAuth: typeof aliceOrgAAuth) =>
 			queryClient.fetchQuery(
-				rspc.me.session.queryOptions({ context: { workosAuth } }),
+				workspace.me.session.queryOptions({ context: { workosAuth } }),
 			);
 
 		const adminCatalog = await queryClient.fetchQuery(
-			rspc.catalog.list.queryOptions({
-				context: { workosAuth: aliceOrgAAuth },
-			}),
+			workspace.catalog.list.queryOptions(),
 		);
 		expect(adminCatalog).toEqual({ viewer_id: "user_01ALICE", tier: "admin" });
 
@@ -113,17 +123,18 @@ describe("E2E: WorkOS AuthKit RS256 JWKS + Multi-Key ContextHeader + RBAC + TanS
 
 		aliceOrgAToken = harness.tokens.aliceAdminOrgARefreshed;
 		await queryClient.invalidateQueries(rspc.me.session.pathFilter());
-		const sess2 = await fetchSession(aliceOrgAAuth);
+		const sess2 = await queryClient.fetchQuery(
+			workspace.me.session.queryOptions(),
+		);
 		expect(sess2.session_id).toBe("session_01ALICE_A_REFRESH");
 
 		// 4. Multi-key ContextHeader (`workosAuth` + `organization`) + RBAC write permission!
 		const createMut = new MutationObserver(
 			queryClient,
-			rspc.projects.create.mutationOptions(),
+			workspace.projects.create.mutationOptions(),
 		);
 		const projA = await createMut.mutate({
 			input: { name: "Acme Platform" },
-			context: acme,
 		});
 		expect(projA).toEqual({
 			id: "proj_1",
@@ -140,7 +151,7 @@ describe("E2E: WorkOS AuthKit RS256 JWKS + Multi-Key ContextHeader + RBAC + TanS
 
 		// Same user switching organizations gets completely isolated TanStack Query cache entries!
 		const listA = await queryClient.fetchQuery(
-			rspc.projects.list.queryOptions({ context: acme }),
+			workspace.projects.list.queryOptions(),
 		);
 		const listB = await queryClient.fetchQuery(
 			rspc.projects.list.queryOptions({ context: beta }),

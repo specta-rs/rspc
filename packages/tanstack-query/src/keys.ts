@@ -76,7 +76,7 @@ export function buildInfiniteQueryKey<TOutput, TPageParam, TError>(
 	input?: unknown,
 	skipped?: boolean,
 	context?: Record<string, string | null>,
-	page?: { initialPageParam: TPageParam },
+	page?: { initialPageParam: TPageParam; pagerKey?: string },
 ): TaggedInfiniteQueryKey<TOutput, TPageParam, TError> {
 	const meta = buildKeyMeta("infinite", input, skipped, context);
 	if (page) meta.page = page;
@@ -88,16 +88,22 @@ export function buildInfiniteQueryKey<TOutput, TPageParam, TError>(
 }
 
 // Vue Query copies arrays and plain objects. A frozen instance keeps its
-// identity through that copy and still serializes as { type: "mutation" }.
+// identity through that copy. Only the type and public IDs serialize.
 class MutationMarker {
 	readonly type = "mutation";
+	declare readonly context?: Record<string, string | null>;
+
+	constructor(context?: Record<string, string | null>) {
+		if (context) this.context = Object.freeze({ ...context });
+	}
 }
 
 export function buildMutationKey(
 	baseKey: readonly unknown[],
 	path: readonly string[],
+	context?: Record<string, string | null>,
 ): RspcMutationKey {
-	return [...baseKey, ...path, Object.freeze(new MutationMarker())];
+	return [...baseKey, ...path, Object.freeze(new MutationMarker(context))];
 }
 
 export function buildSubscriptionKey(

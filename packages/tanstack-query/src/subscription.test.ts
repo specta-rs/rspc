@@ -117,7 +117,6 @@ describe("subscription reconnect", () => {
 		const unsubscribe = vi.fn();
 		const stop = runSubscription(
 			{
-				subscriptionKey: () => [],
 				subscribe(call) {
 					calls.push(call);
 					if (completeImmediately) call.onComplete!();
