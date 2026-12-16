@@ -40,6 +40,9 @@ pub const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
 pub use rspc_protocol::{DEFAULT_MAX_CONCURRENT_MUTATIONS, DEFAULT_RESPONSE_LIMIT};
 
+/// Default subscription setup deadline (`PROTOCOL.md` LIM-01).
+pub const DEFAULT_SUBSCRIPTION_SETUP_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Default SSE keepalive interval: 15 seconds (`PROTOCOL.md` SSE-09).
 pub const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(15);
 

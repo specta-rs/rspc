@@ -56,6 +56,7 @@ mod shutdown;
 pub use endpoint::{
     endpoint, Endpoint, IncompatibleMutations, ReplacementHandle, SingleFlight, DEFAULT_BODY_LIMIT,
     DEFAULT_KEEP_ALIVE, DEFAULT_MAX_CONCURRENT_MUTATIONS, DEFAULT_RESPONSE_LIMIT,
+    DEFAULT_SUBSCRIPTION_SETUP_TIMEOUT,
 };
 pub use extractors::TCtxFunc;
 pub use response_meta::{ResponseMeta, ResponseMetaError};
