@@ -27,7 +27,12 @@ import {
 	useSuspenseInfiniteQuery,
 	useSuspenseQuery,
 } from "@tanstack/react-query";
+import {
+	useMutation as useVueMutation,
+	QueryClient as VueQueryClient,
+} from "@tanstack/vue-query";
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
+import { effectScope, nextTick, shallowRef } from "vue";
 import {
 	type CreateTanstackQueryUtilsOptions,
 	createTanstackQueryUtils,
@@ -826,6 +831,34 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
 		).rejects.toMatchObject(expected);
 		expect(fetch).not.toHaveBeenCalled();
 		cache.clear();
+	});
+
+	it("allows Vue Query to clone options but blocks a paused write after a client switch", async () => {
+		const fetch = vi.fn(async () => jsonResponse({ type: "ok", data: true }));
+		const options = () =>
+			createTanstackQueryUtils(testClient(fetch)).users.reset.mutationOptions();
+		const cache = new VueQueryClient();
+		const scope = effectScope();
+		const current = shallowRef(options());
+		const mutation = scope.run(() =>
+			useVueMutation(() => current.value, cache),
+		)!;
+		try {
+			await expect(mutation.mutateAsync(undefined)).resolves.toBe(true);
+			onlineManager.setOnline(false);
+			const pending = mutation.mutateAsync(undefined);
+			await vi.waitFor(() => expect(mutation.isPaused.value).toBe(true));
+			current.value = options();
+			await nextTick();
+			const check = expect(pending).rejects.toThrow("original rspc client");
+			onlineManager.setOnline(true);
+			await Promise.all([cache.resumePausedMutations(), check]);
+			expect(fetch).toHaveBeenCalledOnce();
+		} finally {
+			onlineManager.setOnline(true);
+			scope.stop();
+			cache.clear();
+		}
 	});
 
 	it.each(["same", "headers", "client"])(

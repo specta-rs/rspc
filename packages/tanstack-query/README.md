@@ -71,10 +71,11 @@ TanStack mutation context skips this integration.
   queries refetch with their own providers before `onSuccess`. A refresh
   error leaves the mutation successful.
 - Keep the original client, generated mutation key and any per-call headers
-  object for paused writes. The adapter rejects changes to the client or
-  headers reference and rejects cloned or serialized keys whose original
-  client cannot be verified. Treat header objects as immutable. For account changes
-  use a separate client and cache per account, and ensure credential providers
+  object for paused writes. Vue Query can copy the options safely. A JSON
+  round trip loses the key’s in-memory ownership, so restored writes are
+  rejected. Changing the client or headers reference also blocks replay.
+  Treat header objects as immutable. For account changes use a separate
+  client and cache per account, and ensure credential providers
   reject after their owner changes. A shared client cannot detect a change
   in ambient cookies.
 - The raw client preserves exceptions from context providers. The TanStack
