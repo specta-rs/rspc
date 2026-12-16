@@ -28,7 +28,6 @@ tokio = { version = "1", default-features = false, features = ["macros", "rt", "
 tracing = { workspace = true }
 
 [dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
 rspc = { path = "../../rspc" }
 serde = { workspace = true, features = ["derive", "std"] }
 specta = { workspace = true, features = ["derive"] }
