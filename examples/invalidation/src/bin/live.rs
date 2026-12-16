@@ -221,9 +221,8 @@ async fn watch(session: Session) -> Result<impl Stream<Item = Result<Event, Stri
 
 #[tokio::main]
 async fn main() {
-    let todos = rspc::Prefix::new()
+    let todos = Router::new()
         .then(authorize)
-        .router()
         .single_flight(true)
         .query("get", get)
         .query("list", list)

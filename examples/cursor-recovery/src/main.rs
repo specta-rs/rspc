@@ -139,7 +139,7 @@ async fn watch(
 
 #[tokio::main]
 async fn main() {
-    let (procedures, types) = rspc::Prefix::new()
+    let (procedures, types) = rspc::Router::new()
         .then(session)
         .query("snapshot", snapshot)
         .mutation("increment", increment)

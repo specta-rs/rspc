@@ -3,7 +3,7 @@
 use crate::{
     middleware::{CallHandler, IntoMiddleware, LayerMeta},
     reference::{MutationKind, QueryKind, SubscriptionKind},
-    Call, ErasedProcedure, Failure, Invalidator, Prefix, Procedure, ProcedureExt, ProcedureKind,
+    Call, ErasedProcedure, Failure, Invalidator, Procedure, ProcedureExt, ProcedureKind,
     ProcedureMeta, ProcedureRef, ResolverInput, ResolverOutput, Router, Single, State, Unary,
 };
 use futures_util::{FutureExt, Stream};
@@ -404,46 +404,40 @@ pub fn subscription<H: Handler<SubscriptionKind, M>, M>(
     route(handler)
 }
 
-// Keep handler inference and caller locations identical for the first route
-// on a prefix and every subsequent registration on the router.
-macro_rules! mount_handler {
-    ($name:ident, $kind:ident, $doc:literal) => {
-        #[doc = $doc]
-        #[track_caller]
-        pub fn $name<H, M>(self, key: impl Into<Cow<'static, str>>, handler: H) -> Router<C, I>
-        where
-            H: Shape<M> + Handler<$kind, M, Context = I> + Send + Sync,
-            H::Fut: Send + 'static,
-        {
-            self.procedure(key, $name(handler))
-        }
-    };
-}
+impl<C, I> Router<C, I>
+where
+    I: Send + 'static,
+{
+    /// Mount an async query with context and optional input. See [Route].
+    #[track_caller]
+    pub fn query<H, M>(self, key: impl Into<Cow<'static, str>>, handler: H) -> Self
+    where
+        H: Shape<M> + Handler<QueryKind, M, Context = I> + Send + Sync,
+        H::Fut: Send + 'static,
+    {
+        self.procedure(key, query(handler))
+    }
 
-macro_rules! mount_handlers {
-    ($builder:ident) => {
-        impl<C, I: Send + 'static> $builder<C, I> {
-            mount_handler!(
-                query,
-                QueryKind,
-                "Mount an async query with context and optional input. See [Route]."
-            );
-            mount_handler!(
-                mutation,
-                MutationKind,
-                "Mount an async mutation with optional input and [Invalidator]. See [Route]."
-            );
-            mount_handler!(
-                subscription,
-                SubscriptionKind,
-                "Mount an async handler returning a stream. See [Route]."
-            );
-        }
-    };
-}
+    /// Mount an async mutation with context and optional input. Only mutations may take an invalidator. See [Route].
+    #[track_caller]
+    pub fn mutation<H, M>(self, key: impl Into<Cow<'static, str>>, handler: H) -> Self
+    where
+        H: Shape<M> + Handler<MutationKind, M, Context = I> + Send + Sync,
+        H::Fut: Send + 'static,
+    {
+        self.procedure(key, mutation(handler))
+    }
 
-mount_handlers!(Prefix);
-mount_handlers!(Router);
+    /// Mount an async subscription with context and optional input. The result must contain a stream. See [Route].
+    #[track_caller]
+    pub fn subscription<H, M>(self, key: impl Into<Cow<'static, str>>, handler: H) -> Self
+    where
+        H: Shape<M> + Handler<SubscriptionKind, M, Context = I> + Send + Sync,
+        H::Fut: Send + 'static,
+    {
+        self.procedure(key, subscription(handler))
+    }
+}
 
 /// A typed reference to a handler, route or named factory of kind `K`.
 #[diagnostic::on_unimplemented(

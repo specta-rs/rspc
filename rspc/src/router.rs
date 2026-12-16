@@ -23,125 +23,16 @@ use crate::{
     Invalidation, ProcedureKind, ProcedureMeta, State, Types,
 };
 
-/// Middleware in request order, before any routes have been mounted.
-/// A function returning `Prefix<Request, User>` can extend the chain with
-/// [Self::then] or mount its first route to get a [Router] for that group.
-/// See [crate::middleware] for examples and migration guidance.
-///
-/// ```
-/// use rspc::{Prefix, Router, middleware::Layer};
-///
-/// async fn login(id: Option<u32>) -> Result<u32, String> {
-///     id.ok_or_else(|| "sign in first".to_owned())
-/// }
-/// fn trace() -> Layer<u32> {
-///     Layer::around(|id, _, meta, next| async move {
-///         println!("{} for {id}", meta.name());
-///         next.exec(id).await.map_err(Into::into)
-///     })
-/// }
-/// fn authed() -> Prefix<Option<u32>, u32> {
-///     Prefix::new().then(login).then(trace)
-/// }
-/// async fn me(id: u32) -> Result<u32, String> { Ok(id) }
-/// let group: Router<Option<u32>, u32> = authed().query("me", me);
-/// ```
-#[must_use]
-pub struct Prefix<TCtx = (), I = TCtx> {
-    // Compose once during registration. Built procedures own their individual
-    // layers and never call this closure during a request.
-    wrap: Box<dyn Fn(ErasedProcedure<I>) -> ErasedProcedure<TCtx>>,
-}
-
-impl<TCtx> Default for Prefix<TCtx> {
-    fn default() -> Self {
-        Self {
-            wrap: Box::new(|p| p),
-        }
-    }
-}
-
-impl<TCtx> Prefix<TCtx> {
-    /// Start an empty middleware chain.
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl<TCtx, I> Prefix<TCtx, I> {
-    /// Append an async function taking the context and optionally a typed
-    /// context header, or a factory returning a [crate::middleware::Layer].
-    /// Each layer supplies the context for the next layer or handler.
-    pub fn then<L, M: 'static>(self, layer: L) -> Prefix<TCtx, L::Next>
-    where
-        L: Shape<M> + RouterLayer<M, Context = I> + 'static,
-        I: 'static,
-        TCtx: 'static,
-    {
-        // Wrap inside out so the first declared layer runs first.
-        let wrap = self.wrap;
-        let layer = layer.into_wrapper();
-        Prefix {
-            wrap: Box::new(move |p| wrap(layer(p))),
-        }
-    }
-
-    /// Start an empty group, e.g. for conditional registration or group setup.
-    /// Registering directly on the prefix performs this step implicitly.
-    pub fn router(self) -> Router<TCtx, I> {
-        Router {
-            prefix: self,
-            setup: Vec::new(),
-            procedures: BTreeMap::new(),
-            errors: Vec::new(),
-            policy: ProcedurePolicy::default(),
-        }
-    }
-
-    /// Start the group with a [named factory](Router::register).
-    #[track_caller]
-    pub fn register<F>(self, key: impl Into<Cow<'static, str>>, factory: F) -> Router<TCtx, I>
-    where
-        F: crate::ProcedureExt<Context = I>,
-    {
-        self.router().register(key, factory)
-    }
-
-    /// Start the group with a [configured procedure](Router::procedure).
-    #[track_caller]
-    pub fn procedure(
-        self,
-        key: impl Into<Cow<'static, str>>,
-        procedure: impl Into<ErasedProcedure<I>>,
-    ) -> Router<TCtx, I> {
-        self.router().procedure(key, procedure)
-    }
-
-    /// Start the group with a [nested router](Router::nest).
-    #[track_caller]
-    pub fn nest<N, const CLOSED: bool>(
-        self,
-        prefix: impl Into<Cow<'static, str>>,
-        other: Router<I, N, CLOSED>,
-    ) -> Router<TCtx, I> {
-        self.router().nest(prefix, other)
-    }
-
-    /// Start the group by [merging a router](Router::merge).
-    #[track_caller]
-    pub fn merge<N, const CLOSED: bool>(self, other: Router<I, N, CLOSED>) -> Router<TCtx, I> {
-        self.router().merge(other)
-    }
-}
-
 type RouterSetup = Box<dyn FnOnce(&mut State)>;
 
 /// A group of procedures. `Router<Request, User>` receives a `Request` and
 /// supplies a `User` to its handlers. `Router<Request>` uses the same context
-/// for both. Start with [Prefix] to compose middleware before registration.
+/// for both. See [crate::middleware] for reusable router functions.
 #[must_use]
 pub struct Router<TCtx = (), I = TCtx, const CLOSED: bool = false> {
-    prefix: Prefix<TCtx, I>,
+    // Compose middleware once during registration. Built procedures own their
+    // individual layers and never call this closure during a request.
+    wrap: Box<dyn Fn(ErasedProcedure<I>) -> ErasedProcedure<TCtx>>,
     setup: Vec<RouterSetup>,
     procedures: BTreeMap<Vec<Cow<'static, str>>, ErasedProcedure<TCtx>>,
     errors: Vec<RouterBuildError>,
@@ -153,11 +44,63 @@ pub type LayeredRouter<C = ()> = Router<C, C, true>;
 
 impl<TCtx> Default for Router<TCtx> {
     fn default() -> Self {
-        Prefix::new().router()
+        Self {
+            wrap: Box::new(|p| p),
+            setup: Default::default(),
+            procedures: Default::default(),
+            errors: vec![],
+            policy: ProcedurePolicy::default(),
+        }
     }
 }
 
 impl<TCtx, I> Router<TCtx, I> {
+    /// Add middleware in request order, before registering any procedures.
+    /// Accepts an async function taking the context and optionally a typed
+    /// context header, or a factory returning a [crate::middleware::Layer].
+    /// Each layer supplies the context for the next layer or handler.
+    ///
+    /// Calling this after mounting a procedure produces [RouterBuildError::LateLayer]
+    /// during [Self::compile] or [Self::build]. Use [Self::with] to wrap an existing group.
+    ///
+    /// ```
+    /// use rspc::Router;
+    /// async fn login(id: Option<u32>) -> Result<u32, String> {
+    ///     id.ok_or_else(|| "sign in first".to_owned())
+    /// }
+    /// async fn me(id: u32) -> Result<u32, String> { Ok(id) }
+    ///
+    /// fn authed() -> Router<Option<u32>, u32> {
+    ///     Router::new().then(login)
+    /// }
+    /// let router = authed().query("me", me);
+    /// ```
+    #[track_caller]
+    pub fn then<L, M: 'static>(mut self, layer: L) -> Router<TCtx, L::Next>
+    where
+        L: Shape<M> + RouterLayer<M, Context = I> + 'static,
+        I: 'static,
+        TCtx: 'static,
+    {
+        if let Some((path, procedure)) = self.procedures.first_key_value() {
+            self.errors.push(RouterBuildError::LateLayer {
+                path: path.clone(),
+                registered: procedure.location,
+                location: *Location::caller(),
+            });
+        }
+        // Wrap inside out so the first declared layer runs first.
+        let wrap = self.wrap;
+        let layer = layer.into_wrapper();
+        Router {
+            wrap: Box::new(move |p| wrap(layer(p))),
+            setup: self.setup,
+            errors: self.errors,
+            policy: self.policy,
+            procedures: self.procedures,
+        }
+    }
+
     // Both a procedure and a nested router reserve the whole top-level key.
     #[track_caller]
     fn check_key(&mut self, key: &str) -> bool {
@@ -201,7 +144,7 @@ impl<TCtx, I> Router<TCtx, I> {
     ) -> Self {
         let key = key.into();
         if self.check_key(&key) {
-            let procedure = (self.prefix.wrap)(procedure.into());
+            let procedure = (self.wrap)(procedure.into());
             self.procedures.insert(vec![key], procedure);
         }
 
@@ -324,7 +267,7 @@ impl<TCtx, I> Router<TCtx, I> {
             self.procedures
                 .extend(other.procedures.into_iter().map(|(mut key, v)| {
                     key.insert(0, prefix.clone());
-                    (key, (self.prefix.wrap)(v))
+                    (key, (self.wrap)(v))
                 }));
         }
         self.errors.extend(nested_errors);
@@ -364,7 +307,7 @@ impl<TCtx, I> Router<TCtx, I> {
             other
                 .procedures
                 .into_iter()
-                .map(|(key, p)| (key, (self.prefix.wrap)(p))),
+                .map(|(key, p)| (key, (self.wrap)(p))),
         );
         self.errors.extend(other.errors);
 
@@ -374,7 +317,7 @@ impl<TCtx, I> Router<TCtx, I> {
 
 impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
     /// Wrap the entire group with an outer layer and close it to registration.
-    /// Accepts the same middleware as [Prefix::then]. Each call adds a layer
+    /// Accepts the same middleware as [Router::then]. Each call adds a layer
     /// outside the previous ones, so the last layer runs first.
     /// Attach the result to a parent with `nest` or `merge`.
     ///
@@ -391,7 +334,7 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
     {
         let layer = layer.into_wrapper();
         Router {
-            prefix: Prefix::new(),
+            wrap: Box::new(|p| p),
             setup: self.setup,
             errors: self.errors,
             policy: self.policy,
@@ -800,6 +743,12 @@ fn validate_router_context_headers<TCtx>(
 /// A configuration error detected by [`Router::compile`] or [`Router::build`].
 #[derive(Clone, PartialEq, Eq)]
 pub enum RouterBuildError {
+    /// [Router::then] would leave an existing procedure without the new middleware.
+    LateLayer {
+        path: Vec<Cow<'static, str>>,
+        registered: Location<'static>,
+        location: Location<'static>,
+    },
     /// A mutation declares a query that was never registered in this router.
     UnregisteredInvalidationTarget {
         path: Vec<Cow<'static, str>>,
@@ -837,7 +786,8 @@ pub enum RouterBuildError {
 impl RouterBuildError {
     fn with_prefix(mut self, prefix: Cow<'static, str>) -> Self {
         let path = match &mut self {
-            Self::UnregisteredInvalidationTarget { path, .. }
+            Self::LateLayer { path, .. }
+            | Self::UnregisteredInvalidationTarget { path, .. }
             | Self::DuplicateFactory { path, .. }
             | Self::DuplicateProcedureKey { path, .. }
             | Self::InvalidProcedureKey { path, .. }
@@ -851,6 +801,11 @@ impl RouterBuildError {
 impl fmt::Debug for RouterBuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::LateLayer { path, registered, location } => write!(
+                f,
+                "Router::then at {location} would skip '{}' (registered at {registered}). Call .then(...) before registering procedures or wrap the group with .with(...).",
+                path.join(".")
+            ),
             Self::UnregisteredInvalidationTarget { path, target, location } => write!(
                 f, "Mutation '{}' invalidates unregistered query {target} at {location}. Use Router::query for a handler or Router::register for a factory.", path.join(".")
             ),
