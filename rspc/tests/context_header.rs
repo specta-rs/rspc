@@ -9,8 +9,8 @@ use std::{
 use futures_util::stream;
 use rspc::{
     middleware::{DownstreamErrorKind, Layer, LayerError},
-    ContextHeader, ContextHeaderError, Error, Prefix, Procedure, ProcedureError, ResolverError,
-    Router, RouterBuildError, TestCaller, TestError,
+    ContextHeader, ContextHeaderError, Error, Procedure, ProcedureError, ResolverError, Router,
+    RouterBuildError, TestCaller, TestError,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -150,7 +150,7 @@ fn maps_extract_headers_on_first_poll_at_both_registration_sites() {
                 .query(query),
         )
         .merge(
-            rspc::Prefix::new()
+            Router::new()
                 .then(require_auth)
                 .procedure("group", Procedure::builder::<String>().query(query)),
         )
@@ -182,7 +182,7 @@ fn async_router_middleware_preserves_required_and_optional_headers() {
         Ok(format!("{}:{}", ctx.user, ctx.tenant.unwrap_or_default()))
     }
 
-    let (procedures, types) = Prefix::new()
+    let (procedures, types) = Router::new()
         .then(authenticate)
         .then(tenant)
         .query("who", who)
@@ -796,7 +796,7 @@ fn generated_manifest_matches_serde_and_the_client_fixture() {
             ))
             .query(|_, draft: String| async move { Ok(!draft.is_empty()) })
     }
-    let private = rspc::Prefix::new()
+    let private = Router::new()
         .then(authenticate)
         .register("get.tree", get)
         .procedure(

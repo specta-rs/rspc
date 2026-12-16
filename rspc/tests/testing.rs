@@ -359,7 +359,7 @@ fn stream_observers_nest_and_report_one_outcome_per_call() {
         }))
     }
     let caller = TestCaller::new(
-        rspc::Prefix::new()
+        Router::new()
             .then(|()| async { Ok::<_, String>(1u32) })
             .procedure(
                 "events",

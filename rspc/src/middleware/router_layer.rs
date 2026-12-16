@@ -76,76 +76,49 @@ where
 #[cfg(doctest)]
 /// The next middleware must accept the previous context.
 /// ```compile_fail
-/// use rspc::Prefix;
+/// use rspc::Router;
 /// async fn login(_: ()) -> Result<u32, String> { Ok(1) }
-/// let _ = Prefix::new().then(login).then(login);
+/// let _ = Router::new().then(login).then(login);
 /// ```
 ///
 /// Handlers and child routers must accept the final context.
 /// ```compile_fail
-/// use rspc::Prefix;
+/// use rspc::Router;
 /// async fn login(_: ()) -> Result<u32, String> { Ok(1) }
 /// async fn public(_: ()) -> Result<(), String> { Ok(()) }
-/// let _ = Prefix::new().then(login).query("public", public);
+/// let _ = Router::new().then(login).query("public", public);
 /// ```
 /// ```compile_fail
-/// use rspc::Prefix;
+/// use rspc::Router;
 /// async fn login(_: ()) -> Result<u32, String> { Ok(1) }
-/// let _ = Prefix::new().then(login).nest("public", rspc::Router::<()>::new());
+/// let _ = Router::new().then(login).nest("public", Router::<()>::new());
 /// ```
 ///
 /// Async middleware must return a sendable future yielding a `Result`
 /// with a [crate::Error]. Only a context header may follow the context.
 /// ```compile_fail
-/// use rspc::Prefix;
+/// use rspc::Router;
 /// async fn bare(ctx: u32) -> u32 { ctx }
-/// let _ = Prefix::new().then(bare);
+/// let _ = Router::new().then(bare);
 /// ```
 /// ```compile_fail
-/// use rspc::Prefix;
+/// use rspc::Router;
 /// struct InvalidError;
 /// async fn login(_: ()) -> Result<u32, InvalidError> { Ok(1) }
-/// let _ = Prefix::new().then(login);
+/// let _ = Router::new().then(login);
 /// ```
 /// ```compile_fail
-/// use rspc::Prefix;
+/// use rspc::Router;
 /// async fn login(_: (), id: u32) -> Result<u32, String> { Ok(id) }
-/// let _ = Prefix::new().then(login);
+/// let _ = Router::new().then(login);
 /// ```
 /// ```compile_fail
-/// use rspc::Prefix;
+/// use rspc::Router;
 /// async fn login(_: ()) -> Result<u32, String> {
 ///     let id = std::rc::Rc::new(1);
 ///     std::future::ready(()).await;
 ///     Ok(*id)
 /// }
-/// let _ = Prefix::new().then(login);
+/// let _ = Router::new().then(login);
 /// ```
 struct MiddlewareTypeChecks;
-
-#[cfg(doctest)]
-/// Even a same-context layer would skip the already mounted handler.
-/// ```compile_fail,E0599
-/// use rspc::Prefix;
-/// async fn trace(id: u32) -> Result<u32, String> { Ok(id) }
-/// fn common() -> Prefix<u32> { Prefix::new().then(trace) }
-/// let _ = common().query("read", trace).then(trace);
-/// ```
-///
-/// Merging consumes the prefix even when the child is empty.
-/// ```compile_fail,E0599
-/// use rspc::{Prefix, Router};
-/// async fn trace(id: u32) -> Result<u32, String> { Ok(id) }
-/// let _ = Prefix::new().then(trace).merge(Router::new()).then(trace);
-/// ```
-///
-/// Group setup and limiters belong to the router.
-/// ```compile_fail,E0599
-/// use rspc::Prefix;
-/// let _ = Prefix::<()>::new().setup(|_| {});
-/// ```
-/// ```compile_fail,E0599
-/// use rspc::Prefix;
-/// let _ = Prefix::<()>::new().max_concurrent_mutations(Some(2));
-/// ```
-struct PrefixTypeChecks;

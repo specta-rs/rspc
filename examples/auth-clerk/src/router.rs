@@ -6,7 +6,7 @@ use std::{
 };
 
 use futures_util::stream;
-use rspc::{Error, Invalidator, Prefix, ProcedureError, ResolverError, Router, Types};
+use rspc::{Error, Invalidator, ProcedureError, ResolverError, Router, Types};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
@@ -69,11 +69,11 @@ pub struct OrgMembersResponse {
     pub members: Vec<String>,
 }
 
-fn authed() -> Prefix<AppCtx, AuthedCtx> {
-    Prefix::new().then(require_clerk_auth)
+fn authed() -> Router<AppCtx, AuthedCtx> {
+    Router::new().then(require_clerk_auth)
 }
 
-fn organization() -> Prefix<AppCtx, OrgAuthedCtx> {
+fn organization() -> Router<AppCtx, OrgAuthedCtx> {
     authed().then(require_clerk_org)
 }
 
@@ -160,7 +160,7 @@ pub fn build_router() -> Router<AppCtx> {
         .nest("public", public)
         .nest(
             "feed",
-            Prefix::new().then(optional_clerk_auth).query("list", feed),
+            Router::new().then(optional_clerk_auth).query("list", feed),
         )
         .nest("me", me)
         .nest("org", organization().query("members", members))
