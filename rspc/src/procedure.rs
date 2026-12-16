@@ -49,10 +49,9 @@ pub(crate) type SetupHook = Box<dyn FnOnce(&mut State, ProcedureMeta)>;
 
 #[derive(Clone)]
 pub(crate) struct ProcedureType {
-    #[cfg(feature = "typescript")]
     pub(crate) single_flight: bool,
-    #[cfg(feature = "typescript")]
     pub(crate) invalidates: bool,
+    pub(crate) invalidates_all: Vec<Vec<String>>,
     pub(crate) kind: ProcedureKind,
     pub(crate) input: DataType,
     pub(crate) output: DataType,

@@ -759,3 +759,142 @@ fn router_layers_and_transforms_share_headers_errors_policies_and_factory_identi
         assert!(hints[0].input.is_none());
     });
 }
+
+#[cfg(feature = "typescript")]
+#[test]
+fn generated_manifest_matches_serde_and_the_client_fixture() {
+    use rspc::{ProcedureKind, Typescript};
+    use serde_json::{json, Value};
+
+    #[derive(Deserialize, Serialize, Type)]
+    struct Tree<T> {
+        value: T,
+        children: Vec<Tree<T>>,
+    }
+    #[derive(Deserialize, Serialize, Type)]
+    #[specta(inline)]
+    struct Item {
+        #[serde(default)]
+        count: u8,
+        #[serde(skip_serializing)]
+        draft: String,
+        #[serde(skip_deserializing)]
+        published: bool,
+    }
+
+    fn get() -> rspc::Query<AuthedCtx, Tree<Item>, Tree<Item>, RateLimitError> {
+        Procedure::builder::<RateLimitError>()
+            .with(optional_tenant())
+            .with(Layer::transform(
+                |ctx, mut tree: Tree<Item>, next| async move {
+                    let result = next.exec(ctx, tree.value.draft.clone()).await?;
+                    Ok(result.map(|published: bool| {
+                        tree.value.published = published;
+                        tree
+                    }))
+                },
+            ))
+            .query(|_, draft: String| async move { Ok(!draft.is_empty()) })
+    }
+    let private = rspc::Prefix::new()
+        .then(authenticate)
+        .register("get.tree", get)
+        .procedure(
+            "save",
+            Procedure::builder::<String>()
+                .with(optional_tenant())
+                .mutation(|_, _: ()| async { Ok(()) })
+                .invalidates_all(get),
+        );
+    let (procedures, types) = Router::new()
+        .single_flight(true)
+        .nest("todos", private)
+        .procedure(
+            "plain",
+            Procedure::builder::<String>().mutation(|_, _: ()| async { Ok(()) }),
+        )
+        .procedure(
+            "events",
+            Procedure::builder::<String>()
+                .subscription(|_, _: ()| async { Ok(stream::iter([Ok::<_, String>(1u32)])) }),
+        )
+        .build()
+        .unwrap();
+
+    let manifest = types.operation_manifest().unwrap();
+    let ops = manifest.operations();
+    assert_eq!(ops[0].kind, ProcedureKind::Subscription);
+    assert!(!ops[1].invalidates);
+    let read = &ops[2];
+    assert_eq!(read.path, ["todos", "get.tree"]);
+    assert_eq!(read.kind, ProcedureKind::Query);
+    assert!(read.single_flight);
+    assert_ne!(read.input, read.output);
+    assert_eq!(read.middleware_errors.len(), 1);
+    assert!(read.context_headers[0].required);
+    assert!(!read.context_headers[1].required);
+    assert_eq!(ops[3].invalidates_all, [["todos", "get.tree"]]);
+    let caller = TestCaller::from_procedures(procedures);
+    let mut request = json!({
+        "value": {"draft": "root"},
+        "children": [{"value": {"draft": "leaf", "count": 255}, "children": []}]
+    });
+    let run = |input: &Value| {
+        futures_executor::block_on(caller.query_with_headers::<_, Value, Value>(
+            BaseCtx::default(),
+            &read.key,
+            input,
+            &[("authorization", "Bearer alice")],
+        ))
+    };
+    request.sort_all_objects();
+    let mut response = run(&request).unwrap();
+    response.sort_all_objects();
+    assert_eq!(
+        response,
+        json!({
+            "value": {"count": 0, "published": true},
+            "children": [{"value": {"count": 255, "published": false}, "children": []}]
+        })
+    );
+    let mut invalid = request.clone();
+    invalid["children"][0]["value"]["count"] = 256.into();
+    assert!(matches!(run(&invalid), Err(TestError::BadInput(_))));
+
+    let exporter = Typescript::default()
+        .header("// biome-ignore-all format: Rust checks this generated fixture byte for byte.");
+    let bindings = exporter.export_manifest(&manifest).unwrap();
+    assert_eq!(
+        bindings,
+        exporter
+            .export_manifest(&types.operation_manifest().unwrap())
+            .unwrap()
+    );
+    assert!(!exporter
+        .export(&types)
+        .unwrap()
+        .contains("export const manifest"));
+    let domain = serde_json::to_value(RateLimitError {
+        retry_after_secs: 5,
+        internal_bucket: "private".into(),
+    })
+    .unwrap();
+    assert_eq!(domain, json!({"retry_after_secs": 5}));
+    let middleware = serde_json::to_value(AuthError::Expired).unwrap();
+    let fixture = format!(
+        r#"{bindings}
+type Read = Procedures["todos"]["get.tree"];
+export const request = {request} satisfies Read["input"];
+export const response = {response} satisfies Read["output"];
+export const domain = {domain} satisfies Read["error"];
+export const middleware = {middleware} satisfies Read["middlewareError"];
+"#
+    );
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../packages/client/test/operations.ts");
+    if std::env::var_os("UPDATE_RSPC_MANIFEST_FIXTURE").is_some() {
+        std::fs::write(&path, &fixture).unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(path).unwrap(), fixture);
+}
