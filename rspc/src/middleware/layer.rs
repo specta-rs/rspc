@@ -145,8 +145,9 @@ impl fmt::Debug for DownstreamError {
 /// Error returned by [`Layer::around`]: either this layer's own typed error `E`, or an opaque
 /// [`DownstreamError`] from further inside the chain.
 ///
-/// Use `?` for both your own error and [`DownstreamError`]. With [`Fault<E>`],
-/// `?` also accepts `E` and private sources marked with [`crate::internal`].
+/// Use `?` for both your own error and [`DownstreamError`]. In an around layer
+/// returning [`Fault<E>`], use `.map_err(Fault::Public)?` for public errors and
+/// `.map_err(rspc::internal)?` for private sources.
 #[derive(Debug)]
 pub enum LayerError<E> {
     Own(E),
@@ -156,12 +157,6 @@ pub enum LayerError<E> {
 impl<E: Failure> From<E> for LayerError<E> {
     fn from(err: E) -> Self {
         Self::Own(err)
-    }
-}
-
-impl<E: Error> From<E> for LayerError<Fault<E>> {
-    fn from(err: E) -> Self {
-        Self::Own(err.into())
     }
 }
 
