@@ -2,9 +2,7 @@
 
 use std::time::Duration;
 
-use rspc::{
-    middleware::Layer, mutation, query, Invalidator, Prefix, Router, TestCaller, TestError,
-};
+use rspc::{middleware::Layer, mutation, query, Invalidator, Router, TestCaller, TestError};
 
 struct Request(bool);
 struct User(u32);
@@ -25,11 +23,14 @@ fn increment() -> Layer<User> {
     Layer::map(|user: User, ()| async move { Ok(User(user.0 + 1)) })
 }
 
-fn authed() -> Prefix<Request, User> {
-    Prefix::new().then(authenticate).then(double)
+fn authed() -> Router<Request, User> {
+    Router::new()
+        .then(authenticate)
+        .then(double)
+        .timeout(Some(Duration::from_secs(3)))
 }
 
-fn incremented() -> Prefix<Request, User> {
+fn incremented() -> Router<Request, User> {
     authed().then(increment)
 }
 
@@ -49,16 +50,19 @@ async fn events(
 }
 
 #[test]
-fn prefix_functions_keep_order_policies_and_typed_references() {
+fn router_functions_keep_order_policies_and_typed_references() {
+    async fn health(_: Request) -> Result<(), String> {
+        Ok(())
+    }
     let line = line!() + 1;
-    let reads = authed().subscription("events", events).query("read", read);
+    let reads = authed().query("read", read).subscription("events", events);
     let writes = incremented()
         .mutation("update", update)
         .procedure("current", query(read_current).timeout(None));
     let (procedures, types) = Router::new()
+        .query("health", health)
         .nest("items", reads)
         .merge(writes)
-        .timeout(Some(Duration::from_secs(3)))
         .build()
         .unwrap();
     assert_eq!(
@@ -68,7 +72,7 @@ fn prefix_functions_keep_order_policies_and_typed_references() {
     let info = types
         .procedures()
         .into_iter()
-        .find(|p| p.key == "items.events")
+        .find(|p| p.key == "items.read")
         .unwrap();
     assert_eq!(info.location.line(), line);
     assert_eq!(info.middleware_errors.len(), 1);
@@ -77,6 +81,7 @@ fn prefix_functions_keep_order_policies_and_typed_references() {
         Some(Some(Duration::from_secs(3)))
     );
     assert_eq!(procedures["current"].policy().timeout, Some(None));
+    assert_eq!(procedures["health"].policy().timeout, None);
     let caller = TestCaller::from_procedures(procedures);
     futures_executor::block_on(async {
         assert_eq!(caller.query(Request(true), read, 10).await.unwrap(), 16);
@@ -120,7 +125,7 @@ fn same_context_layer_wraps_every_registration_once() {
         Ok(ctx)
     }
 
-    let group = Prefix::new()
+    let group = Router::new()
         .then(counted)
         .register("named", named)
         .query("echo", echo)
@@ -142,7 +147,7 @@ fn same_context_layer_wraps_every_registration_once() {
 fn nested_and_merged_routes_inherit_layers_and_keep_their_defaults() {
     let reads = Router::new().query("read", read).response_limit(Some(32));
     let current = Router::new().query("current", read_current);
-    let group = Prefix::new()
+    let group = Router::new()
         .then(authenticate)
         .then(double)
         .nest("items", reads)
@@ -168,7 +173,7 @@ fn nested_and_merged_routes_inherit_layers_and_keep_their_defaults() {
 
 #[test]
 fn inline_chains_can_be_extended_and_reused() {
-    let login = || Prefix::new().then(authenticate);
+    let login = || Router::new().then(authenticate);
     let extended = login().then(double);
     let a = login().query("read", read);
     let b = extended.query("current", read_current);
@@ -197,7 +202,7 @@ fn conditional_merges_keep_the_context_from_async_and_factory_layers() {
         Layer::map(|user: User, ()| async move { Ok(user.0) })
     }
 
-    fn identified() -> Prefix<Request, u32> {
+    fn identified() -> Router<Request, u32> {
         authed().then(user_id)
     }
 
@@ -235,9 +240,10 @@ fn conditional_merges_keep_the_context_from_async_and_factory_layers() {
 fn empty_group_can_set_policy_and_setup_before_optional_registration() {
     fn routes(enabled: bool) -> Router<Request, User> {
         let mut group = authed()
-            .router()
             .setup(|state| *state.get_mut_or_init(|| 0u32) += 1)
-            .max_concurrent_mutations(Some(2));
+            .max_concurrent_mutations(Some(2))
+            .merge(Router::new())
+            .then(increment);
         if enabled {
             group = group.merge(Router::new().mutation("write", read_current));
         }
@@ -288,8 +294,29 @@ fn local_factories_can_share_runtime_state_across_groups() {
 }
 
 #[test]
+fn late_layers_fail_compilation_and_build_even_for_same_context_routes() {
+    let registration = line!() + 1;
+    let group = Router::new().query("read", read);
+    let line = line!() + 1;
+    let group = group.then(double);
+    let errors = Router::new().nest("private", group).compile().unwrap_err();
+    assert!(matches!(
+        errors.as_slice(),
+        [rspc::RouterBuildError::LateLayer { path, registered, location }]
+            if path == &["private", "read"] && registered.line() == registration && location.line() == line
+    ));
+
+    let already_mounted = authed().merge(Router::new().query("read", read));
+    let errors = already_mounted.then(increment).build().unwrap_err();
+    assert!(matches!(
+        errors.as_slice(),
+        [rspc::RouterBuildError::LateLayer { .. }]
+    ));
+}
+
+#[test]
 fn with_wraps_an_existing_group_with_async_middleware() {
-    let group = Prefix::new()
+    let group = Router::new()
         .then(double)
         .query("read", read)
         .with(authenticate);
@@ -311,7 +338,7 @@ fn async_closures_share_non_clone_state_across_registrations() {
     }
 
     let counter = AtomicU32::new(0);
-    let group = Prefix::new()
+    let group = Router::new()
         .then(trace)
         .then(move |ctx: User| {
             let count = counter.fetch_add(1, Ordering::Relaxed);
