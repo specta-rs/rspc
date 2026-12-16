@@ -14,7 +14,7 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     pin::pin,
     sync::Arc,
-    task::Poll,
+    task::{ready, Context, Poll},
 };
 
 pub const VERSION: u8 = 3;
@@ -299,21 +299,28 @@ impl Call {
     }
 
     pub async fn next_frame(&mut self) -> Option<Frame> {
-        let stream = self.stream.as_mut()?;
+        poll_fn(|cx| self.poll_next_frame(cx)).await
+    }
+
+    /// Poll the next encoded frame. The call retains all progress between polls.
+    pub fn poll_next_frame(&mut self, cx: &mut Context<'_>) -> Poll<Option<Frame>> {
+        let Some(stream) = self.stream.as_mut() else {
+            return Poll::Ready(None);
+        };
         // Drivers that need a separate start acknowledgement can take this
         // failure before constructing a Call. It precedes stream semantics.
         if let Some(err) = stream.take_immediate_error() {
             let frame = Frame::error(err, self.encoder.limit);
             self.close();
-            return Some(frame);
+            return Poll::Ready(Some(frame));
         }
         loop {
-            let item = stream.next().await;
+            let item = ready!(stream.poll_next(cx));
             if let Some(frame) = self.encoder.on_next(item) {
                 if self.encoder.is_finished() {
                     self.close();
                 }
-                return Some(frame);
+                return Poll::Ready(Some(frame));
             }
         }
     }

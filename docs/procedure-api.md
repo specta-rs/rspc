@@ -105,7 +105,34 @@ executes the mounted route and deserializes its output and error. Use
 `query(get).at(id)` for a first-class call, for example with
 `caller.call_with_headers`. Use `mutation(complete).at(id)` with
 `caller.call_with_invalidations` to inspect the hints. For a finite stream,
-`caller.collect(db, subscription(updates).at(()))` collects the items.
+`caller.collect(db, subscription(updates).at(())).await?` collects the items.
+
+### Testing live subscriptions
+
+`subscribe` checks the input and headers immediately. Async setup starts on the
+first poll. When testing a broadcast, drive the subscription until the listener
+signals readiness before publishing. A Tokio test can bound the wait for an item.
+
+```rust
+let mut sub = caller.subscribe(db, subscription(updates).at(()))?;
+let first = tokio::time::timeout(std::time::Duration::from_secs(1), sub.next())
+    .await?.transpose()?;
+```
+
+Timing out a pending `next()` leaves the handle open. `sub.collect_up_to(2).await?`
+consumes the handle and stops after two more items, even if an error follows.
+To keep reading, borrow the stream instead.
+
+```rust
+use futures_util::{StreamExt, TryStreamExt};
+
+let pair: Vec<_> = (&mut sub).take(2).try_collect().await?;
+let next = sub.next().await.transpose()?;
+```
+
+On a finite stream, `sub.collect::<Vec<_>>().await` preserves each result,
+including a terminal error. `try_collect` returns the first error and discards
+earlier items.
 
 ### Identity and migration
 
@@ -113,7 +140,7 @@ executes the mounted route and deserializes its output and error. Use
   `Router<C>` is shorthand for `Router<C, C>`. Replace explicit
   `Router<C, true>` annotations with `LayeredRouter<C>` for groups closed
   by `.with(...)`. Applying `.then(...)` after mounting a procedure causes
-  `Router::build` to return `RouterBuildError::LateLayer`.
+  `Router::compile` and `Router::build` to return `RouterBuildError::LateLayer`.
 - A typed reference identifies a function item and its kind. Mounting only
   `.mutation("edit", edit)` leaves `query(edit)` unregistered. Each router
   resolves the final path after nesting and merging. Registering the same
@@ -130,6 +157,9 @@ executes the mounted route and deserializes its output and error. Use
 - `ProcedureRef` and `Call` now take kind, input, emitted item and error.
   They keep their types across context changes. Generic helpers can use
   `ProcedureTarget<K, M>`. The old `Definition` trait is gone.
+- Generic factory helpers that call `.reference()` can use `E: rspc::Error`
+  for ordinary errors. To support `Fault<E>` too, use `E: rspc::Failure`
+  and return `ProcedureRef<K, I, O, E::Public>`.
 - Custom `ResolverOutput` implementations declare `type Cardinality = rspc::Single`
   or `rspc::Many`. The public item type is `ResolverOutput::T`. Protocol v3
   still checks the number of items a unary implementation actually produces.

@@ -1,7 +1,7 @@
 use std::future::Future;
 
 use super::Layer;
-use crate::{handler::Shape, ErasedProcedure, Error, FromContextHeader};
+use crate::{handler::Shape, ErasedProcedure, Failure, FromContextHeader};
 
 #[diagnostic::on_unimplemented(
     message = "expected an async middleware function or a layer factory",
@@ -21,7 +21,7 @@ where
     C: Send + 'static,
     N: Send + 'static,
     H: FromContextHeader,
-    E: Error + Send,
+    E: Failure + Send,
     F: Fn() -> Layer<C, N, H, E>,
 {
     type Context = C;
@@ -41,7 +41,7 @@ impl<C, N, E, F, Fut> RouterLayer<(C,)> for F
 where
     C: Send + 'static,
     N: Send + 'static,
-    E: Error + Send,
+    E: Failure + Send,
     F: Fn(C) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<N, E>> + Send + 'static,
 {
@@ -60,7 +60,7 @@ where
     C: Send + 'static,
     N: Send + 'static,
     H: FromContextHeader,
-    E: Error + Send,
+    E: Failure + Send,
     F: Fn(C, H) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<N, E>> + Send + 'static,
 {

@@ -7,6 +7,7 @@ mod resolver_input;
 mod resolver_output;
 
 pub use builder::ProcedureBuilder;
+pub(crate) use erased::BindHandler;
 pub use erased::ErasedProcedure;
 pub use meta::ProcedureMeta;
 pub use resolver_input::ResolverInput;
@@ -22,11 +23,17 @@ use rspc_procedure::{ConcurrencyLimit, ConcurrencyLimiter, ContextHeaderSpec, Pr
 
 use crate::{
     middleware::{CallHandler, DownstreamError, LayerOutput},
-    Error, Extension, ProcedureKind, State,
+    Extension, Failure, ProcedureKind, State,
 };
 
 // Builder resolvers and registered async functions share the same response path.
-pub(crate) fn call_handler<C, I, O, E: Error, F: Future<Output = Result<O, E>> + Send + 'static>(
+pub(crate) fn call_handler<
+    C,
+    I,
+    O,
+    E: Failure,
+    F: Future<Output = Result<O, E>> + Send + 'static,
+>(
     handler: impl Fn(C, I, ProcedureMeta) -> F + Send + Sync + 'static,
 ) -> CallHandler<C, I, O> {
     Arc::new(move |ctx, input, meta, _| {
@@ -42,6 +49,7 @@ pub(crate) type SetupHook = Box<dyn FnOnce(&mut State, ProcedureMeta)>;
 
 #[derive(Clone)]
 pub(crate) struct ProcedureType {
+    #[cfg(feature = "typescript")]
     pub(crate) single_flight: bool,
     #[cfg(feature = "typescript")]
     pub(crate) invalidates: bool,
@@ -75,7 +83,7 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
     ) -> ProcedureBuilder<TError, TCtx, TCtx, TInput, TInput, TOutput, TOutput>
     where
         TCtx: Send + 'static,
-        TError: Error,
+        TError: Failure,
         // Only the first layer (middleware or the procedure) needs to be a valid input/output type
         TInput: ResolverInput,
         TOutput: ResolverOutput<TError>,
@@ -83,65 +91,49 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
         let location = *Location::caller();
         ProcedureBuilder {
             policy: ProcedurePolicy::default(),
-            build: Box::new(move |kind, layers, handler| {
-                let mw_error_fns = layers.errors;
-                ErasedProcedure {
-                    kind,
-                    factory: None,
-                    invalidates: false,
-                    families: Vec::new(),
-                    setup: layers.setup,
-                    location,
-                    policy: ProcedurePolicy::default(),
-                    context_headers: layers.headers,
-                    inner: Box::new(move |key, state, types, invalidates, context_headers| {
-                        #[cfg(feature = "typescript")]
-                        let has_hints = invalidates.is_some();
-                        let specs = context_headers.iter().map(|c| c.spec.clone()).collect();
-                        let meta = ProcedureMeta::new(key, kind, state);
-                        let middleware_errors: Vec<DataType> =
-                            mw_error_fns.into_iter().filter_map(|f| f(types)).collect();
-
-                        (
-                            Arc::new(move |ctx, input, parsed_context_headers| {
-                                let input = match TInput::from_input(input) {
-                                    Ok(input) => input,
-                                    Err(err) => return err.into(),
-                                };
-                                let mut call_meta = meta.clone();
-                                let changes = invalidates.as_ref().map(|families| {
-                                    let hints = rspc_procedure::Invalidations::default();
-                                    for hint in families {
-                                        hints.push(hint.clone());
-                                    }
-                                    hints
-                                });
-                                call_meta.invalidations = changes.clone();
-                                TOutput::into_procedure_stream(
-                                    ctx.call(&handler, input, call_meta, parsed_context_headers)
-                                        .into_stream()
-                                        .map_ok(|output| output.into_stream::<TError>())
-                                        .map_err(|err| err.inner)
-                                        .try_flatten()
-                                        .into_stream(),
-                                )
-                                .with_invalidations(changes)
-                            }),
-                            ProcedureType {
-                                single_flight: false,
-                                #[cfg(feature = "typescript")]
-                                invalidates: has_hints,
-                                kind,
-                                location,
-                                input: TInput::data_type(types),
-                                output: TOutput::data_type(types),
-                                error: <TError as Type>::definition(types),
-                                context_headers: specs,
-                                middleware_errors,
-                            },
+            build: Box::new(move |kind, layers, handler| ErasedProcedure {
+                kind,
+                factory: None,
+                invalidates: false,
+                families: Vec::new(),
+                setup: layers.setup,
+                location,
+                policy: ProcedurePolicy::default(),
+                context_headers: layers.headers,
+                middleware_errors: layers.errors,
+                signature: |types| {
+                    (
+                        TInput::data_type(types),
+                        TOutput::data_type(types),
+                        TError::Public::definition(types),
+                    )
+                },
+                bind: Box::new(move |meta, invalidates| {
+                    Arc::new(move |ctx, input, parsed_context_headers| {
+                        let input = match TInput::from_input(input) {
+                            Ok(input) => input,
+                            Err(err) => return err.into(),
+                        };
+                        let mut call_meta = meta.clone();
+                        let changes = invalidates.as_ref().map(|families| {
+                            let hints = rspc_procedure::Invalidations::default();
+                            for hint in families {
+                                hints.push(hint.clone());
+                            }
+                            hints
+                        });
+                        call_meta.invalidations = changes.clone();
+                        TOutput::into_procedure_stream(
+                            ctx.call(&handler, input, call_meta, parsed_context_headers)
+                                .into_stream()
+                                .map_ok(|output| output.into_stream::<TError>())
+                                .map_err(|err| err.inner)
+                                .try_flatten()
+                                .into_stream(),
                         )
-                    }),
-                }
+                        .with_invalidations(changes)
+                    })
+                }),
             }),
             phantom: PhantomData,
         }

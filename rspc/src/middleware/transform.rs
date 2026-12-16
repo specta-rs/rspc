@@ -1,5 +1,5 @@
 use super::{CallHandler, Layer, LayerError, LayerOutput};
-use crate::{Error, ProcedureMeta};
+use crate::{Failure, ProcedureMeta};
 use rspc_procedure::ParsedContextHeaders;
 use std::{convert::Infallible, future::Future, sync::Arc};
 
@@ -43,7 +43,7 @@ impl<C, N: 'static> Layer<C, N> {
     }
 }
 
-impl<C, N: 'static, E: Error> Layer<C, N, (), E> {
+impl<C, N: 'static, E: Failure> Layer<C, N, (), E> {
     /// A typed transform that can also return its own middleware error.
     pub fn try_transform<I, R, J: 'static, S: 'static, F>(
         f: impl Fn(C, I, Next<N, J, S, E>) -> F + Send + Sync + 'static,
@@ -73,7 +73,7 @@ impl<C, N: 'static, E: Error> Layer<C, N, (), E> {
     }
 }
 
-impl<C: Send + 'static, E: Error + Send> Layer<C, C, (), E> {
+impl<C: Send + 'static, E: Failure + Send> Layer<C, C, (), E> {
     /// Check the input before calling the next layer. The resolver keeps its own error type.
     pub fn validate<I: Send + 'static, R: 'static>(
         check: impl Fn(&I) -> Result<(), E> + Send + Sync + 'static,

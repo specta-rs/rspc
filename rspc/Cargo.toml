@@ -46,3 +46,7 @@ futures-executor = "0.3"
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "middleware"
+harness = false

@@ -51,12 +51,16 @@ async fn events(
 
 #[test]
 fn router_functions_keep_order_policies_and_typed_references() {
+    async fn health(_: Request) -> Result<(), String> {
+        Ok(())
+    }
     let line = line!() + 1;
     let reads = authed().query("read", read).subscription("events", events);
     let writes = incremented()
         .mutation("update", update)
         .procedure("current", query(read_current).timeout(None));
     let (procedures, types) = Router::new()
+        .query("health", health)
         .nest("items", reads)
         .merge(writes)
         .build()
@@ -77,6 +81,7 @@ fn router_functions_keep_order_policies_and_typed_references() {
         Some(Some(Duration::from_secs(3)))
     );
     assert_eq!(procedures["current"].policy().timeout, Some(None));
+    assert_eq!(procedures["health"].policy().timeout, None);
     let caller = TestCaller::from_procedures(procedures);
     futures_executor::block_on(async {
         assert_eq!(caller.query(Request(true), read, 10).await.unwrap(), 16);
@@ -192,6 +197,72 @@ fn subrouter_defaults_infer_the_inner_context() {
 }
 
 #[test]
+fn conditional_merges_keep_the_context_from_async_and_factory_layers() {
+    fn user_id() -> Layer<User, u32> {
+        Layer::map(|user: User, ()| async move { Ok(user.0) })
+    }
+
+    fn identified() -> Router<Request, u32> {
+        authed().then(user_id)
+    }
+
+    async fn id(ctx: u32) -> Result<u32, String> {
+        Ok(ctx)
+    }
+
+    fn routes(include_write: bool) -> Router<Request, u32> {
+        let mut group = identified().procedure("id", query(id));
+        if include_write {
+            group = group.merge(Router::new().mutation("write", id));
+        }
+        group
+    }
+
+    for enabled in [false, true] {
+        let caller = TestCaller::new(routes(enabled)).unwrap();
+        futures_executor::block_on(async {
+            assert_eq!(caller.query(Request(true), id, ()).await.unwrap(), 6);
+            let write = caller.mutation(Request(true), id, ()).await;
+            if enabled {
+                assert_eq!(write.unwrap(), 6);
+                assert!(matches!(
+                    caller.mutation(Request(false), id, ()).await,
+                    Err(TestError::Middleware { .. })
+                ));
+            } else {
+                assert!(matches!(write, Err(TestError::NotFound(_))));
+            }
+        });
+    }
+}
+
+#[test]
+fn empty_group_can_set_policy_and_setup_before_optional_registration() {
+    fn routes(enabled: bool) -> Router<Request, User> {
+        let mut group = authed()
+            .setup(|state| *state.get_mut_or_init(|| 0u32) += 1)
+            .max_concurrent_mutations(Some(2))
+            .merge(Router::new())
+            .then(increment);
+        if enabled {
+            group = group.merge(Router::new().mutation("write", read_current));
+        }
+        group
+    }
+
+    let (empty, _) = routes(false).build().unwrap();
+    assert!(empty.is_empty());
+    assert_eq!(empty.state().get::<u32>(), Some(&1));
+
+    let (mounted, _) = routes(true).build().unwrap();
+    assert_eq!(mounted.state().get::<u32>(), Some(&1));
+    assert!(matches!(
+        &mounted["write"].policy().max_concurrent_mutations,
+        rspc_procedure::ConcurrencyLimit::Limited(limit) if limit.limit() == 2
+    ));
+}
+
+#[test]
 fn local_factories_can_share_runtime_state_across_groups() {
     use std::sync::{
         atomic::{AtomicU32, Ordering},
@@ -223,12 +294,12 @@ fn local_factories_can_share_runtime_state_across_groups() {
 }
 
 #[test]
-fn late_layers_fail_build_even_for_nested_same_context_routes() {
+fn late_layers_fail_compilation_and_build_even_for_same_context_routes() {
     let registration = line!() + 1;
     let group = Router::new().query("read", read);
     let line = line!() + 1;
     let group = group.then(double);
-    let errors = Router::new().nest("private", group).build().unwrap_err();
+    let errors = Router::new().nest("private", group).compile().unwrap_err();
     assert!(matches!(
         errors.as_slice(),
         [rspc::RouterBuildError::LateLayer { path, registered, location }]
@@ -236,7 +307,11 @@ fn late_layers_fail_build_even_for_nested_same_context_routes() {
     ));
 
     let already_mounted = authed().merge(Router::new().query("read", read));
-    assert!(TestCaller::new(already_mounted.then(increment)).is_err());
+    let errors = already_mounted.then(increment).build().unwrap_err();
+    assert!(matches!(
+        errors.as_slice(),
+        [rspc::RouterBuildError::LateLayer { .. }]
+    ));
 }
 
 #[test]

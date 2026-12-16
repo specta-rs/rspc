@@ -1,13 +1,12 @@
-use std::{borrow::Cow, panic::Location, sync::Arc};
+use std::{panic::Location, sync::Arc};
 
 use rspc_procedure::RegisteredContextHeader;
-use specta::Types as SpectaTypes;
+use specta::{datatype::DataType, Types as SpectaTypes};
 
 use crate::{
     context_header::FromContextHeader,
-    middleware::{error_type, ContextLayer, Root},
-    procedure::ProcedureType,
-    Error, ProcedureKind, State,
+    middleware::{error_type, ContextLayer, MiddlewareErrorTypeFn, Root},
+    Failure, ProcedureKind, ProcedureMeta,
 };
 
 pub(crate) type Handler<C> = Arc<
@@ -20,6 +19,9 @@ pub(crate) type Handler<C> = Arc<
         + Sync,
 >;
 
+pub(crate) type BindHandler<C> =
+    Box<dyn FnOnce(ProcedureMeta, Option<Vec<rspc_procedure::Invalidation>>) -> Handler<C>>;
+
 pub struct ErasedProcedure<TCtx> {
     pub(crate) factory: Option<(std::any::TypeId, Location<'static>)>,
     pub(crate) invalidates: bool,
@@ -29,21 +31,15 @@ pub struct ErasedProcedure<TCtx> {
     pub(crate) kind: ProcedureKind,
     pub(crate) policy: rspc_procedure::ProcedurePolicy,
     pub(crate) context_headers: Vec<RegisteredContextHeader>,
-    pub(crate) inner: Box<
-        dyn FnOnce(
-            Cow<'static, str>,
-            Arc<State>,
-            &mut SpectaTypes,
-            Option<Vec<rspc_procedure::Invalidation>>,
-            &[RegisteredContextHeader],
-        ) -> (Handler<TCtx>, ProcedureType),
-    >,
+    pub(crate) middleware_errors: Vec<MiddlewareErrorTypeFn>,
+    pub(crate) signature: fn(&mut SpectaTypes) -> (DataType, DataType, DataType),
+    pub(crate) bind: BindHandler<TCtx>,
 }
 
 // TODO: `Debug`, `PartialEq`, `Eq`, `Hash`
 
 impl<C: Send + 'static> ErasedProcedure<C> {
-    pub(crate) fn wrap<B: Send + 'static, H: FromContextHeader, E: Error + Send>(
+    pub(crate) fn wrap<B: Send + 'static, H: FromContextHeader, E: Failure + Send>(
         mut self,
         layer: ContextLayer<B, C>,
         mut setup: Vec<super::SetupHook>,
@@ -51,6 +47,7 @@ impl<C: Send + 'static> ErasedProcedure<C> {
         if let Some(header) = H::registration() {
             self.context_headers.insert(0, header);
         }
+        self.middleware_errors.insert(0, error_type::<E>);
         setup.extend(self.setup);
         ErasedProcedure {
             factory: self.factory,
@@ -61,18 +58,11 @@ impl<C: Send + 'static> ErasedProcedure<C> {
             kind: self.kind,
             policy: self.policy,
             context_headers: self.context_headers,
-            inner: Box::new(move |key, state, types, changes, headers| {
-                let error = error_type::<E>(types);
-                let (handler, mut ty) = (self.inner)(key, state, types, changes, headers);
-                if let Some(error) = error {
-                    ty.middleware_errors.insert(0, error);
-                }
-                (
-                    Arc::new(move |ctx, input, parsed| {
-                        handler(ctx.wrap(layer.clone()), input, parsed)
-                    }),
-                    ty,
-                )
+            middleware_errors: self.middleware_errors,
+            signature: self.signature,
+            bind: Box::new(move |meta, changes| {
+                let handler = (self.bind)(meta, changes);
+                Arc::new(move |ctx, input, parsed| handler(ctx.wrap(layer.clone()), input, parsed))
             }),
         }
     }

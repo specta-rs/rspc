@@ -25,8 +25,8 @@ impl<TCtx, TInput, TResult> Extension<TCtx, TInput, TResult> {
         }
     }
 
-    /// Register a setup hook that runs when the router is built. Multiple calls chain in
-    /// registration order.
+    /// Register a setup hook for [`crate::RouterPlan::bind`] or [`crate::Router::build`].
+    /// Multiple calls chain in registration order.
     pub fn setup(mut self, func: impl FnOnce(&mut State, ProcedureMeta) + 'static) -> Self {
         self.setup.push(Box::new(func));
         self

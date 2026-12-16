@@ -3,7 +3,7 @@ use rspc_procedure::{ProcedureError, ProcedureStream};
 use serde::Serialize;
 use specta::{datatype::DataType, Type, Types as SpectaTypes};
 
-use crate::Error;
+use crate::Failure;
 
 /// [ResolverOutput::Cardinality] of a query or mutation.
 pub enum Single {}
@@ -34,7 +34,7 @@ pub trait ResolverOutput<TError>: Sized + Send + 'static {
 impl<T, E> ResolverOutput<E> for T
 where
     T: Serialize + Type + Send + Sync + 'static,
-    E: Error,
+    E: Failure,
 {
     type Cardinality = Single;
     type T = T;
@@ -56,7 +56,7 @@ where
 
 impl<TErr, S, T> ResolverOutput<TErr> for crate::Stream<S>
 where
-    TErr: Error,
+    TErr: Failure,
     S: Stream<Item = Result<T, TErr>> + Send + 'static,
     T: ResolverOutput<TErr>,
 {
@@ -70,7 +70,7 @@ where
     fn into_stream(self) -> impl Stream<Item = Result<Self::T, ProcedureError>> + Send + 'static {
         self.0
             .map_ok(|v| v.into_stream())
-            .map_err(|err| err.into_procedure_error())
+            .map_err(|err| err.into().into_procedure_error())
             .try_flatten()
     }
 

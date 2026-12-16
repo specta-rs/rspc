@@ -64,7 +64,8 @@ in tests and invalidations across context changes. A module returning
 `Router<Request>` with public siblings, use `Router::new().merge(group)`.
 
 Call `.then` before mounting procedures. A late `.then` would skip existing
-procedures, so [`crate::Router::build`] reports [`crate::RouterBuildError::LateLayer`].
+procedures, so [`crate::Router::compile`] and [`crate::Router::build`] report
+[`crate::RouterBuildError::LateLayer`] with the route and both call sites.
 To wrap a completed group, use [`crate::Router::with`]. Its
 [`crate::LayeredRouter`] accepts further layers, policies and setup hooks.
 Rust rejects further registrations on that group, even when the layer
@@ -86,8 +87,8 @@ route or procedure builder takes a layer value, such as `a()` or
 `Layer::map(signed_in_with_header)`.
 
 All declared headers are parsed before execution. Input
-decoding completes before any async layer runs. Setup hooks run once at
-build time with the final nested procedure name.
+decoding completes before any async layer runs. Setup hooks run once during
+[`crate::RouterPlan::bind`] or [`crate::Router::build`] with the final nested procedure name.
 
 - `Layer::map` supplies the next context or returns a typed error.
 - `Layer::around` observes metadata and awaits `next.exec(ctx)` once.

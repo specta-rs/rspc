@@ -215,10 +215,24 @@ the client sent.
 
 ## Application errors
 
-Use `rspc::ResolverError::internal(source).into()` in your Rust
-`Error::into_procedure_error` implementation for private failures. See the
-[anyhow example](examples/anyhow/src/main.rs). A resolver or middleware
-error with status 500 or higher produces a fixed `Internal` failure.
+Return `Result<T, E>` for public errors. When a handler can also fail
+privately, return `Result<T, rspc::Fault<E>>`. Use `?` for your public
+`E: rspc::Error` and mark private sources explicitly.
+
+```rust
+async fn get(db: Db, id: u32) -> Result<Todo, rspc::Fault<TodoError>> {
+    let row = db.find(id).await.map_err(rspc::internal)?;
+    Ok(row.ok_or(TodoError::NotFound { id })?)
+}
+```
+
+Only `TodoError` appears in generated bindings, procedure references and
+`TestError::Domain`. Middleware can use its own `Fault<E>`. For subscriptions,
+use the same error type for setup and stream items.
+
+`rspc::internal` uses `ResolverError::internal`, which you can also call in
+`Error::into_procedure_error` as in the [anyhow example](examples/anyhow/src/main.rs).
+A resolver or middleware error with status 500 or higher produces a fixed `Internal` failure.
 Axum and Tauri send the cause to local tracing, and `TestCaller` retains
 it for assertions. Keep those diagnostics private.
 Public domain errors keep their typed payload and status 422.
