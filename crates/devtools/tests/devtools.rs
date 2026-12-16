@@ -321,7 +321,7 @@ fn schema_conversion_covers_structs_enums_tags_generics_recursive_collision_poli
     let untagged_def = schema.defs.get("StringOrInt").unwrap();
     assert_eq!(
         untagged_def,
-        &json!({ "oneOf": [{ "type": "string" }, { "type": "integer" }] })
+        &json!({ "anyOf": [{ "type": "string" }, { "type": "integer" }] })
     );
 
     let external_def = schema.defs.get("ExternalShape").unwrap();
@@ -959,4 +959,110 @@ fn devtools_schema_exposes_context_header_and_middleware_error_schema() {
 
     let bundle = procedure_schema_bundle(schema, "secret").unwrap();
     assert!(bundle["$defs"].get("AuthMwErr").is_some());
+}
+
+#[test]
+fn nested_and_recursive_generic_arguments_keep_their_outer_bindings() {
+    #[derive(Serialize, Type)]
+    struct Inner<T, U> {
+        first: T,
+        second: U,
+    }
+    #[derive(Serialize, Type)]
+    struct Outer<T, U> {
+        swapped: Inner<U, Vec<T>>,
+        nested: Page<Vec<T>>,
+    }
+    #[derive(Serialize, Type)]
+    struct Tree<T> {
+        value: T,
+        children: Vec<Tree<T>>,
+    }
+    async fn nested(_: ()) -> Result<Outer<String, bool>, String> {
+        unreachable!()
+    }
+    async fn trees(_: ()) -> Result<(Tree<String>, Tree<u32>, Tree<String>), String> {
+        unreachable!()
+    }
+    let (procedures, types) = Router::new()
+        .query("nested", nested)
+        .query("trees", trees)
+        .build()
+        .unwrap();
+    let schema = rspc_devtools::build_schema(&procedures, &types);
+    let props = &schema.procedures[0].output_schema["properties"];
+    assert_eq!(props["swapped"]["properties"]["first"]["type"], "boolean");
+    assert_eq!(
+        props["swapped"]["properties"]["second"]["items"]["type"],
+        "string"
+    );
+    assert_eq!(
+        props["nested"]["properties"]["items"]["items"]["items"]["type"],
+        "string"
+    );
+    let bundle = procedure_schema_bundle(&schema, "trees").unwrap();
+    let roots = &schema.procedures[1].output_schema["prefixItems"];
+    assert_eq!(roots[0], roots[2]);
+    for (i, ty) in ["string", "integer"].iter().enumerate() {
+        let root = &roots[i];
+        let name = root["$ref"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("#/$defs/")
+            .unwrap();
+        let props = &bundle["$defs"][name]["properties"];
+        assert_eq!(props["value"]["type"], *ty);
+        assert_eq!(props["children"]["items"], *root);
+    }
+}
+
+#[test]
+fn inline_fields_use_wire_direction_and_literal_suffixes_survive() {
+    #[derive(Serialize, Deserialize, Type)]
+    #[specta(inline)]
+    struct Inline {
+        #[serde(skip_deserializing)]
+        response: bool,
+        #[serde(skip_serializing)]
+        request: String,
+        #[serde(default)]
+        count: u32,
+    }
+    #[derive(Serialize, Type)]
+    #[serde(rename = "Actual_Serialize")]
+    struct Actual {
+        value: String,
+    }
+    #[derive(Serialize, Deserialize, Type)]
+    #[serde(untagged)]
+    enum Width {
+        Small(u8),
+        Large(u32),
+    }
+    async fn echo(_: (), value: Inline) -> Result<Inline, String> {
+        Ok(value)
+    }
+    async fn more(_: (), _: Width) -> Result<Actual, String> {
+        unreachable!()
+    }
+    let (procedures, types) = Router::new()
+        .query("echo", echo)
+        .query("more", more)
+        .build()
+        .unwrap();
+    let schema = rspc_devtools::build_schema(&procedures, &types);
+    let value: Inline = serde_json::from_value(json!({"request":"input"})).unwrap();
+    assert_eq!(value.request, "input");
+    assert_eq!(
+        serde_json::to_value(value).unwrap(),
+        json!({"response":false,"count":0})
+    );
+    let echo = &schema.procedures[0];
+    assert_eq!(echo.input_schema["required"], json!(["request"]));
+    assert!(echo.input_schema["properties"].get("response").is_none());
+    assert_eq!(echo.output_schema["required"], json!(["response", "count"]));
+    assert!(echo.output_schema["properties"].get("request").is_none());
+    assert!(schema.defs.contains_key("Actual_Serialize"));
+    assert!(serde_json::from_str::<Width>("1").is_ok());
+    assert_eq!(schema.defs["Width"]["anyOf"].as_array().unwrap().len(), 2);
 }

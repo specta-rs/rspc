@@ -24,6 +24,8 @@ mod languages;
 mod procedure;
 mod reference;
 mod router;
+#[cfg(feature = "specta-serde")]
+mod serde_format;
 mod stream;
 pub mod testing;
 mod types;

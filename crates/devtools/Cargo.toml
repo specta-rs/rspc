@@ -10,12 +10,11 @@ publish = false
 
 [dependencies]
 rspc-protocol = { version = "0.5.0-alpha.0", path = "../protocol" }
-rspc = { version = "0.5.0-alpha.0", path = "../../rspc" }
+rspc = { version = "0.5.0-alpha.0", path = "../../rspc", features = ["specta-serde"] }
 rspc-procedure = { version = "0.5.0-alpha.0", path = "../../crates/procedure" }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 specta = { workspace = true, features = ["derive", "std"] }
-specta-serde = { workspace = true }
 
 [dev-dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }

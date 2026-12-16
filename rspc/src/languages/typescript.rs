@@ -1,19 +1,18 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     sync::{Arc, Mutex, OnceLock},
 };
 
+use crate::serde_format::{
+    resolve, visit_datatype, visit_declarations, visit_signature_types, ProcedureTree,
+};
 use serde_json::json;
 use specta::{
-    datatype::{
-        Attributes, DataType, Field, Fields, NamedDataType, NamedReference, NamedReferenceType,
-        Primitive, Reference,
-    },
+    datatype::{DataType, NamedDataType, Primitive},
     Format, FormatError, Type, Types as SpectaTypes,
 };
-use specta_serde::{select_phase_datatype, Phase, PhasesFormat};
 use specta_typescript::{Error as ExportError, Exporter, FrameworkExporter};
 
 pub use specta_serde::Phased;
@@ -27,10 +26,6 @@ const FRAMEWORK_PRELUDE: &str =
 /// Root namespace that `specta_typescript` renders `Layout::Namespaces` references under.
 const NAMESPACE_ROOT: &str = "$s$";
 
-/// Internal module path for temporary probe declarations used during phased resolution.
-const PHASE_PROBE_MODULE: &str = "__rspc_internal_phase_probe";
-
-type ProcedureTree = BTreeMap<Cow<'static, str>, TypesOrType>;
 type SelectedProcedures = Arc<OnceLock<ProcedureTree>>;
 
 /// Controls how 64-bit, 128-bit, and pointer-sized integers (`i64`, `u64`, `i128`, `u128`,
@@ -373,99 +368,14 @@ struct DirectionalSerdeFormat<'a> {
 
 impl Format for DirectionalSerdeFormat<'_> {
     fn map_types(&'_ self, types: &SpectaTypes) -> Result<Cow<'_, SpectaTypes>, FormatError> {
-        let mut working = types.clone();
-        let mut selected_tree = self.procedures.clone();
-        declare_procedure_probes(&mut selected_tree, &mut working);
-        // Work around `specta-serde`'s `has_local_phase_difference` not descending into
-        // `NamedReferenceType::Inline { dt }`, which would otherwise rewrite inlined directional
-        // structs in `Unified` mode and drop `skip_serializing`/`skip_deserializing` fields.
-        visit_declarations(&mut working, unwrap_inline_references);
-
-        let mut resolved = PhasesFormat.map_types(&working)?.into_owned();
-
-        // Extract every procedure's phase-formatted input (Deserialize), output (Serialize), and
-        // error (Serialize) from the synthetic probes.
-        visit_signature_types(&mut selected_tree, |ty, phase| {
-            let selected = select_phase_datatype(ty, &resolved, phase);
-            *ty = match &selected {
-                DataType::Reference(Reference::Named(target)) => resolved
-                    .get(target)
-                    .and_then(|ndt| ndt.ty.clone())
-                    .unwrap_or(selected),
-                _ => selected,
-            };
-        });
-
-        // Apply the BigInt policy after resolving `Phased<S, D>` nodes.
-        if self.bigint != BigIntExportBehavior::Fail {
-            rewrite_types_bigint(&mut resolved, self.bigint);
-            rewrite_procedure_tree_bigint(&mut selected_tree, self.bigint);
-        }
-
-        // Collapse any split pair whose Serialize and Deserialize halves ended up identical.
-        let merged = merge_identical_halves(&mut resolved);
-
-        // Collect the roots of the reachable declarations, including all middleware errors.
-        let mut queue = Vec::new();
-        visit_signature_types(&mut selected_tree, |ty, _| {
-            if !merged.is_empty() {
-                redirect_datatype(ty, &merged);
+        let resolved = resolve(types, self.procedures, |registry, signatures| {
+            if self.bigint != BigIntExportBehavior::Fail {
+                rewrite_types_bigint(registry, self.bigint);
+                rewrite_procedure_tree_bigint(signatures, self.bigint);
             }
-            collect_named_references(ty, &mut queue);
-        });
-        let mut reached = HashSet::new();
-        while let Some(r) = queue.pop() {
-            let key = bare_ref(&r);
-            if !reached.insert(key.clone()) {
-                continue;
-            }
-            if let Some(ty) = resolved.get_mut(&key).and_then(|ndt| ndt.ty.as_mut()) {
-                collect_named_references(ty, &mut queue);
-            }
-        }
-
-        // Usage-aware naming for split pairs:
-        // - Both halves reached -> keep `PhasesFormat`'s names (`Name_Serialize` / `Name_Deserialize`
-        //   or explicit per-phase `#[serde(rename(serialize = ..., deserialize = ...))]`).
-        // - Only one half reached -> drop the auto-added `_Serialize` / `_Deserialize` suffix so
-        //   single-direction types keep their clean original name.
-        let mut renames: HashMap<NamedReference, String> = HashMap::new();
-        for (_, ndt) in resolved.iter_references() {
-            let Some((ser_ref, de_ref)) = split_wrapper_halves(ndt) else {
-                continue;
-            };
-            let ser = bare_ref(&ser_ref);
-            let de = bare_ref(&de_ref);
-            let (key, suffix) = match (reached.contains(&ser), reached.contains(&de)) {
-                (true, false) => (ser, "Serialize"),
-                (true, true) if ser == de => (ser, "Serialize"),
-                (false, true) => (de, "Deserialize"),
-                _ => continue,
-            };
-            if resolved
-                .get(&key)
-                .is_some_and(|half| half.name == format!("{}_{suffix}", ndt.name))
-            {
-                renames.insert(key, ndt.name.to_string());
-            }
-        }
-
-        let all_refs: Vec<NamedReference> = resolved
-            .iter_references()
-            .map(|(r, _)| bare_ref(&r))
-            .collect();
-        for key in all_refs {
-            if let Some(ndt) = resolved.get_mut(&key) {
-                if !reached.contains(&key) {
-                    ndt.ty = None;
-                } else if let Some(new_name) = renames.remove(&key) {
-                    ndt.name = Cow::Owned(new_name);
-                }
-            }
-        }
-
-        let _ = self.selected.set(selected_tree);
-        Ok(Cow::Owned(resolved))
+        })?;
+        let _ = self.selected.set(resolved.procedures);
+        Ok(Cow::Owned(resolved.types))
     }
 
     fn map_types_formats_declarations(&self) -> bool {
@@ -481,234 +391,6 @@ impl Format for DirectionalSerdeFormat<'_> {
         // formatted in its exact direction by `map_types`.
         Ok(Cow::Borrowed(dt))
     }
-}
-
-fn bare_ref(r: &NamedReference) -> NamedReference {
-    r.with_generics(Vec::new())
-}
-
-fn visit_declarations(types: &mut SpectaTypes, mut f: impl FnMut(&mut DataType)) {
-    types.for_each_named_mut(|ndt| {
-        if let Some(ty) = &mut ndt.ty {
-            f(ty);
-        }
-    });
-}
-
-fn unwrap_inline_references(dt: &mut DataType) {
-    visit_datatype(dt, &mut |node| {
-        while let DataType::Reference(Reference::Named(r)) = node {
-            if let NamedReferenceType::Inline { dt: inner, .. } = &mut r.inner {
-                let replacement =
-                    std::mem::replace(inner.as_mut(), DataType::Primitive(Primitive::bool));
-                *node = replacement;
-            } else {
-                break;
-            }
-        }
-        true
-    });
-}
-
-fn visit_procedures(tree: &mut ProcedureTree, f: &mut impl FnMut(&mut ProcedureType)) {
-    for node in tree.values_mut() {
-        match node {
-            TypesOrType::Types(children) => visit_procedures(children, f),
-            TypesOrType::Type(p) => f(p),
-        }
-    }
-}
-
-fn visit_signature_types(tree: &mut ProcedureTree, mut f: impl FnMut(&mut DataType, Phase)) {
-    visit_procedures(tree, &mut |p| {
-        f(&mut p.input, Phase::Deserialize);
-        f(&mut p.output, Phase::Serialize);
-        f(&mut p.error, Phase::Serialize);
-        for ty in &mut p.middleware_errors {
-            f(ty, Phase::Serialize);
-        }
-    });
-}
-
-// Keep each probe reference in its own signature slot until PhasesFormat has run.
-// This avoids a parallel tree of handles and a second pass in exactly the same order.
-fn declare_procedure_probes(tree: &mut ProcedureTree, types: &mut SpectaTypes) {
-    let mut idx = 0;
-    visit_procedures(tree, &mut |p| {
-        let mut declare = |name: String, ty: &mut DataType| {
-            let mut probe = NamedDataType::new(name);
-            probe.module_path = Cow::Borrowed(PHASE_PROBE_MODULE);
-            probe.ty = Some(std::mem::replace(ty, DataType::Primitive(Primitive::bool)));
-            *ty = DataType::Reference(Reference::Named(types.declare(probe)));
-        };
-        declare(format!("__rspc_probe_{idx}_in"), &mut p.input);
-        declare(format!("__rspc_probe_{idx}_out"), &mut p.output);
-        declare(format!("__rspc_probe_{idx}_err"), &mut p.error);
-        for (i, ty) in p.middleware_errors.iter_mut().enumerate() {
-            declare(format!("__rspc_probe_{idx}_mw_err_{i}"), ty);
-        }
-        idx += 1;
-    });
-}
-
-fn split_wrapper_halves(ndt: &NamedDataType) -> Option<(NamedReference, NamedReference)> {
-    let DataType::Enum(e) = ndt.ty.as_ref()? else {
-        return None;
-    };
-    if e.attributes
-        .get("specta:phase_wrapper")
-        .and_then(|v| v.downcast_ref::<bool>())
-        != Some(&true)
-    {
-        return None;
-    }
-    let find_half = |variant: &str| {
-        let (_, v) = e.variants.iter().find(|(name, _)| name == variant)?;
-        let Fields::Unnamed(fields) = &v.fields else {
-            return None;
-        };
-        let [field] = fields.fields.as_slice() else {
-            return None;
-        };
-        match field.ty.as_ref()? {
-            DataType::Reference(Reference::Named(r)) => Some(r.clone()),
-            _ => None,
-        }
-    };
-    Some((find_half("Serialize")?, find_half("Deserialize")?))
-}
-
-/// Collapse split pairs whose `Serialize` and `Deserialize` halves have structurally identical
-/// wire shapes (for example, a `serialize_with` field whose `#[specta(type = ...)]` already fixes
-/// the shape in both directions). Returns `bare_deserialize_ref -> bare_serialize_ref`.
-fn merge_identical_halves(types: &mut SpectaTypes) -> HashMap<NamedReference, NamedReference> {
-    let pairs: Vec<(NamedReference, NamedReference)> = types
-        .iter_references()
-        .filter_map(|(_, ndt)| {
-            if ndt.module_path == PHASE_PROBE_MODULE {
-                return None;
-            }
-            let (s, d) = split_wrapper_halves(ndt)?;
-            let s_key = bare_ref(&s);
-            let d_key = bare_ref(&d);
-            // Preserve explicit user-authored per-phase renames (e.g. `rename(serialize = ...,
-            // deserialize = ...)`), where the two halves intentionally have distinct public names.
-            let (s_ndt, d_ndt) = (types.get(&s_key)?, types.get(&d_key)?);
-            let default_names = s_ndt.name == format!("{}_Serialize", ndt.name)
-                && d_ndt.name == format!("{}_Deserialize", ndt.name);
-            if !default_names {
-                return None;
-            }
-            Some((s_key, d_key))
-        })
-        .collect();
-
-    if pairs.is_empty() {
-        return HashMap::new();
-    }
-
-    // Greatest fixpoint: assume all candidate pairs are identical, then drop pairs whose halves
-    // differ once references to still-identical pairs are unified.
-    let mut identical: HashMap<NamedReference, NamedReference> =
-        pairs.iter().map(|(s, d)| (d.clone(), s.clone())).collect();
-
-    loop {
-        let before = identical.len();
-        let mut differing = Vec::new();
-        for (s_key, d_key) in &pairs {
-            if !identical.contains_key(d_key) {
-                continue;
-            }
-            let (Some(mut s_ty), Some(mut d_ty)) = (
-                types.get(s_key).and_then(|n| n.ty.clone()),
-                types.get(d_key).and_then(|n| n.ty.clone()),
-            ) else {
-                continue;
-            };
-            redirect_datatype(&mut s_ty, &identical);
-            redirect_datatype(&mut d_ty, &identical);
-            strip_non_wire_metadata(&mut s_ty);
-            strip_non_wire_metadata(&mut d_ty);
-            if s_ty != d_ty {
-                differing.push(d_key.clone());
-            }
-        }
-        for key in differing {
-            identical.remove(&key);
-        }
-        if identical.len() == before {
-            break;
-        }
-    }
-
-    if !identical.is_empty() {
-        visit_declarations(types, |ty| redirect_datatype(ty, &identical));
-    }
-
-    identical
-}
-
-// All targets were resolved in merge_identical_halves and are still registered.
-fn redirect_datatype(dt: &mut DataType, merged: &HashMap<NamedReference, NamedReference>) {
-    visit_datatype(dt, &mut |node| {
-        if let DataType::Reference(Reference::Named(r)) = node {
-            if let NamedReferenceType::Reference { generics, .. } = &r.inner {
-                if let Some(target) = merged.get(&bare_ref(r)) {
-                    *r = target.with_generics(generics.clone());
-                }
-            }
-        }
-        true
-    });
-}
-
-fn for_each_field(fields: &mut Fields, mut f: impl FnMut(&mut Field)) {
-    match fields {
-        Fields::Unit => {}
-        Fields::Unnamed(u) => u.fields.iter_mut().for_each(f),
-        Fields::Named(n) => n.fields.iter_mut().for_each(|(_, field)| f(field)),
-    }
-}
-
-fn strip_non_wire_metadata(dt: &mut DataType) {
-    fn clean_fields(fields: &mut Fields) {
-        for_each_field(fields, |field| {
-            field.attributes = Attributes::default();
-            field.docs = Cow::Borrowed("");
-            field.deprecated = None;
-        });
-    }
-
-    visit_datatype(dt, &mut |node| {
-        match node {
-            DataType::Struct(s) => {
-                s.attributes = Attributes::default();
-                clean_fields(&mut s.fields);
-            }
-            DataType::Enum(e) => {
-                e.attributes = Attributes::default();
-                for (_, variant) in &mut e.variants {
-                    variant.attributes = Attributes::default();
-                    variant.docs = Cow::Borrowed("");
-                    variant.deprecated = None;
-                    clean_fields(&mut variant.fields);
-                }
-            }
-            _ => {}
-        }
-        true
-    });
-}
-
-fn collect_named_references(dt: &mut DataType, out: &mut Vec<NamedReference>) {
-    visit_datatype(dt, &mut |node| {
-        if let DataType::Reference(Reference::Named(r)) = node {
-            if !matches!(r.inner, NamedReferenceType::Inline { .. }) {
-                out.push(r.clone());
-            }
-        }
-        true
-    });
 }
 
 fn bigint_replacement(behavior: BigIntExportBehavior) -> Option<DataType> {
@@ -755,55 +437,7 @@ fn rewrite_types_bigint(types: &mut SpectaTypes, behavior: BigIntExportBehavior)
 }
 
 fn rewrite_procedure_tree_bigint(tree: &mut ProcedureTree, behavior: BigIntExportBehavior) {
-    visit_signature_types(tree, |ty, _| rewrite_datatype_bigint(ty, behavior));
-}
-
-fn visit_datatype(dt: &mut DataType, f: &mut impl FnMut(&mut DataType) -> bool) {
-    if !f(dt) {
-        return;
-    }
-    match dt {
-        DataType::List(l) => visit_datatype(&mut l.ty, f),
-        DataType::Map(m) => {
-            visit_datatype(m.key_ty_mut(), f);
-            visit_datatype(m.value_ty_mut(), f);
-        }
-        DataType::Struct(s) => visit_fields(&mut s.fields, f),
-        DataType::Enum(e) => {
-            for (_, variant) in &mut e.variants {
-                visit_fields(&mut variant.fields, f);
-            }
-        }
-        DataType::Tuple(t) => {
-            for elem in &mut t.elements {
-                visit_datatype(elem, f);
-            }
-        }
-        DataType::Nullable(inner) => visit_datatype(inner, f),
-        DataType::Intersection(parts) => {
-            for part in parts {
-                visit_datatype(part, f);
-            }
-        }
-        DataType::Reference(Reference::Named(r)) => match &mut r.inner {
-            NamedReferenceType::Inline { dt, .. } => visit_datatype(dt, f),
-            NamedReferenceType::Reference { generics, .. } => {
-                for (_, arg) in generics {
-                    visit_datatype(arg, f);
-                }
-            }
-            NamedReferenceType::Recursive(_) => {}
-        },
-        DataType::Primitive(_) | DataType::Generic(_) | DataType::Reference(_) => {}
-    }
-}
-
-fn visit_fields(fields: &mut Fields, f: &mut impl FnMut(&mut DataType) -> bool) {
-    for_each_field(fields, |field| {
-        if let Some(ty) = &mut field.ty {
-            visit_datatype(ty, f);
-        }
-    });
+    visit_signature_types(tree, &mut |ty, _| rewrite_datatype_bigint(ty, behavior));
 }
 
 fn render_types_block(fw: &mut FrameworkExporter<'_>) -> Result<String, ExportError> {

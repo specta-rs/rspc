@@ -6,11 +6,9 @@ use serde_json::{json, Map as JsonMap, Value};
 use specta::{
     datatype::{
         DataType, Enum, Fields, Generic, NamedReference, NamedReferenceType, Primitive, Reference,
-        Struct,
     },
-    Format, Types as SpectaTypes,
+    Types as SpectaTypes,
 };
-use specta_serde::{select_phase_datatype, Phase, PhasesFormat};
 
 use crate::types::{
     kind_str, ContextHeaderMetadata, DevtoolsSchema, PolicyMetadata, ProcedureSchema,
@@ -23,12 +21,9 @@ use crate::types::{
 /// (for example, `#[serde(default)]` fields are optional) and outputs/errors reflect the
 /// `Serialize` wire shape, matching `rspc::Typescript`.
 pub fn build_schema<TCtx>(procedures: &Procedures<TCtx>, types: &Types) -> DevtoolsSchema {
-    let raw_specta = types.specta_types();
-    let formatted_cow = PhasesFormat.map_types(raw_specta).ok();
-    let is_formatted = formatted_cow.is_some();
-    let specta_types: &SpectaTypes = formatted_cow.as_deref().unwrap_or(raw_specta);
-
-    let mut converter = SchemaConverter::new(specta_types, is_formatted);
+    let resolved = types.serde_wire_types().ok();
+    let types = resolved.as_ref().unwrap_or(types);
+    let mut converter = SchemaConverter::new(types.specta_types(), resolved.is_some());
     let mut proc_schemas = Vec::new();
 
     for info in types.procedures() {
@@ -39,79 +34,11 @@ pub fn build_schema<TCtx>(procedures: &Procedures<TCtx>, types: &Types) -> Devto
         proc_schemas.push(convert_procedure(&mut converter, &info, policy));
     }
 
-    let mut defs = converter.defs;
-    normalize_single_direction_defs(&mut proc_schemas, &mut defs);
-
     DevtoolsSchema {
         protocol: format!("rspc-v{}", rspc_protocol::VERSION),
         procedure_count: proc_schemas.len(),
         procedures: proc_schemas,
-        defs,
-    }
-}
-
-/// If `PhasesFormat` split a type into `Foo_Serialize` / `Foo_Deserialize`, but only one direction
-/// is actually referenced by the router's procedures, restore the clean base name `Foo` (matching
-/// `rspc::Typescript`). When both directions are referenced, keep both suffixed names distinct.
-fn normalize_single_direction_defs(
-    procedures: &mut [ProcedureSchema],
-    defs: &mut BTreeMap<String, Value>,
-) {
-    let mut renames: HashMap<String, String> = HashMap::new();
-    for name in defs.keys() {
-        let (base, twin) = if let Some(b) = name.strip_suffix("_Serialize") {
-            (b, format!("{b}_Deserialize"))
-        } else if let Some(b) = name.strip_suffix("_Deserialize") {
-            (b, format!("{b}_Serialize"))
-        } else {
-            continue;
-        };
-        if !base.is_empty() && !defs.contains_key(&twin) && !defs.contains_key(base) {
-            renames.insert(name.clone(), base.to_string());
-        }
-    }
-
-    if renames.is_empty() {
-        return;
-    }
-
-    let old_defs = std::mem::take(defs);
-    for (name, mut schema) in old_defs {
-        rewrite_refs(&mut schema, &renames);
-        let new_name = renames.get(&name).cloned().unwrap_or(name);
-        defs.insert(new_name, schema);
-    }
-
-    for proc in procedures {
-        rewrite_refs(&mut proc.input_schema, &renames);
-        rewrite_refs(&mut proc.output_schema, &renames);
-        rewrite_refs(&mut proc.error_schema, &renames);
-        if let Some(mw_err) = &mut proc.middleware_error_schema {
-            rewrite_refs(mw_err, &renames);
-        }
-    }
-}
-
-fn rewrite_refs(value: &mut Value, renames: &HashMap<String, String>) {
-    match value {
-        Value::Object(map) => {
-            if let Some(Value::String(r)) = map.get_mut("$ref") {
-                if let Some(old_name) = r.strip_prefix("#/$defs/") {
-                    if let Some(new_name) = renames.get(old_name) {
-                        *r = format!("#/$defs/{new_name}");
-                    }
-                }
-            }
-            for v in map.values_mut() {
-                rewrite_refs(v, renames);
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                rewrite_refs(item, renames);
-            }
-        }
-        _ => {}
+        defs: converter.defs,
     }
 }
 
@@ -128,20 +55,12 @@ pub fn procedure_schema_bundle(schema: &DevtoolsSchema, key: &str) -> Option<Val
     }
 
     // Fixed-point expansion for transitive `$ref` dependencies in `$defs`.
-    let mut expanded = BTreeSet::new();
+    let mut defs = BTreeMap::new();
     while let Some(name) = needed.pop_first() {
-        if !expanded.insert(name) {
-            continue;
-        }
         if let Some(def) = schema.defs.get(name) {
-            collect_refs(def, &mut needed);
-        }
-    }
-
-    let mut defs = JsonMap::new();
-    for name in expanded {
-        if let Some(def) = schema.defs.get(name) {
-            defs.insert(name.to_owned(), def.clone());
+            if defs.insert(name, def).is_none() {
+                collect_refs(def, &mut needed);
+            }
         }
     }
 
@@ -178,19 +97,12 @@ fn convert_procedure(
     info: &ProcedureInfo,
     policy: PolicyMetadata,
 ) -> ProcedureSchema {
-    let empty_generics = HashMap::new();
-    let mut convert = |dt: &DataType, phase| {
-        if converter.is_formatted {
-            let resolved = select_phase_datatype(dt, converter.types, phase);
-            converter.convert(&resolved, &empty_generics)
-        } else {
-            converter.convert(dt, &empty_generics)
-        }
-    };
+    let empty_generics = Bindings::new();
+    let mut convert = |dt: &DataType| converter.convert(dt, &empty_generics);
 
     let mut mw_schemas = Vec::new();
     for dt in &info.middleware_errors {
-        let schema = convert(dt, Phase::Serialize);
+        let schema = convert(dt);
         if schema != Value::Bool(false) && !mw_schemas.contains(&schema) {
             mw_schemas.push(schema);
         }
@@ -220,9 +132,9 @@ fn convert_procedure(
             column: info.location.column(),
         },
         policy,
-        input_schema: convert(&info.input, Phase::Deserialize),
-        output_schema: convert(&info.output, Phase::Serialize),
-        error_schema: convert(&info.error, Phase::Serialize),
+        input_schema: convert(&info.input),
+        output_schema: convert(&info.output),
+        error_schema: convert(&info.error),
         context_header,
         middleware_error_schema,
     }
@@ -250,48 +162,42 @@ fn policy_to_metadata(policy: &ProcedurePolicy) -> PolicyMetadata {
     }
 }
 
+type Bindings = Vec<(Generic, Value)>;
+type Specialization = (NamedReference, Bindings);
+
 struct SchemaConverter<'a> {
+    // Generic bodies stay inline until a recursive edge needs a named definition.
+    active: Vec<Specialization>,
     types: &'a SpectaTypes,
     is_formatted: bool,
     defs: BTreeMap<String, Value>,
-    visiting: BTreeSet<String>,
-    decl_names: HashMap<NamedReference, String>,
+    decl_names: HashMap<Specialization, String>,
     used_names: BTreeSet<String>,
 }
 
 impl<'a> SchemaConverter<'a> {
     fn new(types: &'a SpectaTypes, is_formatted: bool) -> Self {
         Self {
+            active: Vec::new(),
             types,
             is_formatted,
             defs: BTreeMap::new(),
-            visiting: BTreeSet::new(),
             decl_names: HashMap::new(),
             used_names: BTreeSet::new(),
         }
     }
 
-    fn alloc_def_name(&mut self, decl_key: &NamedReference, base: &str) -> String {
-        if let Some(existing) = self.decl_names.get(decl_key) {
-            return existing.clone();
+    fn alloc_def_name(&mut self, base: &str) -> String {
+        let mut name = base.to_owned();
+        let mut suffix = 2;
+        while !self.used_names.insert(name.clone()) {
+            name = format!("{base}_{suffix}");
+            suffix += 1;
         }
-        let candidate = if self.used_names.insert(base.to_string()) {
-            base.to_string()
-        } else {
-            let mut suffix = 2u32;
-            loop {
-                let name = format!("{base}_{suffix}");
-                if self.used_names.insert(name.clone()) {
-                    break name;
-                }
-                suffix = suffix.saturating_add(1);
-            }
-        };
-        self.decl_names.insert(decl_key.clone(), candidate.clone());
-        candidate
+        name
     }
 
-    fn convert(&mut self, dt: &DataType, generics: &HashMap<Generic, DataType>) -> Value {
+    fn convert(&mut self, dt: &DataType, generics: &Bindings) -> Value {
         match dt {
             DataType::Primitive(p) => convert_primitive(p),
             DataType::Nullable(inner) => {
@@ -299,36 +205,18 @@ impl<'a> SchemaConverter<'a> {
                 json!({ "anyOf": [inner_schema, { "type": "null" }] })
             }
             DataType::List(list) => {
-                let mut obj = JsonMap::new();
-                obj.insert("type".to_string(), Value::String("array".to_string()));
-                obj.insert("items".to_string(), self.convert(&list.ty, generics));
+                let mut schema = json!({ "type": "array" });
+                schema["items"] = self.convert(&list.ty, generics);
                 if let Some(len) = list.length {
-                    obj.insert("minItems".to_string(), json!(len));
-                    obj.insert("maxItems".to_string(), json!(len));
+                    schema["minItems"] = len.into();
+                    schema["maxItems"] = len.into();
                 }
                 if list.unique {
-                    obj.insert("uniqueItems".to_string(), Value::Bool(true));
+                    schema["uniqueItems"] = true.into();
                 }
-                Value::Object(obj)
+                schema
             }
-            DataType::Tuple(tuple) => {
-                if tuple.elements.is_empty() {
-                    json!({ "type": "null" })
-                } else {
-                    let prefix: Vec<Value> = tuple
-                        .elements
-                        .iter()
-                        .map(|el| self.convert(el, generics))
-                        .collect();
-                    let len = prefix.len();
-                    json!({
-                        "type": "array",
-                        "prefixItems": prefix,
-                        "minItems": len,
-                        "maxItems": len,
-                    })
-                }
-            }
+            DataType::Tuple(tuple) => self.tuple(tuple.elements.iter(), generics),
             DataType::Map(map) => {
                 let value_schema = self.convert(map.value_ty(), generics);
                 json!({
@@ -336,27 +224,23 @@ impl<'a> SchemaConverter<'a> {
                     "additionalProperties": value_schema,
                 })
             }
-            DataType::Struct(s) => self.convert_struct(s, generics),
+            DataType::Struct(s) => self.convert_fields(&s.fields, generics),
             DataType::Enum(e) => self.convert_enum(e, generics),
             DataType::Intersection(parts) => {
                 let all: Vec<Value> = parts.iter().map(|p| self.convert(p, generics)).collect();
                 json!({ "allOf": all })
             }
             DataType::Generic(g) => generics
-                .get(g)
-                .cloned()
-                .map(|concrete| self.convert(&concrete, generics))
+                .iter()
+                .find(|(param, _)| param == g)
+                .map(|(_, value)| value.clone())
                 .unwrap_or_else(|| json!({})),
             DataType::Reference(Reference::Named(named)) => self.convert_named_ref(named, generics),
             DataType::Reference(Reference::Opaque(_)) => json!({}),
         }
     }
 
-    fn convert_named_ref(
-        &mut self,
-        named: &NamedReference,
-        outer_generics: &HashMap<Generic, DataType>,
-    ) -> Value {
+    fn convert_named_ref(&mut self, named: &NamedReference, outer_generics: &Bindings) -> Value {
         match &named.inner {
             NamedReferenceType::Inline { dt, .. } => self.convert(dt, outer_generics),
             NamedReferenceType::Recursive(_) => json!({}),
@@ -366,70 +250,73 @@ impl<'a> SchemaConverter<'a> {
                     return json!({});
                 };
 
-                if !generics.is_empty() {
-                    let mut bound = outer_generics.clone();
-                    for (g, arg) in generics {
-                        let resolved_arg = substitute_generics(arg, outer_generics);
-                        bound.insert(g.clone(), resolved_arg);
+                // Resolve composite arguments in the caller's scope before rebinding names.
+                let args: Bindings = generics
+                    .iter()
+                    .map(|(g, ty)| (g.clone(), self.convert(ty, outer_generics)))
+                    .collect();
+                let key = (decl_key, args);
+                if let Some(name) = self.decl_names.get(&key) {
+                    return json!({ "$ref": format!("#/$defs/{name}") });
+                }
+
+                // Ordinary declarations always have a name. Keep generic bodies inline
+                // unless a back edge needs a name for this exact specialization.
+                if key.1.is_empty() || self.active.contains(&key) {
+                    let name = self.alloc_def_name(&ndt.name);
+                    self.decl_names.insert(key.clone(), name.clone());
+                    if !key.1.is_empty() {
+                        return json!({ "$ref": format!("#/$defs/{name}") });
                     }
-                    return ndt
-                        .ty
-                        .as_ref()
-                        .map(|ty| self.convert(ty, &bound))
-                        .unwrap_or_else(|| json!({}));
+                } else {
+                    // A changing specialization (T -> Vec<T> -> ...) may never repeat.
+                    if self.active.len() >= 32 && self.active.iter().any(|(decl, _)| decl == &key.0)
+                    {
+                        return json!({});
+                    }
+                    self.active.push(key.clone());
                 }
-
-                let def_name = self.alloc_def_name(&decl_key, ndt.name.as_ref());
-                let ref_val = json!({ "$ref": format!("#/$defs/{def_name}") });
-
-                if self.defs.contains_key(&def_name) || !self.visiting.insert(def_name.clone()) {
-                    return ref_val;
-                }
-
                 let mut schema = ndt
                     .ty
                     .as_ref()
-                    .map(|ty| self.convert(ty, &HashMap::new()))
+                    .map(|ty| self.convert(ty, &key.1))
                     .unwrap_or_else(|| json!({}));
-
-                if !ndt.docs.is_empty() {
-                    if let Value::Object(map) = &mut schema {
-                        map.entry("description".to_string())
-                            .or_insert_with(|| Value::String(ndt.docs.trim().to_string()));
-                    }
+                if !key.1.is_empty() {
+                    self.active.pop();
                 }
+                let Some(def_name) = self.decl_names.get(&key) else {
+                    return schema;
+                };
 
-                self.visiting.remove(&def_name);
-                self.defs.insert(def_name, schema);
-                ref_val
+                describe(&mut schema, &ndt.docs);
+                self.defs.insert(def_name.clone(), schema);
+                json!({ "$ref": format!("#/$defs/{def_name}") })
             }
         }
     }
 
-    fn convert_struct(&mut self, s: &Struct, generics: &HashMap<Generic, DataType>) -> Value {
-        self.convert_fields(&s.fields, generics)
+    fn tuple<'t>(
+        &mut self,
+        fields: impl Iterator<Item = &'t DataType>,
+        generics: &Bindings,
+    ) -> Value {
+        let items: Vec<_> = fields.map(|ty| self.convert(ty, generics)).collect();
+        match items.len() {
+            0 => json!({ "type": "null" }),
+            len => {
+                json!({ "type": "array", "prefixItems": items, "minItems": len, "maxItems": len })
+            }
+        }
     }
 
-    fn convert_fields(&mut self, fields: &Fields, generics: &HashMap<Generic, DataType>) -> Value {
+    fn convert_fields(&mut self, fields: &Fields, generics: &Bindings) -> Value {
         match fields {
             Fields::Unit => json!({ "type": "null" }),
             Fields::Unnamed(u) => {
-                let active: Vec<&DataType> =
-                    u.fields.iter().filter_map(|f| f.ty.as_ref()).collect();
-                match active.as_slice() {
-                    [] => json!({ "type": "null" }),
+                let fields: Vec<_> = u.fields.iter().filter_map(|f| f.ty.as_ref()).collect();
+                match fields.as_slice() {
                     [single] => self.convert(single, generics),
-                    many => {
-                        let prefix: Vec<Value> =
-                            many.iter().map(|ty| self.convert(ty, generics)).collect();
-                        let len = prefix.len();
-                        json!({
-                            "type": "array",
-                            "prefixItems": prefix,
-                            "minItems": len,
-                            "maxItems": len,
-                        })
-                    }
+                    _ => self.tuple(fields.into_iter(), generics),
                 }
             }
             Fields::Named(n) => {
@@ -440,107 +327,77 @@ impl<'a> SchemaConverter<'a> {
                         continue;
                     };
                     let mut prop_schema = self.convert(ty, generics);
-                    if !field.docs.is_empty() {
-                        if let Value::Object(map) = &mut prop_schema {
-                            map.entry("description".to_string())
-                                .or_insert_with(|| Value::String(field.docs.trim().to_string()));
-                        }
-                    }
+                    describe(&mut prop_schema, &field.docs);
                     properties.insert(name.to_string(), prop_schema);
                     if !field.optional {
                         required.push(Value::String(name.to_string()));
                     }
                 }
-                let mut obj = JsonMap::new();
-                obj.insert("type".to_string(), Value::String("object".to_string()));
-                obj.insert("properties".to_string(), Value::Object(properties));
+                let mut schema = json!({ "type": "object" });
+                schema["properties"] = Value::Object(properties);
                 if !required.is_empty() {
-                    obj.insert("required".to_string(), Value::Array(required));
+                    schema["required"] = Value::Array(required);
                 }
-                Value::Object(obj)
+                schema
             }
         }
     }
 
-    fn convert_enum(&mut self, e: &Enum, generics: &HashMap<Generic, DataType>) -> Value {
-        let active: Vec<(&str, &specta::datatype::Variant)> = e
-            .variants
-            .iter()
-            .filter(|(_, v)| !v.skip)
-            .map(|(name, v)| (name.as_ref(), v))
-            .collect();
-
-        if active.is_empty() {
-            return json!(false);
-        }
-
-        // When `specta_serde` formatting ran, serde's enum representations (external, internal,
-        // adjacent, untagged, renames, flatten) have already been lowered into structural variants:
-        // unit variants are string literals, named variants are JSON objects, and unnamed variants
-        // are bare newtypes or tuples.
-        if self.is_formatted {
-            let mut variants = Vec::with_capacity(active.len());
-            for (name, v) in active {
-                let schema = match &v.fields {
-                    Fields::Unit => json!({ "const": name }),
-                    Fields::Named(_) | Fields::Unnamed(_) => {
-                        self.convert_fields(&v.fields, generics)
-                    }
-                };
-                variants.push(schema);
+    fn convert_enum(&mut self, e: &Enum, generics: &Bindings) -> Value {
+        let mut untagged = e.attributes.contains_key("serde:container:untagged");
+        let mut variants = Vec::new();
+        for (name, variant) in &e.variants {
+            if variant.skip {
+                continue;
             }
-            return collapse_enum_variants(variants);
-        }
-
-        // Unformatted fallback (if a router uses an unsupported serde codec and `PhasesFormat`
-        // fell back to raw Specta types): treat variants as externally tagged.
-        let mut variants = Vec::with_capacity(active.len());
-        for (name, v) in active {
-            let schema = match &v.fields {
+            untagged |= variant.attributes.contains_key("serde:variant:untagged");
+            variants.push(match &variant.fields {
                 Fields::Unit => json!({ "const": name }),
-                _ => {
-                    let inner = self.convert_fields(&v.fields, generics);
-                    json!({
-                        "type": "object",
-                        "properties": { name: inner },
-                        "required": [name],
-                    })
-                }
-            };
-            variants.push(schema);
+                // PhasesFormat has already applied Serde's enum representation.
+                fields if self.is_formatted => self.convert_fields(fields, generics),
+                // Unsupported codecs fall back to raw Specta with external tags.
+                fields => json!({
+                    "type": "object",
+                    "properties": { name.as_ref(): self.convert_fields(fields, generics) },
+                    "required": [name],
+                }),
+            });
         }
-        collapse_enum_variants(variants)
+        collapse_enum_variants(variants, self.is_formatted && untagged)
     }
 }
 
-fn collapse_enum_variants(mut variants: Vec<Value>) -> Value {
+fn describe(schema: &mut Value, docs: &str) {
+    if let Value::Object(map) = schema {
+        if !docs.is_empty() {
+            map.entry("description")
+                .or_insert_with(|| Value::String(docs.trim().to_owned()));
+        }
+    }
+}
+
+fn collapse_enum_variants(mut variants: Vec<Value>, untagged: bool) -> Value {
     if variants.is_empty() {
         return json!(false);
     }
     if variants.len() == 1 {
         return variants.pop().unwrap_or(Value::Bool(false));
     }
-    let all_string_consts: Option<Vec<Value>> = variants
+    let all_string_consts: Option<Vec<_>> = variants
         .iter()
         .map(|v| {
             let obj = v.as_object()?;
-            if obj.len() == 1 {
-                obj.get("const").filter(|c| c.is_string()).cloned()
-            } else {
-                None
-            }
+            (obj.len() == 1).then_some(obj.get("const")?.as_str()?)
         })
         .collect();
     if let Some(enum_vals) = all_string_consts {
         return json!({ "type": "string", "enum": enum_vals });
     }
-    json!({ "oneOf": variants })
-}
-
-fn substitute_generics(dt: &DataType, map: &HashMap<Generic, DataType>) -> DataType {
-    match dt {
-        DataType::Generic(g) => map.get(g).cloned().unwrap_or_else(|| dt.clone()),
-        other => other.clone(),
+    // Untagged alternatives may overlap, including two integer widths.
+    if untagged {
+        json!({ "anyOf": variants })
+    } else {
+        json!({ "oneOf": variants })
     }
 }
 
