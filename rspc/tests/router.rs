@@ -515,9 +515,8 @@ fn bind_shares_initial_state_with_setup_and_calls() {
         })
     }
 
-    let plan = rspc::Prefix::new()
+    let plan = Router::new()
         .then(service)
-        .router()
         .setup(|state| {
             assert_eq!(query(read).reference().key(state), Some("items.read"));
             *state.get_mut::<u32>().unwrap() += 1;

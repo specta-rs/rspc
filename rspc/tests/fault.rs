@@ -68,7 +68,7 @@ fn access() -> Layer<u32, (), (), Fault<AccessError>> {
 
 #[test]
 fn middleware_preserves_public_status_and_private_diagnostics() {
-    let (procedures, types) = rspc::Prefix::new()
+    let (procedures, types) = Router::new()
         .then(access)
         .query("read", read)
         .build()
@@ -92,7 +92,7 @@ fn middleware_preserves_public_status_and_private_diagnostics() {
     assert_eq!(types.procedures()[0].middleware_errors.len(), 1);
     #[cfg(feature = "typescript")]
     {
-        let (_, plain) = rspc::Prefix::new()
+        let (_, plain) = Router::new()
             .then(|_: u32| async { Ok::<_, AccessError>(()) })
             .query("read", |_: (), id: u32| async move { Ok::<_, String>(id) })
             .build()
