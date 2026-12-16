@@ -60,15 +60,17 @@ There is no detached executor or optional refresh work.
 
 `caller.subscribe(ctx, events.at(input))?` checks registration and input
 before returning a handle. Use `subscribe_with_headers` to supply context
-headers. Each `next().await` drives the subscription on demand and returns
+headers. Async setup starts on the first poll. Each `next().await` drives
+the subscription on demand and returns
 `Some(Ok(item))`, one terminal `Some(Err(error))`, or `None` at EOF. Reads
 after either terminal result return `None`. Dropping a pending read leaves
 the handle open. Dropping the handle cancels the subscription.
 
-Use `handle.collect_up_to(n).await` to consume at most `n` more items and
-cancel without waiting for another frame. Each read can still wait indefinitely.
-Use `caller.collect(ctx, events.at(input)).await`
-only for finite streams.
+The handle implements `Stream` and `FusedStream`. Use `handle.collect_up_to(n).await`
+to consume at most `n` more items and cancel without waiting for another frame.
+Each read can still wait indefinitely. Use `caller.collect(ctx, events.at(input)).await`
+only for finite streams. See the [examples](docs/procedure-api.md#testing-live-subscriptions)
+for borrowing a stream and setting a deadline.
 
 ## HTTP and SSE
 
