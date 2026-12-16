@@ -145,6 +145,54 @@ function snapshot(
 	}
 }
 
+const staleInfinite = new WeakMap<QueryClient, WeakSet<Query>>();
+
+function trackInfiniteStale(client: QueryClient, query: Query) {
+	let tracked = staleInfinite.get(client);
+	if (!tracked) {
+		const set = new WeakSet<Query>();
+		tracked = set;
+		staleInfinite.set(client, set);
+		const cache = client.getQueryCache();
+		cache.subscribe((event) => {
+			if (event.type === "removed") {
+				set.delete(event.query);
+				return;
+			}
+			if (
+				event.type !== "updated" ||
+				event.action.type !== "success" ||
+				!set.has(event.query)
+			)
+				return;
+			const fetchMore = (
+				event.query.state.fetchMeta as { fetchMore?: unknown } | null
+			)?.fetchMore;
+			if (!event.action.manual && fetchMore) {
+				// fetchNextPage/fetchPreviousPage preserved stale earlier pages and
+				// cleared isInvalidated. Restore staleness immediately and refresh all
+				// pages once the active fetch finishes its cleanup microtask.
+				const target = event.query;
+				target.invalidate();
+				queueMicrotask(() => {
+					if (
+						set.has(target) &&
+						cache.get(target.queryHash) === target &&
+						target.isActive() &&
+						!target.isStatic() &&
+						target.state.fetchStatus === "idle"
+					) {
+						void target.fetch().catch(() => undefined);
+					}
+				});
+			} else {
+				set.delete(event.query);
+			}
+		});
+	}
+	tracked.add(query);
+}
+
 function isPaused(query: Query) {
 	return query.state.fetchStatus === "paused";
 }
@@ -227,18 +275,63 @@ export async function executeMutation(
 			const cache = client.getQueryCache();
 			const pending: Promise<unknown>[] = [];
 			for (const query of cache.findAll(filters)) {
+				const meta = query.queryKey.at(-1) as { type?: string } | undefined;
+				if (meta?.type === "infinite") trackInfiniteStale(client, query);
 				if (query.state.fetchStatus !== "fetching") continue;
+				const prevPromise = query.promise;
 				if (
 					query.getObserversCount() &&
 					(query.isDisabled() || query.isStatic())
 				) {
 					void query.cancel({ revert: true });
+					// If the retryer already resolved in the same JS turn, cancel was a
+					// no-op and its microtask will commit stale data and clear isInvalidated.
+					if (prevPromise && query.state.fetchStatus === "fetching") {
+						pending.push(
+							prevPromise.then(
+								() => {
+									if (
+										cache.get(query.queryHash) === query &&
+										query.state.fetchStatus === "idle"
+									) {
+										query.invalidate();
+									}
+								},
+								() => undefined,
+							),
+						);
+					}
 					continue;
 				}
 				void query.cancel({ silent: true, revert: true });
 				query.invalidate();
 				if (cache.get(query.queryHash) !== query) continue;
 				applied.add(query);
+				if (prevPromise && query.state.fetchStatus === "fetching") {
+					// Same-turn settlement race: wait for the already-resolved retryer
+					// to commit and clear its handle, then re-invalidate and refetch.
+					pending.push(
+						prevPromise
+							.catch(() => undefined)
+							.then(() => {
+								if (cache.get(query.queryHash) !== query) return;
+								if (
+									query.getObserversCount() &&
+									(query.isDisabled() || query.isStatic())
+								) {
+									query.invalidate();
+									return;
+								}
+								query.invalidate();
+								if (query.state.fetchStatus !== "idle") {
+									return query.promise?.catch(() => undefined);
+								}
+								const next = query.fetch().catch(() => undefined);
+								return isPaused(query) ? undefined : next;
+							}),
+					);
+					continue;
+				}
 				const refreshed = query.fetch().catch(() => undefined);
 				if (!isPaused(query)) pending.push(refreshed);
 			}

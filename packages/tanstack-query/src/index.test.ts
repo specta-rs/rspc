@@ -6,6 +6,7 @@ import {
 	httpTransport,
 	type Invalidation,
 	isRspcError,
+	type MutationResult,
 	type RspcError,
 	RspcMiddlewareError,
 	u64,
@@ -15,6 +16,7 @@ import {
 	dehydrate,
 	hydrate,
 	type InfiniteData,
+	InfiniteQueryObserver,
 	MutationObserver,
 	onlineManager,
 	QueryClient,
@@ -2119,6 +2121,238 @@ describe("loader reconciliation", () => {
 		await expect(writing).resolves.toBe(true);
 		reads[0]?.resolve(jsonResponse({ type: "ok", data: "old" }));
 		cache.clear();
+	});
+
+	it.each([false, true])(
+		"recovers when an in-flight read resolves in the same JS turn as mutation invalidation (disabled %s)",
+		async (disabled) => {
+			// Sweep relative microtask offsets (-3..3) so whichever turn aligns
+			// retryer.resolve right before executeMutation's cancel() (before
+			// Query.fetch commits setData) is exercised deterministically.
+			for (const offset of [-3, -2, -1, 0, 1, 2, 3]) {
+				let readCount = 0;
+				const firstRead = Promise.withResolvers<string>();
+				const writeReply = Promise.withResolvers<MutationResult>();
+				const client = createClient<TestProcedures>({
+					transport: {
+						query: () => {
+							readCount++;
+							return readCount === 1
+								? firstRead.promise
+								: Promise.resolve("fresh");
+						},
+						mutation: () => writeReply.promise,
+						subscription: () => ({ unsubscribe() {} }),
+					},
+				});
+				const utils = createTanstackQueryUtils(client);
+				const cache = freshCache();
+				const opts = utils.version.queryOptions({
+					retry: false,
+					staleTime: Infinity,
+					enabled: !disabled,
+				});
+				const stop = new QueryObserver(cache, opts).subscribe(() => {});
+				try {
+					const loader = cache.fetchQuery(opts);
+					expect(readCount).toBe(1);
+					const writing = new MutationObserver(
+						cache,
+						utils.users.reset.mutationOptions(),
+					).mutate(undefined);
+
+					const resolveRead = () => firstRead.resolve("stale");
+					const resolveWrite = () =>
+						writeReply.resolve({
+							data: true,
+							invalidations: [{ path: ["version"] }],
+							refreshed: [],
+						});
+					const after = (hops: number, fn: () => void) => {
+						void (async () => {
+							for (let i = 0; i < hops; i++) await Promise.resolve();
+							fn();
+						})();
+					};
+					if (offset >= 0) {
+						resolveRead();
+						after(offset, resolveWrite);
+					} else {
+						resolveWrite();
+						after(-offset, resolveRead);
+					}
+
+					await writing;
+					if (disabled) {
+						await loader.catch(() => undefined);
+						expect(readCount).toBe(1);
+						expect(cache.getQueryState(opts.queryKey)?.isInvalidated).toBe(
+							true,
+						);
+					} else {
+						await loader;
+						expect(readCount).toBe(2);
+						expect(cache.getQueryData(opts.queryKey)).toBe("fresh");
+						expect(cache.getQueryState(opts.queryKey)?.isInvalidated).toBe(
+							false,
+						);
+					}
+				} finally {
+					stop();
+					cache.clear();
+				}
+			}
+		},
+	);
+});
+
+describe("infinite query fetchNextPage invalidation", () => {
+	it("preserves staleness when fetchNextPage runs on an invalidated inactive infinite query", async () => {
+		let version = 1;
+		const client = testClient(async (url) => {
+			if (url.endsWith("/users.reset")) {
+				version = 2;
+				return jsonResponse({
+					type: "ok",
+					data: true,
+					invalidations: [{ path: ["users", "list"] }],
+				});
+			}
+			const input = JSON.parse(
+				new URL(url, "http://local").searchParams.get("input")!,
+			) as { limit: number; cursor: string | null };
+			const page = input.cursor === null ? 0 : Number(input.cursor);
+			return jsonResponse({
+				type: "ok",
+				data: {
+					items: [`v${version}-p${page}`],
+					nextCursor: page < 2 ? String(page + 1) : null,
+				},
+			});
+		});
+		const api = createTanstackQueryUtils(client);
+		const cache = freshCache();
+		const opts = api.users.list.infiniteQueryOptions({
+			input: (cursor: string | null) => ({ limit: 1, cursor }),
+			initialPageParam: null as string | null,
+			getNextPageParam: (last) => last.nextCursor,
+			staleTime: Infinity,
+		});
+		try {
+			await cache.fetchInfiniteQuery(opts);
+			expect(
+				cache.getQueryData<InfiniteData<PostPage>>(opts.queryKey)?.pages,
+			).toEqual([{ items: ["v1-p0"], nextCursor: "1" }]);
+
+			// Mutation invalidates the inactive infinite query.
+			await new MutationObserver(cache, api.users.reset.mutationOptions()).mutate(
+				undefined,
+			);
+			expect(cache.getQueryState(opts.queryKey)?.isInvalidated).toBe(true);
+
+			// Fetching the next page appends v2-p1 on top of stale v1-p0;
+			// earlier pages remain stale so isInvalidated MUST stay true.
+			const query = cache.getQueryCache().find({ queryKey: opts.queryKey })!;
+			await query.fetch(undefined, {
+				meta: { fetchMore: { direction: "forward" } },
+			});
+			expect(
+				cache.getQueryData<InfiniteData<PostPage>>(opts.queryKey)?.pages,
+			).toEqual([
+				{ items: ["v1-p0"], nextCursor: "1" },
+				{ items: ["v2-p1"], nextCursor: "2" },
+			]);
+			expect(cache.getQueryState(opts.queryKey)?.isInvalidated).toBe(true);
+
+			// A full refetch refreshes all pages and clears staleness.
+			await cache.fetchInfiniteQuery(opts);
+			expect(
+				cache.getQueryData<InfiniteData<PostPage>>(opts.queryKey)?.pages,
+			).toEqual([
+				{ items: ["v2-p0"], nextCursor: "1" },
+				{ items: ["v2-p1"], nextCursor: "2" },
+			]);
+			expect(cache.getQueryState(opts.queryKey)?.isInvalidated).toBe(false);
+		} finally {
+			cache.clear();
+		}
+	});
+
+	it("refreshes stale earlier pages when fetchNextPage supersedes an active invalidation refetch", async () => {
+		let version = 1;
+		let holdFirstRefetch:
+			| ReturnType<typeof Promise.withResolvers<Response>>
+			| undefined;
+		const client = testClient(async (url) => {
+			if (url.endsWith("/users.reset")) {
+				version = 2;
+				return jsonResponse({
+					type: "ok",
+					data: true,
+					invalidations: [{ path: ["users", "list"] }],
+				});
+			}
+			const input = JSON.parse(
+				new URL(url, "http://local").searchParams.get("input")!,
+			) as { limit: number; cursor: string | null };
+			const page = input.cursor === null ? 0 : Number(input.cursor);
+			if (version === 2 && page === 0 && !holdFirstRefetch) {
+				holdFirstRefetch = Promise.withResolvers<Response>();
+				return holdFirstRefetch.promise;
+			}
+			return jsonResponse({
+				type: "ok",
+				data: {
+					items: [`v${version}-p${page}`],
+					nextCursor: page < 2 ? String(page + 1) : null,
+				},
+			});
+		});
+		const api = createTanstackQueryUtils(client);
+		const cache = freshCache();
+		const opts = api.users.list.infiniteQueryOptions({
+			input: (cursor: string | null) => ({ limit: 1, cursor }),
+			initialPageParam: null as string | null,
+			getNextPageParam: (last) => last.nextCursor,
+			staleTime: Infinity,
+		});
+		const observer = new InfiniteQueryObserver(cache, opts);
+		const stop = observer.subscribe(() => {});
+		try {
+			await vi.waitFor(() =>
+				expect(observer.getCurrentResult().data?.pages).toEqual([
+					{ items: ["v1-p0"], nextCursor: "1" },
+				]),
+			);
+			const writing = new MutationObserver(
+				cache,
+				api.users.reset.mutationOptions(),
+			).mutate(undefined);
+			await vi.waitFor(() => expect(holdFirstRefetch).toBeDefined());
+
+			// User clicks "load more" while the full invalidation refetch is in flight;
+			// fetchNextPage cancels the full refetch and commits stale page 0 + new page 1.
+			await observer.fetchNextPage();
+			holdFirstRefetch?.resolve(
+				jsonResponse({
+					type: "ok",
+					data: { items: ["v2-p0"], nextCursor: "1" },
+				}),
+			);
+			await writing;
+
+			// Adapter detects fetchMore committed while invalidated and triggers a full refresh.
+			await vi.waitFor(() =>
+				expect(observer.getCurrentResult().data?.pages).toEqual([
+					{ items: ["v2-p0"], nextCursor: "1" },
+					{ items: ["v2-p1"], nextCursor: "2" },
+				]),
+			);
+			expect(cache.getQueryState(opts.queryKey)?.isInvalidated).toBe(false);
+		} finally {
+			stop();
+			cache.clear();
+		}
 	});
 });
 
