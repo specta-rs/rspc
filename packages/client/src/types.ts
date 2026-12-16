@@ -234,3 +234,11 @@ export type ContextField<
 		: [B] extends [C]
 			? { context?: Overrides<C, B> }
 			: { context: Overrides<C, B> };
+
+/** Standalone HTTP route. The generated marker carries only type information. */
+export type FileRoute<P extends { kind: "upload" | "download" }> = {
+	readonly kind: P["kind"];
+	readonly path: string;
+	readonly maxBytes: number;
+	readonly $types?: P;
+};

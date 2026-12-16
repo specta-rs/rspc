@@ -21,6 +21,7 @@ function resolveTargetDir(): string {
 /** Build and run one Rust test server per suite. Its first stdout line signals readiness. */
 export function setupRustServer({
 	packageName,
+	features,
 	target,
 	binary,
 	label = binary,
@@ -28,6 +29,7 @@ export function setupRustServer({
 	onReady,
 }: {
 	packageName: string;
+	features?: string;
 	target: "--example" | "--bin";
 	binary: string;
 	label?: string;
@@ -37,7 +39,9 @@ export function setupRustServer({
 	let serverProc: ChildProcess | undefined;
 
 	beforeAll(async () => {
-		execFileSync("cargo", ["build", "-p", packageName, target, binary], {
+		const args = ["build", "-p", packageName, target, binary];
+		if (features) args.push("--features", features);
+		execFileSync("cargo", args, {
 			cwd: repoRoot,
 			stdio: "inherit",
 		});

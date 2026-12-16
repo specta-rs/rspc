@@ -46,7 +46,9 @@ jobs:
         run: cargo test -p rspc --all-features
 
       - name: Test rspc-axum
-        run: cargo test -p rspc-axum
+        run: |
+          cargo test -p rspc-axum --all-features
+          cargo test -p rspc-axum --all-features --examples
 
       - name: Test rspc-tracing
         run: cargo test -p rspc-tracing

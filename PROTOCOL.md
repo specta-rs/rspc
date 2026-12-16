@@ -530,7 +530,9 @@ Version 3 excludes the following features.
 - **NG-02** Compatibility with the pre-v3 Tauri channel format.
 - **NG-03** Independent batch or multiplex requests. SFM reads depend on one write.
 - **NG-04** `Last-Event-ID`, resumable streams, and automatic reconnect in the raw transport.
-- **NG-05** Multipart requests and file uploads.
+- **NG-05** Multipart requests and binary responses on the RPC endpoint.
+  Standalone [uploads](docs/http-upload.md) and [downloads](docs/downloads.md)
+  use separate HTTP routes and bindings.
 - **NG-06** Compatibility with the `rspc-legacy` JSON-RPC protocol.
 - **NG-07** Stream results from queries or mutations (RES-02).
 - **NG-08** Application-controlled HTTP status, early `flush` and changes after response commitment. RES-04 covers staged headers and cookies.
