@@ -89,7 +89,7 @@ const PATH: &str = "/api/rpc/users.get";
 
 fn fixture() -> (axum::Router, Value) {
     let (procedures, types) = Router::new()
-        .nest("users", rspc::Prefix::new().then(check).query("get", get))
+        .nest("users", Router::new().then(check).query("get", get))
         .mutation("write ?", |_: ()| async { Ok::<_, Infallible>(()) })
         .build()
         .unwrap();
@@ -225,7 +225,7 @@ async fn optional_authorization_and_literal_percent_keys() {
             Ok(Self)
         }
     }
-    let (procedures, types) = rspc::Prefix::new()
+    let (procedures, types) = Router::new()
         .then(|_: (), auth: Option<Auth>| async move { Ok::<_, Infallible>(auth.is_some()) })
         .query(
             "100%",
