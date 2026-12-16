@@ -52,14 +52,14 @@ pub use replacement::{IncompatibleMutations, ReplacementHandle};
 
 pub use rspc_http::{
     DEFAULT_BODY_LIMIT, DEFAULT_KEEP_ALIVE, DEFAULT_MAX_CONCURRENT_MUTATIONS,
-    DEFAULT_RESPONSE_LIMIT,
+    DEFAULT_RESPONSE_LIMIT, DEFAULT_SUBSCRIPTION_SETUP_TIMEOUT,
 };
 
 const TRACE_ID_HEADER: HeaderName = HeaderName::from_static("x-rspc-trace-id");
 const MAX_OBSERVED_PAYLOAD_BYTES: usize = 4096;
 
 /// Mount an rspc `Procedures` router at `prefix` (e.g. `"/rspc"` or `"/"`) with default settings
-/// (2 MiB body limit, 8 MiB response limit, 15s SSE keepalive), ready to pass to
+/// (2 MiB body limit, 8 MiB response limit, 15s subscription setup deadline, 15s SSE keepalive), ready to pass to
 /// [`axum::Router::merge`].
 pub fn endpoint<TCtx, TCtxFnMarker, TCtxFn, S>(
     prefix: &str,
@@ -312,7 +312,7 @@ pub struct Endpoint<TCtx, TCtxFn, TCtxFnMarker, S> {
     body_limit: usize,
     response_limit: Option<usize>,
     keep_alive: Duration,
-    subscription_setup_timeout: Option<Duration>,
+    subscription_setup_timeout: Duration,
     timeout: Option<Duration>,
     supervise_mutations: bool,
     max_concurrent_mutations: Option<Option<usize>>,
@@ -343,7 +343,7 @@ struct EndpointResources<TCtx, TCtxFn> {
     body_limit: usize,
     response_limit: Option<usize>,
     keep_alive: Duration,
-    subscription_setup_timeout: Option<Duration>,
+    subscription_setup_timeout: Duration,
     timeout: Option<Duration>,
     supervise_mutations: bool,
     mutation_limiter: EndpointMutationLimiter,
@@ -392,7 +392,7 @@ where
             body_limit: DEFAULT_BODY_LIMIT,
             response_limit: Some(DEFAULT_RESPONSE_LIMIT),
             keep_alive: DEFAULT_KEEP_ALIVE,
-            subscription_setup_timeout: None,
+            subscription_setup_timeout: DEFAULT_SUBSCRIPTION_SETUP_TIMEOUT,
             timeout: None,
             supervise_mutations: false,
             max_concurrent_mutations: None,
@@ -440,13 +440,10 @@ where
         self
     }
 
-    /// Opt in to waiting for subscription setup before opening SSE. One deadline
-    /// covers context extraction, middleware and the resolver future. Rejections
-    /// use HTTP JSON errors, including 504 on timeout and 503 on shutdown.
-    /// No item is polled until the body is driven. Item errors remain terminal SSE.
-    ///
-    /// By default, v3 opens before asynchronous middleware and resolver setup.
-    /// This extension requires clients that accept pre-open JSON errors.
+    /// Set the subscription setup deadline (default 15 seconds). It covers context
+    /// extraction, middleware and the resolver future. Rejections use HTTP JSON
+    /// errors, including 504 on timeout and 503 on shutdown. Once setup succeeds,
+    /// SSE opens before the first item is polled and the deadline no longer applies.
     ///
     /// # Panics
     ///
@@ -456,7 +453,7 @@ where
             !duration.is_zero(),
             "subscription setup timeout must be greater than zero"
         );
-        self.subscription_setup_timeout = Some(duration);
+        self.subscription_setup_timeout = duration;
         self
     }
 
@@ -509,7 +506,7 @@ where
     /// Install a fresh [`ResponseMeta`] on each eligible primary call, after
     /// cloning the single-flight snapshot. Assign it to a context field initialized
     /// with `ResponseMeta::default()`, e.g. `.response_meta(|ctx, reply| ctx.reply = reply)`.
-    /// Subscriptions require [Self::subscription_setup_timeout]. Optional reads never receive a writable handle.
+    /// Subscription headers are sealed before the first item. Optional reads never receive a writable handle.
     pub fn response_meta(
         mut self,
         install: impl Fn(&mut TCtx, ResponseMeta) + Send + Sync + 'static,
@@ -1085,17 +1082,12 @@ where
         None
     };
 
-    let setup_timeout = config
-        .subscription_setup_timeout
-        .filter(|_| kind == ProcedureKind::Subscription);
     let mut pending = None;
     let prepare = async {
         // ORD-01 step 7 / ORD-03: catch both synchronous and asynchronous factory panics.
         let ctx = match AssertUnwindSafe(async {
             let mut ctx = build_context().await?;
-            if refresh_limit.is_none()
-                && (kind != ProcedureKind::Subscription || setup_timeout.is_some())
-            {
+            if refresh_limit.is_none() {
                 if let Some(install) = &config.response_meta {
                     let (owner, reply) = PendingResponse::new();
                     install(&mut ctx, reply);
@@ -1128,7 +1120,7 @@ where
         };
         drop(raw_json);
 
-        if setup_timeout.is_some() {
+        if kind == ProcedureKind::Subscription {
             let mut pending = PendingSubscription(None);
             pending
                 .0
@@ -1147,12 +1139,12 @@ where
         }
         Ok(stream)
     };
-    let prepared = if let Some(timeout) = setup_timeout {
+    let prepared = if kind == ProcedureKind::Subscription {
         let mut shutdown = config.shutdown.subscribe();
         tokio::select! {
             biased;
             _ = shutdown.wait_for(|&stopping| stopping) => return unavailable(recorder),
-            _ = tokio::time::sleep(timeout) => Err(Frame::timeout()),
+            _ = tokio::time::sleep(config.subscription_setup_timeout) => Err(Frame::timeout()),
             result = prepare => result,
         }
     } else {
@@ -1556,7 +1548,7 @@ mod tests {
         assert_eq!(read.body(), br#"{"type":"ok","data":"acme-1"}"#);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn setup_deadline_covers_context_and_contains_pending_drop_panics() {
         let (procedures, _) = rspc::Router::<()>::new()
             .subscription("events", |()| async {
@@ -1568,10 +1560,10 @@ mod tests {
             })
             .build()
             .unwrap();
-        let (config, _shutdown) = Endpoint::<_, _, _, ()>::new(procedures, |()| ())
-            .subscription_setup_timeout(Duration::from_millis(10))
-            .build_config("");
+        let (config, _shutdown) =
+            Endpoint::<_, _, _, ()>::new(procedures, |()| ()).build_config("");
         for stall_context in [true, false] {
+            let start = tokio::time::Instant::now();
             let response = run_call(
                 &config,
                 &config.procedures["events"],
@@ -1587,12 +1579,13 @@ mod tests {
                 None,
             );
             let CallResponse::Json(response, _) =
-                tokio::time::timeout(Duration::from_secs(2), response)
+                tokio::time::timeout(Duration::from_secs(16), response)
                     .await
                     .unwrap()
             else {
                 panic!("expected a pre-open timeout");
             };
+            assert_eq!(start.elapsed(), Duration::from_secs(15));
             assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
         }
     }

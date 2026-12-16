@@ -412,7 +412,7 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
 			}
 		}
 
-		// SSE subscription with valid auth & terminal middleware error on expired token
+		// Only accepted subscriptions report that streaming started.
 		const items: string[] = [];
 		await new Promise<void>((resolve, reject) => {
 			client.ctx.stream.subscribe(2, {
@@ -429,7 +429,7 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
 			),
 		).toEqual(items);
 
-		const sseMwErr = await new Promise<unknown>((resolve) => {
+		const sseMwErr = await new Promise<unknown>((resolve, reject) => {
 			client.ctx.stream.subscribe(2, {
 				context: {
 					auth: contextHeader("auth", {
@@ -437,15 +437,15 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
 						value: async () => "Bearer expired",
 					}),
 				},
-				onError: (e) => resolve(e),
+				onStarted: () => reject(new Error("expired token opened SSE")),
+				onError: resolve,
 			});
 		});
 		expect(sseMwErr).toBeInstanceOf(RspcMiddlewareError);
-		if (
-			isRspcError<AppError, AuthError>(sseMwErr) &&
-			sseMwErr.kind === "middleware"
-		) {
-			expect(sseMwErr.error).toEqual({ code: "Expired" });
-		}
+		expect(sseMwErr).toMatchObject({
+			kind: "middleware",
+			status: 401,
+			error: { code: "Expired" },
+		});
 	});
 });
