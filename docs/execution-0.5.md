@@ -61,6 +61,11 @@ executor or blanket `TCtx: Clone` bound.
    Append only complete successes that fit both the remaining mutation
    response space and the separate optional output budget.
 
+When the parent budget cuts a read short during encoding or at the deadline,
+Axum records `CallOutcome::RefreshSkipped` with no HTTP status. Devtools keeps
+the trace and excludes it from procedure statistics and error filters. A
+query that hits its own timeout or response limit still records a failure.
+
 A database commit is an **application contract**. rspc can observe the end
 of the procedure stream. A transaction committed by an outer HTTP layer
 after the response would still be open. Commit inside the procedure or its
@@ -146,7 +151,9 @@ commit order.
   those specific entries from ordinary cancellation and invalidation.
   A stale sibling filter, a newly mounted query and a failed refresh
   still receive their hints. Await active fallback refetches before the
-  normal mutation success callback. An inactive entry can stay stale.
+  normal mutation success callback. Replace in-flight loads immediately so
+  an awaiting `fetchQuery` follows the new request even without an observer.
+  Idle inactive entries can stay stale.
 - A cache failure after partial application should attempt ordinary
   invalidation for any matches still outstanding. Report it separately.
   The mutation stays successful even if that repair also fails.

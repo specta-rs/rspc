@@ -115,6 +115,7 @@ async fn trace<T>(
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         let outcome = match &result {
             Ok(_) => "ok",
+            Err(LayerError::Downstream(e)) if e.status() >= 500 => "internal",
             Err(LayerError::Downstream(e)) if e.kind() == DownstreamErrorKind::Domain => {
                 "domain_error"
             }
@@ -188,7 +189,7 @@ impl CallObserver for TracingObserver {
         let outcome = event.outcome.as_str();
         let kind = event.kind.to_string();
         match event.outcome {
-            CallOutcome::Ok => {
+            CallOutcome::Ok | CallOutcome::RefreshSkipped => {
                 info!(
                     trace_id = event.trace_id,
                     parent_trace_id = event.parent_trace_id,

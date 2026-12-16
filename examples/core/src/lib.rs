@@ -52,11 +52,10 @@ pub enum Error {
 
 impl rspc::Error for Error {
     fn into_procedure_error(self) -> rspc::ProcedureError {
-        // rspc::ResolverError::new(self.to_string(), Some(self)) // TODO: Typesafe way to achieve this
-        rspc::ResolverError::new(
-            self,
-            None::<std::io::Error>, // TODO: `Some(self)` but `anyhow::Error` is not `Clone`
-        )
+        match self {
+            Self::InternalError(_) => rspc::ResolverError::internal(self),
+            public => rspc::ResolverError::from_value(public),
+        }
         .into()
     }
 }

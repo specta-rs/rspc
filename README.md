@@ -215,6 +215,14 @@ the client sent.
 
 ## Application errors
 
+Use `rspc::ResolverError::internal(source).into()` in your Rust
+`Error::into_procedure_error` implementation for private failures. See the
+[anyhow example](examples/anyhow/src/main.rs). A resolver or middleware
+error with status 500 or higher produces a fixed `Internal` failure.
+Axum and Tauri send the cause to local tracing, and `TestCaller` retains
+it for assertions. Keep those diagnostics private.
+Public domain errors keep their typed payload and status 422.
+
 The TypeScript client uses a nonblank string payload or a top-level string
 `message` as the message of a domain or middleware error. Other payloads keep
 the generic message. This includes errors delivered over a subscription.

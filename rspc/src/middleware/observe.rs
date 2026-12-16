@@ -126,8 +126,8 @@ impl<T, S: Stream<Item = Result<T, ProcedureError>>> Stream for Observed<S> {
             Poll::Ready(Some(Ok(_))) => hooks.stack.iter_mut().for_each(|hook| hook.item()),
             Poll::Ready(None) => hooks.finish(CallOutcome::Ok),
             Poll::Ready(Some(Err(err))) => hooks.finish(match err {
-                ProcedureError::Resolver(_) => CallOutcome::DomainError,
-                ProcedureError::Middleware(_) => CallOutcome::MiddlewareError,
+                ProcedureError::Resolver(e) if e.status() < 500 => CallOutcome::DomainError,
+                ProcedureError::Middleware(e) if e.status() < 500 => CallOutcome::MiddlewareError,
                 _ => CallOutcome::Internal,
             }),
         }

@@ -303,6 +303,10 @@ struct WireFrame {
 }
 impl From<Frame> for WireFrame {
     fn from(frame: Frame) -> Self {
+        // Match Axum's local diagnostics. Only the envelope goes to the webview.
+        if let Some(message) = &frame.log_error {
+            tracing::error!(target: "rspc::tauri", "{message}");
+        }
         let status = match frame.outcome {
             Outcome::Ok | Outcome::Done => 200,
             Outcome::Domain => 422,

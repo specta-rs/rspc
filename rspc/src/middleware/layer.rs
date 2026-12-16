@@ -93,10 +93,15 @@ pub struct DownstreamError {
 
 impl DownstreamError {
     pub(crate) fn domain<E: Error>(err: E) -> Self {
+        let inner = err.into_procedure_error();
+        let status = match &inner {
+            ProcedureError::Resolver(e) | ProcedureError::Middleware(e) if e.status() < 500 => 422,
+            _ => 500,
+        };
         Self {
             kind: DownstreamErrorKind::Domain,
-            status: 422,
-            inner: err.into_procedure_error(),
+            status,
+            inner,
         }
     }
     fn header(err: ContextHeaderError) -> Self {
@@ -344,6 +349,9 @@ impl<C: Send + 'static> Root<C> {
 fn into_middleware_resolver_error<E: Error>(err: E) -> ResolverError {
     let status = err.http_status();
     match err.into_procedure_error() {
+        ProcedureError::Resolver(res) | ProcedureError::Middleware(res) if res.status() >= 500 => {
+            res
+        }
         ProcedureError::Resolver(res) | ProcedureError::Middleware(res) => res.with_status(status),
         other => ResolverError::from_value(other.message().into_owned()).with_status(500),
     }

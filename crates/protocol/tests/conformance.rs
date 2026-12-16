@@ -81,3 +81,26 @@ fn internal_and_oversized_errors_keep_private_data_off_the_wire() {
         assert!(frame.log_error.is_some());
     }
 }
+
+#[test]
+fn private_status_suppresses_payload_and_retains_source_in_every_encoder() {
+    for make in [ProcedureError::Resolver, ProcedureError::Middleware] {
+        let error = || {
+            make(
+                ResolverError::new(
+                    "hidden payload",
+                    Some(std::io::Error::other("hidden cause")),
+                )
+                .with_status(503),
+            )
+        };
+        assert!(!serde_json::to_string(&error()).unwrap().contains("hidden"));
+        for mut encoder in [Encoder::unary(None, None), Encoder::subscription(None)] {
+            let frame = encoder.on_next(Some(Err(error()))).unwrap();
+            assert_eq!(frame.outcome, Outcome::Internal);
+            assert_eq!(frame.json, Frame::internal("").json);
+            assert!(frame.log_error.unwrap().contains("hidden cause"));
+            assert!(encoder.on_next(None).is_none());
+        }
+    }
+}

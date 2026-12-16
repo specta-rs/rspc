@@ -40,12 +40,17 @@ impl ProcedureError {
         }
     }
 
-    // TODO: This should be treated as sanitized and okay for the frontend right?
+    /// A diagnostic for local use. An error source may contain private details.
     pub fn message(&self) -> Cow<'static, str> {
         match self {
             ProcedureError::NotFound => "procedure not found".into(),
             ProcedureError::Deserialize(err) => err.0.to_string().into(),
             ProcedureError::Downcast(err) => err.to_string().into(),
+            ProcedureError::Resolver(err) | ProcedureError::Middleware(err)
+                if err.status() >= 500 =>
+            {
+                "internal error".into()
+            }
             ProcedureError::Resolver(err) => err
                 .error()
                 .map(|err| err.to_string().into())
@@ -110,7 +115,9 @@ impl Serialize for ProcedureError {
         S: Serializer,
     {
         if let ProcedureError::Resolver(err) | ProcedureError::Middleware(err) = self {
-            return err.value().serialize(serializer);
+            if err.status() < 500 {
+                return err.value().serialize(serializer);
+            }
         }
 
         let mut state = serializer.serialize_struct("ProcedureError", 3)?;
@@ -144,10 +151,15 @@ impl ResolverError {
         Self::new(value, None::<std::convert::Infallible>)
     }
 
-    /// Override the HTTP status code associated with this error (default `422`).
+    /// Keep a failure's cause for local diagnostics without constructing a public error payload.
+    pub fn internal(source: impl error::Error + Send + 'static) -> Self {
+        Self::new((), Some(source)).with_status(500)
+    }
+
+    /// Override the status associated with this error (default `422`).
     ///
-    /// Transports map `400..=499` directly, clamp `< 400` to `422`, and treat `>= 500` as
-    /// `500 Internal` with no details leaked (`PROTOCOL.md` ENV-06).
+    /// Middleware can select a 4xx status. Domain errors use 422. For both, a status
+    /// of 500 or higher suppresses the payload and produces a fixed Internal failure.
     pub fn with_status(mut self, status: u16) -> Self {
         self.status = status;
         self

@@ -382,21 +382,45 @@ fn trace_store_redacts_secrets_enforces_ring_buffer_computes_percentiles_and_fil
         .mount();
     let observer = handle.observer();
 
-    // Self-traces for `~rspc.devtools.*` must be ignored.
-    observer.on_call(CallEvent {
+    let event = CallEvent {
         parent_trace_id: None,
         trace_id: 999,
-        key: DEVTOOLS_TRACES_KEY.into(),
+        key: "users.get".into(),
         kind: ProcedureKind::Query,
         http_status: Some(200),
-        duration: Duration::from_millis(1),
+        duration: Duration::from_secs(1),
         items_emitted: 1,
         outcome: CallOutcome::Ok,
-        input_json: Some("null".to_string()),
-        output_json: Some("[]".to_string()),
+        input_json: None,
+        output_json: None,
         internal_error: None,
+    };
+    // Self-traces must be ignored, skipped refreshes contribute only a trace.
+    observer.on_call(CallEvent {
+        key: DEVTOOLS_TRACES_KEY.into(),
+        ..event.clone()
     });
     assert!(handle.traces(&TraceFilter::default()).is_empty());
+
+    observer.on_call(CallEvent {
+        parent_trace_id: Some(999),
+        trace_id: 1000,
+        http_status: None,
+        items_emitted: 0,
+        outcome: CallOutcome::RefreshSkipped,
+        ..event.clone()
+    });
+    assert_eq!(
+        handle.traces(&TraceFilter::default())[0].outcome,
+        "refresh_skipped"
+    );
+    assert!(handle
+        .traces(&TraceFilter {
+            errors_only: Some(true),
+            ..Default::default()
+        })
+        .is_empty());
+    assert!(handle.stats().is_empty());
 
     // Record 5 calls into capacity-4 ring buffer (trace 1 will be evicted).
     let durations_ms = [10u64, 20, 30, 40, 100];
@@ -453,17 +477,14 @@ fn trace_store_redacts_secrets_enforces_ring_buffer_computes_percentiles_and_fil
             ),
         };
         observer.on_call(CallEvent {
-            parent_trace_id: None,
             trace_id,
             key: key.into(),
-            kind: ProcedureKind::Query,
-            http_status: Some(200),
             duration: Duration::from_millis(*ms),
-            items_emitted: 1,
             outcome,
             input_json: input,
             output_json: output,
             internal_error: internal_err,
+            ..event.clone()
         });
     }
 
@@ -569,37 +590,22 @@ fn trace_store_redacts_secrets_enforces_ring_buffer_computes_percentiles_and_fil
         .redact_keys(["only_custom_secret"])
         .mount();
     let obs_p = handle_p.observer();
-    for i in 0..10u64 {
+    for trace_id in 1..=10 {
         obs_p.on_call(CallEvent {
-            parent_trace_id: None,
-            trace_id: i + 1,
-            key: "users.get".into(),
-            kind: ProcedureKind::Query,
-            http_status: Some(200),
-            duration: Duration::from_millis(1000),
-            items_emitted: 1,
-            outcome: CallOutcome::Ok,
-            input_json: None,
-            output_json: None,
-            internal_error: None,
+            trace_id,
+            ..event.clone()
         });
     }
     for ms in 1..=100u64 {
         obs_p.on_call(CallEvent {
-            parent_trace_id: None,
             trace_id: ms + 10,
-            key: "users.get".into(),
-            kind: ProcedureKind::Query,
-            http_status: Some(200),
             duration: Duration::from_millis(ms),
-            items_emitted: 1,
-            outcome: CallOutcome::Ok,
             input_json: Some(
                 json!({ "password": "kept_when_overridden", "only_custom_secret": "hidden" })
                     .to_string(),
             ),
             output_json: Some(r#"{"truncated_safe_preview":123"#.to_string()),
-            internal_error: None,
+            ..event.clone()
         });
     }
     let p_stats = handle_p.stats();

@@ -21,6 +21,8 @@ pub enum CallOutcome {
     Unavailable,
     /// Client disconnected before the procedure reached a terminal outcome (`CANCEL-01`).
     Cancelled,
+    /// Optional work stopped at the parent mutation's byte or time budget.
+    RefreshSkipped,
     /// Framework or internal error (context failure, panic, serialization failure, oversized
     /// response, or `RES-02` violation — `500 Internal` or terminal SSE `Internal` frame).
     Internal,
@@ -38,14 +40,15 @@ impl CallOutcome {
             Self::Timeout => "timeout",
             Self::Unavailable => "unavailable",
             Self::Cancelled => "cancelled",
+            Self::RefreshSkipped => "refresh_skipped",
             Self::Internal => "internal",
         }
     }
 
-    /// Returns `true` for non-`Ok` outcomes (domain errors, client errors, cancellations, and
+    /// Returns `true` for failed calls (domain errors, client errors, cancellations, and
     /// internal failures).
     pub fn is_error(self) -> bool {
-        !matches!(self, Self::Ok)
+        !matches!(self, Self::Ok | Self::RefreshSkipped)
     }
 }
 
