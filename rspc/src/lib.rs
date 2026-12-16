@@ -21,6 +21,8 @@ mod extension;
 mod handler;
 mod invalidation;
 mod languages;
+#[cfg(feature = "specta-serde")]
+mod manifest;
 mod procedure;
 mod reference;
 mod router;
@@ -37,6 +39,8 @@ pub use handler::{mutation, query, subscription, ProcedureTarget, Route};
 pub use invalidation::{InvalidationError, Invalidator};
 #[allow(unused)]
 pub use languages::*;
+#[cfg(feature = "specta-serde")]
+pub use manifest::OperationManifest;
 pub use procedure::{
     ErasedProcedure, Many, Procedure, ProcedureBuilder, ProcedureMeta, ResolverInput,
     ResolverOutput, Single,

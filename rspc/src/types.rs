@@ -14,6 +14,8 @@ pub(crate) enum TypesOrType {
 /// Introspection metadata for a single procedure in a compiled [`crate::Router`].
 #[derive(Clone, Debug)]
 pub struct ProcedureInfo {
+    /// Original path segments, including literal dots within a segment.
+    pub path: Vec<String>,
     /// Full dot-joined procedure key (e.g. `"users.get"`).
     pub key: Cow<'static, str>,
     /// Procedure kind (`Query`, `Mutation`, or `Subscription`).
@@ -28,6 +30,12 @@ pub struct ProcedureInfo {
     pub context_headers: Vec<ContextHeaderSpec>,
     /// Specta [`DataType`]s for every typed middleware error that this procedure's layers can return.
     pub middleware_errors: Vec<DataType>,
+    /// Whether this query or invalidating mutation is eligible for inline refresh.
+    pub single_flight: bool,
+    /// Whether this mutation can return invalidation hints.
+    pub invalidates: bool,
+    /// Query families always invalidated on success. Dynamic hints are additional.
+    pub invalidates_all: Vec<Vec<String>>,
     /// Rust source location where the procedure builder was constructed (`#[track_caller]`).
     pub location: Location<'static>,
 }
@@ -53,27 +61,16 @@ impl Types {
         &self.types
     }
 
-    /// Return introspection metadata for every procedure in sorted dot-joined key order.
+    /// Return introspection metadata for every procedure in lexicographic path segment order.
     pub fn procedures(&self) -> Vec<ProcedureInfo> {
         let mut out = Vec::new();
-        collect_procedure_info(&self.procedures, None, &mut out);
-        out
-    }
-}
-
-fn collect_procedure_info(
-    tree: &BTreeMap<Cow<'static, str>, TypesOrType>,
-    prefix: Option<&str>,
-    out: &mut Vec<ProcedureInfo>,
-) {
-    for (segment, node) in tree {
-        let full_key: Cow<'static, str> = match prefix {
-            None => segment.clone(),
-            Some(p) => Cow::Owned(format!("{p}.{segment}")),
-        };
-        match node {
-            TypesOrType::Type(ty) => out.push(ProcedureInfo {
-                key: full_key,
+        visit_procedures(&self.procedures, &mut Vec::new(), &mut |path, ty| {
+            out.push(ProcedureInfo {
+                path: path.iter().map(|s| (*s).to_owned()).collect(),
+                key: Cow::Owned(path.join(".")),
+                single_flight: ty.single_flight,
+                invalidates: ty.invalidates,
+                invalidates_all: ty.invalidates_all.clone(),
                 kind: ty.kind,
                 input: ty.input.clone(),
                 output: ty.output.clone(),
@@ -81,10 +78,24 @@ fn collect_procedure_info(
                 context_headers: ty.context_headers.clone(),
                 middleware_errors: ty.middleware_errors.clone(),
                 location: ty.location,
-            }),
-            TypesOrType::Types(children) => {
-                collect_procedure_info(children, Some(full_key.as_ref()), out);
-            }
+            });
+        });
+        out
+    }
+}
+
+/// Share segment ordering across introspection and both runtime projections.
+pub(crate) fn visit_procedures<'a>(
+    tree: &'a BTreeMap<Cow<'static, str>, TypesOrType>,
+    path: &mut Vec<&'a str>,
+    visit: &mut impl FnMut(&[&'a str], &'a ProcedureType),
+) {
+    for (segment, node) in tree {
+        path.push(segment);
+        match node {
+            TypesOrType::Type(ty) => visit(path, ty),
+            TypesOrType::Types(children) => visit_procedures(children, path, visit),
         }
+        path.pop();
     }
 }

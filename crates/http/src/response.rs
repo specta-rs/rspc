@@ -65,9 +65,10 @@ pub fn not_found_response(is_head: bool) -> Response<Vec<u8>> {
 
 /// Build a `405 MethodNotAllowed` JSON response with `Allow` header (`HTTP-03`, `HTTP-04`, `HTTP-05`).
 pub fn method_not_allowed_response(is_head: bool, kind: ProcedureKind) -> Response<Vec<u8>> {
-    let allow = match kind {
-        ProcedureKind::Query | ProcedureKind::Subscription => "GET, POST",
-        ProcedureKind::Mutation => "POST",
+    let allow = if crate::allowed_methods(kind).contains(&Method::GET) {
+        "GET, POST"
+    } else {
+        "POST"
     };
     json_response(
         is_head,

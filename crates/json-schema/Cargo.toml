@@ -1,0 +1,15 @@
+[package]
+name = "rspc-json-schema"
+description = "Shared Draft 2020-12 schema conversion for rspc exporters"
+version = "0.5.0-alpha.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/specta-rs/rspc"
+publish = false
+
+[dependencies]
+serde_json = { workspace = true, features = ["std"] }
+specta = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

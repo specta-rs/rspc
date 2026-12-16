@@ -22,22 +22,18 @@ impl Types {
     /// Resolve Serde wire shapes for introspection. Inputs use Deserialize, results and
     /// errors use Serialize. The returned registry belongs to these resolved signatures.
     pub fn serde_wire_types(&self) -> Result<Self, FormatError> {
-        resolve(&self.types, &self.procedures, |_, _| {})
+        resolve(&self.types, &self.procedures)
     }
 }
 
-pub(crate) fn resolve(
-    types: &SpectaTypes,
-    procedures: &ProcedureTree,
-    rewrite: impl FnOnce(&mut SpectaTypes, &mut ProcedureTree),
-) -> Result<Types, FormatError> {
+fn resolve(types: &SpectaTypes, procedures: &ProcedureTree) -> Result<Types, FormatError> {
     let mut working = types.clone();
     let mut selected_tree = procedures.clone();
-    declare_procedure_probes(&mut selected_tree, &mut working);
     // Work around `specta-serde`'s `has_local_phase_difference` not descending into
     // `NamedReferenceType::Inline { dt }`, which would otherwise rewrite inlined directional
     // structs in `Unified` mode and drop `skip_serializing`/`skip_deserializing` fields.
     visit_declarations(&mut working, unwrap_inline_references);
+    declare_procedure_probes(&mut selected_tree, &mut working);
 
     let mut resolved = PhasesFormat.map_types(&working)?.into_owned();
 
@@ -54,7 +50,6 @@ pub(crate) fn resolve(
         };
     });
 
-    rewrite(&mut resolved, &mut selected_tree);
     // Collapse any split pair whose Serialize and Deserialize halves ended up identical.
     let merged = merge_identical_halves(&mut resolved);
 
@@ -173,10 +168,21 @@ pub(crate) fn visit_signature_types(
 // This avoids a parallel tree of handles and a second pass in exactly the same order.
 fn declare_procedure_probes(tree: &mut ProcedureTree, types: &mut SpectaTypes) {
     let mut idx = 0;
-    visit_signature_types(tree, &mut |ty, _| {
+    visit_signature_types(tree, &mut |ty, phase| {
         let mut probe = NamedDataType::new(format!("__rspc_probe_{idx}"));
         probe.module_path = Cow::Borrowed(PHASE_PROBE_MODULE);
-        probe.ty = Some(std::mem::replace(ty, DataType::Primitive(Primitive::bool)));
+        // PhasesFormat's local difference check stops at named references, even
+        // when a generic argument is an inline directional struct. Force the
+        // signature's phase explicitly, leaving a trivial unused half. Opaque
+        // roots may already be Phased overrides and must not be wrapped twice.
+        unwrap_inline_references(ty);
+        let unused = DataType::Primitive(Primitive::bool);
+        let signature = std::mem::replace(ty, unused.clone());
+        probe.ty = Some(match (&signature, phase) {
+            (DataType::Primitive(_) | DataType::Reference(Reference::Opaque(_)), _) => signature,
+            (_, Phase::Serialize) => specta_serde::phased(signature, unused),
+            (_, Phase::Deserialize) => specta_serde::phased(unused, signature),
+        });
         *ty = DataType::Reference(Reference::Named(types.declare(probe)));
         idx += 1;
     });

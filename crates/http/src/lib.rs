@@ -18,9 +18,9 @@ use rspc_procedure::ProcedureError;
 
 pub use http;
 pub use request::{
-    evaluate_head, lookup_procedure, lookup_procedure_with_key, matching_candidates,
-    normalize_prefix, BodyReader, Candidate, HeadDecision, HeaderMapLookup, Post,
-    MAX_REFRESH_CANDIDATES,
+    allowed_methods, evaluate_head, lookup_procedure, lookup_procedure_with_key,
+    matching_candidates, normalize_prefix, procedure_path, BodyReader, Candidate, HeadDecision,
+    HeaderMapLookup, Post, MAX_REFRESH_CANDIDATES,
 };
 pub use response::{
     apply_context_headers, bad_input_response, context_header_error_response, format_panic,

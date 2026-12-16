@@ -1078,3 +1078,104 @@ fn single_flight_exports_resolved_paths_in_every_layout() {
         .contains(manifest));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn manifest_distinguishes_declared_overrides_from_serde_acceptance() {
+    use serde_json::json;
+    use specta::datatype::{DataType, Fields, Reference};
+
+    let (_, types) = Router::<()>::new()
+        .procedure(
+            "tags",
+            Procedure::builder::<String>().query(|_, input: TaggedFilter| async move { Ok(input) }),
+        )
+        .build()
+        .unwrap();
+    let manifest = types.operation_manifest().unwrap();
+    let generated = Typescript::default().export_manifest(&manifest).unwrap();
+    assert!(generated.contains("tags: string,"));
+    let DataType::Reference(Reference::Named(input)) = &manifest.operations()[0].input else {
+        panic!("expected named input")
+    };
+    let Some(DataType::Struct(body)) = &manifest.specta_types().get(input).unwrap().ty else {
+        panic!("expected struct")
+    };
+    let Fields::Named(fields) = &body.fields else {
+        panic!("expected fields")
+    };
+    // This override claims a string, but there is no corresponding Serde conversion.
+    assert!(fields.fields[0]
+        .1
+        .attributes
+        .contains_key("specta:type_override"));
+    assert!(serde_json::from_value::<TaggedFilter>(json!({"tags":"one"})).is_err());
+    let accepted = serde_json::from_value::<TaggedFilter>(json!({"tags":["one"]})).unwrap();
+    assert_eq!(
+        serde_json::to_value(accepted).unwrap(),
+        json!({"tags":["one"]})
+    );
+
+    #[derive(Serialize, Type)]
+    struct Unsupported {
+        #[serde(serialize_with = "custom_ser_str")]
+        value: String,
+    }
+    let (_, unsupported) = Router::<()>::new()
+        .procedure(
+            "custom",
+            Procedure::builder::<String>()
+                .query(|_, value: String| async move { Ok(Unsupported { value }) }),
+        )
+        .build()
+        .unwrap();
+    assert!(unsupported
+        .operation_manifest()
+        .unwrap_err()
+        .to_string()
+        .contains("serialize_with"));
+}
+
+#[test]
+fn manifest_keeps_numeric_widths_and_map_keys_after_language_export() {
+    use specta::datatype::{DataType, Primitive};
+    use std::collections::BTreeMap;
+    let (_, types) = Router::<()>::new()
+        .procedure(
+            "wide",
+            Procedure::builder::<String>()
+                .query(|_, input: BTreeMap<u16, i64>| async move { Ok(input) }),
+        )
+        .build()
+        .unwrap();
+    let manifest = types.operation_manifest().unwrap();
+    let exporter = Typescript::default().bigint(rspc::BigIntExportBehavior::String);
+    assert!(exporter
+        .export_manifest(&manifest)
+        .unwrap()
+        .contains("]: string"));
+    let DataType::Map(map) = &manifest.operations()[0].input else {
+        panic!("expected map")
+    };
+    assert_eq!(map.key_ty(), &DataType::Primitive(Primitive::u16));
+    assert_eq!(map.value_ty(), &DataType::Primitive(Primitive::i64));
+    assert!(Typescript::default().export_manifest(&manifest).is_err());
+}
+
+#[test]
+fn manifest_with_source_maps_uses_the_sibling_procedure_types() {
+    let types = build_module_layout_router();
+    let output = export_with_source_maps(&types, Layout::FlatFile, "manifest");
+    let path = output.dir.join("bindings.ts");
+    let manifest = types.operation_manifest().unwrap();
+    Typescript::default()
+        .enable_source_maps()
+        .export_manifest_to(&path, &manifest)
+        .unwrap();
+    let bindings = std::fs::read_to_string(path).unwrap();
+    assert!(bindings.contains("OperationManifest<import('./bindings_t').Procedures>"));
+    assert!(bindings.contains(&manifest.runtime().to_string()));
+    assert_eq!(
+        std::fs::read_to_string(output.dir.join("bindings_t.d.ts")).unwrap(),
+        output.d_ts
+    );
+}

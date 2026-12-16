@@ -1,6 +1,13 @@
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import {
+	manifest,
+	type Procedures,
+	request,
+	response,
+} from "../test/operations";
+import {
 	type ContextHeaderValue,
+	clientRuntime,
 	contextHeader,
 	createClient,
 	type FetchLike,
@@ -1576,4 +1583,97 @@ describe("application error messages", () => {
 			}
 		});
 	}
+});
+
+describe("generated operation manifest", () => {
+	it("uses Rust's Serde samples for typed calls and inline refreshes", async () => {
+		const path = ["todos", "get.tree"];
+		const transport = httpTransport({
+			url: "/rspc",
+			queryMethod: "POST",
+			headers: { "x-tenant-id": "strip-me" },
+			fetch: async (url, init) => {
+				expect(init?.headers?.get("authorization")).toBe("Bearer alice");
+				expect(init?.headers?.has("x-tenant-id")).toBe(false);
+				const body = JSON.parse(String(init?.body));
+				if (url === "/rspc/todos.get.tree") {
+					expect(body).toEqual({ input: request });
+					return jsonResponse({ type: "ok", data: response });
+				}
+				expect(url).toBe("/rspc/todos.save");
+				expect(body).toEqual({
+					input: null,
+					refresh: [{ path, input: request }],
+				});
+				return jsonResponse({
+					type: "ok",
+					data: null,
+					invalidations: [{ path }],
+					refreshed: [{ index: 0, data: response }],
+				});
+			},
+		});
+		const client = createClient({ transport, manifest });
+		const context = {
+			auth: contextHeader("auth", { id: "alice", value: () => "Bearer alice" }),
+			tenant: null,
+		};
+		const read = client.todos["get.tree"];
+		type Read = Procedures["todos"]["get.tree"];
+		expectTypeOf(response).toExtend<Read["output"]>();
+		const result = await read.query(request, { context });
+		expectTypeOf(result).toEqualTypeOf<Read["output"]>();
+		expect(result).toEqual(response);
+		const saved = await client.todos.save.execute(null, {
+			context,
+			refresh: [read.at(request)],
+		});
+		expect(saved.refreshed).toEqual([response]);
+		expect(
+			clientRuntime(client).operation?.(["todos", "save"], "mutation"),
+		).toMatchObject({
+			invalidatesAll: [path],
+		});
+		expect(clientRuntime(client).singleFlight).toEqual({
+			queries: [path],
+			mutations: [["todos", "save"]],
+			nonInvalidatingMutations: [["plain"]],
+		});
+	});
+
+	it("projects context before dispatching public subscriptions", () => {
+		const subscription = vi.fn(() => ({ unsubscribe: vi.fn() }));
+		const client = createClient({
+			manifest,
+			transport: { query: vi.fn(), mutation: vi.fn(), subscription },
+		});
+		client.events.subscribe(null, {
+			// @ts-expect-error a dynamic caller supplied context to a public procedure
+			context: { auth: contextHeader("auth", "alice") },
+		});
+		expect(subscription).toHaveBeenCalledWith(
+			["events"],
+			null,
+			expect.objectContaining({ context: undefined }),
+		);
+	});
+
+	it("rejects version, path, kind and context mismatches before dispatch", () => {
+		const fetch = vi.fn();
+		const transport = httpTransport({ url: "/rspc", fetch });
+		const client = createClient({ transport, manifest });
+		expect(() =>
+			// @ts-expect-error unknown artifact version
+			createClient({ transport, manifest: { ...manifest, schemaVersion: 2 } }),
+		).toThrow(/version/);
+		// @ts-expect-error a dot inside a segment is not a namespace boundary
+		expect(() => client.todos.get.tree.query(request)).toThrow(/Unknown/);
+		// @ts-expect-error only queries have .at()
+		expect(() => client.todos.save.at(null)).toThrow(/Unknown/);
+		// @ts-expect-error required context is missing
+		expect(() => client.todos["get.tree"].query(request)).toThrow(/auth/);
+		// @ts-expect-error the serialized output lacks the input-only draft
+		expect(() => client.todos["get.tree"].at(response)).not.toThrow();
+		expect(fetch).not.toHaveBeenCalled();
+	});
 });

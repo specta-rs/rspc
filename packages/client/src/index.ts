@@ -1,3 +1,8 @@
+import {
+	compileManifest,
+	type OperationDescriptor,
+	type OperationManifest,
+} from "./manifest";
 import type {
 	CallOptions,
 	HasProcedureContext,
@@ -20,6 +25,7 @@ import type {
 export * from "./context";
 export * from "./error";
 export * from "./http";
+export type { OperationDescriptor, OperationManifest } from "./manifest";
 export {
 	decodeEnvelope,
 	mutationResult,
@@ -122,21 +128,29 @@ type ClientProceduresProxy<P extends Procedures> = {
 
 export type Client<P extends Procedures> = ClientProceduresProxy<P>;
 
-export type ClientOptions<P extends Procedures = Procedures> = {
-	transport: Transport;
-	/** Generated server eligibility metadata. Automatic refreshes require adapter opt-in. */
-	singleFlight?: SingleFlight;
-} & ([RouterContextKeys<P>] extends [never]
-	? {
-			contextHeaders?: Readonly<Record<string, string>> | undefined;
-		}
-	: {
-			/**
-			 * Mapping from context header key to HTTP header name.
-			 * Import `contextHeaders` from your generated bindings file.
-			 */
-			contextHeaders: Readonly<Record<RouterContextKeys<P>, string>>;
-		});
+export type ClientOptions<P extends Procedures = Procedures> =
+	| {
+			transport: Transport;
+			manifest: OperationManifest<P>;
+			contextHeaders?: never;
+			singleFlight?: never;
+	  }
+	| ({
+			manifest?: never;
+			transport: Transport;
+			/** Generated server eligibility metadata. Automatic refreshes require adapter opt-in. */
+			singleFlight?: SingleFlight;
+	  } & ([RouterContextKeys<P>] extends [never]
+			? {
+					contextHeaders?: Readonly<Record<string, string>> | undefined;
+				}
+			: {
+					/**
+					 * Mapping from context header key to HTTP header name.
+					 * Import `contextHeaders` from your generated bindings file.
+					 */
+					contextHeaders: Readonly<Record<RouterContextKeys<P>, string>>;
+				}));
 
 interface ProxyCallbackOptions {
 	path: readonly string[];
@@ -208,6 +222,11 @@ export function createProceduresProxy<T>(
 /** Per-client state shared by cache adapters, including sibling adapter instances. */
 const runtime = Symbol.for("@rspc/client.runtime");
 export interface ClientRuntime {
+	/** Look up generated metadata by exact path and kind when the client has a manifest. */
+	operation?: (
+		path: readonly string[],
+		kind: ProcedureKind,
+	) => OperationDescriptor;
 	mutation: Transport["mutation"];
 	singleFlight: SingleFlight | undefined;
 	writes: WeakMap<object, { generation: number; active: number }>;
@@ -226,17 +245,23 @@ export function createClient<P extends Procedures>(
 	options: ClientOptions<P>,
 ): Client<P> {
 	const { transport, contextHeaders } = options;
+	const compiled = options.manifest && compileManifest(options.manifest);
+	function prepare(
+		path: readonly string[],
+		kind: ProcedureKind,
+		opts?: MutationCallOptions,
+	) {
+		if (compiled) return compiled.prepare(path, kind, opts);
+		return contextHeaders !== undefined ? { ...opts, contextHeaders } : opts;
+	}
 	// Object spread preserves the type brand even if the caller changes the path.
 	const descriptors = new WeakSet<RefreshRequest>();
 
 	const state: ClientRuntime = {
+		operation: compiled?.operation,
 		mutation: (path, input, opts) =>
-			transport.mutation(
-				path,
-				input,
-				contextHeaders !== undefined ? { ...opts, contextHeaders } : opts,
-			),
-		singleFlight: options.singleFlight,
+			transport.mutation(path, input, prepare(path, "mutation", opts)),
+		singleFlight: compiled?.singleFlight ?? options.singleFlight,
 		writes: new WeakMap(),
 	};
 	const proxy = createProceduresProxy<Client<P>>(({ args, path }) => {
@@ -247,6 +272,7 @@ export function createClient<P extends Procedures>(
 		const target = path.slice(0, -1);
 		const [input, opts] = args as [unknown, MutationCallOptions?];
 		if (method === "at") {
+			state.operation?.(target, "query");
 			const request = Object.freeze({ path: Object.freeze(target), input });
 			descriptors.add(request);
 			return request;
@@ -267,8 +293,7 @@ export function createClient<P extends Procedures>(
 		}
 		if (method === "mutate")
 			return state.mutation(target, input, opts).then((result) => result.data);
-		const forwarded =
-			contextHeaders !== undefined ? { ...opts, contextHeaders } : opts;
+		const forwarded = prepare(target, clientMethodMap[method], opts);
 		if (method === "query") return transport.query(target, input, forwarded);
 		return transport.subscription(target, input, forwarded);
 	});

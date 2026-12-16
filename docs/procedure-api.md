@@ -198,6 +198,62 @@ earlier items.
   or `rspc::Many`. The public item type is `ResolverOutput::T`. Protocol v3
   still checks the number of items a unary implementation actually produces.
 
+## Generate an operation manifest
+
+With the `typescript` feature, resolve the contract from the `Types` returned
+by `router.build()`. The `specta-serde` feature alone suffices for Rust tooling.
+
+```rust
+let contract = types.operation_manifest()?;
+rspc::Typescript::default().export_manifest_to("bindings.ts", &contract)?;
+```
+
+```ts
+import { createClient, httpTransport } from "@rspc/client";
+import { manifest } from "./bindings";
+
+const client = createClient({
+  transport: httpTransport({ url: "/rspc" }),
+  manifest,
+});
+const todo = await client.get.query(42);
+```
+
+The generated value carries `Procedures` for inference. Its runtime data
+matches `contract.runtime()`. Schema version 1 records paths as arrays
+(a dot inside a segment stays literal), kinds, required and optional context
+headers, inline refresh eligibility and mutation invalidation capabilities.
+`invalidatesAll` lists unconditional family hints. Dynamic hints still come
+from the actual mutation response. Cache adapters still opt into automatic
+refresh separately.
+
+The client checks the artifact version at construction and checks paths,
+kinds and required context before dispatch. It forwards only the operation's
+declared context keys. Use `null` for an absent optional header. The version
+is independent of the transport protocol. There is no schema exchange.
+For type-only clients keep using `export_to` and `createClient<Procedures>`
+with the existing `contextHeaders` or `rpc` exports when needed.
+
+### Inspect the wire shapes
+
+`contract.operations()` returns the public signatures in segment order.
+Look up their named references in `contract.specta_types()`. This graph
+retains recursion, generic arguments, numeric widths and map keys. Inputs
+follow Serde deserialization. Results and both error channels follow
+serialization. TypeScript integer settings affect only the exported copy.
+
+These types describe declared shapes. The runtime descriptors do not
+validate payloads or implement codecs. A custom Serde field codec without
+a Specta override fails resolution. Treat fields marked
+`specta:type_override` in the graph as unverified. For example, the
+[TaggedFilter test](../rspc/tests/typescript.rs) declares a string input
+that Serde rejects. Test custom declarations against real payloads.
+
+The [Rust fixture](../rspc/tests/context_header.rs) generates the
+[bindings and wire samples](../packages/client/test/operations.ts) used by
+the client tests. To update them after an intentional contract change, run
+`UPDATE_RSPC_MANIFEST_FIXTURE=1 cargo test -p rspc --features typescript --test context_header generated_manifest`.
+
 ## Why registration supplies the kind
 
 A plain Rust function gives rspc its argument and result types. A unary

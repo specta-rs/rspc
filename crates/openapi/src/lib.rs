@@ -1,280 +1,234 @@
-//! rspc-openapi: OpenAPI support for rspc
+#![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
-#![cfg_attr(docsrs, feature(doc_cfg))]
-#![doc(
-    html_logo_url = "https://github.com/specta-rs/rspc/blob/main/.github/logo.png?raw=true",
-    html_favicon_url = "https://github.com/specta-rs/rspc/blob/main/.github/logo.png?raw=true"
-)]
 
-use std::{borrow::Cow, collections::HashMap, sync::Arc};
+use std::fmt;
 
-use axum::{
-    body::Bytes,
-    extract::Query,
-    http::{request::Parts, StatusCode},
-    response::Html,
-    routing::{delete, get, patch, post, put},
-    Json,
+use rspc::{ProcedureInfo, ProcedureKind, Types};
+use rspc_http::{
+    allowed_methods, http::Method, normalize_prefix, procedure_path, JSON_CONTENT_TYPE,
 };
-use futures::StreamExt;
-use rspc::{Extension, Procedure, ResolverInput, Router};
-use serde_json::json;
+use rspc_json_schema::SchemaConverter;
+use serde_json::{json, Value};
 
-// TODO: Properly handle inputs from query params
-// TODO: Properly handle responses from query params
-// TODO: Support input's coming from URL. Eg. `/todos/{id}` like tRPC-OpenAPI
-// TODO: Support `application/x-www-form-urlencoded` bodies like tRPC-OpenAPI
-// TODO: Probs put SwaggerUI behind a feature flag
+/// A route or wire shape that cannot be represented by this exporter.
+#[derive(Debug)]
+pub struct ExportError(String);
 
-pub struct OpenAPI {
-    method: &'static str,
-    path: Cow<'static, str>,
+impl fmt::Display for ExportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
 }
 
-impl OpenAPI {
-    // TODO
-    // pub fn new(method: Method, path: impl Into<Cow<'static, str>>) {}
+impl std::error::Error for ExportError {}
 
-    pub fn get(path: impl Into<Cow<'static, str>>) -> Self {
-        Self {
-            method: "GET",
-            path: path.into(),
-        }
-    }
-
-    pub fn post(path: impl Into<Cow<'static, str>>) -> Self {
-        Self {
-            method: "POST",
-            path: path.into(),
-        }
-    }
-
-    pub fn put(path: impl Into<Cow<'static, str>>) -> Self {
-        Self {
-            method: "PUT",
-            path: path.into(),
-        }
-    }
-
-    pub fn patch(path: impl Into<Cow<'static, str>>) -> Self {
-        Self {
-            method: "PATCH",
-            path: path.into(),
-        }
-    }
-
-    pub fn delete(path: impl Into<Cow<'static, str>>) -> Self {
-        Self {
-            method: "DELETE",
-            path: path.into(),
-        }
-    }
-
-    // TODO: Configure other OpenAPI stuff like auth???
-
-    pub fn build<TCtx, TInput, TResult>(self) -> Extension<TCtx, TInput, TResult> {
-        Extension::new().setup(move |state, meta| {
-            state
-                .get_mut_or_init::<OpenAPIState>(Default::default)
-                .0
-                .insert((self.method, self.path), meta.name().to_string());
+/// Describe the RPC routes mounted at `prefix` using the [`Types`] returned by
+/// [`rspc::Router::build`]. This does no I/O and registers no routes.
+///
+/// Returns an error for subscriptions, unsupported schemas and non-literal prefixes.
+/// Inputs follow Serde deserialization. All results and errors follow serialization.
+pub fn export(
+    types: &Types,
+    prefix: &str,
+    title: &str,
+    version: &str,
+) -> Result<Value, ExportError> {
+    let prefix = normalize_prefix(prefix);
+    if !prefix.is_empty()
+        && prefix[1..].split('/').any(|part| {
+            matches!(part, "" | "." | "..")
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
         })
+    {
+        return Err(ExportError(format!(
+            "unsupported HTTP mount prefix {prefix:?}"
+        )));
     }
+    let wire = types
+        .serde_wire_types()
+        .map_err(|e| ExportError(format!("Serde wire types: {e}")))?;
+    let mut schemas = SchemaConverter::new(wire.specta_types(), true, "#/components/schemas/");
+    let mut doc = json!({
+        "openapi": "3.1.0", "info": {"title": title, "version": version},
+        "paths": {}, "components": {}
+    });
+
+    for info in wire.procedures() {
+        if info.kind == ProcedureKind::Subscription {
+            return Err(ExportError(format!(
+                "{}: SSE subscriptions are unsupported",
+                info.key
+            )));
+        }
+        let input = schemas.schema(&info.input);
+        let responses = responses(&info, &mut schemas);
+        if let Some(reason) = schemas.unsupported() {
+            return Err(ExportError(format!(
+                "{}: unsupported schema: {reason}",
+                info.key
+            )));
+        }
+        let mut headers = Vec::new();
+        let mut security = Vec::new();
+        for header in &info.context_headers {
+            // OpenAPI ignores Authorization in ordinary header parameters.
+            if header.header == "authorization" {
+                doc["components"]["securitySchemes"]["Authorization"] = json!({
+                    "type": "apiKey", "in": "header", "name": "Authorization"
+                });
+                security.push(json!({"Authorization": []}));
+                if !header.required {
+                    security.push(json!({}));
+                }
+            } else {
+                headers.push(json!({
+                    "in": "header", "name": header.header,
+                    "required": header.required, "schema": {"type": "string"}
+                }));
+            }
+        }
+
+        let path = procedure_path(&prefix, &info.key);
+        // Some generators parse operation IDs as URI fragments. Escape the encoded
+        // segment injectively, including the escape marker itself.
+        let id = path[prefix.len() + 1..]
+            .replace('_', "__")
+            .replace('%', "_")
+            .replace('~', "_7E");
+        for method in allowed_methods(info.kind) {
+            let name = method.as_str().to_ascii_lowercase();
+            let mut params = headers.clone();
+            let mut operation = json!({
+                "operationId": format!("{name}.{id}"),
+                "responses": responses, "security": security
+            });
+            match *method {
+                Method::POST => {
+                    let body = post_body(&input, info.kind);
+                    operation["requestBody"] = json!({"required": true, "content": content(body)});
+                }
+                Method::GET => params.push(json!({
+                    "in": "query", "name": "input", "required": true,
+                    "description": "One URL-encoded JSON value. Use null for unit.",
+                    "content": content(input.clone())
+                })),
+                _ => {
+                    return Err(ExportError(format!(
+                        "{}: unsupported method {method}",
+                        info.key
+                    )))
+                }
+            }
+            operation["parameters"] = Value::Array(params);
+            doc["paths"][&path][name] = operation;
+        }
+    }
+
+    let defs = schemas.into_defs();
+    for name in defs.keys() {
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+        {
+            return Err(ExportError(format!(
+                "invalid OpenAPI component name {name:?}"
+            )));
+        }
+    }
+    doc["components"]["schemas"] = json!(defs);
+    Ok(doc)
 }
 
-// The state that is stored into rspc.
-// A map of (method, path) to procedure name.
-#[derive(Default)]
-struct OpenAPIState(HashMap<(&'static str, Cow<'static, str>), String>);
-
-// TODO: Axum should be behind feature flag
-// TODO: Can we decouple webserver from OpenAPI while keeping something maintainable????
-pub fn mount<TCtx, S>(
-    router: Router<TCtx>,
-    // TODO: Make Axum extractors work
-    ctx_fn: impl Fn(&Parts) -> TCtx + Clone + Send + Sync + 'static,
-) -> axum::Router<S>
-where
-    S: Clone + Send + Sync + 'static,
-    TCtx: Send + 'static,
-{
-    let mut r = axum::Router::new();
-
-    // let mut paths: HashMap<_, HashMap<_, _>> = HashMap::new();
-    // if let Some(endpoints) = router.state.get::<OpenAPIState>() {
-    //     for ((method, path), procedure_name) in endpoints.0.iter() {
-    //         let procedure = router
-    //             .into_iter()
-    //             .find(|(k, _)| k.join(".") == *procedure_name)
-    //             // .get(&Cow::Owned(procedure_name.clone()))
-    //             .expect("unreachable: a procedure was registered that doesn't exist")
-    //             .clone();
-    //         let ctx_fn = ctx_fn.clone();
-
-    //         paths
-    //             .entry(path.clone())
-    //             .or_default()
-    //             .insert(method.to_lowercase(), procedure.clone());
-
-    //         r = r.route(
-    //             path,
-    //             match *method {
-    //                 "GET" => {
-    //                     // TODO: By moving `procedure` into the closure we hang onto the types for the duration of the program which is probs undesirable.
-    //                     get(
-    //                         move |parts: Parts, query: Query<HashMap<String, String>>| async move {
-    //                             let ctx = (ctx_fn)(&parts);
-
-    //                             handle_procedure(
-    //                                 ctx,
-    //                                 &mut serde_json::Deserializer::from_str(
-    //                                     query.get("input").map(|v| &**v).unwrap_or("null"),
-    //                                 ),
-    //                                 procedure,
-    //                             )
-    //                             .await
-    //                         },
-    //                     )
-    //                 }
-    //                 "POST" => {
-    //                     // TODO: By moving `procedure` into the closure we hang onto the types for the duration of the program which is probs undesirable.
-    //                     post(move |parts: Parts, body: Bytes| async move {
-    //                         let ctx = (ctx_fn)(&parts);
-
-    //                         handle_procedure(
-    //                             ctx,
-    //                             &mut serde_json::Deserializer::from_slice(&body),
-    //                             procedure,
-    //                         )
-    //                         .await
-    //                     })
-    //                 }
-    //                 "PUT" => {
-    //                     // TODO: By moving `procedure` into the closure we hang onto the types for the duration of the program which is probs undesirable.
-    //                     put(move |parts: Parts, body: Bytes| async move {
-    //                         let ctx = (ctx_fn)(&parts);
-
-    //                         handle_procedure(
-    //                             ctx,
-    //                             &mut serde_json::Deserializer::from_slice(&body),
-    //                             procedure,
-    //                         )
-    //                         .await
-    //                     })
-    //                 }
-    //                 "PATCH" => {
-    //                     // TODO: By moving `procedure` into the closure we hang onto the types for the duration of the program which is probs undesirable.
-    //                     patch(move |parts: Parts, body: Bytes| async move {
-    //                         let ctx = (ctx_fn)(&parts);
-
-    //                         handle_procedure(
-    //                             ctx,
-    //                             &mut serde_json::Deserializer::from_slice(&body),
-    //                             procedure,
-    //                         )
-    //                         .await
-    //                     })
-    //                 }
-    //                 "DELETE" => {
-    //                     // TODO: By moving `procedure` into the closure we hang onto the types for the duration of the program which is probs undesirable.
-    //                     delete(move |parts: Parts, body: Bytes| async move {
-    //                         let ctx = (ctx_fn)(&parts);
-
-    //                         handle_procedure(
-    //                             ctx,
-    //                             &mut serde_json::Deserializer::from_slice(&body),
-    //                             procedure,
-    //                         )
-    //                         .await
-    //                     })
-    //                 }
-    //                 _ => panic!("Unsupported method"),
-    //             },
-    //         );
-    //     }
-    // }
-
-    // let schema = Arc::new(json!({
-    //   "openapi": "3.0.3",
-    //   "info": {
-    //     "title": "rspc OpenAPI",
-    //     "description": "This is a demo of rspc OpenAPI",
-    //     "version": "0.0.0"
-    //   },
-    //   "paths": paths.into_iter()
-    //     .map(|(path, procedures)| {
-    //         let mut methods = HashMap::new();
-    //         for (method, procedure) in procedures {
-    //             methods.insert(method.to_string(), json!({
-    //                 "operationId": procedure.ty().key.to_string(),
-    //                 "responses": {
-    //                     "200": {
-    //                         "description": "Successful operation"
-    //                     }
-    //                 }
-    //             }));
-    //         }
-
-    //         (path, methods)
-    //     })
-    //     .collect::<HashMap<_, _>>()
-    // })); // TODO: Maybe convert to string now cause it will be more efficient to clone
-
-    r.route(
-        // TODO: Allow the user to configure this URL & turn it off
-        "/api/docs",
-        get(|| async { Html(include_str!("swagger.html")) }),
-    )
-    // .route(
-    //     // TODO: Allow the user to configure this URL & turn it off
-    //     "/api/openapi.json",
-    //     get(move || async move { Json((*schema).clone()) }),
-    // )
+fn content(schema: Value) -> Value {
+    json!({ (JSON_CONTENT_TYPE): {"schema": schema} })
 }
 
-// Used for `GET` and `POST` endpoints
-// async fn handle_procedure<'a, 'de, TCtx>(
-//     ctx: TCtx,
-//     input: DynInput<'a, 'de>,
-//     procedure: Procedure2<TCtx>,
-// ) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
-//     let mut stream = procedure.exec(ctx, input).map_err(|err| {
-//         (
-//             StatusCode::INTERNAL_SERVER_ERROR,
-//             Json(json!({
-//                 // TODO: This or not?
-//                 "_rspc_error": err.to_string()
-//             })),
-//         )
-//     })?;
+fn post_body(input: &Value, kind: ProcedureKind) -> Value {
+    let mut body = json!({
+        "type": "object", "required": ["input"], "properties": {"input": input},
+        "additionalProperties": false
+    });
+    if kind == ProcedureKind::Mutation {
+        // The parser accepts offers even when no follow-up reads are enabled.
+        body["properties"]["refresh"] = json!({"type": "array", "items": {
+            "type": "object", "required": ["path", "input"], "additionalProperties": false,
+            "properties": {"path": {"type": "array", "minItems": 1,
+                "items": {"type": "string", "minLength": 1}}, "input": {}}
+        }});
+        for limit in ["maxReads", "timeoutMs"] {
+            body["properties"][limit] = json!({"type": "integer", "minimum": 0});
+            body["dependentRequired"][limit] = json!(["refresh"]);
+        }
+    }
+    body
+}
 
-//     // TODO: Support for streaming
-//     while let Some(value) = stream.next().await {
-//         // TODO: We should probs deserialize into buffer instead of value???
-//         return match value.map(|v| v.serialize(serde_json::value::Serializer)) {
-//             Ok(Ok(value)) => Ok(Json(value)),
-//             Ok(Err(err)) => Err((
-//                 StatusCode::INTERNAL_SERVER_ERROR,
-//                 Json(json!({
-//                     "_rspc_error": err.to_string()
-//                 })),
-//             )),
-//             Err(err) => Err((
-//                 StatusCode::from_u16(err.status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-//                 Json(
-//                     err.serialize(serde_json::value::Serializer)
-//                         .map_err(|err| {
-//                             (
-//                                 StatusCode::INTERNAL_SERVER_ERROR,
-//                                 Json(json!({
-//                                     "_rspc_error": err.to_string()
-//                                 })),
-//                             )
-//                         })?,
-//                 ),
-//             )),
-//         };
-//     }
+fn response(description: &str, schema: Value) -> Value {
+    json!({"description": description, "content": content(schema)})
+}
 
-//     Ok(Json(serde_json::Value::Null))
-// }
+fn envelope(tag: &str, field: &str, value: Value) -> Value {
+    json!({
+        "type": "object", "required": ["type", field],
+        "properties": {"type": {"const": tag}, (field): value}
+    })
+}
+
+fn failure(codes: &[&str]) -> Value {
+    json!({
+        "type": "object", "required": ["type", "code", "message"],
+        "properties": {
+            "type": {"const": "failure"}, "code": {"type": "string", "enum": codes},
+            "message": {"type": "string"}
+        }
+    })
+}
+
+fn responses(info: &ProcedureInfo, schemas: &mut SchemaConverter<'_>) -> Value {
+    let mut ok = envelope("ok", "data", schemas.schema(&info.output));
+    if info.kind == ProcedureKind::Mutation {
+        ok["properties"]["invalidations"] = json!({"type": "array", "items": {
+            "type": "object", "required": ["path"],
+            "properties": {"path": {"type": "array", "items": {"type": "string"}}, "input": {}}
+        }});
+        ok["properties"]["refreshed"] = json!({"type": "array", "items": {
+            "type": "object", "required": ["index", "data"],
+            "properties": {"index": {"type": "integer", "minimum": 0}, "data": {}}
+        }});
+    }
+    let domain = schemas.schema(&info.error);
+    // Status comes from the middleware value. An explicit response overrides 4XX,
+    // so 422 must repeat every dynamic alternative that can land there.
+    let mut dynamic = Vec::new();
+    if let Some(errors) = schemas.alternatives(&info.middleware_errors) {
+        dynamic.push(envelope("middleware_error", "error", errors));
+    }
+    let mut client = dynamic.clone();
+    client.push(failure(&[
+        "BadInput",
+        "NotFound",
+        "MethodNotAllowed",
+        "PayloadTooLarge",
+        "UnsupportedMediaType",
+        "ContextHeader",
+    ]));
+    let mut result = json!({
+        "200": response("Success", ok),
+        "4XX": response("Request or middleware error", json!({"oneOf": client})),
+        "5XX": response("Server failure", failure(&["Internal", "Timeout", "Unavailable"]))
+    });
+    if domain != false {
+        dynamic.push(envelope("error", "error", domain));
+        if !info.context_headers.is_empty() {
+            dynamic.push(failure(&["ContextHeader"]));
+        }
+        result["422"] = response(
+            "Domain, middleware or context error",
+            json!({"oneOf": dynamic}),
+        );
+    }
+    result
+}

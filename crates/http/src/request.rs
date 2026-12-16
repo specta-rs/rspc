@@ -297,6 +297,30 @@ pub fn normalize_prefix(prefix: &str) -> String {
     }
 }
 
+/// Build the single encoded path segment accepted by [`lookup_procedure`] for a router key.
+pub fn procedure_path(prefix: &str, key: &str) -> String {
+    const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'.')
+        .remove(b'_')
+        .remove(b'~');
+    format!(
+        "{}/{}",
+        normalize_prefix(prefix),
+        percent_encoding::utf8_percent_encode(key, SEGMENT)
+    )
+}
+
+/// Methods accepted by [`evaluate_head`] for this kind (HTTP-03).
+pub fn allowed_methods(kind: ProcedureKind) -> &'static [Method] {
+    const READ: &[Method] = &[Method::GET, Method::POST];
+    const WRITE: &[Method] = &[Method::POST];
+    match kind {
+        ProcedureKind::Query | ProcedureKind::Subscription => READ,
+        ProcedureKind::Mutation => WRITE,
+    }
+}
+
 /// Match a raw undecoded request path against `prefix` and `procedures` (`HTTP-01`, `HTTP-02`).
 ///
 /// `prefix` should already be normalized via [`normalize_prefix`].
@@ -348,14 +372,7 @@ pub fn evaluate_head<'a, TCtx>(
     let kind = procedure.kind();
 
     // ORD-01 step 2 / HTTP-03 / HTTP-04 / HTTP-05: enforce permitted methods for the kind.
-    let allowed = match kind {
-        ProcedureKind::Query | ProcedureKind::Subscription => {
-            matches!(parts.method, Method::GET | Method::POST)
-        }
-        ProcedureKind::Mutation => parts.method == Method::POST,
-    };
-
-    if !allowed {
+    if !allowed_methods(kind).contains(&parts.method) {
         return HeadDecision::Respond(method_not_allowed_response(is_head, kind));
     }
 

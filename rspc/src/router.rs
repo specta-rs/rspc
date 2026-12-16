@@ -445,10 +445,13 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
                 .collect();
             let (input, output, error) = (p.signature)(&mut types);
             let ty = ProcedureType {
-                #[cfg(feature = "typescript")]
                 single_flight: policy.single_flight == Some(true),
-                #[cfg(feature = "typescript")]
                 invalidates: p.invalidates,
+                invalidates_all: p
+                    .families
+                    .iter()
+                    .map(|(id, _, _)| targets[id].path.clone())
+                    .collect(),
                 kind: p.kind,
                 location: p.location,
                 input,
