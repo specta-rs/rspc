@@ -12,7 +12,7 @@ export type Todo = {
 export type Procedures = {
 	todos: {
 		complete: { kind: "mutation", input: number, output: null, error: string },
-		create: { kind: "mutation", input: null, output: Created, error: string, createdDetail: Procedures["todos"]["get"] },
+		create: { kind: "mutation", input: null, output: Created, error: string, createdDetail: Procedures["todos"]["get"], createdDetailPath: ["todos","get"] },
 		get: { kind: "query", input: number, output: Todo, error: string },
 		list: { kind: "query", input: boolean, output: Todo[], error: string },
 	},

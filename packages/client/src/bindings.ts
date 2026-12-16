@@ -36,7 +36,7 @@ export function contextResolver(
 			bind(bindings: Bindings) {
 				if (!metadata) {
 					throw new TypeError(
-						"withContext requires generated procedureContext. Pass ...rpc to createClient().",
+						"withContext requires generated procedureContext. Pass ...rpc or manifest to createClient().",
 					);
 				}
 				const next: Providers = Object.assign(Object.create(null), bound);

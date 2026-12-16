@@ -5,6 +5,7 @@ import {
 } from "./bindings";
 import {
 	codecAt,
+	type DecodedProcedures,
 	decode,
 	decodeError,
 	failedSubscription,
@@ -49,6 +50,7 @@ import type {
 } from "./types";
 
 export {
+	type DecodedProcedures,
 	type ProcedureCodec,
 	type ProcedureCodecs,
 	u64,
@@ -238,33 +240,36 @@ export function withContext<
 	>;
 }
 
-export type ClientOptions<P extends Procedures = Procedures> =
-	| {
-			transport: Transport;
-			codecs?: ProcedureCodecs<P>;
-			manifest: OperationManifest<P>;
-			procedureContext?: never;
-			contextHeaders?: never;
-			singleFlight?: never;
-	  }
-	| ({
-			manifest?: never;
-			procedureContext?: ProcedureContext;
-			transport: Transport;
-			codecs?: ProcedureCodecs<P>;
-			/** Generated server eligibility metadata. Automatic refreshes require adapter opt-in. */
-			singleFlight?: SingleFlight;
-	  } & ([RouterContextKeys<P>] extends [never]
-			? {
-					contextHeaders?: Readonly<Record<string, string>> | undefined;
-				}
-			: {
-					/**
-					 * Mapping from context header key to HTTP header name.
-					 * Import `contextHeaders` from your generated bindings file.
-					 */
-					contextHeaders: Readonly<Record<RouterContextKeys<P>, string>>;
-				}));
+export type ClientOptions<
+	P extends Procedures = Procedures,
+	C extends ProcedureCodecs<P> | undefined = undefined,
+> = { codecs?: C } & (C extends undefined ? unknown : { codecs: C }) &
+	(
+		| {
+				transport: Transport;
+				manifest: OperationManifest<P>;
+				procedureContext?: never;
+				contextHeaders?: never;
+				singleFlight?: never;
+		  }
+		| ({
+				manifest?: never;
+				procedureContext?: ProcedureContext;
+				transport: Transport;
+				/** Generated server eligibility metadata. Automatic refreshes require adapter opt-in. */
+				singleFlight?: SingleFlight;
+		  } & ([RouterContextKeys<P>] extends [never]
+				? {
+						contextHeaders?: Readonly<Record<string, string>> | undefined;
+					}
+				: {
+						/**
+						 * Mapping from context header key to HTTP header name.
+						 * Import `contextHeaders` from your generated bindings file.
+						 */
+						contextHeaders: Readonly<Record<RouterContextKeys<P>, string>>;
+					}))
+	);
 
 interface ProxyCallbackOptions {
 	path: readonly string[];
@@ -370,9 +375,10 @@ export function clientRuntime(client: object): ClientRuntime {
 	return state;
 }
 
-export function createClient<P extends Procedures>(
-	options: ClientOptions<P>,
-): Client<P> {
+export function createClient<
+	P extends Procedures,
+	const C extends ProcedureCodecs<NoInfer<P>> | undefined = undefined,
+>(options: ClientOptions<P, C>): Client<DecodedProcedures<P, C>> {
 	const { transport, codecs } = options;
 	const forward = <T extends CallOptions>(opts?: T) =>
 		contextHeaders !== undefined ? { ...opts, contextHeaders } : opts;
@@ -383,7 +389,7 @@ export function createClient<P extends Procedures>(
 	const root = view(contextResolver(procedureContext, contextHeaders));
 	return root;
 
-	function view(context: ContextResolver): Client<P> {
+	function view(context: ContextResolver): Client<DecodedProcedures<P, C>> {
 		const descriptors = new WeakSet<RefreshRequest>();
 		const state: ClientRuntime = {
 			operation: compiled?.operation,
@@ -534,42 +540,48 @@ export function createClient<P extends Procedures>(
 			}
 		}
 
-		const proxy = createProceduresProxy<Client<P>>(({ args, path }) => {
-			const method = path[path.length - 1];
-			if (!isClientMethod(method) || path.length < 2) {
-				throw new Error(`Invalid rspc client call at path "${path.join(".")}"`);
-			}
-			const target = path.slice(0, -1);
-			const [input, options] = args as [unknown, MutationCallOptions?];
-			if (method === "at") {
-				state.operation?.(target, "query");
-				const request = Object.freeze({
-					path: Object.freeze(target),
-					input: state.encodeInput(target, input),
-				});
-				descriptors.add(request);
-				return request;
-			}
-			if (method === "execute") return execute(target, input, options);
-			if (method === "outcome") return outcome(target, input, options);
-			const opts = resolve(target, options);
-			if (method === "mutate")
-				return state
-					.mutation(target, input, opts)
-					.then((result) => result.data);
-			let wire: unknown;
-			try {
-				wire = opts?.signal?.aborted ? input : state.encodeInput(target, input);
-			} catch (error) {
-				if (method === "iterate") throw error;
-				return method === "query"
-					? Promise.reject(error)
-					: failedSubscription(opts, error);
-			}
-			if (method === "query") return state.query(target, wire, opts);
-			if (method === "iterate") return state.iterate(target, wire, opts);
-			return state.subscription(target, wire, opts);
-		});
+		const proxy = createProceduresProxy<Client<DecodedProcedures<P, C>>>(
+			({ args, path }) => {
+				const method = path[path.length - 1];
+				if (!isClientMethod(method) || path.length < 2) {
+					throw new Error(
+						`Invalid rspc client call at path "${path.join(".")}"`,
+					);
+				}
+				const target = path.slice(0, -1);
+				const [input, options] = args as [unknown, MutationCallOptions?];
+				if (method === "at") {
+					state.operation?.(target, "query");
+					const request = Object.freeze({
+						path: Object.freeze(target),
+						input: state.encodeInput(target, input),
+					});
+					descriptors.add(request);
+					return request;
+				}
+				if (method === "execute") return execute(target, input, options);
+				if (method === "outcome") return outcome(target, input, options);
+				const opts = resolve(target, options);
+				if (method === "mutate")
+					return state
+						.mutation(target, input, opts)
+						.then((result) => result.data);
+				let wire: unknown;
+				try {
+					wire = opts?.signal?.aborted
+						? input
+						: state.encodeInput(target, input);
+				} catch (error) {
+					if (method === "iterate") throw error;
+					return method === "query"
+						? Promise.reject(error)
+						: failedSubscription(opts, error);
+				}
+				if (method === "query") return state.query(target, wire, opts);
+				if (method === "iterate") return state.iterate(target, wire, opts);
+				return state.subscription(target, wire, opts);
+			},
+		);
 		return new Proxy(proxy, {
 			get(target, key) {
 				return key === runtime ? state : Reflect.get(target, key);

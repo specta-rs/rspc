@@ -602,6 +602,7 @@ fn generate_bindings(
                         for segment in path {
                             *out += &format!("[{}]", json!(segment));
                         }
+                        *out += &format!(", createdDetailPath: {}", json!(path));
                     }
 
                     if !procedure_type.context_headers.is_empty() {

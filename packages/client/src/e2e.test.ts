@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, expectTypeOf, it } from "vitest";
 import {
 	type AppError,
 	type AuthError,
@@ -37,16 +37,20 @@ async function expectStreamDropped(
 
 describe("E2E: @rspc/client against real rspc-axum server", () => {
 	it("round trips canonical wide IDs through Serde, exact hints and optional reads", async () => {
-		type Id<K> = { kind: K; input: bigint; output: bigint; error: never };
+		type Id<K> = { kind: K; input: string; output: string; error: never };
 		type Routes = {
 			wide: {
 				get: Id<"query">;
-				write: Id<"mutation"> & { createdDetail: Id<"query"> };
+				write: Id<"mutation"> & {
+					createdDetail: Id<"query">;
+					createdDetailPath: ["wide", "get"];
+				};
 			};
 		};
 		const transport = httpTransport({ url: server.url });
 		const id = { input: u64, output: u64 };
-		const { wide } = createClient<Routes>({
+		const codecs = { wide: { get: id, write: id } };
+		const { wide } = createClient<Routes, typeof codecs>({
 			transport,
 			manifest: {
 				schemaVersion: 1,
@@ -61,7 +65,7 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
 					},
 				],
 			},
-			codecs: { wide: { get: id, write: id } },
+			codecs,
 		});
 		for (const value of [0n, 9007199254740993n, 18446744073709551615n]) {
 			expect(await wide.get.query(value)).toBe(value);
@@ -72,9 +76,15 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
 				invalidations: [{ path: ["wide", "get"], input: String(value) }],
 				refreshed: [value],
 			});
-			expect(
-				await wide.write.outcome(value, { refresh: ["createdDetail"] }),
-			).toMatchObject({
+			const outcome = await wide.write.outcome(value, {
+				refresh: ["createdDetail"],
+			});
+			if (outcome.write === "acknowledged") {
+				expectTypeOf(outcome.result.refreshed[0]).toEqualTypeOf<
+					{ input: bigint; data: bigint } | undefined
+				>();
+			}
+			expect(outcome).toMatchObject({
 				write: "acknowledged",
 				result: { data: value, refreshed: [{ input: value, data: value }] },
 			});
@@ -90,6 +100,7 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
 			"1e2",
 			"18446744073709551616",
 		]) {
+			// @ts-expect-error exercise non-string values from an untrusted response
 			expect(() => u64.decode(invalid)).toThrow();
 			await expect(
 				transport.query(["wide", "get"], invalid),
