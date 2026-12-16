@@ -11,7 +11,7 @@ pub(crate) enum TypesOrType {
     Types(BTreeMap<Cow<'static, str>, TypesOrType>),
 }
 
-/// Introspection metadata for a single procedure registered on a built [`crate::Router`].
+/// Introspection metadata for a single procedure in a compiled [`crate::Router`].
 #[derive(Clone, Debug)]
 pub struct ProcedureInfo {
     /// Full dot-joined procedure key (e.g. `"users.get"`).
@@ -32,6 +32,8 @@ pub struct ProcedureInfo {
     pub location: Location<'static>,
 }
 
+/// Compiled procedure signatures and named types, available before setup via
+/// [`crate::RouterPlan::contract`]. Exporters apply their own formatting and validation.
 pub struct Types {
     pub(crate) types: SpectaTypes,
     pub(crate) procedures: BTreeMap<Cow<'static, str>, TypesOrType>,

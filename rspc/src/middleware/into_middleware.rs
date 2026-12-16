@@ -1,7 +1,6 @@
-use super::{error_type, CallHandler, Layer, MiddlewareErrorTypeFn, Root, Transform};
-use crate::{context_header::FromContextHeader, procedure::SetupHook, Error, Extension};
+use super::{error_type, CallHandler, Layer, MiddlewareErrorTypeFn, Transform};
+use crate::{context_header::FromContextHeader, procedure::SetupHook, Extension, Failure};
 use rspc_procedure::RegisteredContextHeader;
-use std::sync::Arc;
 
 #[derive(Default)]
 pub struct LayerMeta {
@@ -37,7 +36,7 @@ where
     R: Send + 'static,
     N: Send + 'static,
     H: FromContextHeader,
-    E: Error + Send,
+    E: Failure + Send,
 {
     type TNextCtx = N;
     type I = I;
@@ -49,16 +48,11 @@ where
             meta.headers.insert(0, header);
         }
         meta.errors.insert(0, error_type::<E>);
-        let layer = self.compile();
-        Arc::new(move |ctx, input, meta, parsed| {
-            Root::Direct(ctx)
-                .wrap(layer.clone())
-                .call(&next, input, meta, parsed)
-        })
+        self.compile_procedure(next)
     }
 }
 
-impl<C, A, I, O, R, N, J, S, E: Error> IntoMiddleware<C, A, I, O, R>
+impl<C, A, I, O, R, N, J, S, E: Failure> IntoMiddleware<C, A, I, O, R>
     for Transform<C, I, R, N, J, S, E>
 {
     type TNextCtx = N;

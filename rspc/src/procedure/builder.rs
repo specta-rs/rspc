@@ -2,7 +2,7 @@ use std::{fmt, future::Future, marker::PhantomData, time::Duration};
 
 use crate::{
     middleware::{CallHandler, IntoMiddleware, LayerMeta},
-    Error, Procedure,
+    Failure, Procedure,
 };
 
 use super::{ErasedProcedure, ProcedureKind, ProcedureMeta, ResolverOutput};
@@ -30,7 +30,7 @@ impl<BaseCtx, E, C, BaseInput, I, BaseOutput, O> fmt::Debug
 impl<BaseCtx, C, E, BaseInput, I, BaseOutput, O>
     ProcedureBuilder<E, BaseCtx, C, BaseInput, I, BaseOutput, O>
 where
-    E: Error,
+    E: Failure,
     BaseCtx: 'static,
     C: 'static,
     I: 'static,
@@ -52,7 +52,7 @@ where
         }
     }
 
-    /// Registers a hook which is run when the router is built, before this procedure is called.
+    /// Register a hook that runs during [`crate::RouterPlan::bind`] or [`crate::Router::build`].
     ///
     /// It runs after every router-level setup hook (see [`crate::Router::setup`]) and receives a
     /// [`ProcedureMeta`] containing the procedure's full flattened key, e.g. `"users.get"` for a
@@ -150,7 +150,7 @@ where
 impl<BaseCtx, C, E, BaseInput, I, BaseOutput, O, S>
     ProcedureBuilder<E, BaseCtx, C, BaseInput, I, BaseOutput, crate::Stream<S>>
 where
-    E: Error,
+    E: Failure,
     BaseCtx: 'static,
     C: 'static,
     I: 'static,

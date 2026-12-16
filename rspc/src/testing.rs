@@ -6,6 +6,7 @@
 
 use std::{
     fmt,
+    marker::PhantomData,
     panic::{catch_unwind, AssertUnwindSafe},
 };
 
@@ -101,6 +102,55 @@ impl HeaderLookup for SliceHeaderLookup<'_> {
 
 impl<E: fmt::Debug> std::error::Error for TestError<E> {}
 
+/// A subscription driven by the test. Dropping the handle cancels the call.
+#[must_use = "subscriptions only make progress when polled"]
+pub struct TestSubscription<O, E> {
+    started: Option<Started>,
+    marker: PhantomData<fn() -> (O, E)>,
+}
+
+impl<O, E> fmt::Debug for TestSubscription<O, E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestSubscription")
+            .field("closed", &self.started.is_none())
+            .finish()
+    }
+}
+
+impl<O: DeserializeOwned, E: DeserializeOwned> TestSubscription<O, E> {
+    /// Read one item. After EOF or the first error, further reads return `None`.
+    /// Dropping a pending read leaves the subscription open.
+    pub async fn next(&mut self) -> Option<Result<O, TestError<E>>> {
+        let frame = self.started.as_mut()?.call.next_frame().await?;
+        if frame.outcome == Outcome::Done {
+            self.started = None;
+            return None;
+        }
+        let item = decode(&frame);
+        if item.is_err() {
+            // A local decoding failure can leave the producer open.
+            self.started = None;
+        }
+        Some(item)
+    }
+
+    /// Collect the remaining items of a finite subscription.
+    pub async fn collect(self) -> Result<Vec<O>, TestError<E>> {
+        self.collect_up_to(usize::MAX).await
+    }
+
+    /// Collect at most `limit` more items, then cancel without polling again.
+    /// A zero limit never polls the producer.
+    pub async fn collect_up_to(mut self, limit: usize) -> Result<Vec<O>, TestError<E>> {
+        let mut items = Vec::new();
+        while items.len() < limit {
+            let Some(item) = self.next().await else { break };
+            items.push(item?);
+        }
+        Ok(items)
+    }
+}
+
 /// In-process, runtime-agnostic test caller for an rspc [`Router`] or built [`Procedures`].
 pub struct TestCaller<TCtx> {
     procedures: Procedures<TCtx>,
@@ -112,6 +162,37 @@ impl<TCtx> Clone for TestCaller<TCtx> {
             procedures: self.procedures.clone(),
         }
     }
+}
+
+// Keep the typed and path-based APIs identical for both unary kinds.
+macro_rules! unary_caller {
+    ($call:ident, $kind:ident, $variant:ident, $by_key:ident, $with_headers:ident) => {
+        #[doc = concat!("Execute a registered ", stringify!($call), " through its middleware pipeline.")]
+        pub async fn $call<T: ProcedureTarget<$kind, M>, M>(
+            &self, ctx: TCtx, target: T, input: T::Input,
+        ) -> Result<T::Output, TestError<T::Error>>
+        where
+            T::Input: Serialize,
+            T::Output: DeserializeOwned,
+            T::Error: DeserializeOwned,
+        {
+            self.call(ctx, target.into_ref().at(input)).await
+        }
+
+        #[doc = concat!("Call a ", stringify!($call), " by path, including anonymous handlers and malformed inputs.")]
+        pub async fn $by_key<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+            &self, ctx: TCtx, key: &str, input: &I,
+        ) -> Result<O, TestError<E>> {
+            self.call_unary(ctx, ProcedureKind::$variant, key, input, &[]).await
+        }
+
+        #[doc = concat!("Execute a ", stringify!($call), " with explicit HTTP headers.")]
+        pub async fn $with_headers<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+            &self, ctx: TCtx, key: &str, input: &I, headers: &[(&str, &str)],
+        ) -> Result<O, TestError<E>> {
+            self.call_unary(ctx, ProcedureKind::$variant, key, input, headers).await
+        }
+    };
 }
 
 impl<TCtx> TestCaller<TCtx> {
@@ -185,45 +266,45 @@ impl<TCtx> TestCaller<TCtx> {
             .ok_or_else(|| TestError::NotFound(procedure.name.to_owned()))
     }
 
+    /// Check registration, headers and input immediately. Async middleware and
+    /// resolver setup run on the first [`TestSubscription::next`] call.
+    pub fn subscribe<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+        &self,
+        ctx: TCtx,
+        call: Call<SubscriptionKind, I, O, E>,
+    ) -> Result<TestSubscription<O, E>, TestError<E>> {
+        self.subscribe_with_headers(ctx, call, &[])
+    }
+
+    /// Like [Self::subscribe], with explicit headers for the context pipeline.
+    pub fn subscribe_with_headers<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+        &self,
+        ctx: TCtx,
+        call: Call<SubscriptionKind, I, O, E>,
+        headers: &[(&str, &str)],
+    ) -> Result<TestSubscription<O, E>, TestError<E>> {
+        let key = self.registered_key(call.procedure)?;
+        self.start_subscription(ctx, key, &call.input, headers)
+    }
+
     /// Collect all items of a finite registered subscription.
+    /// For an open-ended stream, use [Self::subscribe] and [TestSubscription::collect_up_to].
     pub async fn collect<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
         call: Call<SubscriptionKind, I, O, E>,
     ) -> Result<Vec<O>, TestError<E>> {
-        let key = self.registered_key(call.procedure)?;
-        self.subscription_by_key(ctx, key, &call.input).await
+        self.subscribe(ctx, call)?.collect().await
     }
 
-    /// Execute a registered query through its middleware pipeline.
-    pub async fn query<T: ProcedureTarget<QueryKind, M>, M>(
-        &self,
-        ctx: TCtx,
-        target: T,
-        input: T::Input,
-    ) -> Result<T::Output, TestError<T::Error>>
-    where
-        T::Input: Serialize,
-        T::Output: DeserializeOwned,
-        T::Error: DeserializeOwned,
-    {
-        self.call(ctx, target.into_ref().at(input)).await
-    }
-
-    /// Execute a registered mutation through its middleware pipeline.
-    pub async fn mutation<T: ProcedureTarget<MutationKind, M>, M>(
-        &self,
-        ctx: TCtx,
-        target: T,
-        input: T::Input,
-    ) -> Result<T::Output, TestError<T::Error>>
-    where
-        T::Input: Serialize,
-        T::Output: DeserializeOwned,
-        T::Error: DeserializeOwned,
-    {
-        self.call(ctx, target.into_ref().at(input)).await
-    }
+    unary_caller!(query, QueryKind, Query, query_by_key, query_with_headers);
+    unary_caller!(
+        mutation,
+        MutationKind,
+        Mutation,
+        mutation_by_key,
+        mutation_with_headers
+    );
 
     /// Execute a registered subscription through its middleware pipeline.
     pub async fn subscription<T: ProcedureTarget<SubscriptionKind, M>, M>(
@@ -238,52 +319,6 @@ impl<TCtx> TestCaller<TCtx> {
         T::Error: DeserializeOwned,
     {
         self.collect(ctx, target.into_ref().at(input)).await
-    }
-
-    /// Call a query by path, including anonymous handlers and malformed inputs.
-    pub async fn query_by_key<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
-        &self,
-        ctx: TCtx,
-        key: &str,
-        input: &I,
-    ) -> Result<O, TestError<E>> {
-        self.call_unary(ctx, ProcedureKind::Query, key, input, &[])
-            .await
-    }
-
-    /// Execute a `query` procedure with explicit HTTP headers (for testing [`crate::ContextHeader`]).
-    pub async fn query_with_headers<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
-        &self,
-        ctx: TCtx,
-        key: &str,
-        input: &I,
-        headers: &[(&str, &str)],
-    ) -> Result<O, TestError<E>> {
-        self.call_unary(ctx, ProcedureKind::Query, key, input, headers)
-            .await
-    }
-
-    /// Execute a `mutation` procedure with typed JSON-roundtripped input, output, and domain error.
-    pub async fn mutation_by_key<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
-        &self,
-        ctx: TCtx,
-        key: &str,
-        input: &I,
-    ) -> Result<O, TestError<E>> {
-        self.call_unary(ctx, ProcedureKind::Mutation, key, input, &[])
-            .await
-    }
-
-    /// Execute a `mutation` procedure with explicit HTTP headers (for testing [`crate::ContextHeader`]).
-    pub async fn mutation_with_headers<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
-        &self,
-        ctx: TCtx,
-        key: &str,
-        input: &I,
-        headers: &[(&str, &str)],
-    ) -> Result<O, TestError<E>> {
-        self.call_unary(ctx, ProcedureKind::Mutation, key, input, headers)
-            .await
     }
 
     /// Execute a `subscription` procedure and collect every `ok` item until clean end-of-stream
@@ -309,15 +344,23 @@ impl<TCtx> TestCaller<TCtx> {
         input: &I,
         headers: &[(&str, &str)],
     ) -> Result<Vec<O>, TestError<E>> {
-        let mut started = self.start_call(ctx, ProcedureKind::Subscription, key, input, headers)?;
-        let mut items = Vec::new();
-        while let Some(frame) = started.call.next_frame().await {
-            if frame.outcome == Outcome::Done {
-                break;
-            }
-            items.push(decode(&frame)?);
-        }
-        Ok(items)
+        self.start_subscription(ctx, key, input, headers)?
+            .collect()
+            .await
+    }
+
+    fn start_subscription<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+        &self,
+        ctx: TCtx,
+        key: &str,
+        input: &I,
+        headers: &[(&str, &str)],
+    ) -> Result<TestSubscription<O, E>, TestError<E>> {
+        let started = self.start_call(ctx, ProcedureKind::Subscription, key, input, headers)?;
+        Ok(TestSubscription {
+            started: Some(started),
+            marker: PhantomData,
+        })
     }
 
     async fn call_unary<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
@@ -365,10 +408,16 @@ impl<TCtx> TestCaller<TCtx> {
             .map_err(|_| TestError::BadInput("test input serializer panicked".into()))?
             .map_err(|err| TestError::BadInput(err.to_string()))?;
         let mut de = serde_json::Deserializer::from_str(&input_json);
-        let stream = procedure.exec_with_deserializer_and_context(ctx, &mut de, parsed_ctx);
+        let mut stream = procedure.exec_with_deserializer_and_context(ctx, &mut de, parsed_ctx);
         let limit = policy
             .response_limit
             .unwrap_or(Some(rspc_protocol::DEFAULT_RESPONSE_LIMIT));
+        // Reject synchronous setup failures without polling for the first event.
+        if expected_kind == ProcedureKind::Subscription {
+            if let Some(err) = stream.take_immediate_error() {
+                decode::<(), TError>(&Frame::error(err, limit))?;
+            }
+        }
         Ok(Started {
             call: ProtocolCall::new(stream, expected_kind, limit),
             timeout: policy.timeout.flatten(),

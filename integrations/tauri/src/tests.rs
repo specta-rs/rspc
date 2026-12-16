@@ -4,18 +4,38 @@ use axum::{
     body::{to_bytes, Body},
     http::Request as HttpRequest,
 };
-use rspc::{middleware::Layer, mutation, Procedure, Router, TestCaller, TestError};
+use rspc::{middleware::Layer, mutation, Fault, Procedure, Router, TestCaller, TestError};
 use serde_json::{json, Value};
 use std::sync::mpsc;
 use tauri::test::mock_app;
 use tower::ServiceExt;
 
+// An explicit private status must survive the default middleware status of 422.
 #[derive(specta::Type)]
 struct Private;
 impl rspc::Error for Private {
     fn into_procedure_error(self) -> rspc::ProcedureError {
-        rspc::ResolverError::internal(std::io::Error::other("private cause")).into()
+        rspc::ResolverError::new(
+            "hidden payload",
+            Some(std::io::Error::other("private cause")),
+        )
+        .with_status(500)
+        .into()
     }
+}
+
+fn private_failure<T>() -> Result<T, Fault<String>> {
+    Err(rspc::internal(std::io::Error::other("private cause")).into())
+}
+
+async fn private(_: ()) -> Result<(), Fault<String>> {
+    private_failure()
+}
+
+async fn private_stream(
+    _: (),
+) -> Result<impl futures_util::Stream<Item = Result<u32, Fault<String>>>, Fault<String>> {
+    Ok(futures_util::stream::iter([private_failure(), Ok(8)]))
 }
 
 async fn get(_: ()) -> Result<u32, String> {
@@ -29,16 +49,18 @@ async fn write(_: ()) -> Result<(), String> {
 fn same_router_over_axum_tauri_and_test_caller() {
     let (procedures, _) = Router::<()>::new()
         .query("get", get)
-        .query("private", |_: ()| async { Err::<(), _>(Private) })
+        .query("private", private)
         .procedure(
             "privateMiddleware",
-            rspc::query(|_: ()| async { Ok::<_, String>(7) }).with(
-                Layer::<(), (), (), Private>::map(|_, _| async { Err(Private) }),
-            ),
+            rspc::query(|_: ()| async { Ok::<_, String>(7) })
+                .with(Layer::map(|_, ()| async { private_failure() })),
         )
-        .subscription("privateStream", |_: ()| async {
-            Ok::<_, Private>(futures_util::stream::iter([Err::<u32, _>(Private), Ok(8)]))
-        })
+        .procedure(
+            "explicit500",
+            rspc::query(|_: ()| async { Ok::<_, String>(7) })
+                .with(Layer::map(|_, ()| async { Err(Private) })),
+        )
+        .subscription("privateStream", private_stream)
         .procedure("write", mutation(write).invalidates_all(get))
         .procedure(
             "badInput",
@@ -141,9 +163,13 @@ fn same_router_over_axum_tauri_and_test_caller() {
         json!([{"path":["get"]}])
     );
     let internal = ipc("boom", "query");
-    assert_eq!(internal[0]["status"], 500);
-    assert_eq!(internal[0]["envelope"]["code"], "Internal");
-    for key in ["private", "privateMiddleware"] {
+    assert_eq!(
+        internal,
+        [json!({"status":500,"envelope":{
+            "type":"failure","code":"Internal","message":"internal server error"
+        }})]
+    );
+    for key in ["private", "privateMiddleware", "explicit500"] {
         assert_eq!(ipc(key, "query"), internal);
         assert_eq!(request(key), request("boom"));
         assert!(matches!(
@@ -151,6 +177,10 @@ fn same_router_over_axum_tauri_and_test_caller() {
             Err(TestError::Internal(diagnostic)) if diagnostic.contains("private cause")
         ));
     }
+    assert!(matches!(
+        tauri::async_runtime::block_on(caller.subscription((), private_stream, ())),
+        Err(TestError::Internal(diagnostic)) if diagnostic.contains("private cause")
+    ));
     assert_eq!(ipc("privateStream", "subscription"), internal);
     let (_, body) = request("privateStream");
     let frames: Vec<Value> = body

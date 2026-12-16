@@ -31,7 +31,7 @@ pub mod testing;
 mod types;
 
 pub use context_header::{ContextHeader, ContextHeaderError, FromContextHeader};
-pub use error::Error;
+pub use error::{internal, Error, Failure, Fault, Internal};
 pub use extension::Extension;
 pub use handler::{mutation, query, subscription, ProcedureTarget, Route};
 pub use invalidation::{InvalidationError, Invalidator};
@@ -45,9 +45,9 @@ pub use reference::{
     Call, Mutation, MutationKind, ProcedureExt, ProcedureRef, Query, QueryKind, Subscription,
     SubscriptionKind, Unary,
 };
-pub use router::{LayeredRouter, Router, RouterBuildError};
+pub use router::{LayeredRouter, Prefix, Router, RouterBuildError, RouterPlan};
 pub use stream::Stream;
-pub use testing::{TestCaller, TestError};
+pub use testing::{TestCaller, TestError, TestSubscription};
 pub use types::{ProcedureInfo, Types};
 
 // We only re-export types that are useful for a general user.

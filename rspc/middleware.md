@@ -2,12 +2,13 @@
 
 ## Reusing layers
 
-A function returning `Router<Request, User>` creates a fresh router that
-accepts a `Request` and supplies a `User` to each handler. Use `Router<Request>`
-when the context stays the same. Add middleware with `.then` in request order.
+Return [`Prefix<Request, User>`](crate::Prefix) from a function to reuse
+middleware. It accepts a `Request` and supplies a `User` to the next layer
+or handler. Use `Prefix<Request>` when the context stays the same.
+Add layers with `.then` in request order.
 
 ```rust
-use rspc::Router;
+use rspc::{Prefix, Router};
 
 struct Request { user_id: Option<u32> }
 struct User(u32);
@@ -21,19 +22,32 @@ async fn require_admin(user: User) -> Result<Admin, String> {
     if user.0 == 1 { Ok(Admin(user.0)) } else { Err("admin required".to_owned()) }
 }
 
-fn authed() -> Router<Request, User> {
-    Router::new().then(signed_in)
+fn authed() -> Prefix<Request, User> {
+    Prefix::new().then(signed_in)
 }
 
-fn admin() -> Router<Request, Admin> {
+fn admin() -> Prefix<Request, Admin> {
     authed().then(require_admin)
 }
 
 async fn me(user: User) -> Result<u32, String> { Ok(user.0) }
 async fn audit(admin: Admin) -> Result<u32, String> { Ok(admin.0) }
 
+fn billing() -> Router<User> {
+    async fn invoices(_: User) -> Result<Vec<u32>, String> { Ok(vec![]) }
+    Router::new().query("invoices", invoices)
+}
+
+fn users(include_billing: bool) -> Router<Request, User> {
+    let mut group = authed().query("me", me);
+    if include_billing {
+        group = group.merge(billing());
+    }
+    group
+}
+
 let (procedures, types) = Router::new()
-    .merge(authed().query("me", me))
+    .merge(users(true))
     .nest("admin", admin().query("audit", audit))
     .build().unwrap();
 ```
@@ -49,26 +63,38 @@ a [`Layer`] to `.then`. Each procedure gets its own layer during registration.
 To share runtime state, capture an `Arc` in a factory such as
 `.then(move || rate_limit(limiter.clone()))`.
 
-Each call to a router function creates its own group. Any `.setup(...)`
-hook runs once per mounted group, and each group gets its own
-`.max_concurrent_mutations(...)` limit. Set these on the common parent
-to share them across groups.
+## From prefix to router
 
-Set group defaults such as `.timeout(Some(limit))` in the function or
-on the returned router. To override one timeout, use
-`.procedure("me", query(me).timeout(None))`. To protect an existing
-`Router<User>`, use `authed().nest("billing", billing())` or
-`authed().merge(billing())`. Handler and factory references still work
-in tests and invalidations across context changes. A module returning
-`Router<Request, User>` can keep adding user handlers. To return a plain
-`Router<Request>` with public siblings, use `Router::new().merge(group)`.
+The first `.query`, `.mutation`, `.subscription`, `.register`, `.procedure`,
+`.nest` or `.merge` returns a [`Router<Request, User>`](crate::Router).
+Further registrations keep the same type, so both branches of `users`
+can return the group. To start with no routes, use `authed().router()`.
+A child such as `billing()` accepts the inner `User`. Mount the resulting
+group on `Router::new()` to add public siblings that accept `Request`.
+Handler and factory references still work in tests and invalidations
+across context changes.
 
-Call `.then` before mounting procedures. A late `.then` would skip existing
-procedures, so [`crate::Router::build`] reports [`crate::RouterBuildError::LateLayer`].
-To wrap a completed group, use [`crate::Router::with`]. Its
-[`crate::LayeredRouter`] accepts further layers, policies and setup hooks.
-Rust rejects further registrations on that group, even when the layer
-preserves the context type.
+Configure setup and policies on the router. For example,
+`authed().query("me", me).timeout(Some(limit))` sets a group default.
+Use `.procedure("me", query(me).timeout(None))` to override one route.
+Each group has its own `.setup(...)` hooks and `.max_concurrent_mutations(...)`
+limit. Set them on the common parent to share them across groups.
+A layer factory can still attach per-procedure setup.
+
+### Migrating router functions
+
+Change `Router::new().then(...)` to `Prefix::new().then(...)` and change
+the return type of helpers that only compose middleware from `Router<C, I>`
+to `Prefix<C, I>`. The two context types suffice regardless of chain depth.
+Helpers that mount routes keep their `Router` return types. Move any group
+options after the first registration or insert `.router()` before them.
+
+Rust now reports `E0599` at a late `.then` instead of returning
+`RouterBuildError::LateLayer` at build time. Even merging an empty child
+ends the prefix. To wrap a completed group, use [`crate::Router::with`].
+Its [`crate::LayeredRouter`] accepts further layers, policies and setup
+hooks. Rust rejects further registrations on that group, even when the
+layer preserves the context type.
 
 ## Ordering and lifetime
 
@@ -76,12 +102,12 @@ Each of these forms runs `a` before `b`.
 
 | Where | In request order |
 | --- | --- |
-| Reusable router | `Router::new().then(a).then(b)` |
+| Reusable prefix | `Prefix::new().then(a).then(b)` |
 | Completed router | `router.with(b).with(a)` |
 | Configured route | `query(get).with(b()).with(a())` |
 | Procedure builder | `Procedure::builder().with(a()).with(b())` |
 
-Router methods accept async functions and layer factories. A configured
+Prefixes and routers accept async functions and layer factories. A configured
 route or procedure builder takes a layer value, such as `a()` or
 `Layer::map(signed_in_with_header)`.
 

@@ -57,20 +57,20 @@ only the anonymous result and loses the factory identity.
 
 ### Reusing middleware with short registrations
 
-Return a [router with middleware](../rspc/middleware.md#reusing-layers)
-from a function. Each call creates an independent group. Add middleware
-in request order before mounting any procedures.
+Return a [middleware prefix](../rspc/middleware.md#reusing-layers)
+from a function. Add middleware in request order. The first registration
+returns a router that can accept more routes and conditional merges.
 
 ```rust
-use rspc::Router;
+use rspc::{Prefix, Router};
 
-fn authed() -> Router<Request, User> {
-    Router::new()
+fn authed() -> Prefix<Request, User> {
+    Prefix::new()
         .then(trace)
         .then(signed_in)
 }
 
-fn admin() -> Router<Request, Admin> {
+fn admin() -> Prefix<Request, Admin> {
     authed().then(require_admin)
 }
 
@@ -112,8 +112,11 @@ executes the mounted route and deserializes its output and error. Use
 - `Router<C, User>` takes an incoming `C` and supplies `User` to handlers.
   `Router<C>` is shorthand for `Router<C, C>`. Replace explicit
   `Router<C, true>` annotations with `LayeredRouter<C>` for groups closed
-  by `.with(...)`. Applying `.then(...)` after mounting a procedure causes
-  `Router::build` to return `RouterBuildError::LateLayer`.
+  by `.with(...)`.
+- Replace `Router::new().then(...)` with `Prefix::new().then(...)`. Helpers
+  that only add middleware return `Prefix<C, User>`. Configure group policies
+  and setup after mounting a route or calling `.router()`. Late `.then(...)`
+  calls now fail to compile. See the [migration guide](../rspc/middleware.md#migrating-router-functions).
 - A typed reference identifies a function item and its kind. Mounting only
   `.mutation("edit", edit)` leaves `query(edit)` unregistered. Each router
   resolves the final path after nesting and merging. Registering the same

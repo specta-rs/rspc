@@ -9,8 +9,8 @@ use std::{
 use futures_util::stream;
 use rspc::{
     middleware::{DownstreamErrorKind, Layer, LayerError},
-    ContextHeader, ContextHeaderError, Error, Procedure, ProcedureError, ResolverError, Router,
-    RouterBuildError, TestCaller, TestError,
+    ContextHeader, ContextHeaderError, Error, Prefix, Procedure, ProcedureError, ResolverError,
+    Router, RouterBuildError, TestCaller, TestError,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -140,12 +140,49 @@ fn optional_tenant() -> Layer<AuthedCtx, AuthedCtx, Option<TenantHeader>, Infall
 }
 
 #[test]
+fn maps_extract_headers_on_first_poll_at_both_registration_sites() {
+    let query = |_: AuthedCtx, n: u32| async move { Ok(n) };
+    let (routes, _) = Router::new()
+        .procedure(
+            "local",
+            Procedure::builder::<String>()
+                .with(require_auth())
+                .query(query),
+        )
+        .merge(
+            rspc::Prefix::new()
+                .then(require_auth)
+                .procedure("group", Procedure::builder::<String>().query(query)),
+        )
+        .build()
+        .unwrap();
+
+    for key in ["local", "group"] {
+        // A failed downcast drops the value as soon as the layer extracts it.
+        let probe = Arc::new(());
+        let mut headers = rspc_procedure::ParsedContextHeaders::default();
+        headers.insert(AuthToken::KEY, Box::new(probe.clone()));
+        let mut call = routes[key].exec_with_deserializer_and_context(
+            BaseCtx::default(),
+            serde_json::json!(1),
+            headers,
+        );
+        assert_eq!(Arc::strong_count(&probe), 2);
+        let err = futures_executor::block_on(call.next())
+            .unwrap()
+            .unwrap_err();
+        assert!(matches!(err, ProcedureError::Middleware(e) if e.status() == 401));
+        assert_eq!(Arc::strong_count(&probe), 1);
+    }
+}
+
+#[test]
 fn async_router_middleware_preserves_required_and_optional_headers() {
     async fn who(ctx: AuthedCtx) -> Result<String, String> {
         Ok(format!("{}:{}", ctx.user, ctx.tenant.unwrap_or_default()))
     }
 
-    let (procedures, types) = Router::new()
+    let (procedures, types) = Prefix::new()
         .then(authenticate)
         .then(tenant)
         .query("who", who)
@@ -194,6 +231,15 @@ fn async_router_middleware_preserves_required_and_optional_headers() {
 
 #[test]
 fn layers_context_header_around_and_test_caller() {
+    async fn feed(
+        ctx: AuthedCtx,
+    ) -> Result<impl stream::Stream<Item = Result<String, DomainError>>, DomainError> {
+        Ok(stream::iter([
+            Ok(format!("{}:1", ctx.user)),
+            Ok(format!("{}:2", ctx.user)),
+        ]))
+    }
+
     futures_executor::block_on(async {
         let observed = Arc::new(Mutex::new(Vec::<(
             String,
@@ -280,17 +326,7 @@ fn layers_context_header_around_and_test_caller() {
                         Ok(format!("{}:{name}", ctx.user))
                     }),
             )
-            .procedure(
-                "feed",
-                Procedure::builder::<DomainError>()
-                    .with(require_auth())
-                    .subscription(|ctx: AuthedCtx, _: ()| async move {
-                        Ok(stream::iter([
-                            Ok::<_, DomainError>(format!("{}:1", ctx.user)),
-                            Ok(format!("{}:2", ctx.user)),
-                        ]))
-                    }),
-            );
+            .procedure("feed", rspc::subscription(feed).with(require_auth()));
 
         let caller = TestCaller::new(router).unwrap();
         assert_eq!(setup_hits.load(Ordering::SeqCst), 1);
@@ -410,6 +446,31 @@ fn layers_context_header_around_and_test_caller() {
             .await
             .unwrap();
         assert_eq!(items, vec!["carol:1", "carol:2"]);
+
+        let feed = rspc::subscription(feed);
+        assert!(matches!(
+            caller.subscribe(BaseCtx::default(), feed.at(())),
+            Err(TestError::ContextHeader { status: 401, .. })
+        ));
+        let open = |token| {
+            caller
+                .subscribe_with_headers(
+                    BaseCtx::default(),
+                    feed.at(()),
+                    &[("Authorization", token)],
+                )
+                .unwrap()
+        };
+        assert_eq!(
+            open("Bearer bob").collect_up_to(1).await.unwrap(),
+            ["bob:1"]
+        );
+        let mut denied = open("Bearer forbidden");
+        assert!(matches!(
+            denied.next().await,
+            Some(Err(TestError::Middleware { status: 403, .. }))
+        ));
+        assert!(denied.next().await.is_none());
 
         // Verify LayerError variant ergonomics
         let own: LayerError<AuthError> = AuthError::Forbidden.into();

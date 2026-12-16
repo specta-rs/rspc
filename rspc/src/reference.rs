@@ -12,7 +12,9 @@ pub enum QueryKind {}
 pub enum MutationKind {}
 pub enum SubscriptionKind {}
 
-/// Completed query, with its external input, emitted item and domain error.
+/// Completed query, with its external input, emitted item and resolver error.
+/// For all procedure kinds, factories keep the resolver's full error type for
+/// inference. Their [`ProcedureRef`] exposes only [`crate::Failure::Public`].
 pub type Query<C, I, O, E> = Procedure<C, I, O, E, QueryKind>;
 /// Completed mutation.
 pub type Mutation<C, I, O, E> = Procedure<C, I, O, E, MutationKind>;
@@ -139,11 +141,13 @@ pub trait ProcedureExt: sealed::Factory + Sized + 'static {
 }
 
 #[diagnostic::do_not_recommend]
-impl<C, I, O, E, K, F: Fn() -> Procedure<C, I, O, E, K> + 'static> ProcedureExt for F {
+impl<C, I, O, E: crate::Failure, K, F: Fn() -> Procedure<C, I, O, E, K> + 'static> ProcedureExt
+    for F
+{
     type Context = C;
     type Input = I;
     type Output = O;
-    type Error = E;
+    type Error = E::Public;
     type Kind = K;
     fn build_definition(&self) -> crate::ErasedProcedure<C> {
         self().into()

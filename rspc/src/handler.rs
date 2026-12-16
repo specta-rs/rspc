@@ -3,7 +3,7 @@
 use crate::{
     middleware::{CallHandler, IntoMiddleware, LayerMeta},
     reference::{MutationKind, QueryKind, SubscriptionKind},
-    Call, ErasedProcedure, Error, Invalidator, Procedure, ProcedureExt, ProcedureKind,
+    Call, ErasedProcedure, Failure, Invalidator, Prefix, Procedure, ProcedureExt, ProcedureKind,
     ProcedureMeta, ProcedureRef, ResolverInput, ResolverOutput, Router, Single, State, Unary,
 };
 use futures_util::{FutureExt, Stream};
@@ -16,13 +16,13 @@ use std::{
     note = "queries and mutations return Result<T, E>, subscriptions return Result<Stream<Item = Result<T, E>>, E>"
 )]
 pub trait Reply<K> {
-    type Error: Error;
+    type Error: Failure;
     type Output: ResolverOutput<Self::Error>;
     const KIND: ProcedureKind;
     fn resolve(self) -> Result<Self::Output, Self::Error>;
 }
 
-impl<K: Unary, E: Error, O: ResolverOutput<E, Cardinality = Single>> Reply<K> for Result<O, E> {
+impl<K: Unary, E: Failure, O: ResolverOutput<E, Cardinality = Single>> Reply<K> for Result<O, E> {
     type Error = E;
     type Output = O;
     const KIND: ProcedureKind = K::KIND;
@@ -33,7 +33,7 @@ impl<K: Unary, E: Error, O: ResolverOutput<E, Cardinality = Single>> Reply<K> fo
 
 impl<E, O, S> Reply<SubscriptionKind> for Result<S, E>
 where
-    E: Error,
+    E: Failure,
     O: ResolverOutput<E, Cardinality = Single>,
     S: Stream<Item = Result<O, E>> + Send + 'static,
 {
@@ -125,10 +125,11 @@ where
 
 type Output<K, H, M> = <<H as Handler<K, M>>::Result as Reply<K>>::Output;
 type ErrOf<K, H, M> = <<H as Handler<K, M>>::Result as Reply<K>>::Error;
+type PublicError<K, H, M> = <ErrOf<K, H, M> as Failure>::Public;
 type Item<K, H, M> = <Output<K, H, M> as ResolverOutput<ErrOf<K, H, M>>>::T;
 type RouteRef<K, H, M> =
-    ProcedureRef<K, <H as Handler<K, M>>::Input, Item<K, H, M>, ErrOf<K, H, M>>;
-type RouteCall<K, H, M> = Call<K, <H as Handler<K, M>>::Input, Item<K, H, M>, ErrOf<K, H, M>>;
+    ProcedureRef<K, <H as Handler<K, M>>::Input, Item<K, H, M>, PublicError<K, H, M>>;
+type RouteCall<K, H, M> = Call<K, <H as Handler<K, M>>::Input, Item<K, H, M>, PublicError<K, H, M>>;
 type Next<K, H, M, C> = CallHandler<C, <H as Handler<K, M>>::Input, Output<K, H, M>>;
 type Wrap<K, H, M, C> = Box<
     dyn FnOnce(&mut LayerMeta, Next<K, H, M, <H as Handler<K, M>>::Context>) -> Next<K, H, M, C>,
@@ -233,7 +234,7 @@ impl<K: 'static, H: Handler<K, M>, M, C: 'static> Route<K, H, M, C> {
         }
     }
 
-    /// Run a setup hook at router build time.
+    /// Register a setup hook for [`crate::RouterPlan::bind`] or [`Router::build`].
     pub fn setup(self, hook: impl FnOnce(&mut State, ProcedureMeta) + 'static) -> Self
     where
         C: Send,
@@ -269,7 +270,7 @@ impl<K: 'static, H: Handler<K, M>, M, C: 'static> Route<K, H, M, C> {
 }
 
 impl<H: Handler<MutationKind, M>, M, C> Route<MutationKind, H, M, C> {
-    /// Declare a query to invalidate on success. Checked by [Router::build].
+    /// Declare a query to invalidate on success. Checked by [Router::compile].
     #[track_caller]
     pub fn invalidates_all<Q: ProcedureTarget<QueryKind, N>, N>(mut self, query: Q) -> Self {
         let target = query.into_ref();
@@ -346,40 +347,46 @@ pub fn subscription<H: Handler<SubscriptionKind, M>, M>(
     route(handler)
 }
 
-impl<C, I> Router<C, I>
-where
-    I: Send + 'static,
-{
-    /// Mount an async query with context and optional input. See [Route].
-    #[track_caller]
-    pub fn query<H, M>(self, key: impl Into<Cow<'static, str>>, handler: H) -> Self
-    where
-        H: Shape<M> + Handler<QueryKind, M, Context = I> + Send + Sync,
-        H::Fut: Send + 'static,
-    {
-        self.procedure(key, query(handler))
-    }
-
-    /// Mount an async mutation with context and optional input. Only mutations may take an invalidator. See [Route].
-    #[track_caller]
-    pub fn mutation<H, M>(self, key: impl Into<Cow<'static, str>>, handler: H) -> Self
-    where
-        H: Shape<M> + Handler<MutationKind, M, Context = I> + Send + Sync,
-        H::Fut: Send + 'static,
-    {
-        self.procedure(key, mutation(handler))
-    }
-
-    /// Mount an async subscription with context and optional input. The result must contain a stream. See [Route].
-    #[track_caller]
-    pub fn subscription<H, M>(self, key: impl Into<Cow<'static, str>>, handler: H) -> Self
-    where
-        H: Shape<M> + Handler<SubscriptionKind, M, Context = I> + Send + Sync,
-        H::Fut: Send + 'static,
-    {
-        self.procedure(key, subscription(handler))
-    }
+// Keep handler inference and caller locations identical for the first route
+// on a prefix and every subsequent registration on the router.
+macro_rules! mount_handler {
+    ($name:ident, $kind:ident, $doc:literal) => {
+        #[doc = $doc]
+        #[track_caller]
+        pub fn $name<H, M>(self, key: impl Into<Cow<'static, str>>, handler: H) -> Router<C, I>
+        where
+            H: Shape<M> + Handler<$kind, M, Context = I> + Send + Sync,
+            H::Fut: Send + 'static,
+        {
+            self.procedure(key, $name(handler))
+        }
+    };
 }
+
+macro_rules! mount_handlers {
+    ($builder:ident) => {
+        impl<C, I: Send + 'static> $builder<C, I> {
+            mount_handler!(
+                query,
+                QueryKind,
+                "Mount an async query with context and optional input. See [Route]."
+            );
+            mount_handler!(
+                mutation,
+                MutationKind,
+                "Mount an async mutation with optional input and [Invalidator]. See [Route]."
+            );
+            mount_handler!(
+                subscription,
+                SubscriptionKind,
+                "Mount an async handler returning a stream. See [Route]."
+            );
+        }
+    };
+}
+
+mount_handlers!(Prefix);
+mount_handlers!(Router);
 
 /// A typed reference to a handler, route or named factory of kind `K`.
 #[diagnostic::on_unimplemented(
@@ -396,7 +403,7 @@ pub struct Raw<M>(PhantomData<M>);
 impl<K: 'static, H: Handler<K, M>, M> ProcedureTarget<K, Raw<M>> for H {
     type Input = H::Input;
     type Output = Item<K, H, M>;
-    type Error = ErrOf<K, H, M>;
+    type Error = PublicError<K, H, M>;
     fn into_ref(self) -> ProcedureRef<K, Self::Input, Self::Output, Self::Error> {
         ProcedureRef::named::<(K, H), H>()
     }
@@ -405,7 +412,7 @@ impl<K: 'static, H: Handler<K, M>, M> ProcedureTarget<K, Raw<M>> for H {
 impl<K: 'static, H: Handler<K, M>, M, C: 'static> ProcedureTarget<K, ()> for Route<K, H, M, C> {
     type Input = H::Input;
     type Output = Item<K, H, M>;
-    type Error = ErrOf<K, H, M>;
+    type Error = PublicError<K, H, M>;
     fn into_ref(self) -> ProcedureRef<K, Self::Input, Self::Output, Self::Error> {
         self.reference()
     }

@@ -84,7 +84,10 @@ fn setup_runs_router_first_then_procedures_in_key_order() {
                 .procedure("get", procedure()),
         );
 
-    router.build().unwrap();
+    let plan = router.compile().unwrap();
+    assert_eq!(plan.contract().procedures().len(), 2);
+    assert!(seen.lock().unwrap().is_empty());
+    let _ = plan.bind(Default::default());
 
     assert_eq!(
         *seen.lock().unwrap(),
@@ -185,7 +188,17 @@ fn policy_precedence_root_nested_merged_and_procedure() {
         .supervise_mutations(false)
         .max_concurrent_mutations(Some(16));
 
-    let (procs, _) = root.build().unwrap();
+    let plan = root.compile().unwrap();
+    let planned = plan.policies().collect::<std::collections::HashMap<_, _>>();
+    assert_eq!(planned["billing.preview"].response_limit, Some(None));
+    assert_eq!(planned["merged_plain"].response_limit, Some(Some(512)));
+    let ConcurrencyLimit::Limited(planned_cap) =
+        &planned["billing.stripe.leaf"].max_concurrent_mutations
+    else {
+        panic!("expected inherited cap before binding");
+    };
+    let planned_cap = Arc::clone(planned_cap);
+    let (procs, _) = plan.bind(Default::default());
 
     // Each group shares one limiter. Check the effective settings and the
     // limiter identity independently, including explicit opt-outs.
@@ -218,6 +231,7 @@ fn policy_precedence_root_nested_merged_and_procedure() {
     assert!(Arc::ptr_eq(&merged, &sibling));
     assert!(Arc::ptr_eq(&charge, &refund));
     assert!(Arc::ptr_eq(&charge, &leaf));
+    assert!(Arc::ptr_eq(&planned_cap, &leaf));
     assert!(!Arc::ptr_eq(&root, &merged));
     assert!(!Arc::ptr_eq(&root, &charge));
     assert!(!Arc::ptr_eq(&charge, &reconcile));
@@ -360,8 +374,9 @@ fn middleware_extension_and_builder_setup_hooks_all_run_in_registration_order() 
         ),
     );
 
+    let plan = router.compile().unwrap();
     assert!(log.lock().unwrap().is_empty());
-    router.build().unwrap();
+    let _ = plan.bind(Default::default());
 
     assert_eq!(
         *log.lock().unwrap(),
@@ -440,11 +455,14 @@ fn router_rejects_invalid_keys_prefix_overlaps_and_flattened_collisions() {
     );
 
     // Flattened wire key collision (`"users.get"` vs `nest("users", "get")`) must return error!
-    let flat_errs = <Router>::new()
-        .procedure("users.get", dummy())
-        .nest("users", <Router>::new().procedure("get", dummy()))
-        .build()
-        .unwrap_err();
+    let collision = || {
+        <Router>::new()
+            .setup(|_| panic!("invalid routes must not run setup"))
+            .procedure("users.get", dummy())
+            .nest("users", <Router>::new().procedure("get", dummy()))
+    };
+    let flat_errs = collision().compile().unwrap_err();
+    assert_eq!(flat_errs, collision().build().unwrap_err());
     assert!(
         matches!(
             &flat_errs[..],
@@ -479,4 +497,100 @@ fn same_context_layers_cover_the_group_and_leave_parent_siblings_alone() {
             7
         );
     });
+}
+
+#[test]
+fn bind_shares_initial_state_with_setup_and_calls() {
+    use rspc::{middleware::Layer, mutation, query, State, TestCaller};
+
+    async fn read(value: u32) -> Result<u32, String> {
+        Ok(value)
+    }
+    async fn write(_: u32) -> Result<(), String> {
+        Ok(())
+    }
+    fn service() -> Layer<(), u32, (), String> {
+        Layer::around(|(), (), meta, next| async move {
+            Ok(next.exec(*meta.state().get::<u32>().unwrap()).await?)
+        })
+    }
+
+    let plan = rspc::Prefix::new()
+        .then(service)
+        .router()
+        .setup(|state| {
+            assert_eq!(query(read).reference().key(state), Some("items.read"));
+            *state.get_mut::<u32>().unwrap() += 1;
+        })
+        .nest("items", Router::new().query("read", read))
+        .merge(Router::new().procedure(
+            "write",
+            mutation(write).invalidates_all(read).setup(|state, meta| {
+                assert_eq!(meta.name(), "write");
+                *state.get_mut::<u32>().unwrap() += 1;
+            }),
+        ))
+        .compile()
+        .unwrap();
+    let info = plan.contract().procedures();
+    assert_eq!(info[0].key, "items.read");
+    assert_eq!(info[0].middleware_errors.len(), 1);
+    assert_eq!(info[1].key, "write");
+
+    let mut state = State::default();
+    state.insert(40u32);
+    let (procedures, _) = plan.bind(state);
+    let caller = TestCaller::from_procedures(procedures);
+    futures_executor::block_on(async {
+        assert_eq!(caller.query((), read, ()).await.unwrap(), 42);
+        let ((), hints) = caller
+            .call_with_invalidations((), mutation(write).at(()), &[])
+            .await
+            .unwrap();
+        assert_eq!(hints[0].path, ["items", "read"]);
+    });
+}
+
+#[cfg(feature = "typescript")]
+#[test]
+fn exporting_a_plan_needs_no_setup_and_matches_build() {
+    use rspc::{query, Typescript};
+    use std::{cell::Cell, rc::Rc};
+
+    async fn echo(_: (), value: String) -> Result<String, String> {
+        Ok(value)
+    }
+
+    let setups = Rc::new(Cell::new(0));
+    let routes = || {
+        let root = setups.clone();
+        let procedure = setups.clone();
+        Router::new()
+            .single_flight(true)
+            .setup(move |_| root.set(root.get() + 1))
+            .nest(
+                "api",
+                Router::new().procedure(
+                    "echo",
+                    query(echo).setup(move |_, _| procedure.set(procedure.get() + 1)),
+                ),
+            )
+    };
+
+    let ts = Typescript::default();
+    let plan = routes().compile().unwrap();
+    let bindings = ts.export(plan.contract()).unwrap();
+    assert!(bindings.contains(r#"queries: [["api","echo"]]"#));
+    drop(plan);
+    assert_eq!(setups.get(), 0);
+
+    let plan = routes().compile().unwrap();
+    assert_eq!(ts.export(plan.contract()).unwrap(), bindings);
+    assert_eq!(setups.get(), 0);
+    let (_, types) = plan.bind(Default::default());
+    assert_eq!(setups.get(), 2);
+    assert_eq!(ts.export(&types).unwrap(), bindings);
+    let (_, built) = routes().build().unwrap();
+    assert_eq!(setups.get(), 4);
+    assert_eq!(ts.export(&built).unwrap(), bindings);
 }

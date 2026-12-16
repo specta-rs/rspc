@@ -300,6 +300,12 @@ fn stream_observers_nest_and_report_one_outcome_per_call() {
         task::Poll,
     };
     type Log = Arc<Mutex<Vec<String>>>;
+    struct Held(Log);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.lock().unwrap().push("released".into());
+        }
+    }
     struct Watch(&'static str, Log);
     struct Guard<'a>(&'a Watch);
     impl Drop for Guard<'_> {
@@ -329,57 +335,80 @@ fn stream_observers_nest_and_report_one_outcome_per_call() {
         let log = log.clone();
         Layer::<()>::around(move |ctx, _, _, next| {
             let watch = Watch(name, log.clone());
-            async move { Ok(next.exec(ctx).await?.observe_stream(watch)) }
+            let held = Held(log.clone());
+            async move { Ok(next.exec(ctx).await?.hold(held).observe_stream(watch)) }
         })
     };
-    let (procedures, _) = Router::new()
-        .procedure(
-            "events",
-            Procedure::builder::<String>()
-                .with(Layer::transform(|ctx, input, next| async move {
-                    Ok(next.exec(ctx, input).await?.map(|v| v))
-                }))
-                .with(observe("inner"))
-                .subscription(|_, mode: u32| async move {
-                    let mut first = true;
-                    Ok(stream::poll_fn(move |_| {
-                        if std::mem::take(&mut first) {
-                            return Poll::Ready(Some(Ok(7)));
-                        }
-                        match mode {
-                            0 => Poll::Ready(None),
-                            1 => Poll::Ready(Some(Err("closed".to_owned()))),
-                            2 => panic!("panic while polling"),
-                            _ => Poll::Pending,
-                        }
+    async fn events(
+        _: (),
+        mode: u32,
+    ) -> Result<impl stream::Stream<Item = Result<u32, AppError>>, AppError> {
+        let mut count = 0;
+        Ok(stream::poll_fn(move |_| {
+            count += 1;
+            if count == 1 {
+                return Poll::Ready(Some(Ok(count)));
+            }
+            match mode {
+                0 => Poll::Ready(None),
+                1 => Poll::Ready(Some(Err(AppError::EmptyName))),
+                2 => panic!("panic while polling"),
+                3 => Poll::Pending,
+                _ => Poll::Ready(Some(Ok(count))),
+            }
+        }))
+    }
+    let caller = TestCaller::new(
+        rspc::Prefix::new()
+            .then(|()| async { Ok::<_, String>(1u32) })
+            .procedure(
+                "events",
+                rspc::subscription(events)
+                    .with(observe("inner"))
+                    .with(Layer::<u32, ()>::map(|ctx, ()| async move {
+                        assert_eq!(ctx, 1);
+                        Ok(())
                     }))
-                }),
-        )
-        .with(|| observe("outer"))
-        .build()
-        .unwrap();
+                    .with(Layer::transform(|ctx, input, next| async move {
+                        Ok(next.exec(ctx, input).await?.map(|v| v))
+                    })),
+            )
+            .with(|| observe("outer")),
+    )
+    .unwrap();
 
     futures_executor::block_on(async {
-        use rspc_protocol::{Call, Outcome};
-        for (mode, (outcome, terminal)) in [
-            ("ok", Some(Outcome::Done)),
-            ("domain_error", Some(Outcome::Domain)),
-            ("internal", Some(Outcome::Internal)),
-            ("cancelled", None),
-        ]
-        .into_iter()
-        .enumerate()
+        use futures_util::FutureExt;
+        let open = |mode| {
+            caller
+                .subscribe((), rspc::subscription(events).at(mode))
+                .unwrap()
+        };
+        for (mode, outcome) in ["ok", "domain_error", "internal", "cancelled"]
+            .into_iter()
+            .enumerate()
         {
-            let stream = procedures["events"].exec_with_deserializer((), serde_json::json!(mode));
-            let mut call = Call::new(stream, ProcedureKind::Subscription, None);
-            assert_eq!(call.next_frame().await.unwrap().outcome, Outcome::Ok);
-            if let Some(expected) = terminal {
-                assert_eq!(call.next_frame().await.unwrap().outcome, expected);
-            } else {
-                use futures_util::FutureExt;
-                assert!(call.next_frame().now_or_never().is_none());
+            let mut sub = open(mode as u32);
+            assert!(log.lock().unwrap().is_empty());
+            assert!(matches!(sub.next().await, Some(Ok(1))));
+            match mode {
+                0 => assert!(sub.next().await.is_none()),
+                1 => assert!(matches!(
+                    sub.next().await,
+                    Some(Err(TestError::Domain(AppError::EmptyName)))
+                )),
+                2 => assert!(
+                    matches!(sub.next().await, Some(Err(TestError::Internal(msg))) if msg.contains("panic while polling"))
+                ),
+                _ => assert!(sub.next().now_or_never().is_none()),
             }
-            drop(call);
+            if mode == 3 {
+                assert_eq!(log.lock().unwrap().len(), 10);
+            } else {
+                assert!(sub.next().await.is_none());
+                assert_eq!(log.lock().unwrap().last().unwrap(), "released");
+            }
+            drop(sub);
             let events = std::mem::take(&mut *log.lock().unwrap());
             let poll = ["+outer", "+inner", "-inner", "-outer"];
             assert_eq!(events[..4], poll);
@@ -387,8 +416,62 @@ fn stream_observers_nest_and_report_one_outcome_per_call() {
             assert_eq!(events[6..10], poll);
             assert_eq!(
                 events[10..],
-                [format!("inner:{outcome}"), format!("outer:{outcome}")]
+                [
+                    format!("inner:{outcome}"),
+                    format!("outer:{outcome}"),
+                    "released".into(),
+                    "released".into()
+                ]
             );
         }
+
+        assert!(matches!(
+            open(1).collect().await,
+            Err(TestError::Domain(AppError::EmptyName))
+        ));
+        log.lock().unwrap().clear();
+        assert!(open(4).collect_up_to(0).await.unwrap().is_empty());
+        assert!(log.lock().unwrap().is_empty());
+        let mut infinite = open(4);
+        assert!(matches!(infinite.next().await, Some(Ok(1))));
+        assert_eq!(infinite.collect_up_to(2).await.unwrap(), [2, 3]);
+        let log = log.lock().unwrap();
+        assert_eq!(log.iter().filter(|e| *e == "inner:item").count(), 3);
+        assert_eq!(
+            &log[18..],
+            ["inner:cancelled", "outer:cancelled", "released", "released"]
+        );
+    });
+}
+
+#[test]
+fn subscription_rejects_bad_input_at_open_and_bad_output_once() {
+    #[derive(Serialize, Deserialize, Type)]
+    struct Mismatch {
+        #[serde(rename(serialize = "other"))]
+        value: u32,
+    }
+    async fn echo(
+        _: (),
+        input: Option<Mismatch>,
+    ) -> Result<impl stream::Stream<Item = Result<Mismatch, String>>, String> {
+        Ok(stream::iter([
+            Ok(input.unwrap_or(Mismatch { value: 1 })),
+            Ok(Mismatch { value: 2 }),
+        ]))
+    }
+    let caller = TestCaller::new(Router::new().subscription("echo", echo)).unwrap();
+    let echo = rspc::subscription(echo);
+    assert!(matches!(
+        caller.subscribe((), echo.at(Some(Mismatch { value: 1 }))),
+        Err(TestError::BadInput(_))
+    ));
+    futures_executor::block_on(async {
+        let mut sub = caller.subscribe((), echo.at(None)).unwrap();
+        assert!(matches!(
+            sub.next().await,
+            Some(Err(TestError::Internal(_)))
+        ));
+        assert!(sub.next().await.is_none());
     });
 }
