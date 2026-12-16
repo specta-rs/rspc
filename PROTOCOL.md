@@ -43,7 +43,9 @@ in RFC 2119. Rule IDs are stable across versions.
   Each frame has the shape `{"status":200,"envelope":{"type":"ok","data":7}}`.
   The status follows RES-01 per frame, with 200 for `done`. An open SSE
   response instead keeps its original HTTP status. Clients buffer early
-  subscription frames until the start acknowledgement.
+  subscription frames until the start acknowledgement. The TypeScript
+  adapter buffers up to 1,024 frames. On overflow it reports a local
+  transport error and sends one abort once registration succeeds.
 - **IPC-03** Send `{"method":"abort","params":<channel id>}` to cancel.
   The plugin scopes IDs to the window. Destroying a window cancels its
   remaining calls. Supervised writes can finish without delivering results.

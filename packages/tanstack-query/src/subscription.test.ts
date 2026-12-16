@@ -17,6 +17,7 @@ import {
 } from "vitest";
 import { createTanstackQueryUtils } from "./index";
 import { useSubscription } from "./react";
+import { subscriptionToAsyncIterable } from "./stream";
 import {
 	runSubscription,
 	type SubscribableUtils,
@@ -501,5 +502,62 @@ describe("types", () => {
 		() => useSubscription(utils.ticks, { input: 1, signal });
 		// @ts-expect-error only subscriptions are accepted
 		() => useSubscription(utils.version, {});
+	});
+});
+
+describe("subscription iterator", () => {
+	function setup() {
+		let handlers!: Parameters<
+			Parameters<typeof subscriptionToAsyncIterable<number>>[0]
+		>[0];
+		const unsubscribe = vi.fn();
+		const controller = new AbortController();
+		const iterator = subscriptionToAsyncIterable<number>((h) => {
+			handlers = h;
+			return { unsubscribe };
+		}, controller.signal)[Symbol.asyncIterator]();
+		return { iterator, handlers, unsubscribe, controller };
+	}
+	it("settles overlapping reads in order and reports a terminal error once", async () => {
+		const { iterator, handlers, unsubscribe } = setup();
+		const reads = [iterator.next(), iterator.next(), iterator.next()] as const;
+		handlers.onData(7);
+		handlers.onError("failure");
+		handlers.onComplete();
+		await expect(reads[0]).resolves.toEqual({ done: false, value: 7 });
+		await expect(reads[1]).rejects.toBe("failure");
+		await expect(reads[2]).resolves.toMatchObject({ done: true });
+		await expect(iterator.next()).resolves.toMatchObject({ done: true });
+		expect(unsubscribe).toHaveBeenCalledOnce();
+	});
+	it.each([
+		["abort", false],
+		["return", false],
+		["abort", true],
+		["return", true],
+	] as const)(
+		"drops buffered data on %s (already terminal %s)",
+		async (action, terminal) => {
+			const { iterator, handlers, unsubscribe, controller } = setup();
+			handlers.onData(1);
+			if (terminal) handlers.onError("failure");
+			if (action === "abort") controller.abort();
+			else await iterator.return?.();
+			expect((await iterator.next()).done).toBe(true);
+			expect(unsubscribe).toHaveBeenCalledOnce();
+		},
+	);
+	it("cancels a synchronous overflowing producer exactly once", async () => {
+		const unsubscribe = vi.fn();
+		const iterator = subscriptionToAsyncIterable(({ onData }) => {
+			for (let i = 0; i < 1025; i++) onData(i);
+			return { unsubscribe };
+		})[Symbol.asyncIterator]();
+		await expect(iterator.next()).rejects.toMatchObject({
+			kind: "transport",
+			reconnectable: false,
+		});
+		expect((await iterator.next()).done).toBe(true);
+		expect(unsubscribe).toHaveBeenCalledOnce();
 	});
 });

@@ -25,6 +25,7 @@ import type {
 	SkipToken,
 } from "@tanstack/query-core";
 import type {
+	RspcInfiniteQueryKey,
 	RspcMutationKey,
 	RspcPathKey,
 	RspcSubscriptionKey,
@@ -423,9 +424,15 @@ interface QueryUtils<P extends Procedure>
 	queryFilter(
 		...args: KeyArgs<P, OmitKeyof<QueryFilters, "queryKey">>
 	): QueryFilters<ProcedureKey<P>>;
-	infiniteQueryKey<TPageParam = unknown>(
-		...args: KeyArgs<P>
-	): InfiniteKey<P, TPageParam>;
+	/** Exact key, with the same page builder and initial parameter as the options. */
+	infiniteQueryKey<Page>(
+		opts: ContextField<P> & {
+			input: (page: Page) => P["input"];
+			initialPageParam: Page;
+		},
+	): InfiniteKey<P, Page>;
+	/** Partial key for matching across pagers. */
+	infiniteQueryKey(...args: KeyArgs<P>): RspcInfiniteQueryKey;
 
 	/** Build skipped TanStack Query v5 options when `skipToken` is passed directly. */
 	queryOptions<TData = P["output"]>(
@@ -590,6 +597,7 @@ export type RspcStreamedDefaultQueryOptions<
 > & {
 	/** How refetches update existing streamed data (`"reset"` default, `"append"`, or `"replace"`). */
 	refetchMode?: StreamedQueryRefetchMode | undefined;
+	reducerKey?: never;
 	reducer?: never;
 	initialValue?: never;
 };
@@ -610,6 +618,8 @@ export type RspcStreamedReducerQueryOptions<
 > & {
 	/** How refetches update existing streamed data (`"reset"` default, `"append"`, or `"replace"`). */
 	refetchMode?: StreamedQueryRefetchMode | undefined;
+	/** Stable cache identity for this reducer, including its configuration and seed. */
+	reducerKey: string;
 	/** Custom reducer folding each streamed chunk into the accumulated query cache value. */
 	reducer: (acc: TAccumulated, chunk: TChunk) => TAccumulated;
 	/** Initial accumulated value before the first chunk arrives (and returned on empty streams). */
@@ -645,9 +655,10 @@ interface SubscriptionUtils<P extends Procedure>
 	pathKey(): RspcPathKey;
 	/** Deterministic identity for hashing in effects, including context IDs. */
 	subscriptionKey(...args: KeyArgs<P>): RspcSubscriptionKey;
-	streamedQueryKey<TAccumulated = P["output"][]>(
-		...args: KeyArgs<P>
-	): StreamKey<P, TAccumulated>;
+	/** Default array history. For a custom reduction use its options.queryKey. */
+	streamedQueryKey(
+		...args: KeyArgs<P, { reducerKey?: never }>
+	): StreamKey<P, P["output"][]>;
 
 	/** Subscribe over SSE; passing `skipToken` returns a no-op handle without connecting. */
 	subscribe(

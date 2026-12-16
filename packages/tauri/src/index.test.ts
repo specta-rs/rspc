@@ -243,3 +243,21 @@ it("never retries a write on a version mismatch", async () => {
 	).rejects.toMatchObject({ kind: "transport" });
 	expect(invokeMock).toHaveBeenCalledTimes(1);
 });
+
+it("bounds frames before startup and aborts once registration succeeds", async () => {
+	const start = deferred<unknown>();
+	invokeMock.mockReturnValueOnce(start.promise);
+	const { events, errors, sub } = subscribe();
+	for (let i = 0; i < 1025; i++)
+		channels
+			.at(-1)
+			?.onmessage({ status: 200, envelope: { type: "ok", data: i } });
+	expect(events).toEqual(["error"]);
+	expect(errors[0]).toMatchObject({ kind: "transport", reconnectable: false });
+	sub.unsubscribe();
+	expect(invokeMock).toHaveBeenCalledTimes(1);
+	start.resolve({ type: "started" });
+	await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(2));
+	expect(invokeMock.mock.calls[1]?.[1].req.method).toBe("abort");
+	expect(events).toEqual(["error"]);
+});

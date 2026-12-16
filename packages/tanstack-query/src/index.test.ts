@@ -10,8 +10,11 @@ import {
 	RspcMiddlewareError,
 } from "@rspc/client";
 import {
+	dehydrate,
+	hydrate,
 	type InfiniteData,
 	MutationObserver,
+	onlineManager,
 	QueryClient,
 	QueryObserver,
 	type SkipToken,
@@ -312,9 +315,87 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 			"rspc",
 			"users",
 			"list",
-			{ type: "infinite", input: { limit: 2, cursor: null } },
+			{
+				type: "infinite",
+				input: { limit: 2, cursor: null },
+				page: { initialPageParam: null },
+			},
 		]);
 	});
+
+	it("keeps pagers distinct even when their first wire inputs agree", async () => {
+		const api = createTanstackQueryUtils(
+			testClient(async () => jsonResponse({ type: "ok", data: "page" })),
+		);
+		const cache = freshCache();
+		const pager = <T extends number | string>(initialPageParam: T) => ({
+			input: (page: T) => String(page),
+			initialPageParam,
+			getNextPageParam: () => undefined,
+		});
+		const numbers = api.unknownInput.infiniteQueryOptions(pager(7));
+		const strings = api.unknownInput.infiniteQueryOptions(pager("7"));
+		expect(numbers.queryKey).toEqual(
+			api.unknownInput.infiniteQueryKey(pager(7)),
+		);
+		const [a, b] = await Promise.all([
+			cache.fetchInfiniteQuery(numbers),
+			cache.fetchInfiniteQuery(strings),
+		]);
+		expect(a.pageParams).toEqual([7]);
+		expect(b.pageParams).toEqual(["7"]);
+		const partial = api.unknownInput.infiniteQueryKey({ input: "7" });
+		expect(cache.getQueriesData({ queryKey: partial })).toHaveLength(2);
+		cache.clear();
+	});
+
+	it.each([true, false])(
+		"isolates concurrent and hydrated stream shapes, reducer first %s",
+		async (first) => {
+			const ticks = createTanstackQueryUtils(
+				testClient(
+					async () =>
+						new Response(
+							'data: {"type":"ok","data":2}\n\ndata: {"type":"ok","data":3}\n\ndata: {"type":"done"}\n\n',
+							{ headers: { "Content-Type": "text/event-stream" } },
+						),
+				),
+			).events.ticks;
+			const cache = freshCache();
+			const history = ticks.streamedQueryOptions({ input: 2 });
+			const sum = ticks.streamedQueryOptions({
+				input: 2,
+				reducerKey: "sum",
+				initialValue: 0,
+				reducer: (a, b) => a + b,
+			});
+			const latest = ticks.streamedQueryOptions({
+				input: 2,
+				reducerKey: "last",
+				initialValue: 0,
+				reducer: (_, b) => b,
+			});
+			const loadHistory = () => cache.fetchQuery(history);
+			const loadSum = () => cache.fetchQuery(sum);
+			const values = await Promise.all(
+				first ? [loadSum(), loadHistory()] : [loadHistory(), loadSum()],
+			);
+			expect(values).toEqual(first ? [5, [2, 3]] : [[2, 3], 5]);
+			expect(await cache.fetchQuery(latest)).toBe(3);
+			const restored = freshCache();
+			hydrate(restored, JSON.parse(JSON.stringify(dehydrate(cache))));
+			expect(restored.getQueryData(sum.queryKey)).toBe(5);
+			expect(restored.getQueryData(latest.queryKey)).toBe(3);
+			expect(
+				restored.getQueryData(ticks.streamedQueryKey({ input: 2 })),
+			).toEqual([2, 3]);
+			expectTypeOf(restored.getQueryData(sum.queryKey)).toEqualTypeOf<
+				number | undefined
+			>();
+			cache.clear();
+			restored.clear();
+		},
+	);
 
 	it("executes mutationOptions and propagates typed RspcError", async () => {
 		const client = testClient(async (_url, init) => {
@@ -481,6 +562,7 @@ describe("@rspc/tanstack-query runtime behavior", () => {
 		const sum = await queryClient.fetchQuery(
 			rspc.events.ticks.streamedQueryOptions({
 				input: 2,
+				reducerKey: "sum-100",
 				initialValue: 100,
 				reducer: (acc: number, chunk: number) => acc + chunk,
 			}),
@@ -616,6 +698,15 @@ function useTypeChecks(
 	m3.mutate({ input: null });
 	m3.mutate({ input: { note: "hi" } });
 
+	// @ts-expect-error a history key cannot claim a scalar cache value
+	rspc.events.ticks.streamedQueryKey<number>({ input: 5 });
+	const missingKey = {
+		input: 5,
+		initialValue: 0,
+		reducer: (a: number, b: number) => a + b,
+	};
+	// @ts-expect-error custom accumulators require a stable key
+	rspc.events.ticks.streamedQueryOptions(missingKey);
 	// Streamed subscription query options: default array, custom reducer, skipToken, Suspense
 	const st1 = useQuery(rspc.events.ticks.streamedQueryOptions({ input: 5 }));
 	expectTypeOf(st1.data).toEqualTypeOf<number[] | undefined>();
@@ -624,6 +715,7 @@ function useTypeChecks(
 	const st2 = useQuery(
 		rspc.events.ticks.streamedQueryOptions({
 			input: 5,
+			reducerKey: "sum",
 			initialValue: 0,
 			reducer: (acc, chunk) => acc + chunk,
 		}),
@@ -695,6 +787,97 @@ const testContextHeaders = {
 } as const;
 
 describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
+	it("preserves provider exceptions as local causes on TanStack unary calls", async () => {
+		const cause = new Error("provider failed");
+		const auth = contextHeader("auth", {
+			id: "alice",
+			value() {
+				throw cause;
+			},
+		});
+		const fetch = vi.fn();
+		const api = createTanstackQueryUtils(
+			createClient<ContextTestProcedures>({
+				contextHeaders: testContextHeaders,
+				transport: httpTransport({ url: "/rpc", fetch }),
+			}),
+		);
+		const cache = freshCache();
+		const expected = { kind: "transport", cause };
+		await expect(
+			cache.fetchQuery(
+				api.ctx.profile.queryOptions({ context: { auth, tenant: null } }),
+			),
+		).rejects.toMatchObject(expected);
+		await expect(
+			cache.fetchInfiniteQuery(
+				api.ctx.feed.infiniteQueryOptions({
+					input: () => ({ cursor: null }),
+					initialPageParam: null,
+					getNextPageParam: () => undefined,
+					context: { auth },
+				}),
+			),
+		).rejects.toMatchObject(expected);
+		await expect(
+			new MutationObserver(cache, api.ctx.ping.mutationOptions()).mutate({
+				context: { auth },
+			}),
+		).rejects.toMatchObject(expected);
+		expect(fetch).not.toHaveBeenCalled();
+		cache.clear();
+	});
+
+	it.each(["same", "headers", "client"])(
+		"checks ownership on paused and hydrated writes (%s)",
+		async (change) => {
+			const fetch = vi.fn(async () => jsonResponse({ type: "ok", data: true }));
+			const reset = () =>
+				createTanstackQueryUtils(testClient(fetch)).users.reset;
+			const original = reset();
+			const cache = freshCache();
+			const restored = freshCache();
+			onlineManager.setOnline(false);
+			try {
+				const observer = new MutationObserver(cache, {
+					...original.mutationOptions(),
+					mutationKey: original.mutationKey(),
+				});
+				const pending = observer.mutate(undefined);
+				await vi.waitFor(() =>
+					expect(observer.getCurrentResult().isPaused).toBe(true),
+				);
+				const next = change === "client" ? reset() : original;
+				const rspc =
+					change === "headers"
+						? { headers: { "x-tenant": "other" } }
+						: undefined;
+				const options = next.mutationOptions<undefined>({ rspc });
+				restored.setMutationDefaults([], { mutationFn: options.mutationFn });
+				hydrate(restored, JSON.parse(JSON.stringify(dehydrate(cache))));
+				observer.setOptions(options);
+				onlineManager.setOnline(true);
+				const check =
+					change === "same"
+						? expect(pending).resolves.toBe(true)
+						: expect(pending).rejects.toThrow("original rspc client");
+				await Promise.all([
+					cache.resumePausedMutations(),
+					restored.resumePausedMutations(),
+					check,
+				]);
+				expect(
+					restored.getMutationCache().getAll()[0]?.state.error,
+				).toMatchObject({ kind: "transport" });
+				expect(fetch).toHaveBeenCalledTimes(change === "same" ? 1 : 0);
+			} finally {
+				onlineManager.setOnline(true);
+				cache.clear();
+				restored.clear();
+			}
+		},
+	);
+
 	it("keys caches by identity id (never tokens), rotates value() on refetch, supports skipToken, and unpacks mutation variables", async () => {
 		let tokenSeq = 0;
 		const seenAuthHeaders: (string | null)[] = [];
@@ -816,7 +999,7 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
 			"rspc",
 			"ctx",
 			"stream",
-			{ type: "streamed", context: { auth: "user_alice" } },
+			{ type: "streamed", reducerKey: null, context: { auth: "user_alice" } },
 		]);
 		expect(valueSpy).toHaveBeenCalledTimes(2);
 
@@ -1116,46 +1299,6 @@ describe("server-directed invalidation", () => {
 				context: { auth },
 			}),
 		);
-	});
-
-	it("replaces an in-flight initial read before onSuccess", async () => {
-		const first = Promise.withResolvers<Response>();
-		const started = Promise.withResolvers<void>();
-		let reads = 0;
-		const client = testClient(async (url) => {
-			if (url.endsWith("/users.reset"))
-				return jsonResponse({
-					type: "ok",
-					data: true,
-					invalidations: [{ path: ["version"] }],
-				});
-			if (++reads === 1) {
-				started.resolve();
-				return first.promise;
-			}
-			return jsonResponse({ type: "ok", data: "new" });
-		}, "/rspc");
-		const cache = new QueryClient();
-		const rspc = createTanstackQueryUtils(client);
-		const opts = rspc.version.queryOptions();
-		const unsubscribe = new QueryObserver(cache, opts).subscribe(() => {});
-		try {
-			await started.promise;
-			const mutation = new MutationObserver(
-				cache,
-				rspc.users.reset.mutationOptions({
-					onSuccess: () => {
-						expect(cache.getQueryData(opts.queryKey)).toBe("new");
-					},
-				}),
-			);
-			await mutation.mutate(undefined);
-			expect(reads).toBe(2);
-		} finally {
-			first.resolve(jsonResponse({ type: "ok", data: "old" }));
-			unsubscribe();
-			cache.clear();
-		}
 	});
 });
 
@@ -1614,4 +1757,107 @@ it("applies a partial family response to the original entry only, then awaits th
 	stopSecond();
 	stopFirst();
 	cache.clear();
+});
+
+describe("loader reconciliation", () => {
+	function fixture() {
+		const reads: ReturnType<typeof Promise.withResolvers<Response>>[] = [];
+		const cache = freshCache();
+		const client = testClient(async (url) => {
+			if (url.endsWith("/users.reset"))
+				return jsonResponse({
+					type: "ok",
+					data: true,
+					invalidations: [{ path: ["version"] }],
+				});
+			const read = Promise.withResolvers<Response>();
+			reads.push(read);
+			return read.promise;
+		});
+		const utils = createTanstackQueryUtils(client);
+		const opts = utils.version.queryOptions({ retry: false, staleTime: 0 });
+		const write = (onSuccess?: () => void) =>
+			new MutationObserver(
+				cache,
+				utils.users.reset.mutationOptions({ onSuccess }),
+			).mutate(undefined);
+		return { cache, opts, write, reads };
+	}
+	it.each([false, true])(
+		"replaces a pending loader before onSuccess, observed %s",
+		async (observed) => {
+			const { cache, opts, write, reads } = fixture();
+			const loader = cache.fetchQuery(opts);
+			const unsubscribe = observed
+				? new QueryObserver(cache, opts).subscribe(() => {})
+				: undefined;
+			try {
+				await vi.waitFor(() => expect(reads).toHaveLength(1));
+				const writing = write(() =>
+					expect(cache.getQueryData(opts.queryKey)).toBe("new"),
+				);
+				await vi.waitFor(() => expect(reads).toHaveLength(2));
+				reads[1]?.resolve(jsonResponse({ type: "ok", data: "new" }));
+				await writing;
+				await expect(loader).resolves.toBe("new");
+				expect(reads).toHaveLength(2);
+			} finally {
+				reads[0]?.resolve(jsonResponse({ type: "ok", data: "old" }));
+				unsubscribe?.();
+				cache.clear();
+			}
+		},
+	);
+	it.each([false, true])(
+		"follows two replacements with existing data %s",
+		async (seed) => {
+			const { cache, opts, write, reads } = fixture();
+			if (seed) cache.setQueryData(opts.queryKey, "seed");
+			const loader = cache.fetchQuery(opts);
+			await vi.waitFor(() => expect(reads).toHaveLength(1));
+			const a = write();
+			await vi.waitFor(() => expect(reads).toHaveLength(2));
+			const b = write();
+			await vi.waitFor(() => expect(reads).toHaveLength(3));
+			const second = cache.fetchQuery(opts);
+			reads[2]?.resolve(jsonResponse({ type: "ok", data: "latest" }));
+			await expect(Promise.all([loader, second, a, b])).resolves.toEqual([
+				"latest",
+				"latest",
+				true,
+				true,
+			]);
+			for (const read of reads.slice(0, 2))
+				read.resolve(jsonResponse({ type: "ok", data: "old" }));
+			expect(cache.getQueryData(opts.queryKey)).toBe("latest");
+			cache.clear();
+		},
+	);
+	it("does not revive a removed loader or reject a confirmed write", async () => {
+		const { cache, opts, write, reads } = fixture();
+		const loader = cache.fetchQuery(opts).catch(() => undefined);
+		await vi.waitFor(() => expect(reads).toHaveLength(1));
+		const writing = write();
+		await vi.waitFor(() => expect(reads).toHaveLength(2));
+		cache.removeQueries({ queryKey: opts.queryKey });
+		for (const read of reads)
+			read.resolve(jsonResponse({ type: "ok", data: "old" }));
+		await expect(writing).resolves.toBe(true);
+		await loader;
+		expect(cache.getQueryState(opts.queryKey)).toBeUndefined();
+	});
+	it("sends a replacement failure to the loader without rejecting the write", async () => {
+		const { cache, opts, write, reads } = fixture();
+		const loader = cache.fetchQuery(opts);
+		await vi.waitFor(() => expect(reads).toHaveLength(1));
+		const writing = write();
+		await vi.waitFor(() => expect(reads).toHaveLength(2));
+		reads[1]?.resolve(
+			jsonResponse({ type: "error", error: { code: "EmptyName" } }, 422),
+		);
+		await expect(loader).rejects.toMatchObject({ kind: "domain" });
+		await expect(writing).resolves.toBe(true);
+		reads[0]?.resolve(jsonResponse({ type: "ok", data: "old" }));
+		cache.clear();
+	});
 });
