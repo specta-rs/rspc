@@ -39,6 +39,8 @@
     html_favicon_url = "https://github.com/specta-rs/rspc/raw/main/.github/logo.png"
 )]
 
+#[cfg(feature = "download")]
+pub mod download;
 mod endpoint;
 mod extractors;
 mod response_meta;
@@ -49,3 +51,32 @@ pub use endpoint::{
 };
 pub use extractors::TCtxFunc;
 pub use response_meta::{ResponseMeta, ResponseMetaError};
+
+#[cfg(feature = "upload")]
+pub mod upload;
+
+#[cfg(any(feature = "upload", feature = "download"))]
+fn static_path(path: &'static str) -> &'static str {
+    assert!(
+        path.strip_prefix('/')
+            .is_some_and(|s| s
+                .split('/')
+                .all(|segment| !matches!(segment, "" | "." | "..")
+                    && segment
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_.~".contains(&c)))),
+        "expected a static absolute file path with URL-safe segments"
+    );
+    path
+}
+
+#[cfg(all(
+    feature = "file-typescript",
+    any(feature = "upload", feature = "download")
+))]
+mod files;
+#[cfg(all(
+    feature = "file-typescript",
+    any(feature = "upload", feature = "download")
+))]
+pub use files::FileBindings;

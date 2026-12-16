@@ -1,0 +1,271 @@
+//! HTTP-only downloads. Mount one [route] per operation outside the JSON procedure router.
+
+use std::{
+    future::Future, io, num::NonZeroUsize, panic::AssertUnwindSafe, sync::Arc, time::Duration,
+};
+
+use axum::{
+    body::{Body, Bytes},
+    extract::Request,
+    http::{header, HeaderMap, HeaderValue, Method, Response},
+    routing::{any, MethodRouter},
+};
+use futures_core::Stream;
+use futures_util::{
+    stream::{self, BoxStream},
+    FutureExt, StreamExt,
+};
+use rspc_http as http;
+use rspc_procedure::{
+    ConcurrencyLimiter, HeaderLookup, HeaderLookupResult, ProcedureError, ProcedureKind,
+    ResolverError,
+};
+use serde::{de::DeserializeOwned, Serialize};
+use tokio::time::timeout;
+
+const JSON_LIMIT: usize = 64 * 1024;
+
+/// Limits shared by all clones of this operation.
+#[derive(Clone)]
+pub struct Limits {
+    pub max_bytes: u64,
+    pub concurrency: NonZeroUsize,
+    /// Deadline for setup, then for each read from the producer.
+    pub timeout: Duration,
+    /// Exact browser origin. None accepts only requests without Origin.
+    pub allowed_origin: Option<HeaderValue>,
+}
+
+/// Open the resource before returning. Produce nonempty chunks of at most 64 KiB.
+pub struct Download {
+    pub filename: String,
+    pub content_type: String,
+    pub content_length: Option<u64>,
+    pub stream: BoxStream<'static, io::Result<Bytes>>,
+}
+
+type Rejection = Response<Vec<u8>>;
+
+fn failure(error: ProcedureError) -> Rejection {
+    http::frame_response(rspc_protocol::Frame::error(error, Some(JSON_LIMIT)))
+}
+
+/// Authorize from request headers before reading input or opening the resource.
+/// The body retains the authorization context and admission permit until termination.
+/// Both error types are public payloads (403 middleware and 422 domain respectively).
+pub fn route<S, C, I, M, E, A, F>(
+    limits: Limits,
+    authorize: impl FnOnce(HeaderMap) -> A + Clone + Send + Sync + 'static,
+    open: impl FnOnce(Arc<C>, I) -> F + Clone + Send + Sync + 'static,
+) -> MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+    C: Send + Sync + 'static,
+    I: DeserializeOwned + Send + 'static,
+    M: Serialize + Send + 'static,
+    E: Serialize + Send + 'static,
+    A: Future<Output = Result<C, M>> + Send,
+    F: Future<Output = Result<Download, E>> + Send,
+{
+    let limiter = Arc::new(ConcurrencyLimiter::new(limits.concurrency.get()));
+    any(move |req: Request| async move {
+        let deadline = limits.timeout;
+        let setup = async {
+            let (parts, body) = req.into_parts();
+            if parts.method != Method::POST {
+                return Err(http::method_not_allowed_response(
+                    parts.method == Method::HEAD,
+                    ProcedureKind::Mutation,
+                ));
+            }
+            let headers = http::HeaderMapLookup(&parts.headers);
+            if !matches!(headers.lookup_header("content-type"), HeaderLookupResult::Single(v)
+                if v.eq_ignore_ascii_case("application/json"))
+            {
+                return Err(http::unsupported_media_type_response());
+            }
+            if parts.headers.contains_key(header::ORIGIN)
+                && !matches!(headers.lookup_header("origin"), HeaderLookupResult::Single(v)
+                    if limits.allowed_origin.as_ref().is_some_and(|o| o == v))
+            {
+                return Err(http::bad_input_response("origin not allowed"));
+            }
+            let permit = limiter
+                .try_acquire()
+                .ok_or_else(http::unavailable_response)?;
+            let ctx = authorize(parts.headers).await.map(Arc::new).map_err(|e| {
+                failure(ProcedureError::Middleware(
+                    ResolverError::from_value(e).with_status(403),
+                ))
+            })?;
+            let mut reader = http::BodyReader::new(JSON_LIMIT);
+            let mut body = body.into_data_stream();
+            while let Some(chunk) = body.next().await {
+                let Ok(chunk) = chunk else {
+                    return Err(reader.fail_io());
+                };
+                reader.push(&chunk)?;
+            }
+            let input = serde_json::from_str(&reader.finish()?.input)
+                .map_err(|_| http::bad_input_response("invalid download input"))?;
+            let download = open(ctx.clone(), input)
+                .await
+                .map_err(|e| failure(ResolverError::from_value(e).into()))?;
+            download.response(limits, (ctx, permit)).await
+        };
+        let mut response = match timeout(deadline, AssertUnwindSafe(setup).catch_unwind()).await {
+            Err(_) => http::timeout_response().map(Body::from),
+            Ok(Err(_)) => http::internal_error_response().map(Body::from),
+            Ok(Ok(Err(err))) => err.map(Body::from),
+            Ok(Ok(Ok(response))) => response,
+        };
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(http::JSON_PRIVATE_CACHE_CONTROL),
+        );
+        response
+    })
+}
+
+fn valid_filename(name: &str) -> bool {
+    (1..=255).contains(&name.len())
+        && !name.starts_with(['.', ' '])
+        && !name.ends_with(['.', ' '])
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b" ._-".contains(&b))
+}
+
+fn valid_media_type(value: &str) -> bool {
+    let token = |s: &str| {
+        (1..=127).contains(&s.len())
+            && s.as_bytes()[0].is_ascii_alphanumeric()
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
+    };
+    value.split_once('/').is_some_and(|(ty, sub)| {
+        token(ty)
+            && token(sub)
+            && sub != "json"
+            && !sub.ends_with("+json")
+            && value != "text/event-stream"
+    })
+}
+
+impl Download {
+    async fn response(
+        mut self,
+        limits: Limits,
+        guards: impl Send + 'static,
+    ) -> Result<Response<Body>, Rejection> {
+        self.content_type.make_ascii_lowercase();
+        if !valid_filename(&self.filename)
+            || !valid_media_type(&self.content_type)
+            || self
+                .content_length
+                .is_some_and(|len| len > limits.max_bytes)
+        {
+            return Err(http::internal_error_response());
+        }
+        // HTTP may complete at Content-Length without polling the body again.
+        if self.content_length == Some(0) && self.stream.next().await.is_some() {
+            return Err(http::internal_error_response());
+        }
+        let length = self.content_length;
+        let remaining = length.unwrap_or(limits.max_bytes);
+        let state = (self.stream, remaining, guards);
+        let stream = stream::try_unfold(state, move |(mut source, remaining, guards)| async move {
+            if length.is_some() && remaining == 0 {
+                return Ok(None);
+            }
+            let Some(bytes) = read(&mut source, limits.timeout).await? else {
+                return if length.is_some() {
+                    Err(io::ErrorKind::UnexpectedEof.into())
+                } else {
+                    Ok(None)
+                };
+            };
+            let remaining = remaining
+                .checked_sub(bytes.len() as u64)
+                .ok_or(io::ErrorKind::InvalidData)?;
+            // Confirm EOF before yielding the last declared byte, including late I/O failures.
+            if length.is_some()
+                && remaining == 0
+                && read(&mut source, limits.timeout).await?.is_some()
+            {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            Ok::<_, io::Error>(Some((bytes, (source, remaining, guards))))
+        });
+        let mut response = Response::builder()
+            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+            .header(header::CONTENT_TYPE, self.content_type)
+            .header(
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{}\"", self.filename),
+            );
+        if let Some(len) = length {
+            response = response.header(header::CONTENT_LENGTH, len);
+        }
+        response
+            .body(Body::from_stream(stream))
+            .map_err(|_| http::internal_error_response())
+    }
+}
+
+async fn read(
+    source: &mut (impl Stream<Item = io::Result<Bytes>> + Unpin),
+    idle: Duration,
+) -> io::Result<Option<Bytes>> {
+    let bytes = timeout(idle, AssertUnwindSafe(source.next()).catch_unwind())
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
+        .map_err(|_| io::ErrorKind::Other)?
+        .transpose()?;
+    if bytes
+        .as_ref()
+        .is_some_and(|b| b.is_empty() || b.len() > 64 * 1024)
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(bytes)
+}
+
+/// A static POST path and limits paired with input, domain and authorization types.
+pub struct Operation<I, E, M> {
+    pub(crate) path: &'static str,
+    pub(crate) limits: Limits,
+    types: std::marker::PhantomData<fn(I) -> (E, M)>,
+}
+
+/// Panics if the path contains non-static or URL-unsafe segments.
+pub fn operation<I, E, M>(path: &'static str, limits: Limits) -> Operation<I, E, M> {
+    Operation {
+        path: crate::static_path(path),
+        limits,
+        types: std::marker::PhantomData,
+    }
+}
+
+impl<I, E, M> Operation<I, E, M>
+where
+    I: DeserializeOwned + Send + 'static,
+    E: Serialize + Send + 'static,
+    M: Serialize + Send + 'static,
+{
+    /// Mount the operation with callbacks matching the declared types.
+    pub fn mount<S, C, A, F>(
+        &self,
+        app: axum::Router<S>,
+        authorize: impl FnOnce(HeaderMap) -> A + Clone + Send + Sync + 'static,
+        open: impl FnOnce(Arc<C>, I) -> F + Clone + Send + Sync + 'static,
+    ) -> axum::Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+        C: Send + Sync + 'static,
+        A: Future<Output = Result<C, M>> + Send,
+        F: Future<Output = Result<Download, E>> + Send,
+    {
+        app.route(self.path, route(self.limits.clone(), authorize, open))
+    }
+}

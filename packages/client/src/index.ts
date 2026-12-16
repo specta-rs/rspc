@@ -57,6 +57,7 @@ export {
 	type WireCodec,
 } from "./codec";
 export * from "./context";
+export * from "./download";
 export * from "./error";
 export * from "./http";
 export type { OperationDescriptor, OperationManifest } from "./manifest";
@@ -67,6 +68,7 @@ export {
 	reportCallbackError,
 } from "./protocol";
 export * from "./types";
+export * from "./upload";
 
 export type ProcedureWithKind<V extends ProcedureKind> = Omit<
 	Procedure,

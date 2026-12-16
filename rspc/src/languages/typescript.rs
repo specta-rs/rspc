@@ -356,7 +356,13 @@ impl<F: Format> Format for CustomFormatWithBigInt<F> {
 }
 
 /// Serde already formatted both the registry and all procedure signatures.
-struct Resolved;
+#[doc(hidden)]
+pub struct Resolved;
+
+#[doc(hidden)]
+pub use crate::serde_format::resolve_serde_types;
+#[doc(hidden)]
+pub use specta_serde::Phase;
 
 impl Format for Resolved {
     fn map_types(&'_ self, types: &SpectaTypes) -> Result<Cow<'_, SpectaTypes>, FormatError> {

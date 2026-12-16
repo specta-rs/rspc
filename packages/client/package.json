@@ -29,7 +29,7 @@
 		"dev": "tsdown --watch",
 		"build": "tsdown",
 		"test": "vitest run src/index.test.ts",
-		"test:e2e": "vitest run src/e2e.test.ts",
+		"test:e2e": "vitest run src/e2e.test.ts src/upload.test.ts src/download.e2e.test.ts",
 		"typecheck": "tsc --noEmit",
 		"prepare": "tsdown"
 	},
