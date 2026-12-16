@@ -2211,6 +2211,13 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
 
     let (procs, _) = router.build().unwrap();
     let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+    let early = serve(
+        Endpoint::new(&procs, |()| ())
+            .subscription_setup_timeout(Duration::from_secs(2))
+            .observer(observer.clone())
+            .mount("/rspc"),
+    )
+    .await;
     let app = Endpoint::new(procs, move |()| {
         ctx_fn_calls_c.fetch_add(1, Ordering::SeqCst);
     })
@@ -2343,6 +2350,21 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
         "data: {\"type\":\"middleware_error\",\"error\":{\"code\":\"Expired\"}}\n\n"
     );
 
+    // The opt-in setup boundary returns the same rejection as an HTTP error.
+    let res = send_raw(
+        early,
+        "GET /rspc/ctx.stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer expired\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(res.status, 401);
+    assert_eq!(res.header("content-type"), Some("application/json"));
+    assert_eq!(res.header("cache-control"), Some("private, no-store"));
+    assert_eq!(res.header("vary"), Some("authorization"));
+    assert_eq!(
+        res.json(),
+        json!({"type":"middleware_error","error":{"code":"Expired"}})
+    );
+
     // 8. CallObserver observed ContextHeader and MiddlewareError with exact statuses!
     let events = observer.0.lock().unwrap().clone();
     assert!(events.iter().any(|e| e.key == "ctx.profile"
@@ -2351,6 +2373,15 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
     assert!(events.iter().any(|e| e.key == "ctx.profile"
         && e.outcome == CallOutcome::MiddlewareError
         && e.http_status == Some(403)));
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| e.key == "ctx.stream"
+                && e.outcome == CallOutcome::MiddlewareError
+                && e.http_status == Some(401))
+            .count(),
+        1
+    );
     assert!(events.iter().any(|e| e.key == "ctx.stream"
         && e.outcome == CallOutcome::MiddlewareError
         && e.http_status == Some(200)));
@@ -2820,4 +2851,249 @@ async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
     assert_eq!(send_raw(addr, &late).await.status, 503);
     assert_eq!(extractions.load(Ordering::SeqCst), 5);
     assert_eq!(checks.load(Ordering::SeqCst), 12); // Four writes and eight read checks.
+}
+
+#[path = "protocol/subscription_setup.rs"]
+mod subscription_setup;
+
+mod response_metadata {
+    use super::*;
+    use rspc::middleware::Layer;
+    use rspc_axum::{ResponseMeta, ResponseMetaError};
+    use std::sync::OnceLock;
+
+    fn values<'a>(response: &'a RawResponse, name: &str) -> Vec<&'a str> {
+        response
+            .headers
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn res_04_replaces_appends_and_keeps_transport_fields() {
+        use ResponseMetaError::*;
+        let (procedures, _) = Router::new()
+            .query("login", |reply: ResponseMeta| async move {
+                reply.set("X-Example", "old").unwrap();
+                reply.set("x-example", "first").unwrap();
+                reply.append("x-example", "second").unwrap();
+                reply.append_cookie("sid=fresh; HttpOnly").unwrap();
+                reply.append_cookie("csrf=token; Secure").unwrap();
+                reply
+                    .on_middleware_error(401)
+                    .append_cookie("sid=; Max-Age=0")
+                    .unwrap();
+                for name in [
+                    "Status",
+                    "Content-Length",
+                    "Transfer-Encoding",
+                    "Content-Type",
+                    "Content-Encoding",
+                    "Cache-Control",
+                    "Vary",
+                    "X-Rspc-Trace-Id",
+                    "X-Accel-Buffering",
+                    "Set-Cookie",
+                ] {
+                    assert_eq!(reply.append(name, "bad"), Err(Reserved));
+                }
+                assert_eq!(reply.set("bad name", "x"), Err(InvalidName));
+                assert_eq!(reply.set("x-example", "bad\r\nx: y"), Err(InvalidValue));
+                assert_eq!(reply.append_cookie("bad cookie"), Err(InvalidValue));
+                assert_eq!(
+                    reply.append_cookie("a=b; Path=/\r\nx: y"),
+                    Err(InvalidValue)
+                );
+                assert_eq!(
+                    reply.on_middleware_error(500).set("x", "y"),
+                    Err(InvalidStatus)
+                );
+                Ok::<_, String>(())
+            })
+            .build()
+            .unwrap();
+        let addr = serve(
+            Endpoint::new(procedures, |()| ResponseMeta::default())
+                .response_meta(|ctx, reply| *ctx = reply)
+                .expose_trace_id_header(true)
+                .mount("/rpc"),
+        )
+        .await;
+        let res = request(addr, "GET /rpc/login").await;
+        assert_eq!(res.status, 200);
+        assert_eq!(values(&res, "x-example"), ["first", "second"]);
+        assert_eq!(
+            values(&res, "set-cookie"),
+            ["sid=fresh; HttpOnly", "csrf=token; Secure"]
+        );
+        assert_eq!(values(&res, "cache-control"), ["private, no-store"]);
+        assert_eq!(res.header("x-rspc-trace-id"), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn res_04_rolls_back_except_for_matching_middleware_rejection() {
+        #[derive(Debug, Serialize, Type)]
+        struct Expired;
+        impl Error for Expired {
+            fn into_procedure_error(self) -> ProcedureError {
+                ResolverError::from_value(self).into()
+            }
+            fn http_status(&self) -> u16 {
+                401
+            }
+        }
+        let reject = Layer::<ResponseMeta, (), (), Expired>::map(|reply, ()| async move {
+            reply
+                .on_middleware_error(401)
+                .append_cookie("sid=; Max-Age=0")
+                .unwrap();
+            Err(Expired)
+        });
+        let (mut procedures, _) = Router::new()
+            .procedure(
+                "expired",
+                rspc::query(|()| async { Ok::<_, String>(()) }).with(reject),
+            )
+            .mutation("encoding", |_: ResponseMeta| async {
+                Ok::<_, String>(FailingSerialize)
+            })
+            .mutation("domain", |_: ResponseMeta| async {
+                Err::<(), _>("denied".to_owned())
+            })
+            .mutation("size", |_: ResponseMeta| async {
+                Ok::<_, String>("x".repeat(512))
+            })
+            .mutation("timeout", |_: ResponseMeta| {
+                std::future::pending::<Result<(), String>>()
+            })
+            .mutation("panic", |_: ResponseMeta| async {
+                Ok::<_, String>(PanickingSerialize)
+            })
+            .build()
+            .unwrap();
+        procedures.insert(
+            "two".into(),
+            LowLevelProcedure::new(ProcedureKind::Query, |_, _| {
+                ProcedureStream::from_stream(stream::iter([Ok(1), Ok(2)]))
+            }),
+        );
+        let addr = serve(
+            Endpoint::new(procedures, |()| ResponseMeta::default())
+                .response_meta(|ctx, reply| {
+                    reply.set("x-staged", "yes").unwrap();
+                    reply.append_cookie("uncommitted=1").unwrap();
+                    reply
+                        .on_middleware_error(422)
+                        .append_cookie("wrong=1")
+                        .unwrap();
+                    *ctx = reply;
+                })
+                .response_limit(Some(128))
+                .timeout(Some(Duration::from_millis(50)))
+                .mount("/rpc"),
+        )
+        .await;
+        for (path, status) in [
+            ("encoding", 500),
+            ("panic", 500),
+            ("timeout", 504),
+            ("size", 500),
+            ("two", 500),
+            ("domain", 422),
+            ("expired", 401),
+        ] {
+            let res = post_json(addr, &format!("/rpc/{path}"), "null").await;
+            assert_eq!(res.status, status, "{path}");
+            assert_eq!(res.header("x-staged"), None);
+            if status == 401 {
+                assert_eq!(res.json()["type"], "middleware_error");
+                assert_eq!(values(&res, "set-cookie"), ["sid=; Max-Age=0"]);
+                assert_eq!(res.header("cache-control"), Some("private, no-store"));
+            } else {
+                assert_eq!(res.header("set-cookie"), None);
+                assert_eq!(res.header("cache-control"), Some("no-store"));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn res_04_seals_before_reads_and_skips_them_on_workspace_switch() {
+        #[derive(Clone)]
+        struct Context {
+            workspace: String,
+            reply: ResponseMeta,
+            retained: Arc<OnceLock<ResponseMeta>>,
+            reads: Arc<AtomicUsize>,
+        }
+        async fn summary(ctx: Context, id: u32) -> Result<String, String> {
+            ctx.reads.fetch_add(1, Ordering::SeqCst);
+            for handle in [&ctx.reply, ctx.retained.get().unwrap()] {
+                assert_eq!(
+                    handle.append_cookie("read=1"),
+                    Err(ResponseMetaError::Closed)
+                );
+            }
+            if id == 1 {
+                return Err("denied".into());
+            }
+            Ok(ctx.workspace)
+        }
+        async fn update(
+            ctx: Context,
+            switch: bool,
+            changes: rspc::Invalidator,
+        ) -> Result<(), String> {
+            ctx.reply.set("x-primary", "yes").unwrap();
+            ctx.retained.set(ctx.reply.clone()).unwrap();
+            if switch {
+                ctx.reply.append_cookie("ws=b; Path=/").unwrap();
+            }
+            changes.invalidate_all(summary).unwrap();
+            Ok(())
+        }
+        let (procedures, _) = Router::new()
+            .single_flight(true)
+            .query("summary", summary)
+            .mutation("update", update)
+            .build()
+            .unwrap();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let counter = reads.clone();
+        let addr = serve(
+            Endpoint::new(procedures, move |parts: Parts| Context {
+                workspace: parts.headers["cookie"].to_str().unwrap().to_owned(),
+                reply: ResponseMeta::default(),
+                retained: Arc::default(),
+                reads: counter.clone(),
+            })
+            .response_meta(|ctx, reply| ctx.reply = reply)
+            .supervise_mutations(true)
+            .mount("/rpc"),
+        )
+        .await;
+        for switch in [true, false] {
+            let body = json!({"input": switch, "refresh": [
+                {"path":["summary"],"input":0}, {"path":["summary"],"input":1}
+            ]})
+            .to_string();
+            let res = send_raw(addr, &format!(
+                "POST /rpc/update HTTP/1.1\r\nHost: localhost\r\nCookie: ws=a\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()
+            )).await;
+            assert_eq!(res.status, 200);
+            assert_eq!(res.header("x-primary"), Some("yes"));
+            assert_eq!(res.header("cache-control"), Some("private, no-store"));
+            assert_eq!(res.json()["invalidations"], json!([{"path":["summary"]}]));
+            if switch {
+                assert_eq!(values(&res, "set-cookie"), ["ws=b; Path=/"]);
+                assert!(res.json().get("refreshed").is_none());
+                assert_eq!(reads.load(Ordering::SeqCst), 0);
+            } else {
+                assert_eq!(res.header("set-cookie"), None);
+                assert_eq!(res.json()["refreshed"], json!([{"index":0,"data":"ws=a"}]));
+                assert_eq!(reads.load(Ordering::SeqCst), 2);
+            }
+        }
+    }
 }

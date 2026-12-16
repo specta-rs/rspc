@@ -36,7 +36,7 @@ impl<T> LayerOutput<T> {
         T: crate::ResolverOutput<E>,
     {
         Observed {
-            stream: self.value.into_stream(),
+            stream: Some(self.value.into_stream()),
             observers: self.observers,
             guards: self.guards,
         }
@@ -94,7 +94,7 @@ impl Drop for Observers {
 pin_project! {
     struct Observed<S> {
         #[pin]
-        stream: S,
+        stream: Option<S>,
         observers: Observers,
         guards: Vec<Box<dyn Send>>,
     }
@@ -112,19 +112,27 @@ impl<T, S: Stream<Item = Result<T, ProcedureError>>> Stream for Observed<S> {
         }
 
         let mut this = self.project();
+        let Some(mut stream) = this.stream.as_mut().as_pin_mut() else {
+            return Poll::Ready(None);
+        };
         let hooks = this.observers;
-        if hooks.stack.is_empty() {
-            return this.stream.poll_next(cx);
-        }
-        hooks.polling = true;
         let mut result = Poll::Pending;
-        scoped(&hooks.stack, &mut || {
-            result = this.stream.as_mut().poll_next(cx)
-        });
+        if hooks.stack.is_empty() {
+            result = stream.poll_next(cx);
+        } else {
+            hooks.polling = true;
+            scoped(&hooks.stack, &mut || result = stream.as_mut().poll_next(cx));
+        }
         match &result {
             Poll::Pending => {}
             Poll::Ready(Some(Ok(_))) => hooks.stack.iter_mut().for_each(|hook| hook.item()),
-            Poll::Ready(None) => hooks.finish(CallOutcome::Ok),
+            Poll::Ready(None) => {
+                // Release resources inside the final poll so ProcedureStream can
+                // report a panicking destructor before the transport sends done.
+                this.stream.set(None);
+                hooks.finish(CallOutcome::Ok);
+                this.guards.clear();
+            }
             Poll::Ready(Some(Err(err))) => hooks.finish(match err {
                 ProcedureError::Resolver(e) if e.status() < 500 => CallOutcome::DomainError,
                 ProcedureError::Middleware(e) if e.status() < 500 => CallOutcome::MiddlewareError,
@@ -136,6 +144,6 @@ impl<T, S: Stream<Item = Result<T, ProcedureError>>> Stream for Observed<S> {
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.stream.size_hint()
+        self.stream.as_ref().map_or((0, Some(0)), Stream::size_hint)
     }
 }

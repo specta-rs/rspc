@@ -15,7 +15,7 @@ pub enum CallOutcome {
     ContextHeader,
     /// Input failed validation or deserialization (`400 BadInput`).
     BadInput,
-    /// Procedure exceeded its unary execution timeout (`504 Timeout`).
+    /// Procedure exceeded its unary execution or subscription setup timeout (`504 Timeout`).
     Timeout,
     /// Call was rejected due to concurrency cap or graceful shutdown (`503 Unavailable`).
     Unavailable,

@@ -15,7 +15,7 @@ pub use resolver_output::{Many, ResolverOutput, Single};
 
 use std::{future::Future, marker::PhantomData, panic::Location, sync::Arc, time::Duration};
 
-use futures_util::{FutureExt, TryStreamExt};
+use futures_util::{FutureExt, TryFutureExt, TryStreamExt};
 
 use specta::{datatype::DataType, Type};
 
@@ -123,14 +123,19 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                             hints
                         });
                         call_meta.invalidations = changes.clone();
-                        TOutput::into_procedure_stream(
-                            ctx.call(&handler, input, call_meta, parsed_context_headers)
-                                .into_stream()
-                                .map_ok(|output| output.into_stream::<TError>())
-                                .map_err(|err| err.inner)
-                                .try_flatten()
-                                .into_stream(),
-                        )
+                        let setup = ctx
+                            .call(&handler, input, call_meta, parsed_context_headers)
+                            .map_ok(|output| output.into_stream::<TError>())
+                            .map_err(|err| err.inner);
+                        if kind == ProcedureKind::Subscription {
+                            rspc_procedure::ProcedureStream::from_setup(
+                                setup.map_ok(TOutput::into_procedure_stream),
+                            )
+                        } else {
+                            TOutput::into_procedure_stream(
+                                setup.into_stream().try_flatten().into_stream(),
+                            )
+                        }
                         .with_invalidations(changes)
                     })
                 }),

@@ -222,7 +222,7 @@ These technical names and technical verbs have fixed meanings in this document:
 
 - **RES-01** For a query or a mutation, the server sends one JSON response. The
   response includes `Content-Type: application/json`, `Cache-Control: no-store`
-  (or `Cache-Control: private, no-store` per CTX-05 or SFM-04), and one envelope in the
+  (or `Cache-Control: private, no-store` per RES-04, CTX-05 or SFM-04), and one envelope in the
   body. The HTTP status is `200` for `ok`, `422` for `error`, `400`–`499`
   (default `422`) for `middleware_error`, and the ENV-04 status for `failure`.
   The server completes serialization of the full body before it sends the
@@ -239,6 +239,19 @@ These technical names and technical verbs have fixed meanings in this document:
   the RES-01 format. This applies to every kind, which includes subscriptions.
   A domain error or middleware error produced before execution starts uses the
   RES-01 format.
+- **RES-04** The HTTP driver MAY let a primary query, mutation or opt-in subscription setup stage
+  application headers. Validate names and values at assignment. Support
+  replacement and explicit append. Emit each cookie as a separate `Set-Cookie`
+  field. The transport owns status, framing, content type and encoding,
+  cache controls, `Vary`, trace and SSE fields.
+  - Publish ordinary fields only on `ok` after serialization, LIM-02 and
+    RES-02 succeed. A field scoped to a middleware rejection applies only to
+    `middleware_error` with that exact 4xx status. Discard all other writes.
+  - For bounded subscription setup, publish success fields when setup succeeds and seal them before polling items.
+  - Seal the fields before optional reads. Optional reads and default subscriptions
+    MUST NOT receive a writable handle. Any `Set-Cookie` requires
+    `Cache-Control: private, no-store`. Skip inline reads on cookie or identity
+    changes and keep all invalidation hints (SFM-04).
 
 ### Mutation invalidation
 
@@ -328,7 +341,7 @@ successful query data in the same response.
 
 - **SSE-01** When ORD-01 steps 1 to 8 pass for a subscription, the server sends
   status `200`. The response headers include `Content-Type: text/event-stream`,
-  `Cache-Control: no-cache, no-transform`, and `X-Accel-Buffering: no`. The
+  `Cache-Control: no-cache, no-transform`, and `X-Accel-Buffering: no`. A subscription that sets a cookie during bounded setup uses `Cache-Control: private, no-store, no-transform`. The
   server sends the response headers before it gets the first item. The HTTP
   status is always `200`. The frames contain the result.
 - **SSE-02** Each frame is `data: <envelope>\n\n`, with the JSON envelope on
@@ -406,7 +419,7 @@ successful query data in the same response.
 - **CTX-05** For every non-SSE response of a procedure that declares context
   headers, the server MUST set `Cache-Control: private, no-store` and, on
   `GET`, include every declared context header name in `Vary`. Active
-  SSE responses keep `Cache-Control: no-cache, no-transform` (SSE-01).
+  SSE responses follow SSE-01.
 - **CTX-06** A client MUST resolve transport headers and all non-null context
   header values concurrently (`Promise.all`) once per HTTP request, passing the call's
   `AbortSignal` to each `value({ signal })` callback. The client MUST strip
@@ -515,8 +528,7 @@ Version 3 excludes the following features.
 - **NG-05** Multipart requests and file uploads.
 - **NG-06** Compatibility with the `rspc-legacy` JSON-RPC protocol.
 - **NG-07** Stream results from queries or mutations (RES-02).
-- **NG-08** Permission for a resolver to set response headers, cookies, or
-  status (`flush`).
+- **NG-08** Application-controlled HTTP status, early `flush` and changes after response commitment. RES-04 covers staged headers and cookies.
 - **NG-09** CORS. Applications put a CORS layer before the transport. That
   layer sends responses to preflight `OPTIONS` requests before HTTP-04 applies.
 
