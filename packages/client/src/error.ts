@@ -1,3 +1,5 @@
+import type { ChangeEvent } from "./types";
+
 /** Framework failure codes defined by PROTOCOL.md ENV-04. */
 export type KnownFailureCode =
   | "NotFound"
@@ -29,6 +31,13 @@ function applicationMessage(error: unknown, fallback: string): string {
 abstract class RspcErrorBase extends Error {
   readonly [RSPC_ERROR_BRAND] = true as const;
   abstract readonly kind: "domain" | "middleware" | "framework" | "transport";
+  /** Committed freshness change event attached when a mutation committed before failing. */
+  readonly change?: ChangeEvent | undefined;
+
+  constructor(message: string, options?: ErrorOptions, change?: ChangeEvent) {
+    super(message, options);
+    if (change !== undefined) this.change = change;
+  }
 
   static [Symbol.hasInstance](value: unknown): boolean {
     return isRspcError(value);
@@ -48,8 +57,8 @@ export class RspcDomainError<TError = unknown> extends RspcErrorBase {
     return "RspcDomainError";
   }
 
-  constructor(error: TError, status: number) {
-    super(applicationMessage(error, "rspc domain error"));
+  constructor(error: TError, status: number, change?: ChangeEvent) {
+    super(applicationMessage(error, "rspc domain error"), undefined, change);
     this.error = error;
     this.status = status;
   }
@@ -76,8 +85,8 @@ export class RspcMiddlewareError<TMiddlewareError = unknown> extends RspcErrorBa
     return "RspcMiddlewareError";
   }
 
-  constructor(error: TMiddlewareError, status: number) {
-    super(applicationMessage(error, "rspc middleware error"));
+  constructor(error: TMiddlewareError, status: number, change?: ChangeEvent) {
+    super(applicationMessage(error, "rspc middleware error"), undefined, change);
     this.error = error;
     this.status = status;
   }
@@ -100,8 +109,8 @@ export class RspcFrameworkError extends RspcErrorBase {
     return "RspcFrameworkError";
   }
 
-  constructor(code: FailureCode, message: string, status: number) {
-    super(message);
+  constructor(code: FailureCode, message: string, status: number, change?: ChangeEvent) {
+    super(message, undefined, change);
     this.code = code;
     this.status = status;
   }
@@ -132,9 +141,14 @@ export class RspcTransportError extends RspcErrorBase {
       cause?: unknown;
       status?: number | undefined;
       reconnectable?: boolean;
+      change?: ChangeEvent | undefined;
     },
   ) {
-    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    super(
+      message,
+      options?.cause !== undefined ? { cause: options.cause } : undefined,
+      options?.change,
+    );
     this.status = options?.status;
     this.reconnectable = options?.reconnectable ?? false;
   }

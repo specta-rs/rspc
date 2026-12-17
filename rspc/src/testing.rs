@@ -18,7 +18,7 @@ use futures_util::{
 };
 use rspc_procedure::{
     ContextHeaderFailure, HeaderLookup, HeaderLookupResult, ProcedureKind, Procedures,
-    freshness::{ChangeEvent, QueryFreshness, tags_hit},
+    freshness::{ChangeEvent, ChangeLog, QueryFreshness, tags_hit},
 };
 use rspc_protocol::{Call as ProtocolCall, Frame, Outcome, format_panic};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -769,10 +769,7 @@ impl<TCtx> TestCaller<TCtx> {
         };
 
         let mut de = serde_json::Deserializer::from_str(input_json);
-        let mut stream = procedure.exec_with_deserializer_and_context(ctx, &mut de, parsed_ctx);
-        if procedure.freshness().enabled {
-            stream.set_freshness_context(pre_scope, pre_rev);
-        }
+        let stream = procedure.exec_with_freshness(ctx, &mut de, parsed_ctx, pre_scope, pre_rev);
         let limit = policy
             .response_limit
             .unwrap_or(Some(rspc_protocol::DEFAULT_RESPONSE_LIMIT));

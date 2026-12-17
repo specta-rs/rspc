@@ -5,6 +5,9 @@
 //! matching (`a == b || a.starts_with(b + "/") || b.starts_with(a + "/")`) is collision-proof and
 //! identical in both Rust and TypeScript.
 
+#[path = "freshness_conformance.rs"]
+pub mod conformance;
+
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
@@ -28,6 +31,11 @@ pub const WILDCARD_TAG: &str = "*";
 
 /// Default maximum distinct tags emitted per query or mutation before collapsing siblings upward.
 pub const DEFAULT_MAX_TAGS: usize = 32;
+
+/// Default serialized byte budget for a mutation's `change` tags + evict lists.
+/// Tags are deterministically collapsed upward until they fit, so `change` metadata stays bounded
+/// without ever causing a committed mutation to fail response-size checks (`LIM-02`).
+pub const DEFAULT_CHANGE_BYTE_BUDGET: usize = 4_096;
 
 /// Default soft cap on active idle scopes kept in [`InMemoryChangeLog`] before LRU eviction.
 /// Scopes with live subscribers remain pinned until their subscribers disconnect.
@@ -55,29 +63,17 @@ pub mod __private {
 
     /// Internal router binding hook for pre-validated enum static read tags.
     pub fn push_static_read(deps: &super::Deps, canonical: String) {
-        deps.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reads
-            .push(canonical);
+        deps.lock().reads.push(canonical);
     }
 
     /// Internal router binding hook for pre-validated enum static write tags.
     pub fn push_static_write(deps: &super::Deps, canonical: String) {
-        deps.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .writes
-            .push(canonical);
+        deps.lock().writes.push(canonical);
     }
 
     /// Internal router binding hook for pre-validated enum static eviction tags.
     pub fn push_static_evict(deps: &super::Deps, canonical: String) {
-        deps.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .evicts
-            .push(canonical);
+        deps.lock().evicts.push(canonical);
     }
 }
 
@@ -318,6 +314,60 @@ pub fn normalize_and_collapse_tags(tags: Vec<String>, max_tags: usize) -> Vec<St
     set.into_iter().collect()
 }
 
+fn estimated_tags_bytes(tags: &[String]) -> usize {
+    tags.iter().map(|t| t.len().saturating_add(3)).sum()
+}
+
+fn widen_one_step(mut list: Vec<String>) -> Vec<String> {
+    if list.is_empty() || list.iter().any(|t| t == WILDCARD_TAG) {
+        return list;
+    }
+    if list.len() > 1 {
+        let next_cap = list.len() - 1;
+        return normalize_and_collapse_tags(list, next_cap);
+    }
+    // Single tag still too large: step up one parent segment, or fall back to `"*"`.
+    let only = list.pop().unwrap_or_default();
+    if let Some((parent, _)) = only.rsplit_once('/') {
+        vec![parent.to_owned()]
+    } else {
+        vec![WILDCARD_TAG.to_owned()]
+    }
+}
+
+/// Normalize and collapse `(writes, evicts)` to `max_tags` each, and further widen upward if
+/// needed so their combined serialized size stays within `byte_budget`.
+///
+/// Widening only expands invalidation/eviction coverage (never drops tags), ensuring bounded
+/// wire `change` payloads without ever failing a committed mutation.
+pub fn collapse_change_to_budget(
+    writes: Vec<String>,
+    evicts: Vec<String>,
+    max_tags: usize,
+    byte_budget: usize,
+) -> (Vec<String>, Vec<String>) {
+    let mut writes = normalize_and_collapse_tags(writes, max_tags);
+    let mut evicts = normalize_and_collapse_tags(evicts, max_tags);
+
+    while estimated_tags_bytes(&writes).saturating_add(estimated_tags_bytes(&evicts)) > byte_budget
+    {
+        let w_bytes = estimated_tags_bytes(&writes);
+        let e_bytes = estimated_tags_bytes(&evicts);
+        let w_can = !writes.is_empty() && !writes.iter().any(|t| t == WILDCARD_TAG);
+        let e_can = !evicts.is_empty() && !evicts.iter().any(|t| t == WILDCARD_TAG);
+        if !w_can && !e_can {
+            break;
+        }
+        if w_can && (!e_can || w_bytes >= e_bytes) {
+            writes = widen_one_step(writes);
+        } else {
+            evicts = widen_one_step(evicts);
+        }
+    }
+
+    (writes, evicts)
+}
+
 /// Compute a deterministic, collision-resistant 24-hex-char (96-bit) SHA-256 ETag of JSON bytes.
 pub fn compute_etag(bytes: &[u8]) -> String {
     let mut hex = String::with_capacity(24);
@@ -500,36 +550,213 @@ impl Drop for SubscriptionGuard {
 
 /// Pluggable per-scope causal revision & replay backend.
 ///
-/// Use [`InMemoryChangeLog`] for single-node apps, or implement this trait over Postgres / Redis
-/// for multi-node durable replay.
+/// Implementors can write normal `async fn` methods (RPITIT `+ Send`); `rspc` erases the trait
+/// internally via [`SharedChangeLog`] so `Freshness::with_changelog(log)` and `ChangeFeed::new(log)`
+/// accept any concrete `T: ChangeLog` or `Arc<T>` directly with no manual `Box::pin` or casts.
+///
+/// Use [`InMemoryChangeLog`] for single-node apps, or implement this trait over Postgres / SQLite /
+/// Redis in userland for multi-node durable replay.
 pub trait ChangeLog: Send + Sync + 'static {
     /// Current head revision `<epoch>:<seq>` for `scope` (creates a fresh epoch if absent).
-    fn head<'a>(&'a self, scope: &'a str) -> BoxFuture<'a, Result<String, ChangeLogError>>;
+    fn head(&self, scope: &str) -> impl Future<Output = Result<String, ChangeLogError>> + Send;
 
     /// Record a committed change in `scope`, advancing its revision and notifying live subscribers.
-    fn record<'a>(
+    fn record(
+        &self,
+        scope: &str,
+        tags: Vec<String>,
+        evict: Vec<String>,
+    ) -> impl Future<Output = Result<Option<ChangeEvent>, ChangeLogError>> + Send;
+
+    /// Replay events strictly after `after_rev`, or return [`ReplayResult::Resync`] on any gap or
+    /// epoch mismatch.
+    fn since(
+        &self,
+        scope: &str,
+        after_rev: &str,
+    ) -> impl Future<Output = Result<ReplayResult, ChangeLogError>> + Send;
+
+    /// Register a live subscriber for `scope` BEFORE calling [`Self::since`] so no events can slip
+    /// between replay and live delivery.
+    fn subscribe(&self, scope: &str, listener: ChangeListener) -> SubscriptionGuard;
+
+    /// Whether handlers may persist changes transactionally via [`Deps::pending_change`] and
+    /// [`Deps::mark_committed`].
+    ///
+    /// Defaults to `false` (e.g. [`InMemoryChangeLog`]). When `false`, [`Deps::pending_change`]
+    /// returns `None` so shared application commit helpers work seamlessly in tests backed by
+    /// [`InMemoryChangeLog`].
+    fn transactional(&self) -> bool {
+        false
+    }
+
+    /// Optional synchronous advisory wakeup invoked after a handler registers a committed change
+    /// via [`Deps::mark_committed`].
+    ///
+    /// Correctness MUST NOT depend on this callback (e.g. Postgres backends use `pg_notify` inside
+    /// the SQL transaction plus periodic reconciliation). Backends that override this should wake
+    /// their ordered replay worker rather than fanning out raw events directly out of commit order.
+    fn on_committed(&self, _event: &ChangeEvent) {}
+
+    /// Optional synchronous fast-path for reading the current head revision of `scope` on
+    /// transports whose setup is synchronous (e.g. Tauri IPC).
+    fn head_sync_hint(&self, _scope: &str) -> Option<String> {
+        None
+    }
+}
+
+impl<T: ChangeLog> ChangeLog for Arc<T> {
+    async fn head(&self, scope: &str) -> Result<String, ChangeLogError> {
+        (**self).head(scope).await
+    }
+
+    async fn record(
+        &self,
+        scope: &str,
+        tags: Vec<String>,
+        evict: Vec<String>,
+    ) -> Result<Option<ChangeEvent>, ChangeLogError> {
+        (**self).record(scope, tags, evict).await
+    }
+
+    async fn since(&self, scope: &str, after_rev: &str) -> Result<ReplayResult, ChangeLogError> {
+        (**self).since(scope, after_rev).await
+    }
+
+    fn subscribe(&self, scope: &str, listener: ChangeListener) -> SubscriptionGuard {
+        (**self).subscribe(scope, listener)
+    }
+
+    fn transactional(&self) -> bool {
+        (**self).transactional()
+    }
+
+    fn on_committed(&self, event: &ChangeEvent) {
+        (**self).on_committed(event);
+    }
+
+    fn head_sync_hint(&self, scope: &str) -> Option<String> {
+        (**self).head_sync_hint(scope)
+    }
+}
+
+trait DynChangeLog: Send + Sync {
+    fn dyn_head<'a>(&'a self, scope: &'a str) -> BoxFuture<'a, Result<String, ChangeLogError>>;
+
+    fn dyn_record<'a>(
         &'a self,
         scope: &'a str,
         tags: Vec<String>,
         evict: Vec<String>,
     ) -> BoxFuture<'a, Result<Option<ChangeEvent>, ChangeLogError>>;
 
-    /// Replay events strictly after `after_rev`, or return [`ReplayResult::Resync`] on any gap or
-    /// epoch mismatch.
-    fn since<'a>(
+    fn dyn_since<'a>(
         &'a self,
         scope: &'a str,
         after_rev: &'a str,
     ) -> BoxFuture<'a, Result<ReplayResult, ChangeLogError>>;
 
-    /// Register a live subscriber for `scope` BEFORE calling [`Self::since`] so no events can slip
-    /// between replay and live delivery.
-    fn subscribe(&self, scope: &str, listener: ChangeListener) -> SubscriptionGuard;
+    fn dyn_subscribe(&self, scope: &str, listener: ChangeListener) -> SubscriptionGuard;
 
-    /// Optional synchronous fast-path for reading the current head revision of `scope` on
-    /// transports whose setup is synchronous (e.g. Tauri IPC) or for response-size estimation.
-    fn head_sync_hint(&self, _scope: &str) -> Option<String> {
-        None
+    fn dyn_transactional(&self) -> bool;
+
+    fn dyn_on_committed(&self, event: &ChangeEvent);
+
+    fn dyn_head_sync_hint(&self, scope: &str) -> Option<String>;
+}
+
+impl<T: ChangeLog> DynChangeLog for T {
+    fn dyn_head<'a>(&'a self, scope: &'a str) -> BoxFuture<'a, Result<String, ChangeLogError>> {
+        Box::pin(self.head(scope))
+    }
+
+    fn dyn_record<'a>(
+        &'a self,
+        scope: &'a str,
+        tags: Vec<String>,
+        evict: Vec<String>,
+    ) -> BoxFuture<'a, Result<Option<ChangeEvent>, ChangeLogError>> {
+        Box::pin(self.record(scope, tags, evict))
+    }
+
+    fn dyn_since<'a>(
+        &'a self,
+        scope: &'a str,
+        after_rev: &'a str,
+    ) -> BoxFuture<'a, Result<ReplayResult, ChangeLogError>> {
+        Box::pin(self.since(scope, after_rev))
+    }
+
+    fn dyn_subscribe(&self, scope: &str, listener: ChangeListener) -> SubscriptionGuard {
+        self.subscribe(scope, listener)
+    }
+
+    fn dyn_transactional(&self) -> bool {
+        self.transactional()
+    }
+
+    fn dyn_on_committed(&self, event: &ChangeEvent) {
+        self.on_committed(event);
+    }
+
+    fn dyn_head_sync_hint(&self, scope: &str) -> Option<String> {
+        self.head_sync_hint(scope)
+    }
+}
+
+/// Cheaply cloneable, type-erased [`ChangeLog`] handle.
+///
+/// Implements [`ChangeLog`] itself so it can be shared freely across `Freshness`, `ChangeFeed`,
+/// and application services without trait-object casts.
+#[derive(Clone)]
+pub struct SharedChangeLog(Arc<dyn DynChangeLog>);
+
+impl SharedChangeLog {
+    pub fn new(changelog: impl ChangeLog) -> Self {
+        Self(Arc::new(changelog))
+    }
+}
+
+impl fmt::Debug for SharedChangeLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedChangeLog")
+            .field("transactional", &self.0.dyn_transactional())
+            .finish()
+    }
+}
+
+impl ChangeLog for SharedChangeLog {
+    async fn head(&self, scope: &str) -> Result<String, ChangeLogError> {
+        self.0.dyn_head(scope).await
+    }
+
+    async fn record(
+        &self,
+        scope: &str,
+        tags: Vec<String>,
+        evict: Vec<String>,
+    ) -> Result<Option<ChangeEvent>, ChangeLogError> {
+        self.0.dyn_record(scope, tags, evict).await
+    }
+
+    async fn since(&self, scope: &str, after_rev: &str) -> Result<ReplayResult, ChangeLogError> {
+        self.0.dyn_since(scope, after_rev).await
+    }
+
+    fn subscribe(&self, scope: &str, listener: ChangeListener) -> SubscriptionGuard {
+        self.0.dyn_subscribe(scope, listener)
+    }
+
+    fn transactional(&self) -> bool {
+        self.0.dyn_transactional()
+    }
+
+    fn on_committed(&self, event: &ChangeEvent) {
+        self.0.dyn_on_committed(event);
+    }
+
+    fn head_sync_hint(&self, scope: &str) -> Option<String> {
+        self.0.dyn_head_sync_hint(scope)
     }
 }
 
@@ -919,28 +1146,21 @@ impl InMemoryChangeLog {
 }
 
 impl ChangeLog for InMemoryChangeLog {
-    fn head<'a>(&'a self, scope: &'a str) -> BoxFuture<'a, Result<String, ChangeLogError>> {
-        let rev = self.head_sync(scope);
-        Box::pin(std::future::ready(Ok(rev)))
+    async fn head(&self, scope: &str) -> Result<String, ChangeLogError> {
+        Ok(self.head_sync(scope))
     }
 
-    fn record<'a>(
-        &'a self,
-        scope: &'a str,
+    async fn record(
+        &self,
+        scope: &str,
         tags: Vec<String>,
         evict: Vec<String>,
-    ) -> BoxFuture<'a, Result<Option<ChangeEvent>, ChangeLogError>> {
-        let event = self.record_sync(scope, tags, evict);
-        Box::pin(std::future::ready(Ok(event)))
+    ) -> Result<Option<ChangeEvent>, ChangeLogError> {
+        Ok(self.record_sync(scope, tags, evict))
     }
 
-    fn since<'a>(
-        &'a self,
-        scope: &'a str,
-        after_rev: &'a str,
-    ) -> BoxFuture<'a, Result<ReplayResult, ChangeLogError>> {
-        let res = self.since_sync(scope, after_rev);
-        Box::pin(std::future::ready(Ok(res)))
+    async fn since(&self, scope: &str, after_rev: &str) -> Result<ReplayResult, ChangeLogError> {
+        Ok(self.since_sync(scope, after_rev))
     }
 
     fn subscribe(&self, scope: &str, listener: ChangeListener) -> SubscriptionGuard {
@@ -970,6 +1190,54 @@ impl ChangeLog for InMemoryChangeLog {
     }
 }
 
+/// Wire-ready, already-collapsed mutation change set produced by [`Deps::pending_change`].
+///
+/// Persist this inside your own database transaction, then call [`Deps::mark_committed`] with
+/// [`Self::into_event`] after the transaction commits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedChange {
+    pub scope: String,
+    pub tags: Vec<String>,
+    pub evict: Vec<String>,
+}
+
+impl PreparedChange {
+    /// Construct a [`ChangeEvent`] from `(epoch, seq)` returned by the database (`from = seq - 1`).
+    ///
+    /// If `epoch` or `seq` is invalid (`seq == 0`, `seq > MAX_REVISION_SEQ`, or invalid epoch
+    /// characters), `from` and `rev` are omitted so `rspc` degrades cleanly to conservative
+    /// invalidation rather than failing a committed write.
+    pub fn into_event(self, epoch: impl Into<String>, seq: u64) -> ChangeEvent {
+        let epoch = epoch.into();
+        let valid_epoch = !epoch.is_empty()
+            && epoch
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+        let (from, rev) = if valid_epoch && (1..=MAX_REVISION_SEQ).contains(&seq) {
+            (
+                Some(Revision::format(&epoch, seq - 1)),
+                Some(Revision::format(&epoch, seq)),
+            )
+        } else {
+            (None, None)
+        };
+        ChangeEvent {
+            scope: Some(self.scope),
+            from,
+            rev,
+            tags: self.tags,
+            evict: self.evict,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DepsContext {
+    scope: Option<String>,
+    max_tags: usize,
+    changelog: Option<SharedChangeLog>,
+}
+
 #[derive(Debug, Default)]
 struct DepsInner {
     reads: Vec<String>,
@@ -977,9 +1245,12 @@ struct DepsInner {
     evicts: Vec<String>,
     max_age: Option<Duration>,
     unversioned: bool,
+    prepared_writes_len: usize,
+    prepared_evicts_len: usize,
+    committed_change: Option<ChangeEvent>,
 }
 
-/// Snapshot drained from a request-scoped [`Deps`] collector once a procedure succeeds.
+/// Snapshot drained from a request-scoped [`Deps`] collector once a procedure finishes.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CollectedDeps {
     pub reads: Vec<String>,
@@ -987,21 +1258,48 @@ pub struct CollectedDeps {
     pub evicts: Vec<String>,
     pub max_age: Option<Duration>,
     pub unversioned: bool,
+    /// Already-committed transactional change registered via [`Deps::mark_committed`], if any.
+    pub committed_change: Option<ChangeEvent>,
 }
 
 /// Request-scoped dependency recorder shared across handlers, middleware, and repositories.
 ///
 /// Public methods only accept enum-derived [`Tag`] values — raw strings are forbidden.
 #[derive(Clone, Default, Debug)]
-pub struct Deps(Arc<Mutex<DepsInner>>);
+pub struct Deps {
+    ctx: Option<Arc<DepsContext>>,
+    inner: Arc<Mutex<DepsInner>>,
+}
 
 impl Deps {
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Construct a request-scoped [`Deps`] pre-bound with its extracted freshness scope, tag cap,
+    /// and optional [`SharedChangeLog`] before the handler closure runs.
+    pub fn with_context(
+        scope: Option<String>,
+        max_tags: usize,
+        changelog: Option<SharedChangeLog>,
+    ) -> Self {
+        Self {
+            ctx: Some(Arc::new(DepsContext {
+                scope,
+                max_tags: max_tags.max(1),
+                changelog,
+            })),
+            inner: Arc::new(Mutex::new(DepsInner::default())),
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, DepsInner> {
-        self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The freshness partition scope extracted for this call (e.g. `Some("org:acme")`), if any.
+    pub fn scope(&self) -> Option<&str> {
+        self.ctx.as_deref().and_then(|c| c.scope.as_deref())
     }
 
     /// Record a read dependency tag (queries).
@@ -1016,24 +1314,25 @@ impl Deps {
             .extend(tags.into_iter().map(|t| t.canonical_key()));
     }
 
-    /// Record a write invalidation tag (mutations). Released only on `Ok`.
+    /// Record a write invalidation tag (mutations). Released only on `Ok` (or if committed
+    /// transactionally via [`Self::mark_committed`]).
     pub fn write(&self, tag: impl Tag) {
         self.write_all([tag]);
     }
 
-    /// Record multiple write invalidation tags (mutations). Released only on `Ok`.
+    /// Record multiple write invalidation tags (mutations).
     pub fn write_all<T: Tag>(&self, tags: impl IntoIterator<Item = T>) {
         self.lock()
             .writes
             .extend(tags.into_iter().map(|t| t.canonical_key()));
     }
 
-    /// Record a cache eviction tag (mutations, e.g. deleting a resource). Released only on `Ok`.
+    /// Record a cache eviction tag (mutations, e.g. deleting a resource).
     pub fn evict(&self, tag: impl Tag) {
         self.evict_all([tag]);
     }
 
-    /// Record multiple cache eviction tags (mutations). Released only on `Ok`.
+    /// Record multiple cache eviction tags (mutations).
     pub fn evict_all<T: Tag>(&self, tags: impl IntoIterator<Item = T>) {
         self.lock()
             .evicts
@@ -1052,20 +1351,215 @@ impl Deps {
         self.lock().unversioned = true;
     }
 
+    /// Non-destructively snapshot all un-committed static + dynamic `write` / `evict` tags into a
+    /// wire-ready [`PreparedChange`] (collapsed to fit the change byte budget) so the handler can
+    /// persist it inside its own database transaction.
+    ///
+    /// Returns `None` if this call is unscoped, has no transactional [`ChangeLog`] configured, or
+    /// currently has no pending writes/evicts. Safe to call again on transaction retries (e.g.
+    /// PostgreSQL `40001`).
+    pub fn pending_change(&self) -> Option<PreparedChange> {
+        let ctx = self.ctx.as_deref()?;
+        let scope = ctx.scope.as_deref()?;
+        if !ctx.changelog.as_ref().is_some_and(ChangeLog::transactional) {
+            return None;
+        }
+        let mut inner = self.lock();
+        if inner.writes.is_empty() && inner.evicts.is_empty() {
+            return None;
+        }
+        let (tags, evict) = collapse_change_to_budget(
+            inner.writes.clone(),
+            inner.evicts.clone(),
+            ctx.max_tags,
+            DEFAULT_CHANGE_BYTE_BUDGET,
+        );
+        if tags.is_empty() && evict.is_empty() {
+            return None;
+        }
+        inner.prepared_writes_len = inner.writes.len();
+        inner.prepared_evicts_len = inner.evicts.len();
+        Some(PreparedChange {
+            scope: scope.to_owned(),
+            tags,
+            evict,
+        })
+    }
+
+    /// Register a [`ChangeEvent`] already persisted inside the handler's database transaction.
+    ///
+    /// Infallible and self-healing:
+    /// - Skips post-handler `ChangeLog::record()` for the already-persisted tags and invokes the
+    ///   advisory [`ChangeLog::on_committed`] wakeup.
+    /// - Any *additional* tags recorded after `pending_change()` remain in `Deps` and will still
+    ///   be published post-handler so nothing is silently lost.
+    /// - If `event` has a mismatched scope or invalid/inconsistent revision, degrades safely to a
+    ///   conservative scope wildcard invalidation (`tags: ["*"]`, no bogus `rev`) so clients
+    ///   reconcile cleanly instead of failing a committed write.
+    pub fn mark_committed(&self, event: ChangeEvent) {
+        let expected_scope = self.ctx.as_deref().and_then(|c| c.scope.as_deref());
+        let max_tags = self.ctx.as_deref().map_or(DEFAULT_MAX_TAGS, |c| c.max_tags);
+        let normalized = normalize_committed_event(event, expected_scope, max_tags);
+
+        let notify_event = {
+            let mut inner = self.lock();
+            let drain_w = inner.prepared_writes_len.min(inner.writes.len());
+            let drain_e = inner.prepared_evicts_len.min(inner.evicts.len());
+            inner.writes.drain(..drain_w);
+            inner.evicts.drain(..drain_e);
+            inner.prepared_writes_len = 0;
+            inner.prepared_evicts_len = 0;
+
+            match &mut inner.committed_change {
+                Some(prev) => {
+                    // Multiple commits in one handler: combine tags/evicts and keep the newer rev
+                    // if contiguous/monotonic in the same epoch, else degrade to wildcard without rev.
+                    *prev = merge_committed_events(prev.clone(), normalized.clone(), max_tags);
+                    prev.clone()
+                }
+                None => {
+                    inner.committed_change = Some(normalized.clone());
+                    normalized
+                }
+            }
+        };
+
+        if let Some(changelog) = self.ctx.as_deref().and_then(|c| c.changelog.as_ref()) {
+            changelog.on_committed(&notify_event);
+        }
+    }
+
+    /// Read any committed transactional [`ChangeEvent`] already registered on this [`Deps`]
+    /// without draining pending tags (used to propagate committed changes on error/limit frames).
+    pub fn committed_change(&self) -> Option<ChangeEvent> {
+        self.lock().committed_change.clone()
+    }
+
     /// Drain all collected dependencies and normalize/collapse them to bounded wire form.
     pub fn finalize(&self, max_tags: usize) -> CollectedDeps {
         let mut inner = self.lock();
+        let reads = normalize_and_collapse_tags(std::mem::take(&mut inner.reads), max_tags);
+        let (writes, evicts) = collapse_change_to_budget(
+            std::mem::take(&mut inner.writes),
+            std::mem::take(&mut inner.evicts),
+            max_tags,
+            DEFAULT_CHANGE_BYTE_BUDGET,
+        );
+        inner.prepared_writes_len = 0;
+        inner.prepared_evicts_len = 0;
         CollectedDeps {
-            reads: normalize_and_collapse_tags(std::mem::take(&mut inner.reads), max_tags),
-            writes: normalize_and_collapse_tags(std::mem::take(&mut inner.writes), max_tags),
-            evicts: normalize_and_collapse_tags(std::mem::take(&mut inner.evicts), max_tags),
+            reads,
+            writes,
+            evicts,
             max_age: inner.max_age.take(),
             unversioned: inner.unversioned,
+            committed_change: inner.committed_change.take(),
         }
     }
 }
 
-/// Type-erased cursor stepper for server-side cursor-chained infinite SFM.
+fn normalize_committed_event(
+    event: ChangeEvent,
+    expected_scope: Option<&str>,
+    max_tags: usize,
+) -> ChangeEvent {
+    let scope_ok = match (expected_scope, event.scope.as_deref()) {
+        (Some(exp), Some(act)) => exp == act,
+        (Some(_), None) => true,
+        (None, _) => true,
+    };
+    let rev_ok = match (event.from.as_deref(), event.rev.as_deref()) {
+        (None, None) => true,
+        (Some(from_raw), Some(rev_raw)) => {
+            match (Revision::parse(from_raw), Revision::parse(rev_raw)) {
+                (Some(f), Some(r)) => f.epoch == r.epoch && r.seq == f.seq.saturating_add(1),
+                _ => false,
+            }
+        }
+        (None, Some(rev_raw)) => Revision::parse(rev_raw).is_some(),
+        (Some(_), None) => false,
+    };
+
+    let scope = expected_scope.map(str::to_owned).or(event.scope);
+    let (tags, evict) = collapse_change_to_budget(
+        event.tags,
+        event.evict,
+        max_tags,
+        DEFAULT_CHANGE_BYTE_BUDGET,
+    );
+
+    if !scope_ok || !rev_ok || (tags.is_empty() && evict.is_empty()) {
+        // Self-heal: strip any uncertified revision and widen to scope wildcard so clients
+        // conservatively reconcile rather than failing a committed write or trusting a bad rev.
+        return ChangeEvent {
+            scope,
+            from: None,
+            rev: None,
+            tags: vec![WILDCARD_TAG.to_owned()],
+            evict,
+        };
+    }
+
+    ChangeEvent {
+        scope,
+        from: event.from,
+        rev: event.rev,
+        tags,
+        evict,
+    }
+}
+
+fn merge_committed_events(first: ChangeEvent, second: ChangeEvent, max_tags: usize) -> ChangeEvent {
+    let mut tags = first.tags;
+    tags.extend(second.tags);
+    let mut evict = first.evict;
+    evict.extend(second.evict);
+    let (tags, evict) =
+        collapse_change_to_budget(tags, evict, max_tags, DEFAULT_CHANGE_BYTE_BUDGET);
+
+    let same_scope = first.scope == second.scope;
+    let merged_revs = match (
+        first.rev.as_deref().and_then(Revision::parse),
+        second.from.as_deref().and_then(Revision::parse),
+        second.rev.as_deref().and_then(Revision::parse),
+    ) {
+        (Some(r1), Some(f2), Some(r2))
+            if same_scope && r1.epoch == f2.epoch && f2.epoch == r2.epoch && r2.seq > f2.seq =>
+        {
+            if f2.seq == r1.seq {
+                // Strictly adjacent: first.from -> second.rev has no missing intervening events.
+                Some((first.from, second.rev))
+            } else if f2.seq > r1.seq {
+                // Another writer committed in between; report `second.from` so clients that have
+                // not seen the intervening revision detect the gap and self-heal.
+                Some((second.from, second.rev))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    if let Some((from, rev)) = merged_revs {
+        ChangeEvent {
+            scope: first.scope,
+            from,
+            rev,
+            tags,
+            evict,
+        }
+    } else {
+        ChangeEvent {
+            scope: first.scope.or(second.scope),
+            from: None,
+            rev: None,
+            tags: vec![WILDCARD_TAG.to_owned()],
+            evict,
+        }
+    }
+}
+
+/// Cursor stepping function for server-side infinite single-flight pagination (`FRESH-07`).
 ///
 /// Given `(current_input_json, page_output_data_json)`:
 /// - `Ok(Some(next_input_json))` advances to the next page.
@@ -1079,7 +1573,7 @@ pub type ScopeExtractor<TCtx> = Arc<dyn Fn(&TCtx) -> Option<String> + Send + Syn
 /// Runtime freshness configuration attached to a [`crate::Procedure`] / [`crate::Procedures`].
 #[derive(Clone)]
 pub struct FreshnessRuntime {
-    pub changelog: Option<Arc<dyn ChangeLog>>,
+    pub changelog: Option<SharedChangeLog>,
     pub max_tags: usize,
 }
 

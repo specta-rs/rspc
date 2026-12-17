@@ -170,7 +170,7 @@ async fn conditional_x_rspc_etag_and_infinite_cursor_chained_sfm() {
     let log = Arc::new(InMemoryChangeLog::new());
     let (procedures, _) = Router::<AppCtx>::new()
         .freshness(
-            Freshness::with_changelog(Arc::clone(&log) as Arc<dyn ChangeLog>)
+            Freshness::with_changelog(Arc::clone(&log))
                 .scope(|ctx: &AppCtx| Some(format!("tenant:{}", ctx.tenant))),
         )
         .single_flight(true)
@@ -294,7 +294,7 @@ async fn app_mounted_change_feed_replay_resync_and_shutdown() {
     let log = Arc::new(InMemoryChangeLog::new().max_events_per_scope(2));
     let (procedures, _) = Router::<AppCtx>::new()
         .freshness(
-            Freshness::with_changelog(Arc::clone(&log) as Arc<dyn ChangeLog>)
+            Freshness::with_changelog(Arc::clone(&log))
                 .scope(|ctx: &AppCtx| Some(format!("tenant:{}", ctx.tenant))),
         )
         .query("todos.get", get_todo)
@@ -314,8 +314,7 @@ async fn app_mounted_change_feed_replay_resync_and_shutdown() {
     .mount_with_shutdown("/rpc");
 
     // Application owns the `/rpc/_changes` route and its own auth / scope extraction.
-    let feed =
-        ChangeFeed::new(Arc::clone(&log) as Arc<dyn ChangeLog>).with_shutdown(shutdown.clone());
+    let feed = ChangeFeed::new(Arc::clone(&log)).with_shutdown(shutdown.clone());
     let app = AxumRouter::new().merge(rpc).route(
         "/rpc/_changes",
         get(move |headers: HeaderMap, cursor: ChangeCursor| {
@@ -529,7 +528,7 @@ async fn x_rspc_etag_eviction_dominates_hints_and_infinite_page_and_read_budgets
 #[tokio::test]
 async fn sse_overflow_resync_and_faulty_changelog_handling() {
     let log = Arc::new(InMemoryChangeLog::new().max_events_per_scope(512));
-    let feed = ChangeFeed::new(Arc::clone(&log) as Arc<dyn ChangeLog>);
+    let feed = ChangeFeed::new(Arc::clone(&log));
     let app = AxumRouter::new().route(
         "/rpc/_changes",
         get(move |cursor: ChangeCursor| {
@@ -552,7 +551,7 @@ async fn sse_overflow_resync_and_faulty_changelog_handling() {
     assert!(resync_text.contains("event: resync") && resync_text.contains(&expected_head));
 
     // 2. Non-contiguous gap & epoch switch on custom ChangeLog emit `resync`.
-    use rspc_procedure::freshness::{BoxFuture, ChangeListener, SubscriptionGuard};
+    use rspc_procedure::freshness::{ChangeListener, SubscriptionGuard};
     struct FaultyChangeLog(Arc<std::sync::Mutex<Vec<ChangeListener>>>);
     impl FaultyChangeLog {
         fn inject(&self, ev: ChangeEvent) {
@@ -562,23 +561,19 @@ async fn sse_overflow_resync_and_faulty_changelog_handling() {
         }
     }
     impl ChangeLog for FaultyChangeLog {
-        fn head<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<String, ChangeLogError>> {
-            Box::pin(std::future::ready(Ok("ep1:0".to_owned())))
+        async fn head(&self, _: &str) -> Result<String, ChangeLogError> {
+            Ok("ep1:0".to_owned())
         }
-        fn record<'a>(
-            &'a self,
-            _: &'a str,
+        async fn record(
+            &self,
+            _: &str,
             _: Vec<String>,
             _: Vec<String>,
-        ) -> BoxFuture<'a, Result<Option<ChangeEvent>, ChangeLogError>> {
-            Box::pin(std::future::ready(Ok(None)))
+        ) -> Result<Option<ChangeEvent>, ChangeLogError> {
+            Ok(None)
         }
-        fn since<'a>(
-            &'a self,
-            _: &'a str,
-            _: &'a str,
-        ) -> BoxFuture<'a, Result<ReplayResult, ChangeLogError>> {
-            Box::pin(std::future::ready(Ok(ReplayResult::Events(Vec::new()))))
+        async fn since(&self, _: &str, _: &str) -> Result<ReplayResult, ChangeLogError> {
+            Ok(ReplayResult::Events(Vec::new()))
         }
         fn subscribe(&self, _: &str, listener: ChangeListener) -> SubscriptionGuard {
             self.0.lock().unwrap().push(listener);
@@ -587,7 +582,7 @@ async fn sse_overflow_resync_and_faulty_changelog_handling() {
     }
 
     let faulty = Arc::new(FaultyChangeLog(Arc::new(std::sync::Mutex::new(Vec::new()))));
-    let faulty_feed = ChangeFeed::new(Arc::clone(&faulty) as Arc<dyn ChangeLog>);
+    let faulty_feed = ChangeFeed::new(Arc::clone(&faulty));
     let faulty_app = AxumRouter::new().route(
         "/rpc/_changes",
         get(move |cursor: ChangeCursor| {
@@ -625,23 +620,19 @@ async fn sse_overflow_resync_and_faulty_changelog_handling() {
     // is caught and converted to 500 Internal.
     struct SlowHeadLog;
     impl ChangeLog for SlowHeadLog {
-        fn head<'a>(&'a self, _: &'a str) -> BoxFuture<'a, Result<String, ChangeLogError>> {
-            Box::pin(std::future::pending())
+        async fn head(&self, _: &str) -> Result<String, ChangeLogError> {
+            std::future::pending().await
         }
-        fn record<'a>(
-            &'a self,
-            _: &'a str,
+        async fn record(
+            &self,
+            _: &str,
             _: Vec<String>,
             _: Vec<String>,
-        ) -> BoxFuture<'a, Result<Option<ChangeEvent>, ChangeLogError>> {
-            Box::pin(std::future::ready(Ok(None)))
+        ) -> Result<Option<ChangeEvent>, ChangeLogError> {
+            Ok(None)
         }
-        fn since<'a>(
-            &'a self,
-            _: &'a str,
-            _: &'a str,
-        ) -> BoxFuture<'a, Result<ReplayResult, ChangeLogError>> {
-            Box::pin(std::future::ready(Ok(ReplayResult::Events(Vec::new()))))
+        async fn since(&self, _: &str, _: &str) -> Result<ReplayResult, ChangeLogError> {
+            Ok(ReplayResult::Events(Vec::new()))
         }
         fn subscribe(&self, _: &str, _: ChangeListener) -> SubscriptionGuard {
             SubscriptionGuard::noop()
@@ -741,7 +732,7 @@ async fn rfc9110_and_protocol_conformance_matrix() {
     let log = Arc::new(InMemoryChangeLog::new());
     let (procedures, _) = Router::<AppCtx>::new()
         .freshness(
-            Freshness::with_changelog(Arc::clone(&log) as Arc<dyn ChangeLog>)
+            Freshness::with_changelog(Arc::clone(&log))
                 .scope(|ctx: &AppCtx| Some(format!("tenant:{}", ctx.tenant))),
         )
         .procedure(
@@ -756,7 +747,7 @@ async fn rfc9110_and_protocol_conformance_matrix() {
         todos: Arc::clone(&todos),
     })
     .mount("/rpc");
-    let feed = ChangeFeed::new(Arc::clone(&log) as Arc<dyn ChangeLog>);
+    let feed = ChangeFeed::new(Arc::clone(&log));
     let app = AxumRouter::new().merge(rpc).route(
         "/rpc/_changes",
         get(move |cursor: ChangeCursor| {
@@ -839,4 +830,287 @@ async fn rfc9110_and_protocol_conformance_matrix() {
         "Last-Event-ID must take precedence over ?after=: got {first}"
     );
     assert!(second.contains("event: ready"));
+}
+
+#[tokio::test]
+async fn scoped_change_feed_for_procedures_post_commit_error_and_sfm_watermark_guard() {
+    use rspc_procedure::freshness::{ChangeListener, SubscriptionGuard};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+    struct WatermarkTestLog {
+        seq: AtomicU64,
+        lag_head: AtomicBool,
+        bump_head_after_first_read: AtomicBool,
+        reads_since_enable: AtomicU32,
+        subs: Arc<std::sync::Mutex<Vec<ChangeListener>>>,
+    }
+    impl WatermarkTestLog {
+        fn new() -> Self {
+            Self {
+                seq: AtomicU64::new(0),
+                lag_head: AtomicBool::new(false),
+                bump_head_after_first_read: AtomicBool::new(false),
+                reads_since_enable: AtomicU32::new(0),
+                subs: Arc::new(std::sync::Mutex::new(Vec::new())),
+            }
+        }
+        fn notify(&self, ev: &ChangeEvent) {
+            for l in self.subs.lock().unwrap().iter() {
+                let _ = l(ev.clone());
+            }
+        }
+    }
+    impl ChangeLog for WatermarkTestLog {
+        fn transactional(&self) -> bool {
+            true
+        }
+        async fn head(&self, _: &str) -> Result<String, ChangeLogError> {
+            let cur = self.seq.load(Ordering::SeqCst);
+            if self.lag_head.load(Ordering::SeqCst) && cur > 0 {
+                return Ok(format!("wm1:{}", cur - 1));
+            }
+            if self.bump_head_after_first_read.load(Ordering::SeqCst) {
+                let n = self.reads_since_enable.fetch_add(1, Ordering::SeqCst);
+                return Ok(format!("wm1:{}", cur + u64::from(n)));
+            }
+            Ok(format!("wm1:{cur}"))
+        }
+        async fn record(
+            &self,
+            scope: &str,
+            tags: Vec<String>,
+            evict: Vec<String>,
+        ) -> Result<Option<ChangeEvent>, ChangeLogError> {
+            if tags.is_empty() && evict.is_empty() {
+                return Ok(None);
+            }
+            let prev = self.seq.fetch_add(1, Ordering::SeqCst);
+            let ev = ChangeEvent {
+                scope: Some(scope.to_owned()),
+                from: Some(format!("wm1:{prev}")),
+                rev: Some(format!("wm1:{}", prev + 1)),
+                tags,
+                evict,
+            };
+            self.notify(&ev);
+            Ok(Some(ev))
+        }
+        async fn since(&self, _: &str, _: &str) -> Result<ReplayResult, ChangeLogError> {
+            Ok(ReplayResult::Events(Vec::new()))
+        }
+        fn subscribe(&self, _: &str, listener: ChangeListener) -> SubscriptionGuard {
+            self.subs.lock().unwrap().push(listener);
+            SubscriptionGuard::noop()
+        }
+        fn on_committed(&self, event: &ChangeEvent) {
+            self.notify(event);
+        }
+    }
+
+    #[derive(Clone)]
+    struct WmCtx {
+        tenant: Option<String>,
+        log: Arc<WatermarkTestLog>,
+        todos: Arc<RwLock<Vec<Todo>>>,
+        sfm_hits: Arc<AtomicU32>,
+    }
+
+    let log = Arc::new(WatermarkTestLog::new());
+    let todos = sample_todos(4);
+    let sfm_hits = Arc::new(AtomicU32::new(0));
+
+    let (procedures, _) = Router::<WmCtx>::new()
+        .freshness(
+            Freshness::with_changelog(Arc::clone(&log))
+                .scope(|ctx: &WmCtx| ctx.tenant.as_ref().map(|t| format!("tenant:{t}"))),
+        )
+        .single_flight(true)
+        .procedure(
+            "todos.count",
+            query(|ctx: WmCtx| async move {
+                ctx.sfm_hits.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, String>(ctx.todos.read().unwrap().len())
+            })
+            .reads([AppTag::Todos(TodoTag::All)]),
+        )
+        .procedure(
+            "todos.unversionedCount",
+            query(|ctx: WmCtx| async move { Ok::<_, String>(ctx.todos.read().unwrap().len()) })
+                .reads([AppTag::Todos(TodoTag::All)])
+                .unversioned(),
+        )
+        .procedure(
+            "todos.list",
+            query(|ctx: WmCtx, input: PageInput| async move {
+                let all = ctx.todos.read().unwrap();
+                let start = input.cursor.unwrap_or(0);
+                let end = (start + input.limit).min(all.len());
+                Ok::<_, String>(TodoPage {
+                    items: if start < all.len() {
+                        all[start..end].to_vec()
+                    } else {
+                        Vec::new()
+                    },
+                    next_cursor: (end < all.len()).then_some(end),
+                })
+            })
+            .reads([AppTag::Todos(TodoTag::All)])
+            .next_page(|input: &PageInput, p: &TodoPage| {
+                p.next_cursor.map(|c| PageInput {
+                    cursor: Some(c),
+                    ..input.clone()
+                })
+            }),
+        )
+        .mutation("todos.touch", |_: WmCtx, id: u32, deps: Deps| async move {
+            deps.write(AppTag::Todos(TodoTag::Id(id)));
+            Ok::<_, String>(id)
+        })
+        .mutation(
+            "todos.commitThenFail",
+            |ctx: WmCtx, id: u32, deps: Deps| async move {
+                deps.write(AppTag::Todos(TodoTag::Id(id)));
+                let pending = deps.pending_change().unwrap();
+                let next = ctx.log.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                deps.mark_committed(pending.into_event("wm1", next));
+                Err::<(), String>("post-commit failure".into())
+            },
+        )
+        .build()
+        .unwrap();
+
+    let scoped_feed =
+        ChangeFeed::for_procedures(&procedures).expect("stateful changelog configured");
+
+    let mk_ctx = {
+        let log = Arc::clone(&log);
+        let todos = Arc::clone(&todos);
+        let sfm_hits = Arc::clone(&sfm_hits);
+        move |headers: &HeaderMap| WmCtx {
+            tenant: headers
+                .get("x-tenant")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned),
+            log: Arc::clone(&log),
+            todos: Arc::clone(&todos),
+            sfm_hits: Arc::clone(&sfm_hits),
+        }
+    };
+    let mk_ctx_feed = mk_ctx.clone();
+    let rpc = Endpoint::new(procedures, move |headers: HeaderMap| mk_ctx(&headers))
+        .single_flight(SingleFlight::new().max_reads(8).max_infinite_pages(4))
+        .mount("/rpc");
+    let app = AxumRouter::new().merge(rpc).route(
+        "/rpc/_changes",
+        get(move |headers: HeaderMap, cursor: ChangeCursor| {
+            let feed = scoped_feed.clone();
+            let ctx = mk_ctx_feed(&headers);
+            async move { feed.stream_for(&ctx, cursor).await }
+        }),
+    );
+
+    let acme = [("x-tenant", "acme")];
+
+    // 1. ScopedChangeFeed::stream_for returns 403 when router scope extractor returns None,
+    // and streams ready + live changes for a scoped tenant without duplicating scope logic.
+    assert_eq!(
+        send(&app, "GET", "/rpc/_changes", &[], None).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let sse_resp = send(&app, "GET", "/rpc/_changes", &acme, None).await;
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse_stream = sse_resp.into_body().into_data_stream();
+    let ready = next_sse(&mut sse_stream).await;
+    assert!(ready.contains("event: ready") && ready.contains("tenant:acme"));
+
+    // 2. Post-commit error returns 422 with committed `change` attached and NEVER runs SFM reads.
+    let err_resp = send(
+        &app,
+        "POST",
+        "/rpc/todos.commitThenFail",
+        &acme,
+        Some(
+            json!({
+                "input": 1,
+                "refresh": [{ "path": ["todos.count"], "input": null, "tags": ["AppTag/Todos"] }]
+            })
+            .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(err_resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let err_body = read_json(err_resp).await;
+    assert_eq!(err_body["type"], "error");
+    assert_eq!(err_body["error"], "post-commit failure");
+    assert_eq!(err_body["change"]["rev"], "wm1:1");
+    assert!(err_body.get("refreshed").is_none());
+    assert_eq!(
+        sfm_hits.load(Ordering::SeqCst),
+        0,
+        "SFM must not run for error responses"
+    );
+    let live_ev = next_sse(&mut sse_stream).await;
+    assert!(live_ev.contains("event: change") && live_ev.contains("wm1:1"));
+
+    // 3. Versioned mutation skips `.unversioned()` SFM slot while including fresh versioned slot.
+    let ok_body = post_json(
+        &app,
+        "/rpc/todos.touch",
+        json!({
+            "input": 2,
+            "refresh": [
+                { "path": ["todos.unversionedCount"], "input": null, "tags": ["AppTag/Todos"] },
+                { "path": ["todos.count"], "input": null, "tags": ["AppTag/Todos"] }
+            ]
+        }),
+        &acme,
+    )
+    .await;
+    let refreshed = ok_body["refreshed"].as_array().unwrap();
+    assert_eq!(refreshed.len(), 1);
+    assert_eq!(refreshed[0]["index"], json!(1));
+    assert_eq!(refreshed[0]["fresh"]["rev"], json!("wm1:2"));
+
+    // 4. Lagging SFM read (head < mutation rev) is skipped so stale data is never embedded.
+    log.lag_head.store(true, Ordering::SeqCst);
+    let lag_body = post_json(
+        &app,
+        "/rpc/todos.touch",
+        json!({
+            "input": 3,
+            "refresh": [{ "path": ["todos.count"], "input": null, "tags": ["AppTag/Todos"] }]
+        }),
+        &acme,
+    )
+    .await;
+    log.lag_head.store(false, Ordering::SeqCst);
+    assert_eq!(lag_body["change"]["rev"], json!("wm1:3"));
+    assert!(
+        lag_body.get("refreshed").is_none(),
+        "stale SFM slot must be skipped: {lag_body}"
+    );
+
+    // 5. Infinite SFM computes minimum certified page revision across pages (page0=wm1:4, page1=wm1:5 -> composite=wm1:4).
+    log.reads_since_enable.store(0, Ordering::SeqCst);
+    log.bump_head_after_first_read.store(true, Ordering::SeqCst);
+    let inf_body = post_json(
+        &app,
+        "/rpc/todos.touch",
+        json!({
+            "input": 4,
+            "refresh": [{
+                "path": ["todos.list"],
+                "input": { "cursor": null, "limit": 2 },
+                "pages": 2,
+                "tags": ["AppTag/Todos"]
+            }]
+        }),
+        &acme,
+    )
+    .await;
+    log.bump_head_after_first_read
+        .store(false, Ordering::SeqCst);
+    assert_eq!(inf_body["change"]["rev"], json!("wm1:4"));
+    let inf_slot = &inf_body["refreshed"].as_array().unwrap()[0];
+    assert_eq!(inf_slot["fresh"]["rev"], json!("wm1:4"));
 }

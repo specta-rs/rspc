@@ -38,7 +38,7 @@ use rspc_procedure::{
     CallEvent, CallObserver, CallOutcome, ConcurrencyLimiter, ContextHeaderFailure,
     ParsedContextHeaders, Procedure, ProcedureKind, ProcedureStream, Procedures,
     freshness::{
-        ChangeEvent, DEFAULT_MAX_TAGS, QueryFreshness, Revision, compute_etag,
+        ChangeEvent, ChangeLog, DEFAULT_MAX_TAGS, QueryFreshness, Revision, compute_etag,
         normalize_and_collapse_tags,
     },
 };
@@ -881,7 +881,8 @@ where
     .await;
     let response = match response {
         CallResponse::Json(mut response, meta) => {
-            let has_refresh_trigger = !meta.invalidations.is_empty() || meta.change.is_some();
+            let has_refresh_trigger = response.status().is_success()
+                && (!meta.invalidations.is_empty() || meta.change.is_some());
             if response.headers().contains_key(header::SET_COOKIE) {
                 // Reads would run with the previous session or workspace.
                 response.headers_mut().insert(
@@ -907,6 +908,7 @@ where
                     limits,
                     source,
                     trace_id,
+                    meta.change.as_ref(),
                     &mut response,
                 );
                 if AssertUnwindSafe(reads).catch_unwind().await.is_err() {
@@ -943,7 +945,30 @@ enum RefreshOutcome {
     InfiniteFailed(&'static str),
 }
 
+/// Ensure an inline single-flight read meets or exceeds the committed mutation's revision
+/// watermark. Self-healing: if a read is unversioned, from another scope/epoch, or behind the
+/// mutation revision, skip embedding it so the client falls back to normal invalidation/refetch.
+fn refresh_meets_watermark(
+    fresh: Option<&QueryFreshness>,
+    watermark: Option<(&str, &Revision)>,
+) -> bool {
+    let Some((mut_scope, mut_rev)) = watermark else {
+        return true;
+    };
+    let Some(fresh) = fresh else {
+        return false;
+    };
+    if fresh.scope.as_deref() != Some(mut_scope) {
+        return false;
+    }
+    let Some(q_rev) = fresh.rev.as_deref().and_then(Revision::parse) else {
+        return false;
+    };
+    q_rev.epoch == mut_rev.epoch && q_rev.seq >= mut_rev.seq
+}
+
 /// Reuse ordinary call admission and authorization after the write has completed.
+#[allow(clippy::too_many_arguments)]
 async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
     config: &EndpointConfig<TCtx, TCtxFn>,
     procedure: &Procedure<TCtx>,
@@ -951,8 +976,14 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
     limits: SingleFlight,
     (root, headers): &(TCtx, axum::http::HeaderMap),
     trace_id: Option<u64>,
+    mutation_change: Option<&ChangeEvent>,
     response: &mut Response<Vec<u8>>,
 ) {
+    let mutation_watermark = mutation_change.and_then(|c| {
+        let scope = c.scope.as_deref()?;
+        let rev = c.rev.as_deref().and_then(Revision::parse)?;
+        Some((scope, rev))
+    });
     let mut budget = rspc_http::RefreshBudget::new(
         response.body().len(),
         procedure
@@ -1033,6 +1064,7 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
             let remaining = budget.remaining();
             let refresh_exhausted = exhausted.clone();
             let max_infinite_pages = limits.max_infinite_pages;
+            let watermark = mutation_watermark.as_ref().map(|(s, r)| (*s, r));
             let make_recorder = |input: &str, ex: Option<Arc<AtomicBool>>| {
                 config.observer.as_ref().map(|observer| CallRecorder {
                     observer: Arc::clone(observer),
@@ -1063,6 +1095,7 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
                         let mut merged_tags: Vec<String> = Vec::new();
                         let mut composite_fresh: Option<QueryFreshness> = None;
                         let mut composite_epoch: Option<String> = None;
+                        let mut min_page_rev: Option<Revision> = None;
                         let mut any_unversioned = false;
                         let mut etag_seed = String::new();
 
@@ -1096,12 +1129,14 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
                             };
                             let etag = if let Some(fresh) = meta.fresh {
                                 merged_tags.extend(fresh.tags.iter().cloned());
-                                let page_epoch = fresh
-                                    .rev
-                                    .as_deref()
-                                    .and_then(Revision::parse)
-                                    .map(|r| r.epoch);
-                                if fresh.rev.is_none() {
+                                let page_rev = fresh.rev.as_deref().and_then(Revision::parse);
+                                let page_epoch = page_rev.as_ref().map(|r| r.epoch.clone());
+                                if let Some(ref parsed) = page_rev {
+                                    min_page_rev = Some(match min_page_rev.take() {
+                                        Some(prev) if prev.seq <= parsed.seq => prev,
+                                        _ => parsed.clone(),
+                                    });
+                                } else {
                                     any_unversioned = true;
                                 }
                                 if let Some(ref mut combined) = composite_fresh {
@@ -1168,9 +1203,11 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
                         }
 
                         if let Some(ref mut fresh) = composite_fresh {
-                            if any_unversioned {
-                                fresh.rev = None;
-                            }
+                            fresh.rev = if any_unversioned {
+                                None
+                            } else {
+                                min_page_rev.map(|r| Revision::format(&r.epoch, r.seq))
+                            };
                             let max_tags = target
                                 .freshness()
                                 .runtime
@@ -1178,6 +1215,12 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
                                 .map_or(DEFAULT_MAX_TAGS, |r| r.max_tags);
                             fresh.tags = normalize_and_collapse_tags(merged_tags, max_tags);
                             fresh.etag = compute_etag(etag_seed.as_bytes());
+                        }
+                        if !refresh_meets_watermark(composite_fresh.as_ref(), watermark) {
+                            return (
+                                candidate.index,
+                                RefreshOutcome::InfiniteFailed("stale-refresh"),
+                            );
                         }
                         return (
                             candidate.index,
@@ -1213,13 +1256,18 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
                 Some(Ok((index, RefreshOutcome::Single(CallResponse::RefreshSkipped)))) => {
                     refresh_diagnostic(trace_id, Some(index), "response-limit")
                 }
-                Some(Ok((index, RefreshOutcome::Single(CallResponse::Json(read, _))))) => {
-                    let reason = if budget.append(response, &read, index) {
-                        "included"
-                    } else if read.status().is_success() {
-                        "response-limit"
-                    } else {
+                Some(Ok((index, RefreshOutcome::Single(CallResponse::Json(read, meta))))) => {
+                    let reason = if !read.status().is_success() {
                         "read-failed"
+                    } else if !refresh_meets_watermark(
+                        meta.fresh.as_ref(),
+                        mutation_watermark.as_ref().map(|(s, r)| (*s, r)),
+                    ) {
+                        "stale-refresh"
+                    } else if budget.append(response, &read, index) {
+                        "included"
+                    } else {
+                        "response-limit"
                     };
                     refresh_diagnostic(trace_id, Some(index), reason);
                 }
@@ -1425,17 +1473,15 @@ where
         // ORD-01 step 8 / IN-07: release the input before awaiting any middleware.
         let mut stream = {
             let mut deserializer = serde_json::Deserializer::from_str(&raw_json);
-            procedure.exec_with_deserializer_and_context(
+            procedure.exec_with_freshness(
                 ctx,
                 &mut deserializer,
                 parsed_context_headers,
+                pre_scope,
+                pre_rev,
             )
         };
         drop(raw_json);
-
-        if procedure.freshness().enabled {
-            stream.set_freshness_context(pre_scope, pre_rev);
-        }
 
         if kind == ProcedureKind::Subscription {
             let mut pending = PendingSubscription(None);

@@ -94,12 +94,19 @@ type Failure = RspcError<unknown, unknown>;
 export function decodeError(codec: Codec, error: Failure): Failure {
   try {
     if (codec?.error && error instanceof RspcDomainError)
-      return new RspcDomainError(codec.error.decode(error.error), error.status);
+      return new RspcDomainError(codec.error.decode(error.error), error.status, error.change);
     if (codec?.middlewareError && error instanceof RspcMiddlewareError)
-      return new RspcMiddlewareError(codec.middlewareError.decode(error.error), error.status);
+      return new RspcMiddlewareError(
+        codec.middlewareError.decode(error.error),
+        error.status,
+        error.change,
+      );
     return error;
   } catch (cause) {
-    return new RspcTransportError("Invalid rspc error payload", { cause });
+    return new RspcTransportError("Invalid rspc error payload", {
+      cause,
+      change: error.change,
+    });
   }
 }
 

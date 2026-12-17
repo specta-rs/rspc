@@ -114,7 +114,7 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                     )
                 },
                 bind: Box::new(move |meta, invalidates, bound_freshness| {
-                    Arc::new(move |ctx, input, parsed_context_headers| {
+                    Arc::new(move |ctx, input, parsed_context_headers, scope| {
                         let input = match TInput::from_input(input) {
                             Ok(input) => input,
                             Err(err) => return err.into(),
@@ -132,7 +132,18 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                             if kind == ProcedureKind::Subscription {
                                 return None;
                             }
-                            let deps = rspc_procedure::freshness::Deps::new();
+                            let max_tags = bf
+                                .runtime
+                                .as_ref()
+                                .map_or(rspc_procedure::freshness::DEFAULT_MAX_TAGS, |r| {
+                                    r.max_tags
+                                });
+                            let changelog = bf.runtime.as_ref().and_then(|r| r.changelog.clone());
+                            let deps = rspc_procedure::freshness::Deps::with_context(
+                                scope.clone(),
+                                max_tags,
+                                changelog,
+                            );
                             if kind == ProcedureKind::Query {
                                 for tag in &bf.static_reads {
                                     rspc_procedure::freshness::__private::push_static_read(
@@ -158,7 +169,7 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                             Some(StreamFreshness {
                                 deps,
                                 runtime: bf.runtime.clone(),
-                                scope: None,
+                                scope,
                                 rev: None,
                                 unversioned: bf.unversioned,
                                 max_age: bf.max_age,

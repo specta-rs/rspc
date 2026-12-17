@@ -137,24 +137,32 @@ export function decodeEnvelope(
     }
 
     case "error":
-    case "middleware_error":
+    case "middleware_error": {
       if (!Object.hasOwn(record, "error")) {
         return new RspcTransportError(`rspc "${record.type}" envelope is missing "error" field`, {
           status,
         });
       }
+      const change = parseChangeEvent(record.change);
       return record.type === "error"
-        ? new RspcDomainError(record.error, status)
-        : new RspcMiddlewareError(record.error, status);
+        ? new RspcDomainError(record.error, status, change)
+        : new RspcMiddlewareError(record.error, status, change);
+    }
 
-    case "failure":
+    case "failure": {
       if (typeof record.code !== "string" || typeof record.message !== "string") {
         return new RspcTransportError(
           'rspc "failure" envelope requires string "code" and "message"',
           { status },
         );
       }
-      return new RspcFrameworkError(record.code, record.message, status);
+      return new RspcFrameworkError(
+        record.code,
+        record.message,
+        status,
+        parseChangeEvent(record.change),
+      );
+    }
 
     case "done":
       if (!inStream) {

@@ -15,7 +15,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use rspc_procedure::{ConcurrencyLimiter, ProcedureKind, Procedures};
+use rspc_procedure::{ConcurrencyLimiter, ProcedureKind, Procedures, freshness::ChangeLog};
 use rspc_protocol::{Call, Frame, Outcome};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -155,13 +155,24 @@ where
                     None
                 };
                 let mut stream = match input {
-                    Some(i) => procedure.exec_with_deserializer(ctx, i.as_ref()),
-                    None => procedure.exec_with_deserializer(ctx, serde_json::Value::Null),
+                    Some(i) => procedure.exec_with_freshness(
+                        ctx,
+                        i.as_ref(),
+                        rspc_procedure::ParsedContextHeaders::default(),
+                        pre_scope,
+                        pre_rev,
+                    ),
+                    None => procedure.exec_with_freshness(
+                        ctx,
+                        serde_json::Value::Null,
+                        rspc_procedure::ParsedContextHeaders::default(),
+                        pre_scope,
+                        pre_rev,
+                    ),
                 };
                 if let Some(err) = stream.take_immediate_error() {
                     return CommandResult::failed(Frame::error(err, limit));
                 }
-                stream.set_freshness_context(pre_scope, pre_rev);
                 let mut call = Call::new(stream, kind, limit);
 
                 // Register before the task can send. A replaced task cannot

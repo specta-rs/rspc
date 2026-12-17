@@ -8,7 +8,8 @@ use rspc_procedure::{
     Invalidations, ProcedureError, ProcedureKind, ProcedurePolicy, ProcedureStream,
     StreamFreshness,
     freshness::{
-        ChangeEvent, CollectedDeps, DEFAULT_MAX_TAGS, FreshnessRuntime, QueryFreshness, Revision,
+        ChangeEvent, ChangeLog, CollectedDeps, DEFAULT_CHANGE_BYTE_BUDGET, DEFAULT_MAX_TAGS, Deps,
+        FreshnessRuntime, QueryFreshness, Revision, WILDCARD_TAG, collapse_change_to_budget,
         compute_etag,
     },
 };
@@ -90,6 +91,10 @@ pub struct PendingChange {
     pub runtime: FreshnessRuntime,
     pub scope: String,
     pub deps: CollectedDeps,
+    /// Present when a handler already committed a transactional change and later recorded
+    /// additional delta tags; if recording the delta fails, the response self-heals to a scope
+    /// wildcard without failing the already-committed mutation.
+    pub base_change: Option<ChangeEvent>,
 }
 
 impl Frame {
@@ -108,41 +113,41 @@ impl Frame {
         }
     }
 
-    /// Splice a recorded [`ChangeEvent`] into a confirmed `Ok` mutation frame, enforcing the
-    /// configured serialized response byte limit (`PROTOCOL.md` LIM-02).
-    pub fn attach_change(&mut self, change: ChangeEvent, limit: Option<usize>) {
-        if self.outcome != Outcome::Ok || change.is_empty() {
+    /// Splice a bounded [`ChangeEvent`] into a terminal mutation frame (including failure/error
+    /// frames when a transaction already committed).
+    ///
+    /// `change` metadata is independently bounded by [`DEFAULT_CHANGE_BYTE_BUDGET`] via tag
+    /// collapsing and is exempt from `LIM-02` (which bounds procedure `data`), so attaching a
+    /// committed change never fails a completed write.
+    pub fn attach_change(&mut self, change: ChangeEvent, _limit: Option<usize>) {
+        if change.is_empty() {
             return;
         }
-        let encoded = match serde_json::to_string(&change) {
-            Ok(encoded) => encoded,
-            Err(err) => {
-                *self = Self::internal(format!("failed to serialize change event: {err}"));
-                return;
-            }
+        let Ok(encoded) = serde_json::to_string(&change) else {
+            return;
         };
-        if let Some(max) = limit {
-            let new_len = self
-                .json
-                .len()
-                .saturating_add(r#","change":"#.len())
-                .saturating_add(encoded.len());
-            if new_len > max {
-                let mut frame = Self::internal(format!(
-                    "failed to serialize procedure output: serialized payload exceeded limit of {max} bytes"
-                ));
-                frame.limit_exceeded = true;
-                *self = frame;
+        self.splice_change_json(&encoded);
+        self.change = Some(change);
+    }
+
+    fn splice_change_json(&mut self, encoded: &str) {
+        if !self.json.ends_with('}') {
+            return;
+        }
+        // Replace an existing trailing `"change":{...}` if present (e.g. merging late delta tags).
+        if let Some(prev) = self.change.as_ref()
+            && let Ok(prev_encoded) = serde_json::to_string(prev)
+        {
+            let suffix = format!(r#","change":{prev_encoded}}}"#);
+            if let Some(stripped) = self.json.strip_suffix(&suffix) {
+                self.json = format!(r#"{stripped},"change":{encoded}}}"#);
                 return;
             }
         }
-        if self.json.ends_with('}') {
-            self.json.pop();
-            self.json.push_str(r#","change":"#);
-            self.json.push_str(&encoded);
-            self.json.push('}');
-        }
-        self.change = Some(change);
+        self.json.pop();
+        self.json.push_str(r#","change":"#);
+        self.json.push_str(encoded);
+        self.json.push('}');
     }
 
     pub fn internal(reason: impl Into<String>) -> Self {
@@ -282,10 +287,6 @@ impl Frame {
             return frame;
         };
 
-        let data_json = match Self::encode_data(out, limit) {
-            Ok(s) => s,
-            Err(frame) => return *frame,
-        };
         let max_tags = fctx
             .stream
             .runtime
@@ -293,6 +294,16 @@ impl Frame {
             .map_or(DEFAULT_MAX_TAGS, |r| r.max_tags);
         let collected = fctx.stream.deps.finalize(max_tags);
         let scope = fctx.stream.scope;
+
+        let data_json = match Self::encode_data(out, limit) {
+            Ok(s) => s,
+            Err(mut frame) => {
+                if fctx.kind == ProcedureKind::Mutation {
+                    attach_mutation_freshness(&mut frame, collected, fctx.stream.runtime, scope);
+                }
+                return *frame;
+            }
+        };
 
         match fctx.kind {
             ProcedureKind::Query => {
@@ -343,58 +354,23 @@ impl Frame {
                 frame
             }
             ProcedureKind::Mutation => {
-                let has_writes = !collected.writes.is_empty() || !collected.evicts.is_empty();
-                let has_changelog = fctx
-                    .stream
-                    .runtime
-                    .as_ref()
-                    .and_then(|r| r.changelog.as_ref())
-                    .is_some();
-
-                let (inline_change, pending_change) = if has_writes {
-                    if let (true, Some(runtime), Some(scope_str)) =
-                        (has_changelog, fctx.stream.runtime.clone(), scope.clone())
-                    {
-                        (
-                            None,
-                            Some(Box::new(PendingChange {
-                                runtime,
-                                scope: scope_str,
-                                deps: collected,
-                            })),
-                        )
-                    } else {
-                        (
-                            Some(ChangeEvent {
-                                scope,
-                                from: None,
-                                rev: None,
-                                tags: collected.writes,
-                                evict: collected.evicts,
-                            }),
-                            None,
-                        )
-                    }
-                } else {
-                    (None, None)
-                };
-
                 let Ok(raw_data) = RawValue::from_string(data_json) else {
-                    return Self::internal("serialized mutation output was not valid JSON");
+                    let mut frame = Self::internal("serialized mutation output was not valid JSON");
+                    attach_mutation_freshness(&mut frame, collected, fctx.stream.runtime, scope);
+                    return frame;
                 };
                 let envelope = OkEnvelope {
                     kind: "ok",
                     data: raw_data,
                     invalidations: &invalidations,
                     fresh: None,
-                    change: inline_change.as_ref(),
+                    change: None,
                 };
                 let mut frame = Self::encode(Outcome::Ok, "procedure output", &envelope, limit);
                 if frame.outcome == Outcome::Ok {
                     frame.invalidations = invalidations;
-                    frame.change = inline_change;
-                    frame.pending_change = pending_change;
                 }
+                attach_mutation_freshness(&mut frame, collected, fctx.stream.runtime, scope);
                 frame
             }
             ProcedureKind::Subscription => {
@@ -411,6 +387,155 @@ impl Frame {
                 Self::encode(Outcome::Ok, "procedure output", &envelope, limit)
             }
         }
+    }
+}
+
+fn attach_mutation_freshness(
+    frame: &mut Frame,
+    mut collected: CollectedDeps,
+    runtime: Option<FreshnessRuntime>,
+    scope: Option<String>,
+) {
+    let committed = collected.committed_change.take();
+    let has_delta = !collected.writes.is_empty() || !collected.evicts.is_empty();
+    let has_changelog = runtime
+        .as_ref()
+        .and_then(|r| r.changelog.as_ref())
+        .is_some();
+    let max_tags = runtime.as_ref().map_or(DEFAULT_MAX_TAGS, |r| r.max_tags);
+
+    match (committed, has_delta) {
+        (Some(ev), false) => {
+            frame.attach_change(ev, None);
+        }
+        (Some(ev), true) => {
+            if let (true, Some(rt), Some(scope_str)) = (has_changelog, runtime, scope) {
+                frame.attach_change(ev.clone(), None);
+                frame.pending_change = Some(Box::new(PendingChange {
+                    runtime: rt,
+                    scope: scope_str,
+                    deps: collected,
+                    base_change: Some(ev),
+                }));
+            } else {
+                let merged = merge_delta_without_changelog(ev, collected, max_tags);
+                frame.attach_change(merged, None);
+            }
+        }
+        (None, true) => match (has_changelog, runtime, scope) {
+            (true, Some(rt), Some(scope_str)) => {
+                frame.pending_change = Some(Box::new(PendingChange {
+                    runtime: rt,
+                    scope: scope_str,
+                    deps: collected,
+                    base_change: None,
+                }));
+            }
+            (_, _, scope) => {
+                frame.attach_change(
+                    ChangeEvent {
+                        scope,
+                        from: None,
+                        rev: None,
+                        tags: collected.writes,
+                        evict: collected.evicts,
+                    },
+                    None,
+                );
+            }
+        },
+        (None, false) => {}
+    }
+}
+
+fn merge_delta_without_changelog(
+    base: ChangeEvent,
+    delta: CollectedDeps,
+    max_tags: usize,
+) -> ChangeEvent {
+    let mut tags = base.tags;
+    tags.extend(delta.writes);
+    let mut evict = base.evict;
+    evict.extend(delta.evicts);
+    let (tags, evict) =
+        collapse_change_to_budget(tags, evict, max_tags, DEFAULT_CHANGE_BYTE_BUDGET);
+    ChangeEvent {
+        scope: base.scope,
+        from: base.from,
+        rev: base.rev,
+        tags,
+        evict,
+    }
+}
+
+fn merge_recorded_delta(base: ChangeEvent, delta: ChangeEvent, max_tags: usize) -> ChangeEvent {
+    let mut tags = base.tags;
+    tags.extend(delta.tags);
+    let mut evict = base.evict;
+    evict.extend(delta.evict);
+    let (tags, evict) =
+        collapse_change_to_budget(tags, evict, max_tags, DEFAULT_CHANGE_BYTE_BUDGET);
+
+    let merged_revs = match (
+        base.rev.as_deref().and_then(Revision::parse),
+        delta.from.as_deref().and_then(Revision::parse),
+        delta.rev.as_deref().and_then(Revision::parse),
+    ) {
+        (Some(r1), Some(f2), Some(r2))
+            if base.scope == delta.scope
+                && r1.epoch == f2.epoch
+                && f2.epoch == r2.epoch
+                && r2.seq > f2.seq =>
+        {
+            if f2.seq == r1.seq {
+                Some((base.from, delta.rev))
+            } else if f2.seq > r1.seq {
+                Some((delta.from, delta.rev))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+
+    if let Some((from, rev)) = merged_revs {
+        ChangeEvent {
+            scope: base.scope,
+            from,
+            rev,
+            tags,
+            evict,
+        }
+    } else {
+        ChangeEvent {
+            scope: base.scope.or(delta.scope),
+            from: None,
+            rev: None,
+            tags: vec![WILDCARD_TAG.to_owned()],
+            evict,
+        }
+    }
+}
+
+fn fallback_wildcard_change(
+    base: ChangeEvent,
+    extra_evicts: Vec<String>,
+    max_tags: usize,
+) -> ChangeEvent {
+    let mut evict = base.evict;
+    evict.extend(extra_evicts);
+    let (_, evict) = collapse_change_to_budget(
+        vec![WILDCARD_TAG.to_owned()],
+        evict,
+        max_tags,
+        DEFAULT_CHANGE_BYTE_BUDGET,
+    );
+    ChangeEvent {
+        scope: base.scope,
+        from: None,
+        rev: None,
+        tags: vec![WILDCARD_TAG.to_owned()],
+        evict,
     }
 }
 
@@ -493,13 +618,30 @@ impl Encoder {
         Some(match (state, item) {
             (State::Finished, _) => return None,
             (State::Confirm(frame), None) => *frame,
-            (State::Confirm(_), Some(_)) => {
-                Frame::internal("query or mutation yielded more than one item")
+            (State::Confirm(prev), Some(_)) => {
+                let mut frame = Frame::internal("query or mutation yielded more than one item");
+                if let Some(ev) = prev.change {
+                    frame.attach_change(ev, None);
+                }
+                frame
             }
-            (State::Unary(_, _), None) => Frame::internal("query or mutation yielded zero items"),
+            (State::Unary(_, freshness), None) => {
+                let mut frame = Frame::internal("query or mutation yielded zero items");
+                if let Some(ev) = freshness.and_then(|f| f.stream.deps.committed_change()) {
+                    frame.attach_change(ev, None);
+                }
+                frame
+            }
             (State::Streaming, None) => Frame::new(Outcome::Done, r#"{"type":"done"}"#),
             (State::Streaming, Some(Err(e @ ProcedureError::Deserialize(_)))) => {
                 Frame::internal(format_procedure_error(&e))
+            }
+            (State::Unary(_, freshness), Some(Err(err))) => {
+                let mut frame = Frame::error(err, self.limit);
+                if let Some(ev) = freshness.and_then(|f| f.stream.deps.committed_change()) {
+                    frame.attach_change(ev, None);
+                }
+                frame
             }
             (_, Some(Err(err))) => Frame::error(err, self.limit),
             (State::Unary(hints, freshness), Some(Ok(out))) => {
@@ -530,6 +672,7 @@ impl Encoder {
 pub struct Call {
     stream: Option<ProcedureStream>,
     encoder: Encoder,
+    mutation_deps: Option<Deps>,
     report_drop_panic: Option<fn(&str)>,
 }
 
@@ -545,6 +688,9 @@ impl Call {
         expected_etag: Option<String>,
     ) -> Self {
         let freshness = stream.take_freshness();
+        let mutation_deps = (kind == ProcedureKind::Mutation)
+            .then(|| freshness.as_ref().map(|f| f.deps.clone()))
+            .flatten();
         let encoder = match kind {
             ProcedureKind::Subscription => Encoder::subscription(limit),
             ProcedureKind::Mutation => Encoder::unary_with_freshness(
@@ -561,6 +707,7 @@ impl Call {
         Self {
             stream: Some(stream),
             encoder,
+            mutation_deps,
             report_drop_panic: None,
         }
     }
@@ -620,51 +767,63 @@ impl Call {
 
         let mut deadline = pin!(deadline);
         let Some(frame) = race_deadline(self.next_frame(), deadline.as_mut()).await else {
-            return Frame::timeout();
+            let mut timeout = Frame::timeout();
+            if let Some(ev) = self.mutation_deps.as_ref().and_then(Deps::committed_change) {
+                timeout.attach_change(ev, None);
+            }
+            return timeout;
         };
         let mut frame = frame.unwrap_or_else(|| Frame::internal("missing unary result"));
         if let Some(pending) = frame.pending_change.take()
             && let Some(changelog) = pending.runtime.changelog
         {
-            // Pre-check projected LIM-02 response size BEFORE advancing the changelog so a
-            // response-limit failure never advances scope revisions or notifies subscribers.
-            if let Some(max) = self.encoder.limit {
-                let est_from = changelog
-                    .head_sync_hint(&pending.scope)
-                    .unwrap_or_else(|| "0000000000000000:0".to_owned());
-                let est_rev = Revision::parse(&est_from)
-                    .map(|r| Revision::format(&r.epoch, r.seq.saturating_add(1)))
-                    .unwrap_or_else(|| est_from.clone());
-                let est_event = ChangeEvent {
-                    scope: Some(pending.scope.clone()),
-                    from: Some(est_from),
-                    rev: Some(est_rev),
-                    tags: pending.deps.writes.clone(),
-                    evict: pending.deps.evicts.clone(),
-                };
-                if let Ok(est_json) = serde_json::to_string(&est_event) {
-                    let projected = frame
-                        .json
-                        .len()
-                        .saturating_add(r#","change":"#.len())
-                        .saturating_add(est_json.len());
-                    if projected > max {
-                        let mut err_frame = Frame::internal(format!(
-                            "failed to serialize procedure output: serialized payload exceeded limit of {max} bytes"
-                        ));
-                        err_frame.limit_exceeded = true;
-                        return err_frame;
-                    }
-                }
-            }
+            let max_tags = pending.runtime.max_tags;
+            let fallback_evicts = pending
+                .base_change
+                .as_ref()
+                .map(|_| pending.deps.evicts.clone());
             let record = changelog.record(&pending.scope, pending.deps.writes, pending.deps.evicts);
             match race_deadline(record, deadline.as_mut()).await {
-                Some(Ok(Some(event))) => frame.attach_change(event, self.encoder.limit),
+                Some(Ok(Some(event))) => {
+                    let final_event = match pending.base_change {
+                        Some(base) => merge_recorded_delta(base, event, max_tags),
+                        None => event,
+                    };
+                    frame.attach_change(final_event, None);
+                }
                 Some(Ok(None)) => {}
                 Some(Err(err)) => {
-                    return Frame::internal(format!("freshness changelog record failed: {err}"));
+                    if let Some(base) = pending.base_change {
+                        // A transactional commit already succeeded; self-heal by widening to a
+                        // scope wildcard instead of failing the committed mutation with 500.
+                        frame.attach_change(
+                            fallback_wildcard_change(
+                                base,
+                                fallback_evicts.unwrap_or_default(),
+                                max_tags,
+                            ),
+                            None,
+                        );
+                    } else {
+                        return Frame::internal(format!(
+                            "freshness changelog record failed: {err}"
+                        ));
+                    }
                 }
-                None => return Frame::timeout(),
+                None => {
+                    if let Some(base) = pending.base_change {
+                        frame.attach_change(
+                            fallback_wildcard_change(
+                                base,
+                                fallback_evicts.unwrap_or_default(),
+                                max_tags,
+                            ),
+                            None,
+                        );
+                    } else {
+                        return Frame::timeout();
+                    }
+                }
             }
         }
         frame

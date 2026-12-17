@@ -6,11 +6,7 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
-use rspc::{
-    Deps, Freshness, Router, Tag,
-    freshness::{ChangeLog, InMemoryChangeLog},
-    mutation, query,
-};
+use rspc::{Deps, Freshness, Router, Tag, freshness::InMemoryChangeLog, mutation, query};
 use rspc_axum::{ChangeCursor, ChangeFeed, Endpoint, SingleFlight};
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -162,7 +158,7 @@ async fn main() {
 
     let (procedures, types) = Router::<Ctx>::new()
         .freshness(
-            Freshness::with_changelog(Arc::clone(&changelog) as Arc<dyn ChangeLog>)
+            Freshness::with_changelog(changelog.clone())
                 .scope(|ctx: &Ctx| Some(format!("tenant:{}", ctx.tenant))),
         )
         .nest("todos", todos_router)
@@ -180,6 +176,9 @@ async fn main() {
         Todo { id: 4, done: false },
     ]));
     let notice = Arc::new(RwLock::new(Some("maintenance-at-midnight".to_owned())));
+    let feed_procedures = procedures.clone();
+    let feed_todos = Arc::clone(&todos);
+    let feed_notice = Arc::clone(&notice);
 
     let (rpc, shutdown) = Endpoint::new(procedures, move |headers: HeaderMap| {
         let tenant = headers
@@ -201,13 +200,16 @@ async fn main() {
     )
     .mount_with_shutdown("/rspc");
 
-    // Application owns the `/rspc/_changes` route and decides access/scoping via Axum.
-    let feed =
-        ChangeFeed::new(Arc::clone(&changelog) as Arc<dyn ChangeLog>).with_shutdown(shutdown);
+    // Application owns the `/rspc/_changes` route and reuses the router's scope extractor.
+    let feed = ChangeFeed::for_procedures(&feed_procedures)
+        .unwrap()
+        .with_shutdown(shutdown);
     let app = AxumRouter::new().merge(rpc).route(
         "/rspc/_changes",
         get(move |headers: HeaderMap, cursor: ChangeCursor| {
             let feed = feed.clone();
+            let todos = Arc::clone(&feed_todos);
+            let notice = Arc::clone(&feed_notice);
             async move {
                 let Some(tenant) = headers
                     .get("x-tenant")
@@ -216,7 +218,12 @@ async fn main() {
                 else {
                     return StatusCode::FORBIDDEN.into_response();
                 };
-                feed.stream(format!("tenant:{tenant}"), cursor).await
+                let ctx = Ctx {
+                    tenant: tenant.to_owned(),
+                    todos,
+                    notice,
+                };
+                feed.stream_for(&ctx, cursor).await
             }
         }),
     );
