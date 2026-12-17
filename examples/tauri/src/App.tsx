@@ -8,13 +8,13 @@ import "./App.css";
 const client = createClient<Procedures>({ transport: tauriTransport() });
 
 function App() {
-	client.sendMsg.query("bruh").then(console.log);
+  client.sendMsg.query("bruh").then(console.log);
 
-	return (
-		<main class="container">
-			<h1>Welcome to Tauri + Solid</h1>
-		</main>
-	);
+  return (
+    <main class="container">
+      <h1>Welcome to Tauri + Solid</h1>
+    </main>
+  );
 }
 
 export default App;

@@ -1,14 +1,14 @@
 {
-	"compilerOptions": {
-		"target": "ES2024",
-		"types": ["node"],
-		"module": "ESNext",
-		"moduleResolution": "bundler",
-		"strict": true,
-		"noUncheckedIndexedAccess": true,
-		"exactOptionalPropertyTypes": true,
-		"skipLibCheck": true,
-		"noEmit": true
-	},
-	"include": ["*.ts"]
+  "compilerOptions": {
+    "target": "ES2024",
+    "types": ["node"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "noUncheckedIndexedAccess": true,
+    "exactOptionalPropertyTypes": true,
+    "skipLibCheck": true,
+    "noEmit": true
+  },
+  "include": ["*.ts"]
 }

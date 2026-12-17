@@ -1,377 +1,377 @@
 import { describe, expect, it } from "vitest";
+
 import {
-	connectChangeFeed,
-	decodeEnvelope,
-	httpTransport,
-	mutationResult,
-	parseRevision,
-	queryResult,
-	RspcTransportError,
-	tagsHit,
+  connectChangeFeed,
+  decodeEnvelope,
+  httpTransport,
+  mutationResult,
+  parseRevision,
+  queryResult,
+  RspcTransportError,
+  tagsHit,
 } from "./index";
 import { tagMatches } from "./protocol";
 
 describe("freshness tag & revision primitives", () => {
-	it("matches hierarchical slash-delimited prefixes without separator spoofing [FRESH-04]", () => {
-		expect(tagMatches("Todo", "Todo")).toBe(true);
-		expect(tagMatches("Todo", "Todo/42")).toBe(true);
-		expect(tagMatches("Todo/42", "Todo")).toBe(true);
-		expect(tagMatches("Todo", "Todo/42/comments")).toBe(true);
-		expect(tagMatches("*", "Anything/1")).toBe(true);
-		expect(tagMatches("Anything/1", "*")).toBe(true);
+  it("matches hierarchical slash-delimited prefixes without separator spoofing [FRESH-04]", () => {
+    expect(tagMatches("Todo", "Todo")).toBe(true);
+    expect(tagMatches("Todo", "Todo/42")).toBe(true);
+    expect(tagMatches("Todo/42", "Todo")).toBe(true);
+    expect(tagMatches("Todo", "Todo/42/comments")).toBe(true);
+    expect(tagMatches("*", "Anything/1")).toBe(true);
+    expect(tagMatches("Anything/1", "*")).toBe(true);
 
-		expect(tagMatches("Todo", "TodoList")).toBe(false);
-		expect(tagMatches("Todo/a%2Fb", "Todo/a")).toBe(false);
-		expect(tagsHit(["AppTag/Todos/Id/1"], ["AppTag/Todos"])).toBe(true);
-		expect(tagsHit(["AppTag/Todos/Id/1"], ["AppTag/Profile/1"])).toBe(false);
-	});
+    expect(tagMatches("Todo", "TodoList")).toBe(false);
+    expect(tagMatches("Todo/a%2Fb", "Todo/a")).toBe(false);
+    expect(tagsHit(["AppTag/Todos/Id/1"], ["AppTag/Todos"])).toBe(true);
+    expect(tagsHit(["AppTag/Todos/Id/1"], ["AppTag/Profile/1"])).toBe(false);
+  });
 
-	it("parses <epoch>:<seq> revisions with strict epoch & safe-integer bounds [FRESH-01]", () => {
-		expect(parseRevision("abc_123-Z:0")).toEqual({ epoch: "abc_123-Z", seq: 0 });
-		expect(parseRevision("abc123:42")).toEqual({ epoch: "abc123", seq: 42 });
-		expect(parseRevision(`ep:${Number.MAX_SAFE_INTEGER}`)).toEqual({
-			epoch: "ep",
-			seq: Number.MAX_SAFE_INTEGER,
-		});
-		expect(parseRevision("bad")).toBeUndefined();
-		expect(parseRevision(":1")).toBeUndefined();
-		expect(parseRevision("e:-1")).toBeUndefined();
-		expect(parseRevision("a/b:1")).toBeUndefined();
-		expect(parseRevision("a b:1")).toBeUndefined();
-		expect(parseRevision("a:1:2")).toBeUndefined();
-		expect(parseRevision("e1:9007199254740992")).toBeUndefined();
-	});
+  it("parses <epoch>:<seq> revisions with strict epoch & safe-integer bounds [FRESH-01]", () => {
+    expect(parseRevision("abc_123-Z:0")).toEqual({ epoch: "abc_123-Z", seq: 0 });
+    expect(parseRevision("abc123:42")).toEqual({ epoch: "abc123", seq: 42 });
+    expect(parseRevision(`ep:${Number.MAX_SAFE_INTEGER}`)).toEqual({
+      epoch: "ep",
+      seq: Number.MAX_SAFE_INTEGER,
+    });
+    expect(parseRevision("bad")).toBeUndefined();
+    expect(parseRevision(":1")).toBeUndefined();
+    expect(parseRevision("e:-1")).toBeUndefined();
+    expect(parseRevision("a/b:1")).toBeUndefined();
+    expect(parseRevision("a b:1")).toBeUndefined();
+    expect(parseRevision("a:1:2")).toBeUndefined();
+    expect(parseRevision("e1:9007199254740992")).toBeUndefined();
+  });
 });
 
 describe("freshness envelope decoding & httpTransport", () => {
-	it("decodes unchanged query envelopes only on conditional calls, and decodes change events + infinite SFM pages [FRESH-02][FRESH-06][FRESH-07]", () => {
-		const rejected = decodeEnvelope(
-			{
-				type: "ok",
-				unchanged: true,
-				fresh: { scope: "org:1", rev: "ep:3", tags: ["AppTag/Todos"], etag: "abc123" },
-			},
-			200,
-			false,
-		);
-		expect(rejected).toBeInstanceOf(RspcTransportError);
+  it("decodes unchanged query envelopes only on conditional calls, and decodes change events + infinite SFM pages [FRESH-02][FRESH-06][FRESH-07]", () => {
+    const rejected = decodeEnvelope(
+      {
+        type: "ok",
+        unchanged: true,
+        fresh: { scope: "org:1", rev: "ep:3", tags: ["AppTag/Todos"], etag: "abc123" },
+      },
+      200,
+      false,
+    );
+    expect(rejected).toBeInstanceOf(RspcTransportError);
 
-		const unchanged = decodeEnvelope(
-			{
-				type: "ok",
-				unchanged: true,
-				fresh: {
-					scope: "org:1",
-					rev: "ep:3",
-					tags: ["AppTag/Todos"],
-					etag: "abc123",
-				},
-			},
-			200,
-			false,
-			true,
-		);
-		expect(unchanged).not.toBeInstanceOf(Error);
-		if (unchanged instanceof Error) throw unchanged;
-		expect(queryResult(unchanged)).toEqual({
-			unchanged: true,
-			fresh: {
-				scope: "org:1",
-				rev: "ep:3",
-				tags: ["AppTag/Todos"],
-				etag: "abc123",
-			},
-		});
+    const unchanged = decodeEnvelope(
+      {
+        type: "ok",
+        unchanged: true,
+        fresh: {
+          scope: "org:1",
+          rev: "ep:3",
+          tags: ["AppTag/Todos"],
+          etag: "abc123",
+        },
+      },
+      200,
+      false,
+      true,
+    );
+    expect(unchanged).not.toBeInstanceOf(Error);
+    if (unchanged instanceof Error) throw unchanged;
+    expect(queryResult(unchanged)).toEqual({
+      unchanged: true,
+      fresh: {
+        scope: "org:1",
+        rev: "ep:3",
+        tags: ["AppTag/Todos"],
+        etag: "abc123",
+      },
+    });
 
-		const mutEnv = decodeEnvelope(
-			{
-				type: "ok",
-				data: { id: 1 },
-				change: {
-					scope: "org:1",
-					from: "ep:3",
-					rev: "ep:4",
-					tags: ["AppTag/Todos/Id/1"],
-				},
-				refreshed: [
-					{
-						index: 0,
-						unchanged: true,
-						fresh: { tags: ["AppTag/Todos"], etag: "cnt-1" },
-					},
-					{
-						index: 1,
-						pages: [
-							{ unchanged: true, etag: "p0" },
-							{ data: { items: [1] }, etag: "p1-new" },
-						],
-						fresh: {
-							scope: "org:1",
-							rev: "ep:4",
-							tags: ["AppTag/Todos"],
-							etag: "combo",
-						},
-					},
-					{
-						// Unmatched untagged offer MUST be ignored (no over-broad fallback).
-						index: 2,
-						data: "should-not-match",
-					},
-				],
-			},
-			200,
-			false,
-		);
-		if (mutEnv instanceof Error) throw mutEnv;
-		const res = mutationResult(mutEnv, [
-			{ path: ["todos", "count"], input: null, etag: "cnt-1", slots: [0] },
-			{
-				path: ["todos", "list"],
-				input: { cursor: null },
-				pages: 2,
-				etags: ["p0", "p1"],
-				slots: [1],
-			},
-			{ path: ["other", "get"], input: null, slots: [2] },
-		]);
-		expect(res.change?.rev).toBe("ep:4");
-		expect(res.refreshed).toEqual([
-			{
-				index: 0,
-				unchanged: true,
-				fresh: { tags: ["AppTag/Todos"], etag: "cnt-1" },
-			},
-			{
-				index: 1,
-				pages: [
-					{ unchanged: true, etag: "p0" },
-					{ data: { items: [1] }, etag: "p1-new" },
-				],
-				fresh: {
-					scope: "org:1",
-					rev: "ep:4",
-					tags: ["AppTag/Todos"],
-					etag: "combo",
-				},
-			},
-		]);
-	});
+    const mutEnv = decodeEnvelope(
+      {
+        type: "ok",
+        data: { id: 1 },
+        change: {
+          scope: "org:1",
+          from: "ep:3",
+          rev: "ep:4",
+          tags: ["AppTag/Todos/Id/1"],
+        },
+        refreshed: [
+          {
+            index: 0,
+            unchanged: true,
+            fresh: { tags: ["AppTag/Todos"], etag: "cnt-1" },
+          },
+          {
+            index: 1,
+            pages: [
+              { unchanged: true, etag: "p0" },
+              { data: { items: [1] }, etag: "p1-new" },
+            ],
+            fresh: {
+              scope: "org:1",
+              rev: "ep:4",
+              tags: ["AppTag/Todos"],
+              etag: "combo",
+            },
+          },
+          {
+            // Unmatched untagged offer MUST be ignored (no over-broad fallback).
+            index: 2,
+            data: "should-not-match",
+          },
+        ],
+      },
+      200,
+      false,
+    );
+    if (mutEnv instanceof Error) throw mutEnv;
+    const res = mutationResult(mutEnv, [
+      { path: ["todos", "count"], input: null, etag: "cnt-1", slots: [0] },
+      {
+        path: ["todos", "list"],
+        input: { cursor: null },
+        pages: 2,
+        etags: ["p0", "p1"],
+        slots: [1],
+      },
+      { path: ["other", "get"], input: null, slots: [2] },
+    ]);
+    expect(res.change?.rev).toBe("ep:4");
+    expect(res.refreshed).toEqual([
+      {
+        index: 0,
+        unchanged: true,
+        fresh: { tags: ["AppTag/Todos"], etag: "cnt-1" },
+      },
+      {
+        index: 1,
+        pages: [
+          { unchanged: true, etag: "p0" },
+          { data: { items: [1] }, etag: "p1-new" },
+        ],
+        fresh: {
+          scope: "org:1",
+          rev: "ep:4",
+          tags: ["AppTag/Todos"],
+          etag: "combo",
+        },
+      },
+    ]);
+  });
 
-	it("sends X-Rspc-Etag only on queryFresh, rejects unexpected unchanged on plain query(), and lets evict dominate hints [FRESH-02][FRESH-05]", async () => {
-		const seen: { url: string; headers: Headers; body?: string }[] = [];
-		const transport = httpTransport({
-			url: "http://example.test/rpc",
-			fetch: async (input, init) => {
-				seen.push({
-					url: input,
-					headers: init?.headers ?? new Headers(),
-					body: init?.body,
-				});
-				if (input.includes("todos.count")) {
-					return new Response(
-						JSON.stringify({
-							type: "ok",
-							unchanged: true,
-							fresh: { tags: ["AppTag/Todos"], etag: "e1" },
-						}),
-						{ headers: { "content-type": "application/json" } },
-					);
-				}
-				return new Response(
-					JSON.stringify({
-						type: "ok",
-						data: null,
-						change: { tags: ["AppTag/Todos"], evict: [] },
-					}),
-					{ headers: { "content-type": "application/json" } },
-				);
-			},
-		});
+  it("sends X-Rspc-Etag only on queryFresh, rejects unexpected unchanged on plain query(), and lets evict dominate hints [FRESH-02][FRESH-05]", async () => {
+    const seen: { url: string; headers: Headers; body?: string }[] = [];
+    const transport = httpTransport({
+      url: "http://example.test/rpc",
+      fetch: async (input, init) => {
+        seen.push({
+          url: input,
+          headers: init?.headers ?? new Headers(),
+          body: init?.body,
+        });
+        if (input.includes("todos.count")) {
+          return new Response(
+            JSON.stringify({
+              type: "ok",
+              unchanged: true,
+              fresh: { tags: ["AppTag/Todos"], etag: "e1" },
+            }),
+            { headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            type: "ok",
+            data: null,
+            change: { tags: ["AppTag/Todos"], evict: [] },
+          }),
+          { headers: { "content-type": "application/json" } },
+        );
+      },
+    });
 
-		const qRes = await transport.queryFresh!(["todos", "count"], null, {
-			etag: "e1",
-		});
-		expect(qRes.unchanged).toBe(true);
-		expect(seen[0]?.headers.get("x-rspc-etag")).toBe("e1");
-		expect(seen[0]?.headers.get("if-none-match")).toBeNull();
+    const qRes = await transport.queryFresh!(["todos", "count"], null, {
+      etag: "e1",
+    });
+    expect(qRes.unchanged).toBe(true);
+    expect(seen[0]?.headers.get("x-rspc-etag")).toBe("e1");
+    expect(seen[0]?.headers.get("if-none-match")).toBeNull();
 
-		// Plain `transport.query()` MUST reject unexpected `unchanged: true` envelopes.
-		await expect(
-			transport.query(["todos", "count"], null),
-		).rejects.toBeInstanceOf(RspcTransportError);
+    // Plain `transport.query()` MUST reject unexpected `unchanged: true` envelopes.
+    await expect(transport.query(["todos", "count"], null)).rejects.toBeInstanceOf(
+      RspcTransportError,
+    );
 
-		await transport.mutation(["todos", "create"], null, {
-			refresh: [
-				{
-					path: ["todos", "list"],
-					input: { cursor: null },
-					pages: 3,
-					etags: ["p0", "p1", "p2"],
-					tags: ["AppTag/Todos"],
-				},
-			],
-		});
-		const body = JSON.parse(seen[2]!.body!);
-		expect(body.refresh[0]).toEqual({
-			path: ["todos", "list"],
-			input: { cursor: null },
-			pages: 3,
-			etags: ["p0", "p1", "p2"],
-			tags: ["AppTag/Todos"],
-		});
+    await transport.mutation(["todos", "create"], null, {
+      refresh: [
+        {
+          path: ["todos", "list"],
+          input: { cursor: null },
+          pages: 3,
+          etags: ["p0", "p1", "p2"],
+          tags: ["AppTag/Todos"],
+        },
+      ],
+    });
+    const body = JSON.parse(seen[2]!.body!);
+    expect(body.refresh[0]).toEqual({
+      path: ["todos", "list"],
+      input: { cursor: null },
+      pages: 3,
+      etags: ["p0", "p1", "p2"],
+      tags: ["AppTag/Todos"],
+    });
 
-		// Eviction MUST dominate explicit invalidation hints in mutationResult!
-		const evictEnv = decodeEnvelope(
-			{
-				type: "ok",
-				data: null,
-				invalidations: [{ path: ["notice", "get"] }],
-				change: { scope: "s1", from: "e1:0", rev: "e1:1", evict: ["Notice"] },
-				refreshed: [{ index: 0, data: "should-be-dropped" }],
-			},
-			200,
-			false,
-		);
-		if (evictEnv instanceof Error) throw evictEnv;
-		const evictRes = mutationResult(evictEnv, [
-			{ path: ["notice", "get"], input: null, tags: ["Notice"], slots: [0] },
-		]);
-		expect(evictRes.refreshed).toEqual([]);
-	});
+    // Eviction MUST dominate explicit invalidation hints in mutationResult!
+    const evictEnv = decodeEnvelope(
+      {
+        type: "ok",
+        data: null,
+        invalidations: [{ path: ["notice", "get"] }],
+        change: { scope: "s1", from: "e1:0", rev: "e1:1", evict: ["Notice"] },
+        refreshed: [{ index: 0, data: "should-be-dropped" }],
+      },
+      200,
+      false,
+    );
+    if (evictEnv instanceof Error) throw evictEnv;
+    const evictRes = mutationResult(evictEnv, [
+      { path: ["notice", "get"], input: null, tags: ["Notice"], slots: [0] },
+    ]);
+    expect(evictRes.refreshed).toEqual([]);
+  });
 
-	it("connectChangeFeed parses ready/change/resync, reconnects with Last-Event-ID, and stops by default on 4xx (except 408/429) [FRESH-08][FRESH-09][FRESH-10]", async () => {
-		let calls = 0;
-		const received: unknown[] = [];
-		const errors: unknown[] = [];
-		const seenLastIds: (string | null)[] = [];
-		const encoder = new TextEncoder();
+  it("connectChangeFeed parses ready/change/resync, reconnects with Last-Event-ID, and stops by default on 4xx (except 408/429) [FRESH-08][FRESH-09][FRESH-10]", async () => {
+    let calls = 0;
+    const received: unknown[] = [];
+    const errors: unknown[] = [];
+    const seenLastIds: (string | null)[] = [];
+    const encoder = new TextEncoder();
 
-		const sub = connectChangeFeed({
-			url: "http://example.test/rpc",
-			reconnect: (_attempt, err) => {
-				if (err instanceof RspcTransportError && err.status === 404) return false;
-				return 5;
-			},
-			onError: (err) => errors.push(err),
-			fetch: async (_url, init) => {
-				calls++;
-				seenLastIds.push(init?.headers?.get("last-event-id") ?? null);
-				if (calls === 1) {
-					const stream = new ReadableStream({
-						start(controller) {
-							controller.enqueue(
-								encoder.encode(
-									'event: ready\nid: e1:1\ndata: {"scope":"org:1","rev":"e1:1"}\n\n' +
-										'event: change\nid: e1:2\ndata: {"scope":"org:1","from":"e1:1","rev":"e1:2","tags":["Todo"]}\n\n',
-								),
-							);
-							controller.close();
-						},
-					});
-					return new Response(stream, {
-						status: 200,
-						headers: { "content-type": "text/event-stream" },
-					});
-				}
-				return new Response("not found", {
-					status: 404,
-					headers: { "content-type": "text/plain" },
-				});
-			},
-			onEvent(ev) {
-				received.push(ev);
-			},
-		});
+    const sub = connectChangeFeed({
+      url: "http://example.test/rpc",
+      reconnect: (_attempt, err) => {
+        if (err instanceof RspcTransportError && err.status === 404) return false;
+        return 5;
+      },
+      onError: (err) => errors.push(err),
+      fetch: async (_url, init) => {
+        calls++;
+        seenLastIds.push(init?.headers?.get("last-event-id") ?? null);
+        if (calls === 1) {
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  'event: ready\nid: e1:1\ndata: {"scope":"org:1","rev":"e1:1"}\n\n' +
+                    'event: change\nid: e1:2\ndata: {"scope":"org:1","from":"e1:1","rev":"e1:2","tags":["Todo"]}\n\n',
+                ),
+              );
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        return new Response("not found", {
+          status: 404,
+          headers: { "content-type": "text/plain" },
+        });
+      },
+      onEvent(ev) {
+        received.push(ev);
+      },
+    });
 
-		await new Promise((r) => setTimeout(r, 40));
-		sub.unsubscribe();
+    await new Promise((r) => setTimeout(r, 40));
+    sub.unsubscribe();
 
-		expect(calls).toBe(2);
-		expect(seenLastIds).toEqual([null, "e1:2"]);
-		expect(errors.length).toBe(1);
-		expect(received).toEqual([
-			{ type: "ready", scope: "org:1", rev: "e1:1" },
-			{
-				type: "change",
-				event: {
-					scope: "org:1",
-					from: "e1:1",
-					rev: "e1:2",
-					tags: ["Todo"],
-					evict: [],
-				},
-			},
-		]);
-	});
+    expect(calls).toBe(2);
+    expect(seenLastIds).toEqual([null, "e1:2"]);
+    expect(errors.length).toBe(1);
+    expect(received).toEqual([
+      { type: "ready", scope: "org:1", rev: "e1:1" },
+      {
+        type: "change",
+        event: {
+          scope: "org:1",
+          from: "e1:1",
+          rev: "e1:2",
+          tags: ["Todo"],
+          evict: [],
+        },
+      },
+    ]);
+  });
 
-	it("connectChangeFeed evaluates dynamic after() thunk on reconnect, stops on default 4xx, and allows custom reconnect to override 401/403 [FRESH-08][FRESH-09]", async () => {
-		let calls = 0;
-		const seenUrls: string[] = [];
-		const seenLastIds: (string | null)[] = [];
-		const errors: number[] = [];
-		const encoder = new TextEncoder();
+  it("connectChangeFeed evaluates dynamic after() thunk on reconnect, stops on default 4xx, and allows custom reconnect to override 401/403 [FRESH-08][FRESH-09]", async () => {
+    let calls = 0;
+    const seenUrls: string[] = [];
+    const seenLastIds: (string | null)[] = [];
+    const errors: number[] = [];
+    const encoder = new TextEncoder();
 
-		const sub = connectChangeFeed({
-			url: "http://example.test/rpc",
-			after: () => (calls === 0 ? "e1:0" : "e1:1"),
-			// Custom reconnect overrides default 4xx stop on first 401 (e.g. token refresh), then stops on second.
-			reconnect: (attempt, err) => {
-				if (!err) return 5;
-				if (err instanceof RspcTransportError && err.status === 401 && attempt <= 1)
-					return 5;
-				return false;
-			},
-			onError: (err) => errors.push(err.status ?? 0),
-			fetch: async (url, init) => {
-				calls++;
-				seenUrls.push(url);
-				seenLastIds.push(init?.headers?.get("last-event-id") ?? null);
-				if (calls === 1) {
-					const stream = new ReadableStream({
-						start(controller) {
-							controller.enqueue(
-								encoder.encode(
-									'event: change\nid: e1:5\ndata: {"scope":"org:1","from":"e1:4","rev":"e1:5","tags":["Todo"]}\n\n',
-								),
-							);
-							controller.close();
-						},
-					});
-					return new Response(stream, {
-						status: 200,
-						headers: { "content-type": "text/event-stream" },
-					});
-				}
-				return new Response("unauthorized", {
-					status: 401,
-					headers: { "content-type": "text/plain" },
-				});
-			},
-			onEvent() {},
-		});
+    const sub = connectChangeFeed({
+      url: "http://example.test/rpc",
+      after: () => (calls === 0 ? "e1:0" : "e1:1"),
+      // Custom reconnect overrides default 4xx stop on first 401 (e.g. token refresh), then stops on second.
+      reconnect: (attempt, err) => {
+        if (!err) return 5;
+        if (err instanceof RspcTransportError && err.status === 401 && attempt <= 1) return 5;
+        return false;
+      },
+      onError: (err) => errors.push(err.status ?? 0),
+      fetch: async (url, init) => {
+        calls++;
+        seenUrls.push(url);
+        seenLastIds.push(init?.headers?.get("last-event-id") ?? null);
+        if (calls === 1) {
+          const stream = new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                encoder.encode(
+                  'event: change\nid: e1:5\ndata: {"scope":"org:1","from":"e1:4","rev":"e1:5","tags":["Todo"]}\n\n',
+                ),
+              );
+              controller.close();
+            },
+          });
+          return new Response(stream, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          });
+        }
+        return new Response("unauthorized", {
+          status: 401,
+          headers: { "content-type": "text/plain" },
+        });
+      },
+      onEvent() {},
+    });
 
-		await new Promise((r) => setTimeout(r, 50));
-		sub.unsubscribe();
+    await new Promise((r) => setTimeout(r, 50));
+    sub.unsubscribe();
 
-		// Attempt 1: stream ends -> attempt 2 gets 401 (custom reconnect allows 1 retry) -> attempt 3 gets 401 and stops.
-		expect(calls).toBe(3);
-		expect(seenUrls[0]).toContain("after=e1%3A0");
-		expect(seenUrls[1]).toContain("after=e1%3A1");
-		expect(seenLastIds).toEqual(["e1:0", "e1:1", "e1:1"]);
-		expect(errors).toEqual([401, 401]);
+    // Attempt 1: stream ends -> attempt 2 gets 401 (custom reconnect allows 1 retry) -> attempt 3 gets 401 and stops.
+    expect(calls).toBe(3);
+    expect(seenUrls[0]).toContain("after=e1%3A0");
+    expect(seenUrls[1]).toContain("after=e1%3A1");
+    expect(seenLastIds).toEqual(["e1:0", "e1:1", "e1:1"]);
+    expect(errors).toEqual([401, 401]);
 
-		// Default reconnect (omitted) stops immediately on 403 without retrying.
-		let defaultCalls = 0;
-		const defaultSub = connectChangeFeed({
-			url: "http://example.test/rpc",
-			fetch: async () => {
-				defaultCalls++;
-				return new Response("forbidden", { status: 403 });
-			},
-			onEvent() {},
-		});
-		await new Promise((r) => setTimeout(r, 35));
-		defaultSub.unsubscribe();
-		expect(defaultCalls).toBe(1);
-	});
+    // Default reconnect (omitted) stops immediately on 403 without retrying.
+    let defaultCalls = 0;
+    const defaultSub = connectChangeFeed({
+      url: "http://example.test/rpc",
+      fetch: async () => {
+        defaultCalls++;
+        return new Response("forbidden", { status: 403 });
+      },
+      onEvent() {},
+    });
+    await new Promise((r) => setTimeout(r, 35));
+    defaultSub.unsubscribe();
+    expect(defaultCalls).toBe(1);
+  });
 });

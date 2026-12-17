@@ -1,9 +1,9 @@
 {
-	"extends": "../tsconfig.json",
-	"include": ["src/**/*"],
-	"exclude": ["dist/**/*"],
-	"compilerOptions": {
-		"rootDir": "..",
-		"moduleResolution": "bundler"
-	}
+  "extends": "../tsconfig.json",
+  "include": ["src/**/*"],
+  "exclude": ["dist/**/*"],
+  "compilerOptions": {
+    "rootDir": "..",
+    "moduleResolution": "bundler"
+  }
 }

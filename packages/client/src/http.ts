@@ -1,39 +1,36 @@
 import { createParser } from "eventsource-parser";
+
 import { type ContextHeaderValue, isContextHeaderValue } from "./context";
-import {
-	type RspcError,
-	RspcFrameworkError,
-	RspcTransportError,
-} from "./error";
+import { type RspcError, RspcFrameworkError, RspcTransportError } from "./error";
 import { connectChangeFeed } from "./freshness";
 import { attemptKey, type TrackedOptions, type WriteAttempt } from "./outcome";
 import {
-	applyHeadersRecord,
-	decodeEnvelope,
-	equalJson,
-	isEventStream,
-	mutationResult,
-	type Offer,
-	type ParsedEnvelope,
-	queryResult,
-	reportCallbackError,
-	type Success,
-	splitBaseUrl,
-	type UnaryEnvelope,
+  applyHeadersRecord,
+  decodeEnvelope,
+  equalJson,
+  isEventStream,
+  mutationResult,
+  type Offer,
+  type ParsedEnvelope,
+  queryResult,
+  reportCallbackError,
+  type Success,
+  splitBaseUrl,
+  type UnaryEnvelope,
 } from "./protocol";
 import type {
-	CallOptions,
-	FetchLike,
-	FetchRequestInit,
-	FreshQueryOptions,
-	HeadersInput,
-	HeadersRecord,
-	HttpTransportOptions,
-	MutationCallOptions,
-	SingleFlightOptions,
-	Transport,
-	TransportSubscriptionOptions,
-	Unsubscribable,
+  CallOptions,
+  FetchLike,
+  FetchRequestInit,
+  FreshQueryOptions,
+  HeadersInput,
+  HeadersRecord,
+  HttpTransportOptions,
+  MutationCallOptions,
+  SingleFlightOptions,
+  Transport,
+  TransportSubscriptionOptions,
+  Unsubscribable,
 } from "./types";
 
 const DEFAULT_MAX_SSE_BUFFER_SIZE = 16 * 1024 * 1024;
@@ -41,299 +38,289 @@ const DEFAULT_MAX_SSE_BUFFER_SIZE = 16 * 1024 * 1024;
 // Feed at most one line at a time so the parser can dispatch only one
 // event per slice. Cap partial lines before decoding an oversized chunk.
 function* sseSlices(bytes: Uint8Array | undefined) {
-	if (!bytes) {
-		yield undefined; // Flush pending UTF-8 at EOF.
-		return;
-	}
-	let offset = 0;
-	while (offset < bytes.length) {
-		const start = offset;
-		const limit = Math.min(start + 16 * 1024, bytes.length);
-		while (offset < limit) {
-			const byte = bytes[offset++];
-			if (byte === 10 || byte === 13) break;
-		}
-		yield bytes.subarray(start, offset);
-	}
+  if (!bytes) {
+    yield undefined; // Flush pending UTF-8 at EOF.
+    return;
+  }
+  let offset = 0;
+  while (offset < bytes.length) {
+    const start = offset;
+    const limit = Math.min(start + 16 * 1024, bytes.length);
+    while (offset < limit) {
+      const byte = bytes[offset++];
+      if (byte === 10 || byte === 13) break;
+    }
+    yield bytes.subarray(start, offset);
+  }
 }
 
 function parseEnvelope(
-	rawText: string,
-	status: number,
-	inStream: false,
-	allowUnchanged?: boolean,
+  rawText: string,
+  status: number,
+  inStream: false,
+  allowUnchanged?: boolean,
 ): UnaryEnvelope;
 function parseEnvelope(
-	rawText: string,
-	status: number,
-	inStream: true,
-	allowUnchanged?: boolean,
+  rawText: string,
+  status: number,
+  inStream: true,
+  allowUnchanged?: boolean,
 ): ParsedEnvelope;
 function parseEnvelope(
-	rawText: string,
-	status: number,
-	inStream: boolean,
-	allowUnchanged = false,
+  rawText: string,
+  status: number,
+  inStream: boolean,
+  allowUnchanged = false,
 ): ParsedEnvelope {
-	let parsed: unknown;
-	try {
-		parsed = JSON.parse(rawText);
-	} catch (cause) {
-		return new RspcTransportError("rspc response is not valid JSON", {
-			cause,
-			status,
-		});
-	}
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch (cause) {
+    return new RspcTransportError("rspc response is not valid JSON", {
+      cause,
+      status,
+    });
+  }
 
-	return decodeEnvelope(parsed, status, inStream, allowUnchanged);
+  return decodeEnvelope(parsed, status, inStream, allowUnchanged);
 }
 
 function serializeInput(input: unknown): string | undefined {
-	try {
-		return JSON.stringify(input);
-	} catch (cause) {
-		throw new RspcTransportError("failed to serialize rspc input to JSON", {
-			cause,
-		});
-	}
+  try {
+    return JSON.stringify(input);
+  } catch (cause) {
+    throw new RspcTransportError("failed to serialize rspc input to JSON", {
+      cause,
+    });
+  }
 }
 
 function postEnvelope(input: unknown): string {
-	return `{"input":${serializeInput(input ?? null) ?? "null"}}`;
+  return `{"input":${serializeInput(input ?? null) ?? "null"}}`;
 }
 
 /** Validate read budgets before dispatch. A zero budget turns off all offers. */
 export function singleFlightEnabled(options: SingleFlightOptions): boolean {
-	let enabled = true;
-	for (const key of ["maxCandidates", "maxReads", "timeoutMs"] as const) {
-		const value = options[key];
-		if (value === 0) enabled = false;
-		if (value !== undefined && (!Number.isSafeInteger(value) || value < 0))
-			throw new RangeError(`${key} must be a non-negative safe integer`);
-	}
-	const maxInf = options.maxInfinitePages;
-	if (maxInf !== undefined && (!Number.isSafeInteger(maxInf) || maxInf < 0))
-		throw new RangeError(
-			"maxInfinitePages must be a non-negative safe integer",
-		);
-	return enabled;
+  let enabled = true;
+  for (const key of ["maxCandidates", "maxReads", "timeoutMs"] as const) {
+    const value = options[key];
+    if (value === 0) enabled = false;
+    if (value !== undefined && (!Number.isSafeInteger(value) || value < 0))
+      throw new RangeError(`${key} must be a non-negative safe integer`);
+  }
+  const maxInf = options.maxInfinitePages;
+  if (maxInf !== undefined && (!Number.isSafeInteger(maxInf) || maxInf < 0))
+    throw new RangeError("maxInfinitePages must be a non-negative safe integer");
+  return enabled;
 }
 
 function prepareOffers(
-	body: string,
-	options: MutationCallOptions | undefined,
-	transport: HttpTransportOptions,
+  body: string,
+  options: MutationCallOptions | undefined,
+  transport: HttpTransportOptions,
 ) {
-	if (!options?.refresh?.length || !singleFlightEnabled(options)) return;
-	const maxBytes = transport.maxRequestBytes;
-	const { refresh, maxReads, maxCandidates = 32, timeoutMs } = options;
-	const encoder = new TextEncoder();
-	const available =
-		maxBytes === undefined ? 8192 : maxBytes - encoder.encode(body).length;
-	const limit =
-		(maxReads === undefined ? "" : `,"maxReads":${maxReads}`) +
-		(timeoutMs === undefined ? "" : `,"timeoutMs":${timeoutMs}`);
-	const count = Math.min(32, maxCandidates);
-	const offers: Offer[] = [];
-	const items: string[] = [];
-	let remaining =
-		Math.min(8192, available) - ',"refresh":[]'.length - limit.length;
-	if (!(remaining > 0)) return;
-	refresh.forEach(({ path, input, etag, tags, pages, etags }, slot) => {
-		try {
-			const raw = JSON.stringify(input ?? null);
-			if (raw === undefined || raw.length > 8192) return;
-			const value: unknown = JSON.parse(raw);
-			const same = offers.find(
-				(o) =>
-					equalJson(o.path, path) &&
-					equalJson(o.input, value) &&
-					o.pages === pages,
-			);
-			if (same) {
-				same.slots.push(slot);
-				return;
-			}
-			if (offers.length >= count) return;
-			let item = `{"path":${JSON.stringify(path)},"input":${raw}`;
-			if (etag) item += `,"etag":${JSON.stringify(etag)}`;
-			if (tags?.length) item += `,"tags":${JSON.stringify(tags)}`;
-			if (pages !== undefined && pages > 0) item += `,"pages":${pages}`;
-			if (etags?.length) item += `,"etags":${JSON.stringify(etags)}`;
-			item += "}";
-			const bytes = encoder.encode(item).length + (items.length ? 1 : 0);
-			if (bytes > remaining) return;
-			remaining -= bytes;
-			items.push(item);
-			offers.push({
-				path,
-				input: value,
-				...(etag ? { etag } : {}),
-				...(tags?.length ? { tags } : {}),
-				...(pages !== undefined ? { pages } : {}),
-				...(etags?.length ? { etags } : {}),
-				slots: [slot],
-			});
-		} catch {
-			// Optional, unserializable inputs cannot fail the write.
-		}
-	});
-	if (!items.length) return;
-	return {
-		offers,
-		body: `${body.slice(0, -1)},"refresh":[${items.join(",")}]${limit}}`,
-	};
+  if (!options?.refresh?.length || !singleFlightEnabled(options)) return;
+  const maxBytes = transport.maxRequestBytes;
+  const { refresh, maxReads, maxCandidates = 32, timeoutMs } = options;
+  const encoder = new TextEncoder();
+  const available = maxBytes === undefined ? 8192 : maxBytes - encoder.encode(body).length;
+  const limit =
+    (maxReads === undefined ? "" : `,"maxReads":${maxReads}`) +
+    (timeoutMs === undefined ? "" : `,"timeoutMs":${timeoutMs}`);
+  const count = Math.min(32, maxCandidates);
+  const offers: Offer[] = [];
+  const items: string[] = [];
+  let remaining = Math.min(8192, available) - ',"refresh":[]'.length - limit.length;
+  if (!(remaining > 0)) return;
+  refresh.forEach(({ path, input, etag, tags, pages, etags }, slot) => {
+    try {
+      const raw = JSON.stringify(input ?? null);
+      if (raw === undefined || raw.length > 8192) return;
+      const value: unknown = JSON.parse(raw);
+      const same = offers.find(
+        (o) => equalJson(o.path, path) && equalJson(o.input, value) && o.pages === pages,
+      );
+      if (same) {
+        same.slots.push(slot);
+        return;
+      }
+      if (offers.length >= count) return;
+      let item = `{"path":${JSON.stringify(path)},"input":${raw}`;
+      if (etag) item += `,"etag":${JSON.stringify(etag)}`;
+      if (tags?.length) item += `,"tags":${JSON.stringify(tags)}`;
+      if (pages !== undefined && pages > 0) item += `,"pages":${pages}`;
+      if (etags?.length) item += `,"etags":${JSON.stringify(etags)}`;
+      item += "}";
+      const bytes = encoder.encode(item).length + (items.length ? 1 : 0);
+      if (bytes > remaining) return;
+      remaining -= bytes;
+      items.push(item);
+      offers.push({
+        path,
+        input: value,
+        ...(etag ? { etag } : {}),
+        ...(tags?.length ? { tags } : {}),
+        ...(pages !== undefined ? { pages } : {}),
+        ...(etags?.length ? { etags } : {}),
+        slots: [slot],
+      });
+    } catch {
+      // Optional, unserializable inputs cannot fail the write.
+    }
+  });
+  if (!items.length) return;
+  return {
+    offers,
+    body: `${body.slice(0, -1)},"refresh":[${items.join(",")}]${limit}}`,
+  };
 }
 
 function buildRequestUrl(
-	base: { path: string; query: string },
-	path: string,
-	method: "GET" | "POST",
-	input: unknown,
+  base: { path: string; query: string },
+  path: string,
+  method: "GET" | "POST",
+  input: unknown,
 ): string {
-	let encodedPath: string;
-	try {
-		encodedPath = encodeURIComponent(path);
-	} catch (cause) {
-		throw new RspcTransportError("failed to encode rspc procedure path", {
-			cause,
-		});
-	}
-	const endpoint = `${base.path}/${encodedPath}`;
-	const url = base.query ? `${endpoint}?${base.query}` : endpoint;
-	if (method === "POST" || input === null || input === undefined) return url;
-	const serialized = serializeInput(input);
-	if (serialized === undefined) return url;
-	// Keep any query string from the configured base URL; input goes last.
-	return `${url}${base.query ? "&" : "?"}input=${encodeURIComponent(serialized)}`;
+  let encodedPath: string;
+  try {
+    encodedPath = encodeURIComponent(path);
+  } catch (cause) {
+    throw new RspcTransportError("failed to encode rspc procedure path", {
+      cause,
+    });
+  }
+  const endpoint = `${base.path}/${encodedPath}`;
+  const url = base.query ? `${endpoint}?${base.query}` : endpoint;
+  if (method === "POST" || input === null || input === undefined) return url;
+  const serialized = serializeInput(input);
+  if (serialized === undefined) return url;
+  // Keep any query string from the configured base URL; input goes last.
+  return `${url}${base.query ? "&" : "?"}input=${encodeURIComponent(serialized)}`;
 }
 
 class HeaderResolutionError {
-	constructor(readonly cause: unknown) {}
+  constructor(readonly cause: unknown) {}
 }
 
 async function resolveHeadersAndContext(
-	transportHeaders: HeadersInput | undefined,
-	callHeaders: HeadersRecord | undefined,
-	context: Record<string, ContextHeaderValue<string> | null> | undefined,
-	contextHeaders: Readonly<Record<string, string>> | undefined,
-	method: "GET" | "POST",
-	signal: AbortSignal | undefined,
+  transportHeaders: HeadersInput | undefined,
+  callHeaders: HeadersRecord | undefined,
+  context: Record<string, ContextHeaderValue<string> | null> | undefined,
+  contextHeaders: Readonly<Record<string, string>> | undefined,
+  method: "GET" | "POST",
+  signal: AbortSignal | undefined,
 ): Promise<Headers> {
-	const contextEntries: {
-		key: string;
-		headerName: string;
-		entry: ContextHeaderValue<string>;
-	}[] = [];
+  const contextEntries: {
+    key: string;
+    headerName: string;
+    entry: ContextHeaderValue<string>;
+  }[] = [];
 
-	if (context !== undefined) {
-		for (const [key, entry] of Object.entries(context)) {
-			const headerName = contextHeaders?.[key];
-			if (!headerName) {
-				throw new RspcFrameworkError(
-					"ContextHeader",
-					`missing contextHeaders mapping for context header "${key}"`,
-					0,
-				);
-			}
-			if (entry === null || entry === undefined) {
-				continue;
-			}
-			if (!isContextHeaderValue(entry) || entry.key !== key) {
-				throw new RspcFrameworkError(
-					"ContextHeader",
-					`invalid context header value for key "${key}"`,
-					0,
-				);
-			}
-			contextEntries.push({ key, headerName, entry });
-		}
-	}
+  if (context !== undefined) {
+    for (const [key, entry] of Object.entries(context)) {
+      const headerName = contextHeaders?.[key];
+      if (!headerName) {
+        throw new RspcFrameworkError(
+          "ContextHeader",
+          `missing contextHeaders mapping for context header "${key}"`,
+          0,
+        );
+      }
+      if (entry === null || entry === undefined) {
+        continue;
+      }
+      if (!isContextHeaderValue(entry) || entry.key !== key) {
+        throw new RspcFrameworkError(
+          "ContextHeader",
+          `invalid context header value for key "${key}"`,
+          0,
+        );
+      }
+      contextEntries.push({ key, headerName, entry });
+    }
+  }
 
-	// PROTOCOL.md CTX-06: resolve transport headers and all non-null context header
-	// values concurrently, passing `{ signal }` to every context value callback.
-	const transportHeadersPromise: Promise<HeadersRecord | undefined> =
-		typeof transportHeaders === "function"
-			? Promise.resolve()
-					.then(() => transportHeaders())
-					.catch((cause) => {
-						throw new HeaderResolutionError(cause);
-					})
-			: Promise.resolve(transportHeaders);
+  // PROTOCOL.md CTX-06: resolve transport headers and all non-null context header
+  // values concurrently, passing `{ signal }` to every context value callback.
+  const transportHeadersPromise: Promise<HeadersRecord | undefined> =
+    typeof transportHeaders === "function"
+      ? Promise.resolve()
+          .then(() => transportHeaders())
+          .catch((cause) => {
+            throw new HeaderResolutionError(cause);
+          })
+      : Promise.resolve(transportHeaders);
 
-	const contextValuePromises = contextEntries.map(
-		async ({ key, headerName, entry }) => {
-			const raw = await entry.value({ signal });
-			// PROTOCOL.md CTX-07: reject non-string or empty values locally without sending HTTP
-			// and without echoing the value in the error message.
-			if (typeof raw !== "string" || raw.length === 0) {
-				throw new RspcFrameworkError(
-					"ContextHeader",
-					`context header "${key}" resolved to an empty value`,
-					0,
-				);
-			}
-			return { key, headerName, value: raw };
-		},
-	);
+  const contextValuePromises = contextEntries.map(async ({ key, headerName, entry }) => {
+    const raw = await entry.value({ signal });
+    // PROTOCOL.md CTX-07: reject non-string or empty values locally without sending HTTP
+    // and without echoing the value in the error message.
+    if (typeof raw !== "string" || raw.length === 0) {
+      throw new RspcFrameworkError(
+        "ContextHeader",
+        `context header "${key}" resolved to an empty value`,
+        0,
+      );
+    }
+    return { key, headerName, value: raw };
+  });
 
-	const [resolvedTransportHeaders, ...resolvedContextValues] =
-		await Promise.all([transportHeadersPromise, ...contextValuePromises]);
+  const [resolvedTransportHeaders, ...resolvedContextValues] = await Promise.all([
+    transportHeadersPromise,
+    ...contextValuePromises,
+  ]);
 
-	const headers = new Headers();
+  const headers = new Headers();
 
-	if (resolvedTransportHeaders !== undefined) {
-		applyHeadersRecord(headers, resolvedTransportHeaders, false);
-	}
+  if (resolvedTransportHeaders !== undefined) {
+    applyHeadersRecord(headers, resolvedTransportHeaders, false);
+  }
 
-	if (callHeaders !== undefined) {
-		applyHeadersRecord(headers, callHeaders, true);
-	}
+  if (callHeaders !== undefined) {
+    applyHeadersRecord(headers, callHeaders, true);
+  }
 
-	// PROTOCOL.md CTX-06: strip all declared context headers from static and
-	// per-call `headers` before applying per-call context values.
-	if (contextHeaders !== undefined) {
-		for (const headerName of Object.values(contextHeaders)) {
-			headers.delete(headerName);
-		}
-	}
+  // PROTOCOL.md CTX-06: strip all declared context headers from static and
+  // per-call `headers` before applying per-call context values.
+  if (contextHeaders !== undefined) {
+    for (const headerName of Object.values(contextHeaders)) {
+      headers.delete(headerName);
+    }
+  }
 
-	for (const { key, headerName, value } of resolvedContextValues) {
-		try {
-			headers.set(headerName, value);
-		} catch {
-			throw new RspcFrameworkError(
-				"ContextHeader",
-				`context header "${key}" resolved to an invalid HTTP header value`,
-				0,
-			);
-		}
-	}
+  for (const { key, headerName, value } of resolvedContextValues) {
+    try {
+      headers.set(headerName, value);
+    } catch {
+      throw new RspcFrameworkError(
+        "ContextHeader",
+        `context header "${key}" resolved to an invalid HTTP header value`,
+        0,
+      );
+    }
+  }
 
-	if (method === "POST") {
-		// PROTOCOL.md CLIENT-01 / IN-03: POST must carry application/json.
-		headers.set("Content-Type", "application/json");
-	} else {
-		// Avoid unnecessary cross-origin CORS preflights on GET.
-		headers.delete("content-type");
-	}
+  if (method === "POST") {
+    // PROTOCOL.md CLIENT-01 / IN-03: POST must carry application/json.
+    headers.set("Content-Type", "application/json");
+  } else {
+    // Avoid unnecessary cross-origin CORS preflights on GET.
+    headers.delete("content-type");
+  }
 
-	return headers;
+  return headers;
 }
 
 function abortReason(signal: AbortSignal): unknown {
-	return (
-		signal.reason ??
-		new DOMException("The operation was aborted.", "AbortError")
-	);
+  return signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
 }
 
 function throwIfAborted(signal: AbortSignal | undefined): void {
-	if (!signal?.aborted) return;
-	if (typeof signal.throwIfAborted === "function") {
-		signal.throwIfAborted();
-	}
-	throw abortReason(signal);
+  if (!signal?.aborted) return;
+  if (typeof signal.throwIfAborted === "function") {
+    signal.throwIfAborted();
+  }
+  throw abortReason(signal);
 }
 
 /**
@@ -341,40 +328,40 @@ function throwIfAborted(signal: AbortSignal | undefined): void {
  * reason as soon as the signal aborts instead of waiting for slow promises to settle.
  */
 async function resolveHeadersAndContextOrAbort(
-	transportHeaders: HeadersInput | undefined,
-	opts: CallOptions | undefined,
-	method: "GET" | "POST",
-	signal: AbortSignal | undefined,
+  transportHeaders: HeadersInput | undefined,
+  opts: CallOptions | undefined,
+  method: "GET" | "POST",
+  signal: AbortSignal | undefined,
 ): Promise<Headers> {
-	const resolving = resolveHeadersAndContext(
-		transportHeaders,
-		opts?.headers,
-		opts?.context,
-		opts?.contextHeaders,
-		method,
-		signal,
-	);
-	if (!signal) return resolving;
+  const resolving = resolveHeadersAndContext(
+    transportHeaders,
+    opts?.headers,
+    opts?.context,
+    opts?.contextHeaders,
+    method,
+    signal,
+  );
+  if (!signal) return resolving;
 
-	return new Promise<Headers>((resolve, reject) => {
-		const onAbort = () => {
-			reject(abortReason(signal));
-		};
-		signal.addEventListener("abort", onAbort, { once: true });
-		resolving.then(
-			(value) => {
-				signal.removeEventListener("abort", onAbort);
-				resolve(value);
-			},
-			(err) => {
-				signal.removeEventListener("abort", onAbort);
-				reject(err);
-			},
-		);
-		// Attach the rejection handler above before rejecting a pre-aborted signal,
-		// so abandoned promises never become unhandled rejections.
-		if (signal.aborted) onAbort();
-	});
+  return new Promise<Headers>((resolve, reject) => {
+    const onAbort = () => {
+      reject(abortReason(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    resolving.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+    // Attach the rejection handler above before rejecting a pre-aborted signal,
+    // so abandoned promises never become unhandled rejections.
+    if (signal.aborted) onAbort();
+  });
 }
 
 /**
@@ -384,502 +371,460 @@ async function resolveHeadersAndContextOrAbort(
  * keeps no module-level mutable state, and looks up `globalThis.fetch` on each call.
  */
 export function httpTransport(options: HttpTransportOptions): Transport {
-	const base = splitBaseUrl(options.url);
-	const defaultQueryMethod = options.queryMethod ?? "GET";
-	const defaultSubscriptionMethod = options.subscriptionMethod ?? "GET";
-	const maxSseBufferSize =
-		options.maxSseBufferSize ?? DEFAULT_MAX_SSE_BUFFER_SIZE;
+  const base = splitBaseUrl(options.url);
+  const defaultQueryMethod = options.queryMethod ?? "GET";
+  const defaultSubscriptionMethod = options.subscriptionMethod ?? "GET";
+  const maxSseBufferSize = options.maxSseBufferSize ?? DEFAULT_MAX_SSE_BUFFER_SIZE;
 
-	function getFetch(): FetchLike {
-		const fn = options.fetch ?? (globalThis.fetch as FetchLike | undefined);
-		if (typeof fn !== "function") {
-			throw new RspcTransportError("no fetch implementation available");
-		}
-		return fn;
-	}
+  function getFetch(): FetchLike {
+    const fn = options.fetch ?? (globalThis.fetch as FetchLike | undefined);
+    if (typeof fn !== "function") {
+      throw new RspcTransportError("no fetch implementation available");
+    }
+    return fn;
+  }
 
-	async function executeUnary(
-		path: string,
-		input: unknown,
-		method: "GET" | "POST",
-		opts?: CallOptions | FreshQueryOptions,
-		postBody?: string,
-		attempt?: WriteAttempt,
-		allowUnchanged = false,
-	): Promise<Success> {
-		const signal = opts?.signal;
-		// PROTOCOL.md CLIENT-07: already-aborted signal rejects with its abort reason immediately.
-		throwIfAborted(signal);
+  async function executeUnary(
+    path: string,
+    input: unknown,
+    method: "GET" | "POST",
+    opts?: CallOptions | FreshQueryOptions,
+    postBody?: string,
+    attempt?: WriteAttempt,
+    allowUnchanged = false,
+  ): Promise<Success> {
+    const signal = opts?.signal;
+    // PROTOCOL.md CLIENT-07: already-aborted signal rejects with its abort reason immediately.
+    throwIfAborted(signal);
 
-		const url = buildRequestUrl(base, path, method, input);
-		const body =
-			method === "POST" ? (postBody ?? postEnvelope(input)) : undefined;
+    const url = buildRequestUrl(base, path, method, input);
+    const body = method === "POST" ? (postBody ?? postEnvelope(input)) : undefined;
 
-		if (attempt) attempt.phase = "provider";
-		let headers: Headers;
-		try {
-			headers = await resolveHeadersAndContextOrAbort(
-				options.headers,
-				opts,
-				method,
-				signal,
-			);
-			const etag = allowUnchanged
-				? (opts as FreshQueryOptions | undefined)?.etag
-				: undefined;
-			if (etag) {
-				headers.set("X-Rspc-Etag", etag);
-			}
-		} catch (cause) {
-			// PROTOCOL.md CLIENT-07: an abort during header or context resolution rejects with the exact abort value.
-			throwIfAborted(signal);
-			if (cause instanceof HeaderResolutionError) {
-				if (attempt) throw cause.cause;
-				throw new RspcTransportError("failed to resolve request headers", {
-					cause: cause.cause,
-				});
-			}
-			// PROTOCOL.md CTX-07: rethrow context header value() errors and ContextHeader framework errors unchanged.
-			throw cause;
-		}
-		throwIfAborted(signal);
+    if (attempt) attempt.phase = "provider";
+    let headers: Headers;
+    try {
+      headers = await resolveHeadersAndContextOrAbort(options.headers, opts, method, signal);
+      const etag = allowUnchanged ? (opts as FreshQueryOptions | undefined)?.etag : undefined;
+      if (etag) {
+        headers.set("X-Rspc-Etag", etag);
+      }
+    } catch (cause) {
+      // PROTOCOL.md CLIENT-07: an abort during header or context resolution rejects with the exact abort value.
+      throwIfAborted(signal);
+      if (cause instanceof HeaderResolutionError) {
+        if (attempt) throw cause.cause;
+        throw new RspcTransportError("failed to resolve request headers", {
+          cause: cause.cause,
+        });
+      }
+      // PROTOCOL.md CTX-07: rethrow context header value() errors and ContextHeader framework errors unchanged.
+      throw cause;
+    }
+    throwIfAborted(signal);
 
-		if (attempt) attempt.phase = "local";
-		const fetchFn = getFetch();
-		let response: Response;
-		try {
-			const init: FetchRequestInit = {
-				method,
-				headers,
-			};
-			if (body !== undefined) init.body = body;
-			if (signal !== undefined) init.signal = signal;
-			if (options.credentials !== undefined) {
-				init.credentials = options.credentials;
-			}
-			if (attempt) attempt.phase = "transport";
-			response = await fetchFn(url, init);
-		} catch (cause) {
-			// PROTOCOL.md CLIENT-07: rethrow the exact abort value, never wrap in RspcError.
-			if (signal?.aborted) {
-				if (attempt) attempt.phase = "cancelled";
-				throw cause;
-			}
-			throw new RspcTransportError("rspc request failed", { cause });
-		}
-		if (signal?.aborted) {
-			void response.body?.cancel().catch(() => {});
-			throwIfAborted(signal);
-		}
+    if (attempt) attempt.phase = "local";
+    const fetchFn = getFetch();
+    let response: Response;
+    try {
+      const init: FetchRequestInit = {
+        method,
+        headers,
+      };
+      if (body !== undefined) init.body = body;
+      if (signal !== undefined) init.signal = signal;
+      if (options.credentials !== undefined) {
+        init.credentials = options.credentials;
+      }
+      if (attempt) attempt.phase = "transport";
+      response = await fetchFn(url, init);
+    } catch (cause) {
+      // PROTOCOL.md CLIENT-07: rethrow the exact abort value, never wrap in RspcError.
+      if (signal?.aborted) {
+        if (attempt) attempt.phase = "cancelled";
+        throw cause;
+      }
+      throw new RspcTransportError("rspc request failed", { cause });
+    }
+    if (signal?.aborted) {
+      void response.body?.cancel().catch(() => {});
+      throwIfAborted(signal);
+    }
 
-		// PROTOCOL.md CLIENT-03: an SSE response on a unary call must not hang on response.text().
-		if (isEventStream(response.headers)) {
-			if (attempt) attempt.phase = "protocol";
-			void response.body?.cancel().catch(() => {});
-			throw new RspcTransportError(
-				"expected JSON envelope for unary call, got text/event-stream",
-				{ status: response.status },
-			);
-		}
+    // PROTOCOL.md CLIENT-03: an SSE response on a unary call must not hang on response.text().
+    if (isEventStream(response.headers)) {
+      if (attempt) attempt.phase = "protocol";
+      void response.body?.cancel().catch(() => {});
+      throw new RspcTransportError("expected JSON envelope for unary call, got text/event-stream", {
+        status: response.status,
+      });
+    }
 
-		let text: string;
-		try {
-			text = await response.text();
-		} catch (cause) {
-			if (signal?.aborted) {
-				if (attempt) attempt.phase = "cancelled";
-				throw cause;
-			}
-			throw new RspcTransportError("failed to read rspc response body", {
-				cause,
-				status: response.status,
-			});
-		}
-		throwIfAborted(signal);
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (cause) {
+      if (signal?.aborted) {
+        if (attempt) attempt.phase = "cancelled";
+        throw cause;
+      }
+      throw new RspcTransportError("failed to read rspc response body", {
+        cause,
+        status: response.status,
+      });
+    }
+    throwIfAborted(signal);
 
-		const envelope = parseEnvelope(text, response.status, false, allowUnchanged);
-		if (envelope instanceof Error) {
-			if (attempt)
-				attempt.phase =
-					envelope instanceof RspcTransportError ? "protocol" : "response";
-			throw envelope;
-		}
-		return envelope;
-	}
+    const envelope = parseEnvelope(text, response.status, false, allowUnchanged);
+    if (envelope instanceof Error) {
+      if (attempt) attempt.phase = envelope instanceof RspcTransportError ? "protocol" : "response";
+      throw envelope;
+    }
+    return envelope;
+  }
 
-	function executeSubscription(
-		path: string,
-		input: unknown,
-		opts?: TransportSubscriptionOptions,
-	): Unsubscribable {
-		// PROTOCOL.md CLIENT-07: already-aborted signal delivers nothing and does not fetch.
-		if (opts?.signal?.aborted) {
-			return { unsubscribe() {} };
-		}
+  function executeSubscription(
+    path: string,
+    input: unknown,
+    opts?: TransportSubscriptionOptions,
+  ): Unsubscribable {
+    // PROTOCOL.md CLIENT-07: already-aborted signal delivers nothing and does not fetch.
+    if (opts?.signal?.aborted) {
+      return { unsubscribe() {} };
+    }
 
-		const method = opts?.method ?? defaultSubscriptionMethod;
-		// Derived controller forwards the caller's abort reason and also aborts on unsubscribe().
-		const controller = new AbortController();
-		let stopped = false;
-		let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    const method = opts?.method ?? defaultSubscriptionMethod;
+    // Derived controller forwards the caller's abort reason and also aborts on unsubscribe().
+    const controller = new AbortController();
+    let stopped = false;
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
 
-		const cancelReader = () => {
-			const current = reader;
-			reader = undefined;
-			if (current) {
-				void current.cancel().catch(() => {});
-				current.releaseLock();
-			}
-		};
+    const cancelReader = () => {
+      const current = reader;
+      reader = undefined;
+      if (current) {
+        void current.cancel().catch(() => {});
+        current.releaseLock();
+      }
+    };
 
-		const onExternalAbort = () => {
-			stop(opts?.signal?.reason);
-		};
+    const onExternalAbort = () => {
+      stop(opts?.signal?.reason);
+    };
 
-		const stop = (abortReason?: unknown) => {
-			if (stopped) return;
-			stopped = true;
-			if (opts?.signal) {
-				opts.signal.removeEventListener("abort", onExternalAbort);
-			}
-			cancelReader();
-			if (!controller.signal.aborted) {
-				controller.abort(abortReason);
-			}
-		};
+    const stop = (abortReason?: unknown) => {
+      if (stopped) return;
+      stopped = true;
+      if (opts?.signal) {
+        opts.signal.removeEventListener("abort", onExternalAbort);
+      }
+      cancelReader();
+      if (!controller.signal.aborted) {
+        controller.abort(abortReason);
+      }
+    };
 
-		const invokeCallback = (
-			fn: (() => void) | undefined,
-			stopOnThrow: boolean,
-		): boolean => {
-			if (!fn) return true;
-			try {
-				fn();
-				return true;
-			} catch (err) {
-				if (stopOnThrow) {
-					stop();
-				}
-				reportCallbackError(err);
-				return false;
-			}
-		};
+    const invokeCallback = (fn: (() => void) | undefined, stopOnThrow: boolean): boolean => {
+      if (!fn) return true;
+      try {
+        fn();
+        return true;
+      } catch (err) {
+        if (stopOnThrow) {
+          stop();
+        }
+        reportCallbackError(err);
+        return false;
+      }
+    };
 
-		const fail = (err: RspcError<unknown, unknown>) => {
-			if (stopped) return;
-			stop();
-			invokeCallback(
-				opts?.onError ? () => opts.onError!(err) : undefined,
-				false,
-			);
-		};
+    const fail = (err: RspcError<unknown, unknown>) => {
+      if (stopped) return;
+      stop();
+      invokeCallback(opts?.onError ? () => opts.onError!(err) : undefined, false);
+    };
 
-		if (opts?.signal) {
-			opts.signal.addEventListener("abort", onExternalAbort, { once: true });
-		}
+    if (opts?.signal) {
+      opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
 
-		void (async () => {
-			try {
-				// Always yield one microtask before running fallible prep so `subscribe()`
-				// returns its `Unsubscribable` handle before `onError` can ever fire.
-				await Promise.resolve();
-				if (stopped) return;
+    void (async () => {
+      try {
+        // Always yield one microtask before running fallible prep so `subscribe()`
+        // returns its `Unsubscribable` handle before `onError` can ever fire.
+        await Promise.resolve();
+        if (stopped) return;
 
-				let url: string;
-				let body: string | undefined;
-				let headers: Headers;
-				let fetchFn: FetchLike;
+        let url: string;
+        let body: string | undefined;
+        let headers: Headers;
+        let fetchFn: FetchLike;
 
-				try {
-					url = buildRequestUrl(base, path, method, input);
-					body = method === "POST" ? postEnvelope(input) : undefined;
-					headers = await resolveHeadersAndContextOrAbort(
-						options.headers,
-						opts,
-						method,
-						controller.signal,
-					);
-					fetchFn = getFetch();
-				} catch (cause) {
-					if (stopped) return;
-					if (
-						cause instanceof RspcFrameworkError ||
-						cause instanceof RspcTransportError
-					) {
-						fail(cause);
-					} else {
-						fail(
-							new RspcTransportError("failed to prepare subscription request", {
-								cause:
-									cause instanceof HeaderResolutionError ? cause.cause : cause,
-							}),
-						);
-					}
-					return;
-				}
+        try {
+          url = buildRequestUrl(base, path, method, input);
+          body = method === "POST" ? postEnvelope(input) : undefined;
+          headers = await resolveHeadersAndContextOrAbort(
+            options.headers,
+            opts,
+            method,
+            controller.signal,
+          );
+          fetchFn = getFetch();
+        } catch (cause) {
+          if (stopped) return;
+          if (cause instanceof RspcFrameworkError || cause instanceof RspcTransportError) {
+            fail(cause);
+          } else {
+            fail(
+              new RspcTransportError("failed to prepare subscription request", {
+                cause: cause instanceof HeaderResolutionError ? cause.cause : cause,
+              }),
+            );
+          }
+          return;
+        }
 
-				if (stopped) return;
+        if (stopped) return;
 
-				let response: Response;
-				try {
-					const init: FetchRequestInit = {
-						method,
-						headers,
-						signal: controller.signal,
-					};
-					if (body !== undefined) init.body = body;
-					if (options.credentials !== undefined) {
-						init.credentials = options.credentials;
-					}
-					response = await fetchFn(url, init);
-				} catch (cause) {
-					if (stopped) return;
-					fail(
-						new RspcTransportError("rspc subscription request failed", {
-							reconnectable: !(
-								cause instanceof Error && cause.name === "AbortError"
-							),
-							cause,
-						}),
-					);
-					return;
-				}
+        let response: Response;
+        try {
+          const init: FetchRequestInit = {
+            method,
+            headers,
+            signal: controller.signal,
+          };
+          if (body !== undefined) init.body = body;
+          if (options.credentials !== undefined) {
+            init.credentials = options.credentials;
+          }
+          response = await fetchFn(url, init);
+        } catch (cause) {
+          if (stopped) return;
+          fail(
+            new RspcTransportError("rspc subscription request failed", {
+              reconnectable: !(cause instanceof Error && cause.name === "AbortError"),
+              cause,
+            }),
+          );
+          return;
+        }
 
-				if (stopped) {
-					void response.body?.cancel().catch(() => {});
-					return;
-				}
+        if (stopped) {
+          void response.body?.cancel().catch(() => {});
+          return;
+        }
 
-				// PROTOCOL.md CLIENT-03 / RES-03: non-SSE response is parsed as a single envelope.
-				if (!isEventStream(response.headers)) {
-					let text: string;
-					try {
-						text = await response.text();
-					} catch (cause) {
-						if (stopped) return;
-						fail(
-							new RspcTransportError("failed to read rspc response body", {
-								cause,
-								status: response.status,
-							}),
-						);
-						return;
-					}
+        // PROTOCOL.md CLIENT-03 / RES-03: non-SSE response is parsed as a single envelope.
+        if (!isEventStream(response.headers)) {
+          let text: string;
+          try {
+            text = await response.text();
+          } catch (cause) {
+            if (stopped) return;
+            fail(
+              new RspcTransportError("failed to read rspc response body", {
+                cause,
+                status: response.status,
+              }),
+            );
+            return;
+          }
 
-					if (stopped) return;
-					const envelope = parseEnvelope(text, response.status, false);
-					fail(
-						envelope instanceof Error
-							? envelope
-							: new RspcTransportError(
-									"expected text/event-stream for subscription",
-									{ status: response.status },
-								),
-					);
-					return;
-				}
+          if (stopped) return;
+          const envelope = parseEnvelope(text, response.status, false);
+          fail(
+            envelope instanceof Error
+              ? envelope
+              : new RspcTransportError("expected text/event-stream for subscription", {
+                  status: response.status,
+                }),
+          );
+          return;
+        }
 
-				if (!response.body) {
-					fail(
-						new RspcTransportError("rspc SSE response had no body", {
-							status: response.status,
-						}),
-					);
-					return;
-				}
+        if (!response.body) {
+          fail(
+            new RspcTransportError("rspc SSE response had no body", {
+              status: response.status,
+            }),
+          );
+          return;
+        }
 
-				let decoder: TextDecoder;
-				let frame: string | undefined;
-				let parser: ReturnType<typeof createParser>;
-				try {
-					reader = response.body.getReader();
-					decoder = new TextDecoder("utf-8", { fatal: true });
-					parser = createParser({
-						maxBufferSize: maxSseBufferSize,
-						onEvent(event) {
-							// PROTOCOL.md CLIENT-09: ignore event/id/retry; only read data.
-							frame = event.data;
-						},
-						onError(err) {
-							// PROTOCOL.md CLIENT-09: ignore invalid-retry / unknown-field,
-							// but abort if the SSE buffer exceeds maxSseBufferSize.
-							if (err.type === "max-buffer-size-exceeded") {
-								throw new RspcTransportError(
-									"rspc SSE frame exceeded maximum buffer size",
-									{ cause: err, status: response.status },
-								);
-							}
-						},
-					});
-				} catch (cause) {
-					if (stopped) return;
-					fail(
-						new RspcTransportError("failed to initialize SSE stream reader", {
-							cause,
-							status: response.status,
-						}),
-					);
-					return;
-				}
+        let decoder: TextDecoder;
+        let frame: string | undefined;
+        let parser: ReturnType<typeof createParser>;
+        try {
+          reader = response.body.getReader();
+          decoder = new TextDecoder("utf-8", { fatal: true });
+          parser = createParser({
+            maxBufferSize: maxSseBufferSize,
+            onEvent(event) {
+              // PROTOCOL.md CLIENT-09: ignore event/id/retry; only read data.
+              frame = event.data;
+            },
+            onError(err) {
+              // PROTOCOL.md CLIENT-09: ignore invalid-retry / unknown-field,
+              // but abort if the SSE buffer exceeds maxSseBufferSize.
+              if (err.type === "max-buffer-size-exceeded") {
+                throw new RspcTransportError("rspc SSE frame exceeded maximum buffer size", {
+                  cause: err,
+                  status: response.status,
+                });
+              }
+            },
+          });
+        } catch (cause) {
+          if (stopped) return;
+          fail(
+            new RspcTransportError("failed to initialize SSE stream reader", {
+              cause,
+              status: response.status,
+            }),
+          );
+          return;
+        }
 
-				if (!invokeCallback(opts?.onStarted, true) || stopped) return;
+        if (!invokeCallback(opts?.onStarted, true) || stopped) return;
 
-				while (!stopped) {
-					let readResult: ReadableStreamReadResult<Uint8Array>;
-					try {
-						const activeReader = reader;
-						if (!activeReader) return;
-						readResult = await activeReader.read();
-					} catch (cause) {
-						if (stopped) return;
-						fail(
-							new RspcTransportError("rspc subscription stream read failed", {
-								reconnectable:
-									response.ok &&
-									!(cause instanceof Error && cause.name === "AbortError"),
-								cause,
-								status: response.status,
-							}),
-						);
-						return;
-					}
+        while (!stopped) {
+          let readResult: ReadableStreamReadResult<Uint8Array>;
+          try {
+            const activeReader = reader;
+            if (!activeReader) return;
+            readResult = await activeReader.read();
+          } catch (cause) {
+            if (stopped) return;
+            fail(
+              new RspcTransportError("rspc subscription stream read failed", {
+                reconnectable:
+                  response.ok && !(cause instanceof Error && cause.name === "AbortError"),
+                cause,
+                status: response.status,
+              }),
+            );
+            return;
+          }
 
-					if (stopped) return;
+          if (stopped) return;
 
-					for (const slice of sseSlices(readResult.value)) {
-						let decoded: string;
-						try {
-							decoded = decoder.decode(slice, { stream: slice !== undefined });
-						} catch (cause) {
-							fail(
-								new RspcTransportError(
-									"rspc SSE stream contained invalid UTF-8",
-									{
-										cause,
-										status: response.status,
-									},
-								),
-							);
-							return;
-						}
-						try {
-							parser.feed(decoded);
-						} catch (cause) {
-							fail(
-								cause instanceof RspcTransportError
-									? cause
-									: new RspcTransportError("rspc SSE parser failed", {
-											cause,
-											status: response.status,
-										}),
-							);
-							return;
-						}
-						if (frame === undefined) continue;
-						const envelope = parseEnvelope(frame, response.status, true);
-						frame = undefined;
-						if (envelope instanceof Error) return fail(envelope);
-						if (envelope.type === "done") {
-							// CLIENT-08: ignore all trailing bytes, even invalid UTF-8.
-							stop();
-							invokeCallback(opts?.onComplete, false);
-							return;
-						}
-						if (
-							!invokeCallback(
-								opts?.onData ? () => opts.onData!(envelope.data) : undefined,
-								true,
-							) ||
-							stopped
-						)
-							return;
-						if (opts?.waitForDemand) await opts.waitForDemand();
-						if (stopped) return;
-					}
-					if (readResult.done) {
-						// PROTOCOL.md SSE-08 / CLIENT-04: EOF without terminal frame is truncation.
-						fail(
-							new RspcTransportError(
-								"rspc stream ended without a terminal frame",
-								{
-									reconnectable: response.ok,
-									status: response.status,
-								},
-							),
-						);
-						return;
-					}
-				}
-			} finally {
-				if (opts?.signal) {
-					opts.signal.removeEventListener("abort", onExternalAbort);
-				}
-				cancelReader();
-			}
-		})();
+          for (const slice of sseSlices(readResult.value)) {
+            let decoded: string;
+            try {
+              decoded = decoder.decode(slice, { stream: slice !== undefined });
+            } catch (cause) {
+              fail(
+                new RspcTransportError("rspc SSE stream contained invalid UTF-8", {
+                  cause,
+                  status: response.status,
+                }),
+              );
+              return;
+            }
+            try {
+              parser.feed(decoded);
+            } catch (cause) {
+              fail(
+                cause instanceof RspcTransportError
+                  ? cause
+                  : new RspcTransportError("rspc SSE parser failed", {
+                      cause,
+                      status: response.status,
+                    }),
+              );
+              return;
+            }
+            if (frame === undefined) continue;
+            const envelope = parseEnvelope(frame, response.status, true);
+            frame = undefined;
+            if (envelope instanceof Error) return fail(envelope);
+            if (envelope.type === "done") {
+              // CLIENT-08: ignore all trailing bytes, even invalid UTF-8.
+              stop();
+              invokeCallback(opts?.onComplete, false);
+              return;
+            }
+            if (
+              !invokeCallback(opts?.onData ? () => opts.onData!(envelope.data) : undefined, true) ||
+              stopped
+            )
+              return;
+            if (opts?.waitForDemand) await opts.waitForDemand();
+            if (stopped) return;
+          }
+          if (readResult.done) {
+            // PROTOCOL.md SSE-08 / CLIENT-04: EOF without terminal frame is truncation.
+            fail(
+              new RspcTransportError("rspc stream ended without a terminal frame", {
+                reconnectable: response.ok,
+                status: response.status,
+              }),
+            );
+            return;
+          }
+        }
+      } finally {
+        if (opts?.signal) {
+          opts.signal.removeEventListener("abort", onExternalAbort);
+        }
+        cancelReader();
+      }
+    })();
 
-		return {
-			unsubscribe() {
-				stop(opts?.signal?.reason);
-			},
-		};
-	}
+    return {
+      unsubscribe() {
+        stop(opts?.signal?.reason);
+      },
+    };
+  }
 
-	async function mutation(
-		path: readonly string[],
-		input: unknown,
-		opts?: TrackedOptions,
-	) {
-		const tracker = opts?.[attemptKey];
-		const attempt = tracker?.mutation === mutation ? tracker : undefined;
-		if (attempt) attempt.phase = "local";
-		throwIfAborted(opts?.signal);
-		const baseBody = postEnvelope(input);
-		const prepared = prepareOffers(baseBody, opts, options);
-		const envelope = await executeUnary(
-			path.join("."),
-			input,
-			"POST",
-			opts,
-			prepared?.body ?? baseBody,
-			attempt,
-		);
-		return mutationResult(envelope, prepared?.offers);
-	}
+  async function mutation(path: readonly string[], input: unknown, opts?: TrackedOptions) {
+    const tracker = opts?.[attemptKey];
+    const attempt = tracker?.mutation === mutation ? tracker : undefined;
+    if (attempt) attempt.phase = "local";
+    throwIfAborted(opts?.signal);
+    const baseBody = postEnvelope(input);
+    const prepared = prepareOffers(baseBody, opts, options);
+    const envelope = await executeUnary(
+      path.join("."),
+      input,
+      "POST",
+      opts,
+      prepared?.body ?? baseBody,
+      attempt,
+    );
+    return mutationResult(envelope, prepared?.offers);
+  }
 
-	return {
-		query(path, input, opts) {
-			return executeUnary(
-				path.join("."),
-				input,
-				opts?.method ?? defaultQueryMethod,
-				opts,
-			).then((result) => result.data);
-		},
-		queryFresh(path, input, opts) {
-			return executeUnary(
-				path.join("."),
-				input,
-				opts?.method ?? defaultQueryMethod,
-				opts,
-				undefined,
-				undefined,
-				true,
-			).then(queryResult);
-		},
-		mutation,
-		subscription(path, input, opts) {
-			return executeSubscription(path.join("."), input, opts);
-		},
-		changeFeed(feedOpts) {
-			return connectChangeFeed({
-				url: options.url,
-				fetch: options.fetch,
-				headers: options.headers,
-				credentials: options.credentials,
-				maxSseBufferSize,
-				...feedOpts,
-			});
-		},
-	};
+  return {
+    query(path, input, opts) {
+      return executeUnary(path.join("."), input, opts?.method ?? defaultQueryMethod, opts).then(
+        (result) => result.data,
+      );
+    },
+    queryFresh(path, input, opts) {
+      return executeUnary(
+        path.join("."),
+        input,
+        opts?.method ?? defaultQueryMethod,
+        opts,
+        undefined,
+        undefined,
+        true,
+      ).then(queryResult);
+    },
+    mutation,
+    subscription(path, input, opts) {
+      return executeSubscription(path.join("."), input, opts);
+    },
+    changeFeed(feedOpts) {
+      return connectChangeFeed({
+        url: options.url,
+        fetch: options.fetch,
+        headers: options.headers,
+        credentials: options.credentials,
+        maxSseBufferSize,
+        ...feedOpts,
+      });
+    },
+  };
 }

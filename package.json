@@ -1,40 +1,40 @@
 {
-	"name": "rspc",
-	"version": "0.0.0",
-	"description": "A blazing fast and easy to use TRPC-like server for Rust.",
-	"keywords": [],
-	"author": "Oscar Beaumont",
-	"license": "MIT",
-	"private": true,
-	"scripts": {
-		"dev": "pnpm -r --parallel --filter=!@rspc/docs --filter=!@rspc/examples-*  --filter=!rspc-vscode exec pnpm dev",
-		"build": "pnpm turbo run build --filter='./packages/*'",
-		"typecheck": "pnpm -r --filter=!rspc-vscode exec tsc --noEmit",
-		"docs": "pnpm --filter @rspc/docs -- ",
-		"client": "pnpm --filter @rspc/client -- ",
-		"examples": "pnpm --filter @rspc/examples-* -- ",
-		"playground": "pnpm --filter @rspc/playground -- ",
-		"react": "pnpm --filter @rspc/react -- ",
-		"solid": "pnpm --filter @rspc/solid -- ",
-		"tauri": "pnpm --filter @rspc/tauri -- ",
-		"fix": "biome check --write ."
-	},
-	"engines": {
-		"pnpm": ">=7.0.0",
-		"npm": "pnpm",
-		"yarn": "pnpm",
-		"node": ">=22.0.0"
-	},
-	"devDependencies": {
-		"@biomejs/biome": "^2.6.11",
-		"turbo": "^2.11.14"
-	},
-	"packageManager": "pnpm@9.5.0",
-	"pnpm": {
-		"overrides": {
-			"@rollup/plugin-terser": "^1.0.2",
-			"css-what": "^8.1.0",
-			"@tanstack/solid-query>@tanstack/query-core": "^5.108.7"
-		}
-	}
+  "name": "rspc",
+  "version": "0.0.0",
+  "private": true,
+  "description": "A blazing fast and easy to use TRPC-like server for Rust.",
+  "keywords": [],
+  "license": "MIT",
+  "author": "Oscar Beaumont",
+  "scripts": {
+    "dev": "pnpm -r --parallel --filter=!@rspc/docs --filter=!@rspc/examples-*  --filter=!rspc-vscode exec pnpm dev",
+    "build": "pnpm turbo run build --filter='./packages/*'",
+    "typecheck": "pnpm -r --filter=!rspc-vscode exec tsc --noEmit",
+    "docs": "pnpm --filter @rspc/docs -- ",
+    "client": "pnpm --filter @rspc/client -- ",
+    "examples": "pnpm --filter @rspc/examples-* -- ",
+    "playground": "pnpm --filter @rspc/playground -- ",
+    "react": "pnpm --filter @rspc/react -- ",
+    "solid": "pnpm --filter @rspc/solid -- ",
+    "tauri": "pnpm --filter @rspc/tauri -- ",
+    "fix": "biome check --write ."
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
+    "turbo": "^2.11.14"
+  },
+  "engines": {
+    "node": ">=22.0.0",
+    "npm": "pnpm",
+    "pnpm": ">=7.0.0",
+    "yarn": "pnpm"
+  },
+  "packageManager": "pnpm@9.5.0",
+  "pnpm": {
+    "overrides": {
+      "@rollup/plugin-terser": "^1.0.2",
+      "css-what": "^8.1.0",
+      "@tanstack/solid-query>@tanstack/query-core": "^5.108.7"
+    }
+  }
 }

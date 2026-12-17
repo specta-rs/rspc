@@ -1,11 +1,11 @@
 {
-	"extends": "../tsconfig.json",
-	"compilerOptions": {
-		"rootDir": "..",
-		"outDir": "dist",
-		"declarationMap": true,
-		"jsx": "react-jsx"
-	},
-	"include": ["src/**/*"],
-	"exclude": ["dist/**/*"]
+  "extends": "../tsconfig.json",
+  "compilerOptions": {
+    "rootDir": "..",
+    "outDir": "dist",
+    "declarationMap": true,
+    "jsx": "react-jsx"
+  },
+  "include": ["src/**/*"],
+  "exclude": ["dist/**/*"]
 }

@@ -217,12 +217,12 @@ todo. The server accepted repeated completion. The fetch wrapper added the
 listed delay once per HTTP request. Each row covers 20 iterations after
 four warmups. Times are milliseconds, measured from mutation dispatch.
 
-| Added delay | Mode | POST headers p50 / p95 | Observer fresh p50 / p95 | Mutation settled p50 / p95 | Requests | Body bytes |
-| --- | --- | --- | --- | --- | --- | --- |
-| 0 ms | Refetch | 0.46 / 0.59 | 1.02 / 1.33 | 1.05 / 1.37 | 2 | 156 |
-| 0 ms | Inline | 0.57 / 0.67 | 0.67 / 0.79 | 0.69 / 0.82 | 1 | 216 |
-| 25 ms | Refetch | 26.88 / 27.04 | 53.58 / 54.44 | 53.63 / 54.53 | 2 | 156 |
-| 25 ms | Inline | 27.15 / 27.36 | 27.41 / 27.60 | 27.46 / 27.65 | 1 | 216 |
+| Added delay | Mode    | POST headers p50 / p95 | Observer fresh p50 / p95 | Mutation settled p50 / p95 | Requests | Body bytes |
+| ----------- | ------- | ---------------------- | ------------------------ | -------------------------- | -------- | ---------- |
+| 0 ms        | Refetch | 0.46 / 0.59            | 1.02 / 1.33              | 1.05 / 1.37                | 2        | 156        |
+| 0 ms        | Inline  | 0.57 / 0.67            | 0.67 / 0.79              | 0.69 / 0.82                | 1        | 216        |
+| 25 ms       | Refetch | 26.88 / 27.04          | 53.58 / 54.44            | 53.63 / 54.53              | 2        | 156        |
+| 25 ms       | Inline  | 27.15 / 27.36          | 27.41 / 27.60            | 27.46 / 27.65              | 1        | 216        |
 
 Body sizes include the POST request and all JSON response bodies. They
 exclude URLs, headers and network framing. Fetch resolving is a proxy for

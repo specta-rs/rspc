@@ -4,77 +4,76 @@ import { setupRustServer } from "./rust-server";
 export type AuthError = { code: "Expired" } | { code: "Forbidden" };
 
 export type ContextE2eProcedures = {
-	ctx: {
-		profile: {
-			kind: "query";
-			input: null;
-			output: string;
-			error: AppError;
-			context: {
-				auth: ContextHeaderValue<"auth">;
-				tenant: ContextHeaderValue<"tenant"> | null;
-			};
-			middlewareError: AuthError;
-		};
-		update: {
-			kind: "mutation";
-			input: { name: string };
-			output: string;
-			error: AppError;
-			context: { auth: ContextHeaderValue<"auth"> };
-			middlewareError: AuthError;
-		};
-		stream: {
-			kind: "subscription";
-			input: number;
-			output: string;
-			error: AppError;
-			context: { auth: ContextHeaderValue<"auth"> };
-			middlewareError: AuthError;
-		};
-	};
+  ctx: {
+    profile: {
+      kind: "query";
+      input: null;
+      output: string;
+      error: AppError;
+      context: {
+        auth: ContextHeaderValue<"auth">;
+        tenant: ContextHeaderValue<"tenant"> | null;
+      };
+      middlewareError: AuthError;
+    };
+    update: {
+      kind: "mutation";
+      input: { name: string };
+      output: string;
+      error: AppError;
+      context: { auth: ContextHeaderValue<"auth"> };
+      middlewareError: AuthError;
+    };
+    stream: {
+      kind: "subscription";
+      input: number;
+      output: string;
+      error: AppError;
+      context: { auth: ContextHeaderValue<"auth"> };
+      middlewareError: AuthError;
+    };
+  };
 };
 
 export const e2eContextHeaders = {
-	auth: "authorization",
-	tenant: "x-tenant-id",
+  auth: "authorization",
+  tenant: "x-tenant-id",
 } as const;
 
-export type AppError =
-	{ code: "EmptyName" } | { code: "MidStream"; detail: { reason: string } };
+export type AppError = { code: "EmptyName" } | { code: "MidStream"; detail: { reason: string } };
 
 type User = { id: number; name: string };
 type Route<Kind, Input, Output> = {
-	kind: Kind;
-	input: Input;
-	output: Output;
-	error: AppError;
+  kind: Kind;
+  input: Input;
+  output: Output;
+  error: AppError;
 };
 
 export type E2eProcedures = {
-	whoami: Route<"query", null, string | null>;
-	"space key": Route<"query", null, string>;
-	panic: Route<"query", null, null>;
-	missing: Route<"query", null, null>;
-	users: {
-		get: Route<"query", number, User>;
-		list: Route<"query", number, User[]>;
-		create: Route<"mutation", { name: string }, User>;
-	};
-	events: {
-		ticks: Route<"subscription", number, number>;
-		error: Route<"subscription", null, number>;
-		panic: Route<"subscription", null, number>;
-		idle: Route<"subscription", null, number>;
-		droppedCount: Route<"query", null, number>;
-	};
+  whoami: Route<"query", null, string | null>;
+  "space key": Route<"query", null, string>;
+  panic: Route<"query", null, null>;
+  missing: Route<"query", null, null>;
+  users: {
+    get: Route<"query", number, User>;
+    list: Route<"query", number, User[]>;
+    create: Route<"mutation", { name: string }, User>;
+  };
+  events: {
+    ticks: Route<"subscription", number, number>;
+    error: Route<"subscription", null, number>;
+    panic: Route<"subscription", null, number>;
+    idle: Route<"subscription", null, number>;
+    droppedCount: Route<"query", null, number>;
+  };
 };
 
 /** Register a fresh Axum server for the importing test suite. */
 export function setupE2eServer() {
-	return setupRustServer({
-		packageName: "rspc-axum",
-		target: "--example",
-		binary: "e2e_server",
-	});
+  return setupRustServer({
+    packageName: "rspc-axum",
+    target: "--example",
+    binary: "e2e_server",
+  });
 }

@@ -1,20 +1,20 @@
 {
-	"compilerOptions": {
-		"moduleResolution": "bundler",
-		"lib": ["ESNext", "DOM"],
-		"strict": true,
-		"noFallthroughCasesInSwitch": true,
-		"target": "ESNext",
-		"skipLibCheck": true,
-		"declaration": true,
-		"emitDeclarationOnly": true,
-		"declarationMap": true,
-		"paths": {
-			"@rspc/client": ["./client/src"],
-			"@rspc/tanstack-query": ["./tanstack-query/src"],
-			"@rspc/tanstack-query/react": ["./tanstack-query/src/react.ts"],
-			"@rspc/tanstack-query/solid": ["./tanstack-query/src/solid.ts"],
-			"@rspc/tauri": ["./tauri/src"]
-		}
-	}
+  "compilerOptions": {
+    "moduleResolution": "bundler",
+    "lib": ["ESNext", "DOM"],
+    "strict": true,
+    "noFallthroughCasesInSwitch": true,
+    "target": "ESNext",
+    "skipLibCheck": true,
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "declarationMap": true,
+    "paths": {
+      "@rspc/client": ["./client/src"],
+      "@rspc/tanstack-query": ["./tanstack-query/src"],
+      "@rspc/tanstack-query/react": ["./tanstack-query/src/react.ts"],
+      "@rspc/tanstack-query/solid": ["./tanstack-query/src/solid.ts"],
+      "@rspc/tauri": ["./tauri/src"]
+    }
+  }
 }
