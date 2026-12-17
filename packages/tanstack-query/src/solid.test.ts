@@ -79,7 +79,7 @@ describe("createSubscription", () => {
     const { utils, requests } = setup(true);
     const [input, setInput] = createSignal(1);
     const errors: number[] = [];
-    const dispose = createRoot((dispose) => {
+    const dispose = createRoot((disposeRoot) => {
       createSubscription(utils.ticks, () => {
         const value = input();
         return {
@@ -88,7 +88,7 @@ describe("createSubscription", () => {
           reconnect: () => (value === 1 ? 100 : false),
         };
       });
-      return dispose;
+      return disposeRoot;
     });
     try {
       await waitFor(() => errors.length === 1);
@@ -107,8 +107,8 @@ describe("createSubscription", () => {
     const [input, setInput] = createSignal<number | typeof skipToken>(skipToken);
     const seen: number[] = [];
 
-    const { sub, dispose } = createRoot((dispose) => ({
-      dispose,
+    const { sub, dispose } = createRoot((disposeRoot) => ({
+      dispose: disposeRoot,
       sub: createSubscription(utils.ticks, () => {
         const value = input();
         return value === skipToken ? skipToken : { input: value, onData: (v) => seen.push(v) };
@@ -137,10 +137,10 @@ describe("createSubscription", () => {
   it("reports connecting before the effect runs", () => {
     const { utils } = setup();
     // Read during setup, as a component body or SSR would, before effects flush.
-    const { initial, dispose } = createRoot((dispose) => {
+    const { initial, dispose } = createRoot((disposeRoot) => {
       const sub = createSubscription(utils.ticks, () => ({ input: 1 }));
       const skipped = createSubscription(utils.ticks, () => skipToken);
-      return { dispose, initial: [sub.status, skipped.status] };
+      return { dispose: disposeRoot, initial: [sub.status, skipped.status] };
     });
     expect(initial).toEqual(["connecting", "idle"]);
     dispose();
@@ -150,8 +150,8 @@ describe("createSubscription", () => {
     const { utils, requests, aborted } = setup();
     const [input, setInput] = createSignal<number | undefined>(2);
 
-    const { sub, dispose } = createRoot((dispose) => ({
-      dispose,
+    const { sub, dispose } = createRoot((disposeRoot) => ({
+      dispose: disposeRoot,
       sub: createSubscription(utils.maybeTicks, () => {
         const value = input();
         return value === undefined ? undefined : { input: value };
@@ -162,7 +162,7 @@ describe("createSubscription", () => {
     setInput(undefined);
     await waitFor(() => requests.length === 2);
     expect(aborted).toHaveLength(1);
-    expect(new URL(requests[1]!, "http://test").searchParams.get("input")).not.toBe("2");
+    expect(new URL(requests[1], "http://test").searchParams.get("input")).not.toBe("2");
     dispose();
   });
 
@@ -171,8 +171,8 @@ describe("createSubscription", () => {
     const [label, setLabel] = createSignal("a");
     const seen: string[] = [];
 
-    const { sub, dispose } = createRoot((dispose) => ({
-      dispose,
+    const { sub, dispose } = createRoot((disposeRoot) => ({
+      dispose: disposeRoot,
       sub: createSubscription(utils.ticks, () => {
         const current = label();
         return { input: 2, onData: (v) => seen.push(`${current}${v}`) };
@@ -220,19 +220,19 @@ it("tracks a bound procedure accessor by root and ID, reading the latest provide
       }),
     );
   const [api, setApi] = createSignal({ utils: view("alice", "one") });
-  const dispose = createRoot((dispose) => {
+  const dispose = createRoot((disposeRoot) => {
     createSubscription(
       () => api().utils.ticks,
       () => ({ input: 1, reconnect: () => 0 }),
     );
-    return dispose;
+    return disposeRoot;
   });
   try {
     await waitFor(() => requests.length === 1);
     setApi({ utils: view("alice", "two") });
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(requests).toEqual(["one"]);
-    closes[0]!();
+    closes[0]();
     await waitFor(() => requests.length === 2);
     setApi({ utils: view("bob", "three") });
     await waitFor(() => requests.length === 3);

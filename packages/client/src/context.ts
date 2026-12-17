@@ -92,7 +92,7 @@ export function contextHeader<const K extends string>(
 /**
  * Runtime type guard for [`ContextHeaderValue`]. Works across dual ESM/CJS boundaries.
  */
-export function isContextHeaderValue(value: unknown): value is ContextHeaderValue<string> {
+export function isContextHeaderValue(value: unknown): value is ContextHeaderValue {
   return (
     typeof value === "object" &&
     value !== null &&
@@ -105,10 +105,10 @@ export function isContextHeaderValue(value: unknown): value is ContextHeaderValu
  * Never invokes `.value()` and never exposes secret wire values.
  */
 export function extractContextIds(
-  context: Record<string, ContextHeaderValue<string> | null> | undefined,
+  context: Record<string, ContextHeaderValue | null> | undefined,
 ): Record<string, string | null> | undefined {
   if (!context) return undefined;
-  const keys = Object.keys(context).sort();
+  const keys = Object.keys(context).toSorted();
   if (keys.length === 0) return undefined;
   const ids: Record<string, string | null> = {};
   for (const key of keys) {

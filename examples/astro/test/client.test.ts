@@ -12,7 +12,7 @@ export const client = createClient<Procedures>({
   transport: httpTransport({ url: "http://localhost:4000/rspc" }),
 });
 
-function assert<T>(t: T) {}
+function assert<T>(_t: T) {}
 
 // inferProcedure*
 type A1 = inferProcedureInput<Procedures["newstuff"]>;

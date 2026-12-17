@@ -133,12 +133,12 @@ export function connectChangeFeed(options: ChangeFeedOptions): Unsubscribable {
   void (async () => {
     await Promise.resolve();
     let attempt = 0;
+    // oxlint-disable-next-line eslint/no-unmodified-loop-condition -- mutated asynchronously by unsubscribe()
     while (!stopped) {
       let lastError: unknown;
       let defaultTerminal = false;
       try {
-        const fetchFn: FetchLike | undefined =
-          options.fetch ?? (globalThis.fetch as FetchLike | undefined);
+        const fetchFn: FetchLike | undefined = options.fetch ?? globalThis.fetch;
         if (typeof fetchFn !== "function") {
           invoke(options.onError, new RspcTransportError("no fetch implementation available"));
           return;
@@ -227,6 +227,7 @@ export function connectChangeFeed(options: ChangeFeedOptions): Unsubscribable {
               }
             },
           });
+          // oxlint-disable-next-line eslint/no-unmodified-loop-condition -- mutated asynchronously by unsubscribe()/cancelReader()
           while (!stopped && reader) {
             const { done, value } = await reader.read();
             if (stopped) return;

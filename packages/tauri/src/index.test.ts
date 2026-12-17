@@ -2,19 +2,23 @@ import { createClient, RspcFrameworkError } from "@rspc/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { invokeMock, channels, MockChannel } = vi.hoisted(() => {
-  const channels: MockChannel[] = [];
+  const createdChannels: ChannelMock[] = [];
   let nextId = 1;
 
-  class MockChannel {
+  class ChannelMock {
     id = nextId++;
     onmessage: (message: unknown) => void = () => {};
 
     constructor() {
-      channels.push(this);
+      createdChannels.push(this);
     }
   }
 
-  return { invokeMock: vi.fn(), channels, MockChannel };
+  return {
+    invokeMock: vi.fn(),
+    channels: createdChannels,
+    MockChannel: ChannelMock,
+  };
 });
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -85,7 +89,7 @@ describe("tauriTransport subscriptions", () => {
     const stream = client.live.iterate(null, { capacity: 1 });
     const first = stream.next();
     const send = (data: number) =>
-      channels[0]!.onmessage({
+      channels[0].onmessage({
         status: 200,
         envelope: { type: "ok", data },
       });
@@ -192,7 +196,7 @@ describe("tauriTransport unary calls", () => {
 
 it("keeps typed middleware failures terminal even with buffered frames", async () => {
   const { events, errors } = subscribe();
-  const ch = channels[0]!;
+  const ch = channels[0];
   ch.onmessage({
     status: 403,
     envelope: { type: "middleware_error", error: "denied" },
@@ -210,7 +214,7 @@ it("keeps typed middleware failures terminal even with buffered frames", async (
 it("preserves application data resembling a legacy failure", async () => {
   const result = tauriTransport().query(["get"], null);
   const error = { "~rspc": true, variant: "NotFound" };
-  channels[0]!.onmessage({ status: 422, envelope: { type: "error", error } });
+  channels[0].onmessage({ status: 422, envelope: { type: "error", error } });
   await expect(result).rejects.toMatchObject({ kind: "domain", error });
 });
 
@@ -221,7 +225,7 @@ it("sends a versioned mutation once and keeps invalidations without refreshes", 
     params: { path: "write", input: 1, kind: "mutation" },
   });
   const invalidations = [{ path: ["get"], input: 1 }];
-  channels[0]!.onmessage({
+  channels[0].onmessage({
     status: 200,
     envelope: { type: "ok", data: null, invalidations },
   });
@@ -240,7 +244,7 @@ it("cancels once even when unsubscribed before registration", async () => {
   await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(2));
   expect(invokeMock.mock.calls[1]?.[1].req).toEqual({
     method: "abort",
-    params: channels[0]!.id,
+    params: channels[0].id,
   });
   expect(events).toEqual([]);
 });

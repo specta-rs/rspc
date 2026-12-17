@@ -1,6 +1,6 @@
 // TODO: This is not stable, just a demonstration of how it could work.
 
-(async () => {
+void (async () => {
   const resp = await fetch("http://localhost:4000/rspc/binario?procedure=binario", {
     method: "POST",
     headers: {
@@ -16,7 +16,7 @@
   const result = new Uint8Array(await resp.clone().arrayBuffer());
   const expected = new Uint8Array([5, 0, 0, 0, 0, 0, 0, 0, 79, 115, 99, 97, 114]);
   if (!isEqualBytes(result, expected))
-    throw new Error(`Result doesn't match expected value. Got ${result}`);
+    throw new Error(`Result doesn't match expected value. Got ${result.join(",")}`);
 
   console.log("Success!", result);
 

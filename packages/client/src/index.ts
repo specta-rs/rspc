@@ -241,9 +241,13 @@ function isClientMethod(key: string | undefined): key is keyof typeof clientMeth
   return key !== undefined && Object.hasOwn(clientMethodMap, key);
 }
 
-export function createProceduresProxy<T>(callback: ProxyCallback, path: readonly string[] = []): T {
+function createProxyTarget() {
   // Fresh target per proxy avoids shared module-level mutable state (PROTOCOL.md CLIENT-11).
-  const target = () => {};
+  return () => {};
+}
+
+export function createProceduresProxy<T>(callback: ProxyCallback, path: readonly string[] = []): T {
+  const target = createProxyTarget();
   const isCallableLeaf = path.length >= 2 && isClientMethod(path[path.length - 1]);
 
   return new Proxy(target, {
@@ -344,7 +348,7 @@ export function createClient<
         return root;
       },
       bind: (bindings) => view(context.bind(bindings)),
-      resolveContext: context.resolve,
+      resolveContext: (...args) => context.resolve(...args),
       encodeInput(path, input) {
         const codec = codecAt(codecs, path)?.input;
         return codec && input !== undefined ? codec.encode(input) : input;
@@ -435,9 +439,9 @@ export function createClient<
       writes,
     };
 
-    function resolve(target: readonly string[], options?: TrackedOptions) {
-      const context = state.resolveContext(target, options?.context);
-      return context === options?.context ? options : { ...options, context };
+    function resolve(target: readonly string[], callOpts?: TrackedOptions) {
+      const resolved = state.resolveContext(target, callOpts?.context);
+      return resolved === callOpts?.context ? callOpts : { ...callOpts, context: resolved };
     }
     function execute(target: readonly string[], input: unknown, opts?: TrackedOptions) {
       const refresh = opts?.refresh?.slice() ?? [];
@@ -448,13 +452,14 @@ export function createClient<
       opts = resolve(target, opts);
       if (opts?.refresh) opts = { ...opts, refresh };
       return state.mutation(target, input, opts).then((result) => {
-        const slots = new Array(size).fill(undefined);
+        const slots = Array.from({ length: size });
         for (const { index, data } of result.refreshed) slots[index] = data;
         return { ...result, refreshed: slots };
       });
     }
 
     async function outcome(target: readonly string[], input: unknown, opts?: MutationCallOptions) {
+      // oxlint-disable-next-line typescript/unbound-method -- identity check against transport.mutation
       const attempt = new WriteAttempt(transport.mutation);
       try {
         if (opts?.signal?.aborted) throw opts.signal.reason;
@@ -474,7 +479,7 @@ export function createClient<
         throw new Error(`Invalid rspc client call at path "${path.join(".")}"`);
       }
       const target = path.slice(0, -1);
-      const [input, options] = args as [unknown, MutationCallOptions?];
+      const [input, callOpts] = args as [unknown, MutationCallOptions?];
       if (method === "at") {
         state.operation?.(target, "query");
         const request = Object.freeze({
@@ -484,9 +489,9 @@ export function createClient<
         descriptors.add(request);
         return request;
       }
-      if (method === "execute") return execute(target, input, options);
-      if (method === "outcome") return outcome(target, input, options);
-      const opts = resolve(target, options);
+      if (method === "execute") return execute(target, input, callOpts);
+      if (method === "outcome") return outcome(target, input, callOpts);
+      const opts = resolve(target, callOpts);
       if (method === "mutate")
         return state.mutation(target, input, opts).then((result) => result.data);
       let wire: unknown;

@@ -12,7 +12,7 @@ it("loads the same visible authors in one request per screen", async () => {
     transport: httpTransport({
       url: server.url,
       fetch: (target, init) => {
-        requests.push(new URL(String(target)).pathname);
+        requests.push(new URL(target).pathname);
         return fetch(target, init);
       },
     }),

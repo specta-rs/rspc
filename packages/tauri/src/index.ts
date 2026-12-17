@@ -111,6 +111,7 @@ function dispatch(
     if (stopped) return;
     stopped = true;
     signal?.removeEventListener("abort", onAbort);
+    // oxlint-disable-next-line unicorn/prefer-add-event-listener -- Tauri Channel is not a DOM EventTarget
     channel.onmessage = () => {};
     queue = undefined;
     if (cancel) {
@@ -164,6 +165,7 @@ function dispatch(
     }
   };
 
+  // oxlint-disable-next-line unicorn/prefer-add-event-listener -- Tauri Channel is not a DOM EventTarget
   channel.onmessage = (raw) => {
     if (!queue) return handle(raw);
     if (queue.length >= MAX_PENDING_FRAMES)
@@ -176,10 +178,10 @@ function dispatch(
       invoked = true;
       // Wait for registration so an early abort finds its task.
       if (abortRequested) return sendAbort(channel);
-      if (stopped) return;
+      if (stopped) return undefined;
       const error = startError(raw);
       if (error) return fail(error);
-      if (call.kind !== "subscription" || !queue) return;
+      if (call.kind !== "subscription" || !queue) return undefined;
       const pending = queue;
       queue = undefined;
       notify(call.opts?.onStarted);
@@ -187,6 +189,7 @@ function dispatch(
         if (stopped) break;
         handle(frame);
       }
+      return undefined;
     },
     (cause) => {
       if (!stopped) fail(new RspcTransportError("rspc tauri invoke failed", { cause }));

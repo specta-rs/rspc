@@ -205,7 +205,7 @@ class HeaderResolutionError {
 async function resolveHeadersAndContext(
   transportHeaders: HeadersInput | undefined,
   callHeaders: HeadersRecord | undefined,
-  context: Record<string, ContextHeaderValue<string> | null> | undefined,
+  context: Record<string, ContextHeaderValue | null> | undefined,
   contextHeaders: Readonly<Record<string, string>> | undefined,
   method: "GET" | "POST",
   signal: AbortSignal | undefined,
@@ -213,7 +213,7 @@ async function resolveHeadersAndContext(
   const contextEntries: {
     key: string;
     headerName: string;
-    entry: ContextHeaderValue<string>;
+    entry: ContextHeaderValue;
   }[] = [];
 
   if (context !== undefined) {
@@ -352,6 +352,7 @@ async function resolveHeadersAndContextOrAbort(
       (value) => {
         signal.removeEventListener("abort", onAbort);
         resolve(value);
+        return undefined;
       },
       (err) => {
         signal.removeEventListener("abort", onAbort);
@@ -377,7 +378,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
   const maxSseBufferSize = options.maxSseBufferSize ?? DEFAULT_MAX_SSE_BUFFER_SIZE;
 
   function getFetch(): FetchLike {
-    const fn = options.fetch ?? (globalThis.fetch as FetchLike | undefined);
+    const fn = options.fetch ?? globalThis.fetch;
     if (typeof fn !== "function") {
       throw new RspcTransportError("no fetch implementation available");
     }
@@ -404,7 +405,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
     let headers: Headers;
     try {
       headers = await resolveHeadersAndContextOrAbort(options.headers, opts, method, signal);
-      const etag = allowUnchanged ? (opts as FreshQueryOptions | undefined)?.etag : undefined;
+      const etag = allowUnchanged && opts && "etag" in opts ? opts.etag : undefined;
       if (etag) {
         headers.set("X-Rspc-Etag", etag);
       }
@@ -511,7 +512,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
       stop(opts?.signal?.reason);
     };
 
-    const stop = (abortReason?: unknown) => {
+    const stop = (reason?: unknown) => {
       if (stopped) return;
       stopped = true;
       if (opts?.signal) {
@@ -519,7 +520,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
       }
       cancelReader();
       if (!controller.signal.aborted) {
-        controller.abort(abortReason);
+        controller.abort(reason);
       }
     };
 
@@ -686,6 +687,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 
         if (!invokeCallback(opts?.onStarted, true) || stopped) return;
 
+        // oxlint-disable-next-line eslint/no-unmodified-loop-condition -- mutated asynchronously by stop()
         while (!stopped) {
           let readResult: ReadableStreamReadResult<Uint8Array>;
           try {

@@ -68,19 +68,11 @@ class AssertionCatalog {
     this.reachableHits.set(id, (this.reachableHits.get(id) ?? 0) + 1);
   }
 
-  assertCatalog(reqSometimes: readonly string[], reqReachable: readonly string[]) {
-    for (const id of reqSometimes) {
-      expect(
-        this.sometimesHits.get(id) ?? 0,
-        `[SOMETIMES never witnessed: "${id}"]`,
-      ).toBeGreaterThan(0);
-    }
-    for (const id of reqReachable) {
-      expect(
-        this.reachableHits.get(id) ?? 0,
-        `[REACHABLE never executed: "${id}"]`,
-      ).toBeGreaterThan(0);
-    }
+  missingCatalog(reqSometimes: readonly string[], reqReachable: readonly string[]) {
+    return {
+      missingSometimes: reqSometimes.filter((id) => (this.sometimesHits.get(id) ?? 0) === 0),
+      missingReachable: reqReachable.filter((id) => (this.reachableHits.get(id) ?? 0) === 0),
+    };
   }
 }
 
@@ -226,7 +218,7 @@ function generateSchedule(seed: number, profile: SwarmProfile, length: number): 
   const total = entries.reduce((acc, [, w]) => acc + w, 0);
   const ops: SimOp[] = Array.from({ length }, () => {
     let r = rand() * total;
-    let kind = entries[0]![0];
+    let kind = entries[0][0];
     for (const [k, w] of entries) {
       r -= w;
       if (r <= 0) {
@@ -247,7 +239,7 @@ function generateSchedule(seed: number, profile: SwarmProfile, length: number): 
   const startModes: readonly StartMode[] = ["empty", "ssr-stale", "ssr-clean", "ssr-evicted"];
   // Avoid gcd(4, 6) = 2 parity lockstep so every swarm profile runs in every start mode.
   const startMode =
-    startModes[(seed + Math.floor((seed - 1) / SWARM_PROFILES.length)) % startModes.length]!;
+    startModes[(seed + Math.floor((seed - 1) / SWARM_PROFILES.length)) % startModes.length];
   return {
     profile: profile.name,
     startMode,
@@ -263,7 +255,7 @@ function mutateSchedule(base: SimSchedule, seed: number): SimSchedule {
   const rand = mulberry32(seed * 2246822519);
   const tail = generateSchedule(
     seed + 997,
-    SWARM_PROFILES[Math.floor(rand() * SWARM_PROFILES.length)]!,
+    SWARM_PROFILES[Math.floor(rand() * SWARM_PROFILES.length)],
     4,
   ).ops;
   const cut = Math.max(2, Math.floor(base.ops.length * (0.4 + rand() * 0.5)));
@@ -406,7 +398,9 @@ async function executeSchedule(
   const formatSse = (kind: string, id: string | undefined, data: unknown) =>
     `event: ${kind}\n${id ? `id: ${id}\n` : ""}data: ${JSON.stringify(data)}\n\n`;
 
-  let storeRef: ReturnType<typeof getFreshnessStore> | undefined;
+  const storeRef: {
+    current?: ReturnType<typeof getFreshnessStore>;
+  } = {};
 
   const virtualFetch: FetchLike = async (url, init) => {
     const parsed = new URL(url);
@@ -419,12 +413,12 @@ async function executeSchedule(
       const effectiveAfter = headerLastId ?? queryAfter;
 
       // Witness real `connectChangeFeed` reconnect using gap-aware `getAfter()`!
-      const phaseBefore = storeRef?.getScopePhase("org:sim");
+      const phaseBefore = storeRef.current?.getScopePhase("org:sim");
       if (
         phaseBefore?.kind === "attached" &&
         phaseBefore.gapRanges.length > 0 &&
         effectiveAfter ===
-          `${phaseBefore.epoch}:${Math.min(phaseBefore.appliedSeq, phaseBefore.gapRanges[0]!.from)}`
+          `${phaseBefore.epoch}:${Math.min(phaseBefore.appliedSeq, phaseBefore.gapRanges[0].from)}`
       ) {
         catalog.sometimes("real-reconnect-used-gap-get-after", true);
       }
@@ -632,7 +626,7 @@ async function executeSchedule(
       const refreshed: RefreshedEntry[] = [];
       const offers = inputRaw.refresh ?? [];
       for (let i = 0; i < offers.length; i++) {
-        const cand = offers[i]!;
+        const cand = offers[i];
         const cPath = cand.path.join(".");
         if (cPath === "items.get" && cand.input === id) {
           const etag = `item-${id}-v${nextV}`;
@@ -741,7 +735,7 @@ async function executeSchedule(
     qc,
     (client as unknown as Record<symbol, never>)[Symbol.for("@rspc/client.runtime")],
   );
-  storeRef = store;
+  storeRef.current = store;
 
   const item1Opts = utils.items.get.queryOptions({ input: 1 });
   const item2Opts = utils.items.get.queryOptions({ input: 2 });
@@ -839,10 +833,10 @@ async function executeSchedule(
     if (!pendingControls.length) return;
     // Enforce realistic TCP FIFO per SSE stream while allowing arbitrary interleaving across distinct streams!
     const streamIds = [...new Set(pendingControls.map((c) => c.stream.streamId))];
-    const chosenStreamId = streamIds[idx % streamIds.length]!;
+    const chosenStreamId = streamIds[idx % streamIds.length];
     const pos = pendingControls.findIndex((c) => c.stream.streamId === chosenStreamId);
     if (pos === -1) return;
-    const ctrl = pendingControls.splice(pos, 1)[0]!;
+    const ctrl = pendingControls.splice(pos, 1)[0];
     const phaseBefore = store.getScopePhase("org:sim");
     const staleEpoch =
       phaseBefore !== undefined &&
@@ -871,9 +865,12 @@ async function executeSchedule(
     });
     await tick(4);
     if (drainNow) {
-      while (queuedSse.length && activeStream && !activeStream.closed) {
-        const ev = queuedSse.shift()!;
-        activeStream.sendRaw(formatSse("change", ev.rev, ev));
+      const stream = activeStream;
+      if (stream) {
+        while (queuedSse.length && !stream.closed) {
+          const ev = queuedSse.shift()!;
+          stream.sendRaw(formatSse("change", ev.rev, ev));
+        }
       }
       while (pendingControls.length) await deliverControlFrame(0);
       await tick(6);
@@ -957,10 +954,10 @@ async function executeSchedule(
           const priorCtrlIdx = pendingControls.findIndex(
             (c) => c.stream.streamId === activeStream!.streamId,
           );
-          if (priorCtrlIdx !== -1 && pendingControls[priorCtrlIdx]!.kind === "resync") {
+          if (priorCtrlIdx !== -1 && pendingControls[priorCtrlIdx].kind === "resync") {
             await deliverControlFrame(0);
           }
-          const ev = queuedSse.splice(step.pickIdx % queuedSse.length, 1)[0]!;
+          const ev = queuedSse.splice(step.pickIdx % queuedSse.length, 1)[0];
           const sp = store.getScopePhase("org:sim");
           const evSeq = Number((ev.rev ?? "e0:0").split(":")[1]);
           const inGap =
@@ -1018,7 +1015,7 @@ async function executeSchedule(
         break;
       case "release-held-query":
         if (heldResponses.length) {
-          const held = heldResponses.splice(step.pickIdx % heldResponses.length, 1)[0]!;
+          const held = heldResponses.splice(step.pickIdx % heldResponses.length, 1)[0];
           const curV = itemVersions.get(1) ?? 0;
           const phaseBefore = store.getScopePhase("org:sim");
           const wasMonitored =
@@ -1112,10 +1109,13 @@ async function executeSchedule(
       await deliverControlFrame(0);
       pushed = true;
     }
-    while (queuedSse.length && activeStream && !activeStream.closed) {
-      const ev = queuedSse.shift()!;
-      activeStream.sendRaw(formatSse("change", ev.rev, ev));
-      pushed = true;
+    const stream = activeStream;
+    if (stream) {
+      while (queuedSse.length && !stream.closed) {
+        const ev = queuedSse.shift()!;
+        stream.sendRaw(formatSse("change", ev.rev, ev));
+        pushed = true;
+      }
     }
     if (pushed) await tick(8);
     for (let i = 0; i < 25 && qc.isFetching() > 0; i++) await tick(6);
@@ -1149,7 +1149,7 @@ async function executeSchedule(
   const infData = obsList.getCurrentResult().data;
   catalog.always("oracle-list-present", infData !== undefined, "list data missing");
   for (let i = 0; i < infData!.pageParams.length; i++) {
-    const expected = pageSlice(infData!.pageParams[i] as number | null);
+    const expected = pageSlice(infData!.pageParams[i]);
     catalog.always(
       "oracle-infinite-page-converged",
       JSON.stringify(infData!.pages[i]) === JSON.stringify(expected),
@@ -1237,20 +1237,21 @@ describe("Antithesis/Hegel full-stack deterministic fault-injection simulation (
           `${label} (${schedule.profile}, start=${schedule.startMode}) failed: ${err instanceof Error ? err.message : String(err)}\n` +
             `Shrunk minimal repro (${shrunk.minimal.ops.length} ops): ${JSON.stringify(shrunk.minimal.ops)}\n` +
             `Shrunk error: ${shrunk.error}`,
+          { cause: err },
         );
       }
     };
 
     for (let seed = 1; seed <= 64; seed++) {
-      const profile = SWARM_PROFILES[(seed - 1) % SWARM_PROFILES.length]!;
+      const profile = SWARM_PROFILES[(seed - 1) % SWARM_PROFILES.length];
       await runOrShrink(`seed=${seed}`, generateSchedule(seed, profile, 12));
     }
     for (let i = 0; i < 16 && frontierSchedules.length > 0; i++) {
-      const mutated = mutateSchedule(frontierSchedules[i % frontierSchedules.length]!, 1000 + i);
+      const mutated = mutateSchedule(frontierSchedules[i % frontierSchedules.length], 1000 + i);
       await runOrShrink(`frontier#${i}`, mutated);
     }
 
-    catalog.assertCatalog(
+    const { missingSometimes, missingReachable } = catalog.missingCatalog(
       [
         "stale-query-rejected-before-cache",
         "unchanged-etag-preserved-exact-ref",
@@ -1270,6 +1271,12 @@ describe("Antithesis/Hegel full-stack deterministic fault-injection simulation (
         "seen-old-epoch-control-ignored",
       ],
       ["slow-stale-response-released"],
+    );
+    expect(missingSometimes, `[SOMETIMES never witnessed: ${missingSometimes.join(", ")}]`).toEqual(
+      [],
+    );
+    expect(missingReachable, `[REACHABLE never executed: ${missingReachable.join(", ")}]`).toEqual(
+      [],
     );
     expect(globalFrontier.size).toBeGreaterThanOrEqual(12);
     expect(catalog.totalAlways).toBeGreaterThan(800);

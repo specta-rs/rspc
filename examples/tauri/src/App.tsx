@@ -8,7 +8,7 @@ import "./App.css";
 const client = createClient<Procedures>({ transport: tauriTransport() });
 
 function App() {
-  client.sendMsg.query("bruh").then(console.log);
+  void client.sendMsg.query("bruh").then(console.log);
 
   return (
     <main class="container">

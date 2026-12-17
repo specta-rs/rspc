@@ -47,7 +47,7 @@ function runExhaustiveBfs<S>(opts: {
       steps.push(`${p.label} -> ${cur}`);
       cur = p.prev;
     }
-    return steps.reverse().join("\n  ");
+    return steps.toReversed().join("\n  ");
   };
 
   const enqueueWithParent = (fromFp: string | null, next: S, label = "step") => {
@@ -66,12 +66,12 @@ function runExhaustiveBfs<S>(opts: {
   };
 
   for (let i = 0; i < opts.initialStates.length; i++) {
-    enqueueWithParent(null, opts.initialStates[i]!, `init#${i}`);
+    enqueueWithParent(null, opts.initialStates[i], `init#${i}`);
   }
 
   let head = 0;
   while (head < queue.length) {
-    const { state: s, fp } = queue[head++]!;
+    const { state: s, fp } = queue[head++];
     opts.expand(s, (next, label) => enqueueWithParent(fp, next, label));
   }
   return { states: visited.size, transitionsChecked };
@@ -224,12 +224,12 @@ function canonicalFingerprint(s: ModelState): string {
   }
   if (conn) gens.push(conn.syncedEpochGen);
   for (let i = 0; i < s.inFlightQueries.length; i++) {
-    gens.push(s.inFlightQueries[i]!.fetchStartEpochGen);
+    gens.push(s.inFlightQueries[i].fetchStartEpochGen);
   }
   gens.sort((a, b) => a - b);
   const uniq: number[] = [];
   for (let i = 0; i < gens.length; i++) {
-    if (i === 0 || gens[i] !== gens[i - 1]) uniq.push(gens[i]!);
+    if (i === 0 || gens[i] !== gens[i - 1]) uniq.push(gens[i]);
   }
   const rank = (g: number) => uniq.indexOf(g);
 
@@ -309,7 +309,7 @@ function checkAllSafetyAndLivenessInvariants(
   if (server.secretRevoked && sameEpochAttached && !evictInFlight && !activeControlPending) {
     if (!clearOnAuthError && phase.gapRanges.length > 0) {
       const reconnectAfter = computeReconnectAfter(phase);
-      const gapFrom = phase.gapRanges[0]!.from;
+      const gapFrom = phase.gapRanges[0].from;
       expect(reconnectAfter).toBe(`${phase.epoch}:${Math.min(phase.appliedSeq, gapFrom)}`);
     } else {
       expect(client.secretVal, `Revoked secret survived!\nTrace:\n  ${trace()}`).toBeUndefined();
@@ -486,7 +486,7 @@ function runFreshnessBfs(opts: {
 
       // Action 2: Complete any in-flight query (arbitrary reordering).
       for (let i = 0; i < inFlightQueries.length; i++) {
-        const q = inFlightQueries[i]!;
+        const q = inFlightQueries[i];
         const rest = inFlightQueries.filter((_, idx) => idx !== i);
         const res = reduceScope(client.machine, client.epochGen, {
           kind: "query-response",
@@ -608,7 +608,7 @@ function runFreshnessBfs(opts: {
       // respecting TCP FIFO: on a single connection, a new-epoch `change` cannot overtake an
       // earlier queued `ready` or `resync` frame on that same socket).
       for (let i = 0; i < pendingSse.length; i++) {
-        const item = pendingSse[i]!;
+        const item = pendingSse[i];
         const itemEp = item.event.rev?.split(":")[0];
         if (
           pendingControl.some(
@@ -644,7 +644,7 @@ function runFreshnessBfs(opts: {
 
       // Action 6: Deliver ANY delayed async `ready` or `resync` control frame!
       for (let i = 0; i < pendingControl.length; i++) {
-        const frame = pendingControl[i]!;
+        const frame = pendingControl[i];
         const rest = pendingControl.filter((_, idx) => idx !== i);
         delayedControlDelivered++;
         const res =

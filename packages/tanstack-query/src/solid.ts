@@ -73,7 +73,7 @@ export function createSubscription<P extends Procedure, B = unknown>(
       }
       // Once the options move to another stream, this one's events get no callbacks.
       return runSubscription(
-        { subscribe: (options) => untrack(proc).subscribe(options) },
+        { subscribe: (subOpts) => untrack(proc).subscribe(subOpts) },
         () =>
           untrack(hash) === current && untrack(root) === client ? latest() : { reconnect: false },
         (state) => setStored({ hash: current, client, state }),

@@ -9,6 +9,7 @@ const missingHeader: Post["parameters"] = {};
 const wrongInput: Post["requestBody"]["content"]["application/json"] = {
   input: { request: "root", children: [{ result: "child" }] },
 };
+export const typeChecks = [missingHeader, wrongInput];
 
 export async function test(baseUrl: string) {
   const client = createClient<paths>({ baseUrl });

@@ -8,7 +8,7 @@ export type Procedure = {
   input: unknown;
   output: unknown;
   error: unknown;
-  context?: Record<string, ContextHeaderValue<string> | null>;
+  context?: Record<string, ContextHeaderValue | null>;
   middlewareError?: unknown;
 };
 
@@ -49,7 +49,7 @@ export interface CallOptions {
   /** Override the HTTP method for queries or subscriptions (mutations always use POST). */
   method?: "GET" | "POST" | undefined;
   /** Typed per-call context header values (PROTOCOL.md Section 8). */
-  context?: Record<string, ContextHeaderValue<string> | null> | undefined;
+  context?: Record<string, ContextHeaderValue | null> | undefined;
   /**
    * Mapping from context header key to HTTP header name, normally supplied once
    * to `createClient({ transport, contextHeaders })`.

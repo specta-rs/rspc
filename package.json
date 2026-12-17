@@ -17,10 +17,17 @@
     "react": "pnpm --filter @rspc/react -- ",
     "solid": "pnpm --filter @rspc/solid -- ",
     "tauri": "pnpm --filter @rspc/tauri -- ",
-    "fix": "biome check --write ."
+    "lint": "oxlint",
+    "lint:fix": "oxlint --fix",
+    "fmt": "oxfmt",
+    "fmt:check": "oxfmt --check",
+    "check": "pnpm fmt:check && pnpm lint",
+    "fix": "oxlint --fix && oxfmt"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.11",
+    "oxfmt": "^0.83.0",
+    "oxlint": "^1.98.0",
+    "oxlint-tsgolint": "^7.0.2009",
     "turbo": "^2.11.14"
   },
   "engines": {

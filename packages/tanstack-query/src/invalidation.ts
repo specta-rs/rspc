@@ -116,10 +116,7 @@ class FreshnessStore {
     return this.machines.get(scope);
   }
 
-  constructor(
-    private readonly client: QueryClient,
-    private readonly runtime: ClientRuntime,
-  ) {
+  constructor(private readonly client: QueryClient) {
     client.getQueryCache().subscribe((event) => {
       const query = event.query;
       if (event.type === "removed") {
@@ -217,7 +214,7 @@ class FreshnessStore {
     }
     const pages = staged.pages;
     if (!pages?.length) return undefined;
-    const infData = query.state.data as InfiniteData<unknown, unknown> | undefined;
+    const infData = query.state.data as InfiniteData<unknown> | undefined;
     const prevFresh = baseFresh(prev);
     const fullReplace = pages.length >= (infData?.pages?.length ?? pages.length);
     const pageEtagsByParam =
@@ -572,7 +569,7 @@ export function getFreshnessStore(client: QueryClient, runtime: ClientRuntime): 
   }
   let store = byRuntime.get(runtime.root);
   if (!store) {
-    store = new FreshnessStore(client, runtime);
+    store = new FreshnessStore(client);
     byRuntime.set(runtime.root, store);
   }
   return store;
@@ -608,7 +605,7 @@ function mergeTags(
 }
 
 function findExistingInfinitePageValue(
-  prevInf: InfiniteData<unknown, unknown> | undefined,
+  prevInf: InfiniteData<unknown> | undefined,
   pageParamHash: string,
   pageParam: unknown,
 ): unknown {
@@ -647,7 +644,7 @@ export async function executeFreshQuery(params: ExecuteFreshQueryParams): Promis
     const committed = query ? store.getCommitted(query) : ({ kind: "hydrated" } as const);
     const existingValue = infinite
       ? findExistingInfinitePageValue(
-          query?.state.data as InfiniteData<unknown, unknown> | undefined,
+          query?.state.data as InfiniteData<unknown> | undefined,
           pageParamHash,
           pageParam,
         )
@@ -865,7 +862,7 @@ function snapshot(
 
         if (owner.infinite) {
           if (maxInfinitePages <= 0 || !owner.inputFor || !owner.getNextPageParam) return [];
-          const data = query.state.data as InfiniteData<unknown, unknown> | undefined;
+          const data = query.state.data as InfiniteData<unknown> | undefined;
           const pageCount = data?.pages?.length ?? 0;
           if (
             pageCount < 1 ||
@@ -914,7 +911,7 @@ function snapshot(
           },
         ];
       })
-      .sort(
+      .toSorted(
         (a, b) =>
           b.state.dataUpdatedAt - a.state.dataUpdatedAt ||
           (a.query.queryHash < b.query.queryHash
@@ -1003,6 +1000,7 @@ async function invalidateMatchedQueries(
               if (cache.get(query.queryHash) === query && query.state.fetchStatus === "idle") {
                 query.invalidate();
               }
+              return undefined;
             },
             () => undefined,
           ),
@@ -1121,7 +1119,7 @@ function applyRefreshedSlot(
   };
 
   if (slot.pages) {
-    const prevData = query.state.data as InfiniteData<unknown, unknown> | undefined;
+    const prevData = query.state.data as InfiniteData<unknown> | undefined;
     if (
       !prevData ||
       !Array.isArray(prevData.pages) ||

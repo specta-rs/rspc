@@ -17,35 +17,21 @@
   ],
   "type": "module",
   "sideEffects": false,
-  "main": "dist/index.cjs",
+  "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
     "./package.json": "./package.json",
     ".": {
-      "import": {
-        "types": "./dist/index.d.ts",
-        "default": "./dist/index.js"
-      },
-      "require": {
-        "types": "./dist/index.d.cts",
-        "default": "./dist/index.cjs"
-      }
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
     },
     "./react": {
-      "import": {
-        "types": "./dist/react.d.ts",
-        "default": "./dist/react.js"
-      },
-      "require": {
-        "types": "./dist/react.d.cts",
-        "default": "./dist/react.cjs"
-      }
+      "types": "./dist/react.d.ts",
+      "default": "./dist/react.js"
     },
     "./solid": {
-      "import": {
-        "types": "./dist/solid.d.ts",
-        "default": "./dist/solid.js"
-      }
+      "types": "./dist/solid.d.ts",
+      "default": "./dist/solid.js"
     }
   },
   "scripts": {
@@ -68,7 +54,7 @@
     "react-dom": "^19.3.1",
     "solid-js": "^2.0.5",
     "tsdown": "^0.23.10",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.1-rc",
     "vitest": "^5.1.2",
     "vue": "3.5.47"
   },

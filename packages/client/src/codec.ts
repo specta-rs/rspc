@@ -75,7 +75,7 @@ type Codec =
 export function codecAt(tree: unknown, path: readonly string[]): Codec {
   for (const segment of path) {
     if (!tree || !Object.hasOwn(tree, segment)) return;
-    tree = Reflect.get(tree as object, segment);
+    tree = Reflect.get(tree, segment);
   }
   return tree as Codec;
 }
@@ -114,7 +114,7 @@ export function subscribe(
 ): Unsubscribable {
   if (!codec) return transport.subscription(path, input, opts);
   let failed = false;
-  let sub: Unsubscribable | undefined;
+  let sub: Unsubscribable | undefined = undefined;
   sub = transport.subscription(path, input, {
     ...opts,
     onData(data) {

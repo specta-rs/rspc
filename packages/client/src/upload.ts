@@ -74,6 +74,6 @@ export function createUpload<P extends UploadOperation>(
     if (status !== 200) {
       throw new RspcTransportError("unexpected upload status", { status });
     }
-    return envelope.data as P["output"];
+    return envelope.data;
   };
 }

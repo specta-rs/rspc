@@ -57,7 +57,7 @@ function ExampleSubscription({ count }: { count: number }) {
   // Changing the input (`count`) resubscribes. Unmounting closes the stream.
   const pings = useSubscription(utils.pings, {
     input: count,
-    onData: () => setI((i) => i + 1),
+    onData: () => setI((n) => n + 1),
   });
 
   return (

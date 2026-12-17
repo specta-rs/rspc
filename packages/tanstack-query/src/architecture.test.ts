@@ -21,7 +21,7 @@ function stripComments(src: string): string {
   let out = "";
   let i = 0;
   while (i < src.length) {
-    const ch = src[i]!;
+    const ch = src[i];
     const next = src[i + 1];
     if (ch === "/" && next === "/") {
       while (i < src.length && src[i] !== "\n") i++;
@@ -41,11 +41,11 @@ function stripComments(src: string): string {
       out += ch;
       i++;
       while (i < src.length) {
-        const c = src[i]!;
+        const c = src[i];
         out += c;
         i++;
         if (c === "\\" && i < src.length) {
-          out += src[i]!;
+          out += src[i];
           i++;
         } else if (c === quote) {
           break;
@@ -64,7 +64,7 @@ function findMatchingBrace(src: string, openIdx: number): number {
   let depth = 0;
   let i = openIdx;
   while (i < src.length) {
-    const ch = src[i]!;
+    const ch = src[i];
     if (ch === '"' || ch === "'" || ch === "`") {
       const quote = ch;
       i++;
@@ -123,11 +123,11 @@ describe("freshness architecture & protocol invariants", () => {
     const missing: number[] = [];
     const switchRe = /\bswitch\s*\([^)]*\)\s*\{/g;
     for (const m of machineSrc.matchAll(switchRe)) {
-      const openIdx = m.index! + m[0].length - 1;
+      const openIdx = m.index + m[0].length - 1;
       const closeIdx = findMatchingBrace(machineSrc, openIdx);
       const body = machineSrc.slice(openIdx, closeIdx + 1);
       if (!/\bdefault\s*:[\s\S]*assertNever\(/.test(body)) {
-        missing.push(lineOf(machineSrc, m.index!));
+        missing.push(lineOf(machineSrc, m.index));
       }
     }
     expect(
@@ -144,7 +144,7 @@ describe("freshness architecture & protocol invariants", () => {
     const body = machineSrc.slice(start, end + 2);
     expect(body).toContain('"query-response"');
     expect(body).toContain('"change"');
-    const optionalProps = [...body.matchAll(/\breadonly\s+(\w+)\?\s*:/g)].map((m) => m[1]!);
+    const optionalProps = [...body.matchAll(/\breadonly\s+(\w+)\?\s*:/g)].map((m) => m[1]);
     expect(
       optionalProps,
       `ScopeEvent has optional (?) guard properties: ${optionalProps.join(", ")} — use explicit "| undefined" instead`,
@@ -186,8 +186,8 @@ describe("freshness architecture & protocol invariants", () => {
 
     const violations: string[] = [];
     for (const m of machineSrc.matchAll(/\bkind\s*:\s*"(attached|unattached)"/g)) {
-      const idx = m.index!;
-      const kind = m[1]!;
+      const idx = m.index;
+      const kind = m[1];
       if (idx >= scopePhaseIdx && idx <= scopePhaseEnd) continue;
       const before = machineSrc.slice(Math.max(0, idx - 32), idx);
       if (before.includes("Extract<ScopePhase")) continue;
@@ -214,8 +214,8 @@ describe("freshness architecture & protocol invariants", () => {
   it("traces every FRESH-XX requirement in PROTOCOL.md to at least one Rust or TS test", () => {
     const protocol = readFileSync(PROTOCOL_PATH, "utf8");
     const ruleIds = [
-      ...new Set([...protocol.matchAll(/\*\*(FRESH-\d+)\*\*/g)].map((m) => m[1]!)),
-    ].sort();
+      ...new Set([...protocol.matchAll(/\*\*(FRESH-\d+)\*\*/g)].map((m) => m[1])),
+    ].toSorted();
     expect(ruleIds.length).toBeGreaterThanOrEqual(11);
 
     const testContents = collectTestFiles(REPO_ROOT)

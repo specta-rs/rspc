@@ -71,7 +71,7 @@ function sseResponse(
     async pull(controller) {
       if (idx < chunks.length) {
         await options?.onPull?.(idx);
-        controller.enqueue(chunks[idx++]!);
+        controller.enqueue(chunks[idx++]);
       } else {
         controller.close();
       }
@@ -102,7 +102,7 @@ describe("CLIENT-01: URL construction, methods, inputs, headers", () => {
   it("omits ?input= on GET for null/undefined and encodes JSON otherwise", async () => {
     const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
     const mockFetch: FetchLike = async (input, init) => {
-      calls.push({ url: String(input), init });
+      calls.push({ url: input, init });
       return jsonResponse({ type: "ok", data: "ok" });
     };
 
@@ -118,11 +118,11 @@ describe("CLIENT-01: URL construction, methods, inputs, headers", () => {
     await client["space key"].query();
     await client.users.get.query({ id: 42 });
 
-    expect(calls[0]!.url).toBe("https://api.example.com/rspc/version");
-    expect(calls[0]!.init?.method).toBe("GET");
-    expect(calls[1]!.url).toBe("https://api.example.com/rspc/version");
-    expect(calls[2]!.url).toBe("https://api.example.com/rspc/space%20key");
-    expect(calls[3]!.url).toBe(
+    expect(calls[0].url).toBe("https://api.example.com/rspc/version");
+    expect(calls[0].init?.method).toBe("GET");
+    expect(calls[1].url).toBe("https://api.example.com/rspc/version");
+    expect(calls[2].url).toBe("https://api.example.com/rspc/space%20key");
+    expect(calls[3].url).toBe(
       `https://api.example.com/rspc/users.get?input=${encodeURIComponent('{"id":42}')}`,
     );
   });
@@ -137,7 +137,7 @@ describe("CLIENT-01: URL construction, methods, inputs, headers", () => {
     const mockFetch: FetchLike = async (input, init) => {
       const headers = new Headers(init?.headers);
       calls.push({
-        url: String(input),
+        url: input,
         method: init?.method,
         ct: headers.get("content-type"),
         body: init?.body,
@@ -720,10 +720,10 @@ describe("CLIENT-11 & Proxy hygiene", () => {
         transport: httpTransport({ url: "http://example.test/rspc" }),
       });
 
-      globalThis.fetch = (async () => jsonResponse({ type: "ok", data: "v1" })) as typeof fetch;
+      globalThis.fetch = async () => jsonResponse({ type: "ok", data: "v1" });
       expect(await client.version.query()).toBe("v1");
 
-      globalThis.fetch = (async () => jsonResponse({ type: "ok", data: "v2" })) as typeof fetch;
+      globalThis.fetch = async () => jsonResponse({ type: "ok", data: "v2" });
       expect(await client.version.query()).toBe("v2");
     } finally {
       globalThis.fetch = origFetch;
@@ -734,7 +734,7 @@ describe("CLIENT-11 & Proxy hygiene", () => {
     const seen: string[] = [];
     const client = testClient({
       fetch: async (url) => {
-        seen.push(String(url));
+        seen.push(url);
         return jsonResponse({ type: "ok", data: "ok" });
       },
     });
@@ -935,7 +935,9 @@ describe("Audit regressions: B2, I1–I8, and edge cases", () => {
 
     // I7: .call / .apply / .bind on detached procedure methods.
     const fn = clientB.users.get.query;
+    // oxlint-disable-next-line eslint/no-useless-call -- explicitly testing Proxy .call trap
     await fn.call(null, { id: 1 });
+    // oxlint-disable-next-line eslint/no-useless-call -- explicitly testing Proxy .apply trap
     await fn.apply(null, [{ id: 2 }]);
     const bound = fn.bind(null, { id: 3 });
     await bound();
@@ -948,6 +950,7 @@ describe("Audit regressions: B2, I1–I8, and edge cases", () => {
     ]);
 
     // Coercion & Object.prototype guardrails
+    // oxlint-disable-next-line typescript/no-base-to-string -- explicitly testing Proxy toString trap
     expect(String(clientB)).toContain("rspcClient");
     expect(JSON.stringify({ client: clientB })).toBe("{}");
     expect(() => (clientB.users as any).constructor()).toThrow(/Invalid rspc client call/);
@@ -958,7 +961,7 @@ describe("Audit regressions: B2, I1–I8, and edge cases", () => {
     const client = testClient({
       headers: { "Content-Type": "application/json", "X-Custom": "1" },
       fetch: async (_url, init) => {
-        const h = new Headers(init?.headers as HeadersInit);
+        const h = new Headers(init?.headers);
         seenGetCt = h.get("content-type");
         return jsonResponse({ type: "ok", data: "ok" });
       },
@@ -1003,7 +1006,7 @@ describe("Base URL query/fragment handling and headers abort races", () => {
   it("preserves base query strings, drops fragments, and keeps relative URLs (CLIENT-01)", async () => {
     const urls: string[] = [];
     const mockFetch: FetchLike = async (input) => {
-      urls.push(String(input));
+      urls.push(input);
       return jsonResponse({ type: "ok", data: "ok" });
     };
     const clientFor = (url: string) =>
@@ -1351,7 +1354,7 @@ describe("ContextHeader & RspcMiddlewareError (CTX-06, CTX-07, ENV-01)", () => {
       fetch: async () => jsonResponse({ type: "ok", data: "ok" }),
     });
 
-    function _typeChecks() {
+    function typeChecks() {
       // @ts-expect-error contextHeaders is required when router declares context header
       createClient<ContextProcedures>({ transport });
 
@@ -1364,15 +1367,19 @@ describe("ContextHeader & RspcMiddlewareError (CTX-06, CTX-07, ENV-01)", () => {
       const tenant = contextHeader("tenant", "org_1");
 
       // @ts-expect-error missing context on context-requiring procedure
-      client.profile.query(null);
-      // @ts-expect-error raw string rejected instead of ContextHeaderValue
-      client.profile.query(null, { context: { auth: "Bearer raw", tenant } });
-      // @ts-expect-error wrong key brand rejected
-      client.profile.query(null, { context: { auth: tenant, tenant: null } });
+      void client.profile.query(null);
+      void client.profile.query(null, {
+        // @ts-expect-error raw string rejected instead of ContextHeaderValue
+        context: { auth: "Bearer raw", tenant },
+      });
+      void client.profile.query(null, {
+        // @ts-expect-error wrong key brand rejected
+        context: { auth: tenant, tenant: null },
+      });
       // @ts-expect-error null rejected for required context key
-      client.profile.query(null, { context: { auth: null, tenant: null } });
+      void client.profile.query(null, { context: { auth: null, tenant: null } });
       // @ts-expect-error context rejected on procedure without context header
-      client.publicPing.query(null, { context: { auth } });
+      void client.publicPing.query(null, { context: { auth } });
 
       // @ts-expect-error iteration requires the same context as subscription
       client.feed.iterate();
@@ -1388,14 +1395,13 @@ describe("ContextHeader & RspcMiddlewareError (CTX-06, CTX-07, ENV-01)", () => {
         context: { auth },
         onError: (err) => {
           if (err.kind === "middleware") {
-            const _code: "Expired" | "Forbidden" = err.error.code;
-            void _code;
+            expectTypeOf(err.error.code).toEqualTypeOf<"Expired" | "Forbidden">();
           }
         },
       });
     }
 
-    expect(typeof _typeChecks).toBe("function");
+    expect(typeof typeChecks).toBe("function");
   });
 });
 
@@ -1805,9 +1811,9 @@ describe("typed write outcomes", () => {
       const client = testClient({
         fetch: async () => {
           if (!duringRead) return abort();
-          const response = jsonResponse("unused");
-          response.text = async () => abort();
-          return response;
+          const res = jsonResponse("unused");
+          res.text = async () => abort();
+          return res;
         },
       });
       const cancelled = await client.users.create.outcome(input, {
@@ -2040,7 +2046,7 @@ describe("generated operation manifest", () => {
       // @ts-expect-error input is the application type
       read.at(request);
       // @ts-expect-error the bound codec must preserve required context
-      read.query(1n);
+      void read.query(1n);
       createClient({
         transport,
         manifest,
@@ -2154,25 +2160,25 @@ describe("withContext", () => {
     function check(maybe: typeof auth | null, loading: typeof auth | undefined) {
       const partial = withContext(root, { auth });
       // @ts-expect-error nullable tenant still needs an explicit choice
-      partial.profile.query();
-      partial.profile.query(null, { context: { tenant: null } });
+      void partial.profile.query();
+      void partial.profile.query(null, { context: { tenant: null } });
       const view = withContext(partial, { auth: undefined, tenant });
-      view.profile.query();
+      void view.profile.query();
       view.feed.subscribe();
-      view.update.mutate({ name: "test" });
-      view.update.execute({ name: "test" }, { refresh: [view.withContext.at(null)] });
-      view.update.execute(
+      void view.update.mutate({ name: "test" });
+      void view.update.execute({ name: "test" }, { refresh: [view.withContext.at(null)] });
+      void view.update.execute(
         { name: "test" },
         // @ts-expect-error the server's update does not supply tenant
         { refresh: [view.profile.at(null)] },
       );
-      withContext(root, { auth: maybe })["feed.latest"].query();
+      void withContext(root, { auth: maybe })["feed.latest"].query();
       // @ts-expect-error nullable provider cannot satisfy required auth
       withContext(root, { auth: maybe }).feed.subscribe();
       // @ts-expect-error possibly undefined provider does not bind auth
       withContext(root, { auth: loading }).feed.subscribe();
       // @ts-expect-error undeclared context is not a valid override
-      view.withContext.query(null, { context: { tenant } });
+      void view.withContext.query(null, { context: { tenant } });
     }
     expect(typeof check).toBe("function");
   });

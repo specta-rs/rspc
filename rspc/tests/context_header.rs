@@ -903,8 +903,7 @@ fn generated_manifest_matches_serde_and_the_client_fixture() {
     invalid["children"][0]["value"]["count"] = 256.into();
     assert!(matches!(run(&invalid), Err(TestError::BadInput(_))));
 
-    let exporter = Typescript::default()
-        .header("// biome-ignore-all format: Rust checks this generated fixture byte for byte.");
+    let exporter = Typescript::default();
     let bindings = exporter.export_manifest(&manifest).unwrap();
     assert_eq!(
         bindings,

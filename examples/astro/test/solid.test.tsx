@@ -12,7 +12,7 @@ export const client = createClient<Procedures>({
 
 export const utils = createTanstackQueryUtils(client);
 
-function assert<T>(t: T) {}
+function assert<T>(_t: T) {}
 
 // client
 assert<Client<Procedures>>(client);
@@ -34,7 +34,7 @@ const {
   error: error3,
   data: data3,
 } = useMutation(() => utils.setMessage.mutationOptions());
-mutate({ input: "Hello!" });
+void mutate({ input: "Hello!" });
 assert<RspcError<AppError> | null>(error3);
 assert<string | undefined>(data3);
 
@@ -47,7 +47,7 @@ assert<SubscriptionStatus>(pings.status);
 // Provider
 const queryClient = new QueryClient();
 
-function WithProvider() {
+export function WithProvider() {
   return (
     <QueryClientProvider client={queryClient}>
       <h1>My App</h1>

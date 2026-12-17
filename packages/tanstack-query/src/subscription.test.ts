@@ -124,7 +124,9 @@ describe("subscription reconnect", () => {
       });
     const frame = (value: unknown) => async () => stream(`data: ${JSON.stringify(value)}\n\n`);
     const failure = (code: string) => frame({ type: "failure", code, message: "failed" });
-    const reject = (error: Error) => () => Promise.reject(error);
+    const reject = (error: Error) => async () => {
+      throw error;
+    };
     const reset = async () =>
       stream(
         new ReadableStream({
@@ -460,14 +462,17 @@ describe("types", () => {
     expectTypeOf<ReturnType<typeof use>["error"]>().toEqualTypeOf<
       RspcError<AppError> | undefined
     >();
-    () => useSubscription(utils.ticks, skipToken);
-    () => useSubscription(utils.ticks, { input: 1, reconnect: false });
-    // @ts-expect-error input must be a number
-    () => useSubscription(utils.ticks, { input: "nope" });
     const signal = AbortSignal.abort();
-    // @ts-expect-error the hooks close the stream themselves
-    () => useSubscription(utils.ticks, { input: 1, signal });
-    // @ts-expect-error only subscriptions are accepted
-    () => useSubscription(utils.version, {});
+    const checks = [
+      () => useSubscription(utils.ticks, skipToken),
+      () => useSubscription(utils.ticks, { input: 1, reconnect: false }),
+      // @ts-expect-error input must be a number
+      () => useSubscription(utils.ticks, { input: "nope" }),
+      // @ts-expect-error the hooks close the stream themselves
+      () => useSubscription(utils.ticks, { input: 1, signal }),
+      // @ts-expect-error only subscriptions are accepted
+      () => useSubscription(utils.version, {}),
+    ];
+    expect(checks).toHaveLength(5);
   });
 });

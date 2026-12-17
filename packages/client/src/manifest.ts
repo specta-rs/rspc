@@ -42,7 +42,7 @@ export type OperationDescriptor = {
 
 export function compileManifest(manifest: OperationManifest<Procedures>) {
   if (manifest.schemaVersion !== 1) {
-    throw new TypeError(`Unsupported rspc manifest version ${manifest.schemaVersion}`);
+    throw new TypeError(`Unsupported rspc manifest version ${String(manifest.schemaVersion)}`);
   }
   const operations = new Map<string, OperationDescriptor>();
   // HTTP must strip all declared header names, even on public operations.
@@ -59,9 +59,9 @@ export function compileManifest(manifest: OperationManifest<Procedures>) {
     if (op.context?.length) {
       procedureContext.push([
         op.path,
-        op.context.map(({ key, header, required }) => {
-          contextHeaders[key] = header;
-          return [key, required] as const;
+        op.context.map(({ key: contextKey, header, required }) => {
+          contextHeaders[contextKey] = header;
+          return [contextKey, required] as const;
         }),
       ]);
     }
@@ -77,7 +77,7 @@ export function compileManifest(manifest: OperationManifest<Procedures>) {
       }
     }
     if (op.kind === "mutation") {
-      if (op.invalidates === false) nonInvalidatingMutations.push(op.path);
+      if (!op.invalidates) nonInvalidatingMutations.push(op.path);
       else if (op.singleFlight) mutations.push(op.path);
     }
   }

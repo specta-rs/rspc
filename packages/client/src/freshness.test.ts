@@ -212,7 +212,7 @@ describe("freshness envelope decoding & httpTransport", () => {
         },
       ],
     });
-    const body = JSON.parse(seen[2]!.body!);
+    const body = JSON.parse(seen[2].body!);
     expect(body.refresh[0]).toEqual({
       path: ["todos", "list"],
       input: { cursor: null },

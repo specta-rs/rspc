@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 import { createClient, type FetchLike, httpTransport, type RspcError } from "@rspc/client";
@@ -76,7 +76,9 @@ function Inspector({
   ctx: RspcContext<PrimaryProcedures>;
   onInspect: (client: unknown, key: readonly unknown[]) => void;
 }) {
+  // oxlint-disable-next-line react/hooks -- test helper accepts a per-test context
   const client = ctx.useRspcClient();
+  // oxlint-disable-next-line react/hooks -- test helper accepts a per-test context
   const rspc = ctx.useRspc();
   const key = rspc.me.queryKey();
   onInspect(client, key);
@@ -84,6 +86,7 @@ function Inspector({
 }
 
 function UserBanner({ ctx }: { ctx: RspcContext<PrimaryProcedures> }) {
+  // oxlint-disable-next-line react/hooks -- test helper accepts a per-test context
   const rspc = ctx.useRspc();
   const { data } = useQuery(rspc.me.queryOptions());
   return <div>{data ? `user:${data.name}` : "loading"}</div>;
@@ -221,25 +224,27 @@ describe("@rspc/tanstack-query/react", () => {
     expect(secondaryKey).toEqual(["secondary", "health", { type: "query" }]);
   });
 
-  it("emits 'use client' once at line 1 of dist/react.{js,cjs} and keeps dist/index.{js,cjs} free of React", () => {
+  it("emits 'use client' once at line 1 of dist/react.js, keeps dist/index.js free of React, and omits CJS outputs", () => {
     const distDir = resolve(import.meta.dirname, "../dist");
-    for (const file of ["react.js", "react.cjs"]) {
-      const content = readFileSync(resolve(distDir, file), "utf8");
-      expect(content.startsWith('"use client";\n')).toBe(true);
-      expect(content.match(/use client/g)).toHaveLength(1);
-    }
-    for (const file of ["index.js", "index.cjs"]) {
-      const content = readFileSync(resolve(distDir, file), "utf8");
-      expect(content).not.toContain("use client");
-      expect(content).not.toMatch(/from\s+["']react["']|require\(["']react["']\)/);
-    }
+    const reactContent = readFileSync(resolve(distDir, "react.js"), "utf8");
+    expect(reactContent.startsWith('"use client";\n')).toBe(true);
+    expect(reactContent.match(/use client/g)).toHaveLength(1);
+
+    const indexContent = readFileSync(resolve(distDir, "index.js"), "utf8");
+    expect(indexContent).not.toContain("use client");
+    expect(indexContent).not.toMatch(/from\s+["']react["']|require\(["']react["']\)/);
+
+    expect(existsSync(resolve(distDir, "react.cjs"))).toBe(false);
+    expect(existsSync(resolve(distDir, "index.cjs"))).toBe(false);
   });
 });
 
 // Compile-time type checks for React context hooks + TanStack Query v5 hooks.
 function useContextTypeChecks() {
   const { useRspc, useRspcClient } = createRspcContext<PrimaryProcedures>();
+  // oxlint-disable-next-line react/hooks -- compile-time-only type assertion
   const rspc = useRspc();
+  // oxlint-disable-next-line react/hooks -- compile-time-only type assertion
   const client = useRspcClient();
 
   const q = useQuery(rspc.me.queryOptions());

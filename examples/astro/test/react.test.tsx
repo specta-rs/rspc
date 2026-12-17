@@ -11,7 +11,7 @@ export const client = createClient<Procedures>({
 
 export const utils = createTanstackQueryUtils(client);
 
-function assert<T>(t: T) {}
+function assert<T>(_t: T) {}
 
 // client
 assert<Client<Procedures>>(client);
@@ -40,7 +40,7 @@ assert<SubscriptionStatus>(pings.status);
 // Provider
 const queryClient = new QueryClient();
 
-function WithProvider() {
+export function WithProvider() {
   return (
     <QueryClientProvider client={queryClient}>
       <h1>My App</h1>

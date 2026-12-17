@@ -9,19 +9,13 @@
     "dist"
   ],
   "type": "module",
-  "main": "dist/index.cjs",
+  "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "exports": {
     "./package.json": "./package.json",
     ".": {
-      "import": {
-        "types": "./dist/index.d.ts",
-        "default": "./dist/index.js"
-      },
-      "require": {
-        "types": "./dist/index.d.cts",
-        "default": "./dist/index.cjs"
-      }
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
     }
   },
   "scripts": {
@@ -37,7 +31,7 @@
   "devDependencies": {
     "@tauri-apps/api": "^2.13.0",
     "tsdown": "^0.23.10",
-    "typescript": "^7.0.2",
+    "typescript": "^7.1.1-rc",
     "vitest": "^5.1.2"
   },
   "peerDependencies": {

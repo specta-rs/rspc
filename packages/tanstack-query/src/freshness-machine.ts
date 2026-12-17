@@ -310,7 +310,7 @@ function bumpEpochGen(proof: EpochProof, epochGen: number): EpochProof {
     ...proof,
     epochGen: nextGen,
     establishedByStartGen: nextGen,
-  } as EpochProof;
+  };
 }
 
 function unattachScope(
@@ -369,7 +369,7 @@ function appendRing(
 function addGapRange(existing: readonly SeqRange[], range: SeqRange): readonly SeqRange[] {
   if (range.from >= range.to) return existing;
   const merged: SeqRange[] = [];
-  for (const cur of [...existing, range].sort((a, b) => a.from - b.from || a.to - b.to)) {
+  for (const cur of [...existing, range].toSorted((a, b) => a.from - b.from || a.to - b.to)) {
     const prev = merged[merged.length - 1];
     if (prev && cur.from <= prev.to) {
       merged[merged.length - 1] = {
@@ -957,7 +957,7 @@ export function reduceScope(
  */
 export function computeReconnectAfter(
   phase: ScopePhase | undefined,
-  cachedMinSeq?: number | undefined,
+  cachedMinSeq?: number,
 ): string | undefined {
   if (!phase) return undefined;
   if (phase.kind === "attached") {

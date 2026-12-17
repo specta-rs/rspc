@@ -29,21 +29,21 @@ const utils = createTanstackQueryUtils(client);
 // Types come straight from the utils, no need to reach into `Procedures`.
 type Version = inferOutput<typeof utils.newstuff>;
 
+const label = (v: Version | undefined) => v ?? "loading";
+
 function Example() {
-  const queryClient = useQueryClient();
+  const qc = useQueryClient();
   const version = useQuery(() => utils.newstuff.queryOptions());
   const echo = useQuery(() => utils.sendMsg.queryOptions({ input: "Hello From SolidJS!" }));
   const setMessage = useMutation(() => ({
     ...utils.setMessage.mutationOptions(),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: utils.sendMsg.pathKey() }),
+    onSuccess: () => qc.invalidateQueries({ queryKey: utils.sendMsg.pathKey() }),
   }));
 
   const [listening, setListening] = createSignal(true);
   const pings = createSubscription(utils.pings, () =>
     listening() ? { input: 10, onData: (i) => console.log("ping", i) } : skipToken,
   );
-
-  const label = (v: Version | undefined) => v ?? "loading";
 
   return (
     <div style="background-color: rgba(255, 105, 97, .5);">

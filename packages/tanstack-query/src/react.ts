@@ -69,7 +69,6 @@ export function createRspcContext<P extends Procedures, B = unknown>(): RspcCont
   const Context = createContext<InternalRspcContextValue<P, B> | null>(null);
   Context.displayName = "RspcContext";
 
-  // biome-ignore lint/correctness/noComponentHookFactories: createRspcContext is a module-level context factory called once per router.
   function RspcProvider({
     client,
     baseKey,
@@ -78,12 +77,13 @@ export function createRspcContext<P extends Procedures, B = unknown>(): RspcCont
   }: RspcProviderProps<P, B>): ReactElement {
     const baseKeyHash = baseKey !== undefined ? hashKey(baseKey) : undefined;
     const policyKey = typeof singleFlight === "object" ? hashKey([singleFlight]) : singleFlight;
-    // biome-ignore lint/correctness/useExhaustiveDependencies: compare inline keys and read limits by value.
     const value = useMemo<InternalRspcContextValue<P, B>>(
       () => ({
         client,
+        // oxlint-disable-next-line react/memo-dependencies -- baseKey and singleFlight are compared by value hash
         utils: createTanstackQueryUtils(client, { baseKey, singleFlight }),
       }),
+      // oxlint-disable-next-line react-hooks/exhaustive-deps -- baseKey and singleFlight are compared by value hash
       [client, baseKeyHash, policyKey],
     );
 
@@ -91,7 +91,6 @@ export function createRspcContext<P extends Procedures, B = unknown>(): RspcCont
   }
   RspcProvider.displayName = "RspcProvider";
 
-  // biome-ignore lint/correctness/noComponentHookFactories: createRspcContext is a module-level context factory called once per router.
   function useRspc(): TanstackQueryUtils<P, B> {
     const ctx = useContext(Context);
     if (ctx === null) {
@@ -102,7 +101,6 @@ export function createRspcContext<P extends Procedures, B = unknown>(): RspcCont
     return ctx.utils;
   }
 
-  // biome-ignore lint/correctness/noComponentHookFactories: createRspcContext is a module-level context factory called once per router.
   function useRspcClient(): Client<P, B> {
     const ctx = useContext(Context);
     if (ctx === null) {
@@ -162,6 +160,7 @@ export function useSubscription<P extends Procedure, B = unknown>(
   // `hash` and `client` identify the stream; everything else is read through `latest`.
   useEffect(() => {
     if (hash === null) {
+      // oxlint-disable-next-line react/set-state-in-effect -- clear cached stream state on skipToken so resuming the same hash starts fresh
       setStored({ hash: null, client, state: IDLE_STATE });
       return;
     }

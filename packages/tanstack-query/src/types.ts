@@ -82,8 +82,7 @@ type MutationVariables<P extends Procedure, B = unknown> =
   ContextField<P, B> extends { context: unknown }
     ? MutationFields<P, B>
     : IsOptionalInput<P["input"]> extends true
-      ? // biome-ignore lint/suspicious/noConfusingVoidType: TanStack Query requires void for zero-argument mutate().
-        MutationFields<P, B> | void
+      ? MutationFields<P, B> | void
       : MutationFields<P, B>;
 
 type ProcMiddlewareError<P extends Procedure> = inferProcedureMiddlewareError<P>;

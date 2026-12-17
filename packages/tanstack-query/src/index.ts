@@ -102,7 +102,7 @@ const UTIL_METHODS = new Set<string>(METHOD_NAMES);
 
 type CallFields = {
   input?: unknown;
-  context?: Record<string, ContextHeaderValue<string> | null> | undefined;
+  context?: Record<string, ContextHeaderValue | null> | undefined;
 };
 
 type BuilderOptions = CallFields & {
@@ -162,6 +162,17 @@ function hasOverrides({ method, headers }: RspcCallOptions) {
   return method !== undefined || (headers && Object.keys(headers).length > 0);
 }
 
+function includesPath(paths: readonly (readonly string[])[] | undefined, path: readonly string[]) {
+  return !!paths?.some(
+    (parts) => parts.length === path.length && parts.every((part, i) => part === path[i]),
+  );
+}
+
+function createProxyTarget() {
+  // Fresh target per proxy avoids shared module-level mutable state.
+  return () => {};
+}
+
 /**
  * Create framework-agnostic TanStack Query v5 option builders (`queryOptions`,
  * `infiniteQueryOptions`, `mutationOptions`, `streamedQueryOptions`, `queryKey`,
@@ -186,10 +197,6 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
     timeoutMs !== undefined ||
     maxInfinitePages !== undefined;
   const manifest = enabled && singleFlightEnabled(limits) ? runtime.singleFlight : undefined;
-  const includes = (paths: readonly (readonly string[])[] | undefined, path: readonly string[]) =>
-    !!paths?.some(
-      (parts) => parts.length === path.length && parts.every((part, i) => part === path[i]),
-    );
   const freshnessQueryOf = (path: readonly string[]) =>
     runtime.freshness?.queries.find(
       (q) => q.path.length === path.length && q.path.every((part, i) => part === path[i]),
@@ -260,7 +267,7 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
     const refresh =
       (kind === "query" || (kind === "infinite" && freshnessMeta?.paginated === true)) &&
       singleFlight !== false &&
-      includes(manifest?.queries, path) &&
+      includesPath(manifest?.queries, path) &&
       !hasOverrides(call);
     return {
       queryKey,
@@ -286,8 +293,7 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
   }
 
   function createProxy(path: readonly string[]): unknown {
-    // Fresh target per proxy avoids shared module-level mutable state.
-    const target = () => {};
+    const target = createProxyTarget();
 
     return new Proxy(target, {
       get(_, key) {
@@ -430,9 +436,11 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
           headers: copyHeaders(headers),
         };
         const mode =
-          singleFlight !== false && includes(manifest?.mutations, path) && !hasOverrides(rspcOpts)
+          singleFlight !== false &&
+          includesPath(manifest?.mutations, path) &&
+          !hasOverrides(rspcOpts)
             ? limits
-            : includes(runtime.singleFlight?.nonInvalidatingMutations, path)
+            : includesPath(runtime.singleFlight?.nonInvalidatingMutations, path)
               ? "nonInvalidating"
               : "invalidate";
         return {
@@ -479,8 +487,13 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
             queryFn: arg,
           };
         }
-        const { queryKey, request, call, rest: options } = prepareRead(path, "streamed", opts);
-        const { refetchMode, reducer, initialValue, ...rest } = options;
+        const {
+          queryKey,
+          request,
+          call,
+          rest: streamOptions,
+        } = prepareRead(path, "streamed", opts);
+        const { refetchMode, reducer, initialValue, ...rest } = streamOptions;
         const streamFn = ({ signal }: QueryFunctionContext) =>
           runtime.iterate(request.path, request.input, { ...call, signal });
         const params = { streamFn, refetchMode };

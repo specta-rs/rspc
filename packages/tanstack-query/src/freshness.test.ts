@@ -142,7 +142,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
     resolveSlow(freshOk({ id: 1, done: false }, "e1:1", ["Todo/Id/1"], "stale-1"));
 
     expect(await slow).toEqual({ id: 1, done: true });
-    expect(seen.every((v) => (v as { done: boolean }).done === true)).toBe(true);
+    expect(seen.every((v) => (v as { done: boolean }).done)).toBe(true);
     expect(qc.getQueryData(qOpts.queryKey)).toEqual({ id: 1, done: true });
     stop();
   });
@@ -781,7 +781,9 @@ describe("@rspc/tanstack-query freshness engine", () => {
     emit({ type: "ready", scope: "s1", rev: "e1:0" });
 
     const infOpts = listOptsFor(utils);
-    const fetchRejected = expect(qc.fetchInfiniteQuery({ ...infOpts, pages: 2 })).rejects.toThrow();
+    const fetchRejected = (async () => {
+      await expect(qc.fetchInfiniteQuery({ ...infOpts, pages: 2 })).rejects.toThrow();
+    })();
     await tick(15);
 
     emit({

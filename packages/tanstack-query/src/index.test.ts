@@ -816,7 +816,7 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
     });
     input.ids.push(2);
     context.auth = contextHeader("auth", "bob");
-    headers[0]![1] = "editor";
+    headers[0][1] = "editor";
     expect(options.queryKey.at(-1)).toEqual({
       type: "streamed",
       input: { ids: [1] },
@@ -825,7 +825,7 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
     });
     const cache = freshCache();
     expect(await cache.fetchQuery(options)).toBe(3);
-    const init = fetch.mock.calls[0]![1]!;
+    const init = fetch.mock.calls[0][1]!;
     expect(JSON.parse(String(init.body))).toEqual({ input: { ids: [1] } });
     expect(init.headers?.get("authorization")).toBe("alice");
     expect(init.headers?.get("x-role")).toBe("reader");
@@ -885,7 +885,9 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
       await vi.waitFor(() => expect(mutation.isPaused.value).toBe(true));
       current.value = options();
       await nextTick();
-      const check = expect(pending).rejects.toThrow("original rspc client");
+      const check = (async () => {
+        await expect(pending).rejects.toThrow("original rspc client");
+      })();
       onlineManager.setOnline(true);
       await Promise.all([cache.resumePausedMutations(), check]);
       expect(fetch).toHaveBeenCalledOnce();
@@ -919,10 +921,13 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
         hydrate(restored, JSON.parse(JSON.stringify(dehydrate(cache))));
         observer.setOptions(options);
         onlineManager.setOnline(true);
-        const check =
-          change === "same"
-            ? expect(pending).resolves.toBe(true)
-            : expect(pending).rejects.toThrow("original rspc client");
+        const check = (async () => {
+          if (change === "same") {
+            await expect(pending).resolves.toBe(true);
+          } else {
+            await expect(pending).rejects.toThrow("original rspc client");
+          }
+        })();
         await Promise.all([cache.resumePausedMutations(), restored.resumePausedMutations(), check]);
         expect(restored.getMutationCache().getAll()[0]?.state.error).toMatchObject({
           kind: "transport",
@@ -945,7 +950,7 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
     });
 
     const mockFetch: FetchLike = async (input, init) => {
-      const url = String(input);
+      const url = input;
       const headers = new Headers(init?.headers);
       const auth = headers.get("authorization");
       const tenant = headers.get("x-tenant-id");
@@ -1227,7 +1232,7 @@ describe("server-directed invalidation", () => {
     return async () => jsonResponse({ type: "ok", data, invalidations });
   }
 
-  async function checkInvalidation(
+  async function runInvalidation(
     cache: QueryClient,
     stale: (readonly unknown[])[],
     fresh: (readonly unknown[])[],
@@ -1235,8 +1240,10 @@ describe("server-directed invalidation", () => {
   ) {
     for (const key of [...stale, ...fresh]) cache.setQueryData(key, "seed");
     await mutate();
-    for (const key of stale) expect(cache.getQueryState(key)?.isInvalidated).toBe(true);
-    for (const key of fresh) expect(cache.getQueryState(key)?.isInvalidated).toBe(false);
+    return {
+      staleInvalidated: stale.map((key) => cache.getQueryState(key)?.isInvalidated),
+      freshInvalidated: fresh.map((key) => cache.getQueryState(key)?.isInvalidated),
+    };
   }
 
   it("distinguishes unit, exact and whole-query inputs, base keys and stream kinds", async () => {
@@ -1267,9 +1274,11 @@ describe("server-directed invalidation", () => {
       createTanstackQueryUtils(client).users.list.queryKey({ input: list }),
       ["test", 1, "users", "list", "descendant", { type: "query" }],
     ];
-    await checkInvalidation(cache, stale, fresh, () =>
+    const { staleInvalidated, freshInvalidated } = await runInvalidation(cache, stale, fresh, () =>
       new MutationObserver(cache, rspc.users.reset.mutationOptions()).mutate(undefined),
     );
+    expect(staleInvalidated).toEqual(stale.map(() => true));
+    expect(freshInvalidated).toEqual(fresh.map(() => false));
   });
 
   it("matches public and same-user queries and skips missing or different identities", async () => {
@@ -1300,11 +1309,13 @@ describe("server-directed invalidation", () => {
         context: { auth, tenant: contextHeader("tenant", "org_1") },
       }),
     ];
-    await checkInvalidation(cache, stale, fresh, () =>
+    const { staleInvalidated, freshInvalidated } = await runInvalidation(cache, stale, fresh, () =>
       new MutationObserver(cache, rspc.ctx.ping.mutationOptions()).mutate({
         context: { auth },
       }),
     );
+    expect(staleInvalidated).toEqual(stale.map(() => true));
+    expect(freshInvalidated).toEqual(fresh.map(() => false));
   });
 });
 
@@ -1384,7 +1395,7 @@ describe("single-flight cache reconciliation", () => {
       try {
         const pending = write();
         await vi.waitFor(() => expect(writes).toHaveLength(1), { interval: 1 });
-        expect(writes[0]!.body).toEqual(
+        expect(writes[0].body).toEqual(
           inline
             ? {
                 input: null,
@@ -1393,7 +1404,7 @@ describe("single-flight cache reconciliation", () => {
               }
             : { input: null },
         );
-        writes[0]!.finish(reply("inline"));
+        writes[0].finish(reply("inline"));
         await pending;
         expect(writes).toHaveLength(1);
         expect(cache.getQueryData(key)).toBe(inline ? "inline" : "refetch-1");
@@ -1412,8 +1423,8 @@ describe("single-flight cache reconciliation", () => {
         await vi.waitFor(() => expect(writes).toHaveLength(1));
         const two = first ? write() : subscribe();
         await vi.waitFor(() => expect(writes).toHaveLength(2));
-        const save = writes[first ? 1 : 0]!;
-        const other = writes[first ? 0 : 1]!;
+        const save = writes[first ? 1 : 0];
+        const other = writes[first ? 0 : 1];
         expect(other.body.refresh).toBeUndefined();
         expect(save.body.refresh).toEqual([{ path: ["version"], input: null }]);
         other.finish(jsonResponse({ type: "ok", data: true }));
@@ -1432,7 +1443,7 @@ describe("single-flight cache reconciliation", () => {
     try {
       const other = subscribe();
       await vi.waitFor(() => expect(writes).toHaveLength(1));
-      writes[0]!.finish(reply("unrequested"));
+      writes[0].finish(reply("unrequested"));
       await other;
       expect(cache.getQueryData(key)).toBe("refetch-1");
     } finally {
@@ -2314,7 +2325,7 @@ describe("bound context", () => {
       const pending = write();
       await vi.waitFor(() => expect(writes).toHaveLength(1));
       expect(writes[0]?.refresh).toEqual([{ path: ["ctx", "feed"], input }]);
-      writes[0]!.resolve(reply());
+      writes[0].resolve(reply());
       await pending;
       expect(cache.getQueryData(query.queryKey)).toBe("inline");
       const first = write();
@@ -2323,15 +2334,15 @@ describe("bound context", () => {
       const second = write();
       await vi.waitFor(() => expect(writes).toHaveLength(3));
       expect(writes[2]?.refresh).toBeUndefined();
-      writes[2]!.resolve(jsonResponse({ type: "ok", data: "saved" }));
+      writes[2].resolve(jsonResponse({ type: "ok", data: "saved" }));
       await second;
-      writes[1]!.resolve(reply());
+      writes[1].resolve(reply());
       await first;
       expect(cache.getQueryData(query.queryKey)).toBe("refetched");
       const other = write(contextHeader("auth", "alice"));
       await vi.waitFor(() => expect(writes).toHaveLength(4));
       expect(writes[3]?.refresh).toBeUndefined();
-      writes[3]!.resolve(jsonResponse({ type: "ok", data: "saved" }));
+      writes[3].resolve(jsonResponse({ type: "ok", data: "saved" }));
       await other;
     } finally {
       stop();
@@ -2347,10 +2358,10 @@ describe("bound context", () => {
         sent.push(new Headers(init?.headers).get("authorization")!);
         return jsonResponse({ type: "ok", data: "saved" });
       });
-      const options = (id: string, token: string) =>
+      const options = (userId: string, token: string) =>
         createTanstackQueryUtils(
           withContext(client, {
-            auth: contextHeader("auth", { id, value: () => token }),
+            auth: contextHeader("auth", { id: userId, value: () => token }),
           }),
         ).ctx.update.mutationOptions<undefined>();
       const original = options("alice", "original");
@@ -2369,10 +2380,13 @@ describe("bound context", () => {
         observer.setOptions(next);
         // Different IDs detach the observer. Equal IDs replace the function,
         // so the original marker must still reject the new provider.
-        const check =
-          id === "alice"
-            ? expect(pending).rejects.toThrow("original rspc client")
-            : expect(pending).resolves.toBe("saved");
+        const check = (async () => {
+          if (id === "alice") {
+            await expect(pending).rejects.toThrow("original rspc client");
+          } else {
+            await expect(pending).resolves.toBe("saved");
+          }
+        })();
         onlineManager.setOnline(true);
         await Promise.all([check, cache.resumePausedMutations(), restored.resumePausedMutations()]);
         expect(restored.getMutationCache().getAll()[0]?.state.error).toMatchObject({

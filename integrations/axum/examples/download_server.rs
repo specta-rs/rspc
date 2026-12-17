@@ -71,9 +71,6 @@ fn generated_bindings_match_route() -> Result<(), Box<dyn std::error::Error>> {
     let source = rspc_axum::FileBindings::default()
         .download("photo", &photo())
         .export()?;
-    let source = format!(
-        "// biome-ignore-all format: Rust checks this generated fixture byte for byte.\n{source}"
-    );
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../packages/client/test/download.ts"

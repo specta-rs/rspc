@@ -162,12 +162,15 @@ export function runSubscription(
         update({ status: "error", error });
         call(getOptions().onError, error);
       }
-      const { reconnect } = getOptions();
-      if (reconnect === false || disposed) return;
-      const delay = call(reconnect ?? defaultReconnect, attempt++, error);
+      const { reconnect: latestReconnect } = getOptions();
+      if (latestReconnect === false || disposed) return;
+      const delay = call(latestReconnect ?? defaultReconnect, attempt++, error);
       if (disposed || typeof delay !== "number") return;
       if (!Number.isFinite(delay) || delay < 0) return;
-      timer = setTimeout(() => connect(reconnect !== undefined), Math.min(delay, 2_147_483_647));
+      timer = setTimeout(
+        () => connect(latestReconnect !== undefined),
+        Math.min(delay, 2_147_483_647),
+      );
     }
     const current = procedure.subscribe({
       ...options,
