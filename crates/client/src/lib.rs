@@ -18,7 +18,7 @@
 
 use std::{borrow::Cow, marker::PhantomData};
 
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 /// TODO
 #[derive(Debug, Clone)]

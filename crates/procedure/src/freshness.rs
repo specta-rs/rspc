@@ -12,13 +12,13 @@ use std::{
     fmt,
     future::Future,
     num::{
-        NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize, NonZeroU128,
-        NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU8, NonZeroUsize,
+        NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI128, NonZeroIsize, NonZeroU8,
+        NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize,
     },
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -1287,10 +1287,12 @@ mod tests {
             }),
         );
         log.record_sync("org:fault", vec!["T/1".into()], vec![]);
-        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            log.record_sync("org:fault", vec!["T/2".into()], vec![]);
-        }))
-        .is_err());
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                log.record_sync("org:fault", vec!["T/2".into()], vec![]);
+            }))
+            .is_err()
+        );
         for i in 3..=10 {
             log.record_sync("org:fault", vec![format!("T/{i}")], vec![]);
         }

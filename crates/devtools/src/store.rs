@@ -7,7 +7,7 @@ use rspc_procedure::{CallEvent, CallObserver, CallOutcome};
 use serde_json::Value;
 
 use crate::types::{
-    kind_str, DevtoolsSchema, ProcedureStats, SourceLocation, TraceEntry, TraceFilter,
+    DevtoolsSchema, ProcedureStats, SourceLocation, TraceEntry, TraceFilter, kind_str,
 };
 
 /// Default number of recent procedure calls retained in the devtools trace ring buffer.

@@ -19,9 +19,11 @@ fn unary_requires_one_item_and_only_commits_hints_on_success() {
         let mut encoder = Encoder::unary(None, Some(hints));
         let mut value = 1;
         if count > 0 {
-            assert!(encoder
-                .on_next(Some(Ok(DynOutput::new_serialize(&mut value))))
-                .is_none());
+            assert!(
+                encoder
+                    .on_next(Some(Ok(DynOutput::new_serialize(&mut value))))
+                    .is_none()
+            );
         }
         let frame = encoder
             .on_next((count == 2).then(|| Ok(DynOutput::new_serialize(&mut value))))

@@ -1,8 +1,8 @@
 use std::{fmt, future::Future, marker::PhantomData, time::Duration};
 
 use crate::{
-    middleware::{CallHandler, IntoMiddleware, LayerMeta},
     Failure, Procedure,
+    middleware::{CallHandler, IntoMiddleware, LayerMeta},
 };
 
 use super::{ErasedProcedure, ProcedureKind, ProcedureMeta, ResolverOutput};

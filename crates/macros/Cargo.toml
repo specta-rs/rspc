@@ -3,7 +3,7 @@ name = "rspc-macros"
 description = "Procedural macros for rspc"
 version = "0.5.0-alpha.0"
 authors = ["Oscar Beaumont <oscar@otbeaumont.me>"]
-edition = "2021"
+edition = "2024"
 license = "MIT"
 repository = "https://github.com/specta-rs/rspc"
 

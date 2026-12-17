@@ -30,10 +30,10 @@ mod state;
 mod stream;
 
 pub use context_header::{
+    ContextHeaderFailure, ContextHeaderParseError, ContextHeaderParser, ContextHeaderSpec,
+    HeaderLookup, HeaderLookupResult, ParsedContextHeaders, RegisteredContextHeader,
     is_reserved_header_name, is_valid_context_key, is_valid_field_value, is_valid_header_name,
-    parse_context_headers, ContextHeaderFailure, ContextHeaderParseError, ContextHeaderParser,
-    ContextHeaderSpec, HeaderLookup, HeaderLookupResult, ParsedContextHeaders,
-    RegisteredContextHeader,
+    parse_context_headers,
 };
 pub use dyn_input::DynInput;
 pub use dyn_output::DynOutput;

@@ -30,7 +30,7 @@ use rspc_procedure::{
 };
 
 pub use schema::{build_schema, procedure_schema_bundle};
-pub use store::{DevtoolsConfig, DevtoolsStore, DEFAULT_TRACE_CAPACITY};
+pub use store::{DEFAULT_TRACE_CAPACITY, DevtoolsConfig, DevtoolsStore};
 pub use types::{
     ContextHeaderMetadata, DevtoolsSchema, PolicyMetadata, ProcedureSchema, ProcedureStats,
     SourceLocation, TraceEntry, TraceFilter,

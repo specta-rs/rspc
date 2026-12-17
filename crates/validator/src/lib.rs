@@ -9,17 +9,17 @@
 use std::fmt;
 
 use rspc::middleware::{Layer, Transform};
-use serde::{ser::SerializeStruct, Serialize};
+use serde::{Serialize, ser::SerializeStruct};
 use specta::{
-    datatype::{DataType, Field, List, Map, Primitive, Struct},
     Type, Types,
+    datatype::{DataType, Field, List, Map, Primitive, Struct},
 };
 use specta_typescript::Any;
 use validator::{Validate, ValidationErrors};
 
 /// Reject invalid inputs with a typed middleware error.
-pub fn validate<TCtx, TInput, TResult>(
-) -> Transform<TCtx, TInput, TResult, TCtx, TInput, TResult, RspcValidatorError>
+pub fn validate<TCtx, TInput, TResult>()
+-> Transform<TCtx, TInput, TResult, TCtx, TInput, TResult, RspcValidatorError>
 where
     TCtx: Send + 'static,
     TInput: Validate + Send + 'static,

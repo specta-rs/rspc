@@ -12,12 +12,12 @@ use std::{
 
 use rspc::{Procedure, ProcedureError, ResolverError, Router, TestCaller};
 use rspc_devtools::{
-    procedure_schema_bundle, Devtools, DevtoolsSchema, ProcedureStats, TraceEntry, TraceFilter,
-    DEVTOOLS_PROCEDURE_KEY, DEVTOOLS_SCHEMA_KEY, DEVTOOLS_STATS_KEY, DEVTOOLS_TRACES_KEY,
+    DEVTOOLS_PROCEDURE_KEY, DEVTOOLS_SCHEMA_KEY, DEVTOOLS_STATS_KEY, DEVTOOLS_TRACES_KEY, Devtools,
+    DevtoolsSchema, ProcedureStats, TraceEntry, TraceFilter, procedure_schema_bundle,
 };
 use rspc_procedure::{CallEvent, CallOutcome, ProcedureKind};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use specta::Type;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -414,12 +414,14 @@ fn trace_store_redacts_secrets_enforces_ring_buffer_computes_percentiles_and_fil
         handle.traces(&TraceFilter::default())[0].outcome,
         "refresh_skipped"
     );
-    assert!(handle
-        .traces(&TraceFilter {
-            errors_only: Some(true),
-            ..Default::default()
-        })
-        .is_empty());
+    assert!(
+        handle
+            .traces(&TraceFilter {
+                errors_only: Some(true),
+                ..Default::default()
+            })
+            .is_empty()
+    );
     assert!(handle.stats().is_empty());
 
     // Record 5 calls into capacity-4 ring buffer (trace 1 will be evicted).
@@ -517,12 +519,14 @@ fn trace_store_redacts_secrets_enforces_ring_buffer_computes_percentiles_and_fil
     assert!(t3_str.contains("REDACTED"));
 
     // Source location attached to trace 5.
-    assert!(all[0]
-        .source
-        .as_ref()
-        .unwrap()
-        .file
-        .ends_with("devtools.rs"));
+    assert!(
+        all[0]
+            .source
+            .as_ref()
+            .unwrap()
+            .file
+            .ends_with("devtools.rs")
+    );
 
     // Filters: trace_id, key_prefix, outcome, errors_only, min_duration_ms (including exact boundary), limit.
     let by_id = handle.traces(&TraceFilter {
@@ -839,14 +843,18 @@ mod axum_integration {
         assert_eq!(entry["key"], "boom");
         assert_eq!(entry["outcome"], "internal");
         assert_eq!(entry["http_status"], 500);
-        assert!(entry["internal_error"]
-            .as_str()
-            .unwrap()
-            .contains("SECRET_DB_CRASH"));
-        assert!(entry["source"]["file"]
-            .as_str()
-            .unwrap()
-            .ends_with("devtools.rs"));
+        assert!(
+            entry["internal_error"]
+                .as_str()
+                .unwrap()
+                .contains("SECRET_DB_CRASH")
+        );
+        assert!(
+            entry["source"]["file"]
+                .as_str()
+                .unwrap()
+                .ends_with("devtools.rs")
+        );
 
         // 4. Query `~rspc.devtools.traces` by `login_trace_id` -> password & token are REDACTED!
         let login_filter = format!(r#"{{"trace_id":{login_trace_id}}}"#);
@@ -908,7 +916,7 @@ mod axum_integration {
 
 #[test]
 fn devtools_schema_exposes_context_header_and_middleware_error_schema() {
-    use rspc::{middleware::Layer, ContextHeader, ContextHeaderError};
+    use rspc::{ContextHeader, ContextHeaderError, middleware::Layer};
 
     struct AuthHeader(String);
     impl ContextHeader for AuthHeader {

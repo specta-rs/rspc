@@ -6,46 +6,46 @@ use std::{
     panic::AssertUnwindSafe,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::{Duration, Instant},
 };
 
 use axum::{
+    Router,
     body::Body,
     extract::{Request, State},
-    http::{header, HeaderName, HeaderValue, Method, Response, StatusCode},
+    http::{HeaderName, HeaderValue, Method, Response, StatusCode, header},
     response::{
-        sse::{Event, KeepAlive},
         IntoResponse, Sse,
+        sse::{Event, KeepAlive},
     },
     routing::any,
-    Router,
 };
 use futures_core::Stream;
-use futures_util::{stream::FuturesUnordered, FutureExt, StreamExt};
+use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use http_body_util::BodyExt;
 use rspc_http::{
+    HeadDecision, HeaderMapLookup, InfinitePageRefresh, JSON_PRIVATE_CACHE_CONTROL, SseFramer,
     apply_context_headers, apply_sse_headers, context_header_error_response, evaluate_head,
     extract_validator_etag, format_panic, frame_response, internal_error_response,
     lookup_procedure, lookup_procedure_with_key, matching_candidates_with_freshness,
-    normalize_prefix, unavailable_response, HeadDecision, HeaderMapLookup, InfinitePageRefresh,
-    SseFramer, JSON_PRIVATE_CACHE_CONTROL,
+    normalize_prefix, unavailable_response,
 };
 use rspc_procedure::{
-    freshness::{
-        compute_etag, normalize_and_collapse_tags, ChangeEvent, QueryFreshness, Revision,
-        DEFAULT_MAX_TAGS,
-    },
     CallEvent, CallObserver, CallOutcome, ConcurrencyLimiter, ContextHeaderFailure,
     ParsedContextHeaders, Procedure, ProcedureKind, ProcedureStream, Procedures,
+    freshness::{
+        ChangeEvent, DEFAULT_MAX_TAGS, QueryFreshness, Revision, compute_etag,
+        normalize_and_collapse_tags,
+    },
 };
 use rspc_protocol::Frame;
-use tokio::sync::{oneshot, watch, Notify};
+use tokio::sync::{Notify, oneshot, watch};
 
-use crate::{extractors::TCtxFunc, response_meta::PendingResponse, ResponseMeta};
+use crate::{ResponseMeta, extractors::TCtxFunc, response_meta::PendingResponse};
 
 pub use rspc_http::{
     DEFAULT_BODY_LIMIT, DEFAULT_KEEP_ALIVE, DEFAULT_MAX_CONCURRENT_MUTATIONS,
@@ -293,11 +293,9 @@ fn attach_trace_id(
     trace_id: Option<u64>,
     expose: bool,
 ) -> Response<Body> {
-    if expose {
-        if let Some(id) = trace_id {
-            resp.headers_mut()
-                .insert(TRACE_ID_HEADER, HeaderValue::from(id));
-        }
+    if expose && let Some(id) = trace_id {
+        resp.headers_mut()
+            .insert(TRACE_ID_HEADER, HeaderValue::from(id));
     }
     resp
 }
@@ -814,10 +812,10 @@ where
                         return reject_body(reader.fail_io());
                     }
                 };
-                if let Ok(data) = frame.into_data() {
-                    if let Err(resp) = reader.push(&data) {
-                        return reject_body(resp);
-                    }
+                if let Ok(data) = frame.into_data()
+                    && let Err(resp) = reader.push(&data)
+                {
+                    return reject_body(resp);
                 }
             }
             let post = match reader.finish() {
@@ -1113,17 +1111,14 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
                                             RefreshOutcome::InfiniteFailed("inconsistent-scope"),
                                         );
                                     }
-                                    if let (Some(ref exp_ep), Some(ref cur_ep)) =
+                                    if let (Some(exp_ep), Some(cur_ep)) =
                                         (&composite_epoch, &page_epoch)
+                                        && exp_ep != cur_ep
                                     {
-                                        if exp_ep != cur_ep {
-                                            return (
-                                                candidate.index,
-                                                RefreshOutcome::InfiniteFailed(
-                                                    "inconsistent-epoch",
-                                                ),
-                                            );
-                                        }
+                                        return (
+                                            candidate.index,
+                                            RefreshOutcome::InfiniteFailed("inconsistent-epoch"),
+                                        );
                                     }
                                     combined.max_age_ms = combined
                                         .max_age_ms
@@ -1252,10 +1247,10 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
     };
     // Mark pending observers before dropping their futures. A disconnected
     // request drops this scope earlier and remains a genuine cancellation.
-    if !config.shutdown.is_shutting_down() {
-        if let Some(flag) = exhausted {
-            flag.store(true, Ordering::Relaxed);
-        }
+    if !config.shutdown.is_shutting_down()
+        && let Some(flag) = exhausted
+    {
+        flag.store(true, Ordering::Relaxed);
     }
     refresh_diagnostic(trace_id, None, reason);
 }
@@ -1326,14 +1321,14 @@ where
         Ok(parsed) => parsed,
         Err(failure) => {
             let (mut resp, mut log_err) = context_header_error_response(failure);
-            if let Some(limit) = effective_response_limit {
-                if resp.body().len() > limit {
-                    log_err = Some(format!(
-                            "context header error response ({} bytes) exceeded response limit ({limit} bytes)",
-                            resp.body().len()
-                        ));
-                    resp = internal_error_response();
-                }
+            if let Some(limit) = effective_response_limit
+                && resp.body().len() > limit
+            {
+                log_err = Some(format!(
+                    "context header error response ({} bytes) exceeded response limit ({limit} bytes)",
+                    resp.body().len()
+                ));
+                resp = internal_error_response();
             }
             if let Some(msg) = &log_err {
                 tracing::error!("{msg}");
@@ -1382,12 +1377,12 @@ where
             let mut ctx = build_context()
                 .await
                 .map_err(|()| Frame::internal("context construction failed"))?;
-            if refresh_limit.is_none() {
-                if let Some(install) = &config.response_meta {
-                    let (owner, reply) = PendingResponse::new();
-                    install(&mut ctx, reply);
-                    pending = Some(owner);
-                }
+            if refresh_limit.is_none()
+                && let Some(install) = &config.response_meta
+            {
+                let (owner, reply) = PendingResponse::new();
+                install(&mut ctx, reply);
+                pending = Some(owner);
             }
             // Pre-read causal revision watermark: capture head BEFORE executing a query resolver
             // so the stamped revision is guaranteed <= the data snapshot read by the handler.
@@ -1423,7 +1418,7 @@ where
                 return Err(Frame::internal(format!(
                     "context or freshness setup panicked: {}",
                     format_panic(payload.as_ref())
-                )))
+                )));
             }
         };
 
@@ -1585,10 +1580,10 @@ fn finish_json(
             HeaderValue::from_static(JSON_PRIVATE_CACHE_CONTROL),
         );
     }
-    if let Some(etag) = etag_header {
-        if let Ok(val) = HeaderValue::from_str(&etag) {
-            response.headers_mut().insert(header::ETAG, val);
-        }
+    if let Some(etag) = etag_header
+        && let Ok(val) = HeaderValue::from_str(&etag)
+    {
+        response.headers_mut().insert(header::ETAG, val);
     }
     if let Some(fields) = fields {
         response.headers_mut().extend(fields);
@@ -1655,21 +1650,21 @@ impl Stream for SseEnvelopeStream {
             return Poll::Ready(None);
         }
 
-        if let Some(shutdown_wait) = this.shutdown_wait.as_mut() {
-            if let Poll::Ready(triggered) = shutdown_wait.as_mut().poll(cx) {
-                this.shutdown_wait = None;
-                if triggered {
-                    // LIM-04 / SSE-06: graceful shutdown emits terminal Unavailable and drops
-                    // the procedure stream (containing any application Drop panic).
-                    this.take_stream();
-                    if let Some(rec) = this.recorder.take() {
-                        rec.finish(Some(200), CallOutcome::Unavailable, None, None);
-                    }
-                    if let Some(frame) = this.framer.on_shutdown() {
-                        return Poll::Ready(Some(Ok(Event::default().data(frame.data))));
-                    }
-                    return Poll::Ready(None);
+        if let Some(shutdown_wait) = this.shutdown_wait.as_mut()
+            && let Poll::Ready(triggered) = shutdown_wait.as_mut().poll(cx)
+        {
+            this.shutdown_wait = None;
+            if triggered {
+                // LIM-04 / SSE-06: graceful shutdown emits terminal Unavailable and drops
+                // the procedure stream (containing any application Drop panic).
+                this.take_stream();
+                if let Some(rec) = this.recorder.take() {
+                    rec.finish(Some(200), CallOutcome::Unavailable, None, None);
                 }
+                if let Some(frame) = this.framer.on_shutdown() {
+                    return Poll::Ready(Some(Ok(Event::default().data(frame.data))));
+                }
+                return Poll::Ready(None);
             }
         }
 
@@ -1825,7 +1820,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolved_calls_build_independent_contexts_and_release_mutation_guards() {
-        use rspc::{middleware::Layer, ContextHeader, ContextHeaderError};
+        use rspc::{ContextHeader, ContextHeaderError, middleware::Layer};
 
         #[derive(Clone)]
         struct Root(usize);

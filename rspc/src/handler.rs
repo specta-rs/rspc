@@ -1,11 +1,11 @@
 //! A route fixes the kind of an ordinary Rust function. Only mounting the
 //! route needs a Send future. A reference never constructs the future.
 use crate::{
+    Call, Deps, ErasedProcedure, Failure, Invalidator, Procedure, ProcedureExt, ProcedureKind,
+    ProcedureMeta, ProcedureRef, ResolverInput, ResolverOutput, Router, Single, State, Unary,
     middleware::{CallHandler, IntoMiddleware, LayerMeta},
     procedure::ErasedFreshness,
     reference::{MutationKind, QueryKind, SubscriptionKind},
-    Call, Deps, ErasedProcedure, Failure, Invalidator, Procedure, ProcedureExt, ProcedureKind,
-    ProcedureMeta, ProcedureRef, ResolverInput, ResolverOutput, Router, Single, State, Unary,
 };
 use futures_util::{FutureExt, Stream};
 use std::{

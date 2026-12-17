@@ -2,8 +2,8 @@
 //! This is more to prove it's possible than something you should actually copy.
 
 use axum::{
-    body::{to_bytes, Body},
-    http::{header, request::Parts, HeaderMap, Response as HttpResponse},
+    body::{Body, to_bytes},
+    http::{HeaderMap, Response as HttpResponse, header, request::Parts},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
@@ -27,8 +27,8 @@ impl rspc::Error for Error {
 type Ctx = ();
 pub struct BaseProcedure<TErr = Error>(PhantomData<TErr>);
 impl<TErr> BaseProcedure<TErr> {
-    pub fn builder<TInput, TResult>(
-    ) -> ProcedureBuilder<TErr, Ctx, Ctx, TInput, TInput, TResult, TResult>
+    pub fn builder<TInput, TResult>()
+    -> ProcedureBuilder<TErr, Ctx, Ctx, TInput, TInput, TResult, TResult>
     where
         TErr: rspc::Error,
         TInput: ResolverInput,
@@ -116,7 +116,7 @@ pub fn rspc_binario_handler(procedures: Procedures<()>) -> axum::Router {
                     Err(_) => {
                         return into_axum_response(rspc_http::bad_input_response(
                             "failed reading request body",
-                        ))
+                        ));
                     }
                 };
 

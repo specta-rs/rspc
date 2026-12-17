@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used)]
 
 use rspc::{
-    internal, middleware::Layer, query, Fault, Procedure, ProcedureExt, ProcedureRef, QueryKind,
-    ResolverError, Router, TestCaller, TestError,
+    Fault, Procedure, ProcedureExt, ProcedureRef, QueryKind, ResolverError, Router, TestCaller,
+    TestError, internal, middleware::Layer, query,
 };
 
 const PRIVATE: &str = "private database diagnostic";

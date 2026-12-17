@@ -11,11 +11,11 @@ use std::{
 };
 
 use futures_executor::block_on;
-use futures_util::{stream, FutureExt, StreamExt};
+use futures_util::{FutureExt, StreamExt, stream};
 use rspc::{
-    middleware::{Layer, StreamObserver},
     CallOutcome, ContextHeader, ContextHeaderError, Procedure, ProcedureBuilder, Procedures,
     ResolverOutput, Router,
+    middleware::{Layer, StreamObserver},
 };
 use rspc_protocol::{Call, Outcome};
 

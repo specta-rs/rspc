@@ -48,9 +48,9 @@ mod response_meta;
 
 pub use change_feed::{ChangeCursor, ChangeFeed};
 pub use endpoint::{
-    endpoint, Endpoint, ShutdownHandle, SingleFlight, DEFAULT_BODY_LIMIT, DEFAULT_KEEP_ALIVE,
-    DEFAULT_MAX_CONCURRENT_MUTATIONS, DEFAULT_MAX_INFINITE_SFM_PAGES, DEFAULT_RESPONSE_LIMIT,
-    DEFAULT_SUBSCRIPTION_SETUP_TIMEOUT,
+    DEFAULT_BODY_LIMIT, DEFAULT_KEEP_ALIVE, DEFAULT_MAX_CONCURRENT_MUTATIONS,
+    DEFAULT_MAX_INFINITE_SFM_PAGES, DEFAULT_RESPONSE_LIMIT, DEFAULT_SUBSCRIPTION_SETUP_TIMEOUT,
+    Endpoint, ShutdownHandle, SingleFlight, endpoint,
 };
 pub use extractors::TCtxFunc;
 pub use response_meta::{ResponseMeta, ResponseMetaError};

@@ -10,8 +10,8 @@
 use std::{convert::Infallible, fmt, future::Future, marker::PhantomData, time::Instant};
 
 use rspc::{
-    middleware::{DownstreamErrorKind, Layer, LayerError, LayerOutput, StreamObserver, Transform},
     CallEvent, CallObserver, CallOutcome, ProcedureKind, ProcedureMeta,
+    middleware::{DownstreamErrorKind, Layer, LayerError, LayerOutput, StreamObserver, Transform},
 };
 use tracing::{error, info, warn};
 use tracing_futures::Instrument;

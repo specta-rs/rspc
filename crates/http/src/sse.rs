@@ -1,4 +1,4 @@
-use http::{header, HeaderMap, HeaderName, HeaderValue};
+use http::{HeaderMap, HeaderName, HeaderValue, header};
 use rspc_procedure::{DynOutput, ProcedureError};
 
 use rspc_protocol::{Encoder, Frame};

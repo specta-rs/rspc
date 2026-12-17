@@ -3,12 +3,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use serde_json::{json, Map as JsonMap, Value};
+use serde_json::{Map as JsonMap, Value, json};
 use specta::{
+    Types as SpectaTypes,
     datatype::{
         DataType, Enum, Fields, Generic, NamedReference, NamedReferenceType, Primitive, Reference,
     },
-    Types as SpectaTypes,
 };
 
 type Bindings = Vec<(Generic, Value)>;
@@ -263,11 +263,11 @@ impl<'a> SchemaConverter<'a> {
 }
 
 fn describe(schema: &mut Value, docs: &str) {
-    if let Value::Object(map) = schema {
-        if !docs.is_empty() {
-            map.entry("description")
-                .or_insert_with(|| Value::String(docs.trim().to_owned()));
-        }
+    if let Value::Object(map) = schema
+        && !docs.is_empty()
+    {
+        map.entry("description")
+            .or_insert_with(|| Value::String(docs.trim().to_owned()));
     }
 }
 

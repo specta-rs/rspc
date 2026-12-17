@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use crate::auth::{
-    optional_workos_auth, require_org_match, require_permission, require_workos_auth,
-    WorkOsIdentity, WorkOsVerifier,
+    WorkOsIdentity, WorkOsVerifier, optional_workos_auth, require_org_match, require_permission,
+    require_workos_auth,
 };
 
 #[derive(Clone)]

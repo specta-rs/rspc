@@ -5,10 +5,10 @@ use std::fmt;
 
 use rspc::{ProcedureInfo, ProcedureKind, Types};
 use rspc_http::{
-    allowed_methods, http::Method, normalize_prefix, procedure_path, JSON_CONTENT_TYPE,
+    JSON_CONTENT_TYPE, allowed_methods, http::Method, normalize_prefix, procedure_path,
 };
 use rspc_json_schema::SchemaConverter;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// A route or wire shape that cannot be represented by this exporter.
 #[derive(Debug)]
@@ -118,7 +118,7 @@ pub fn export(
                     return Err(ExportError(format!(
                         "{}: unsupported method {method}",
                         info.key
-                    )))
+                    )));
                 }
             }
             operation["parameters"] = Value::Array(params);

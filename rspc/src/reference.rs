@@ -1,6 +1,6 @@
 //! Typed, router-independent descriptions of operations and their inputs.
 use std::{
-    any::{type_name, TypeId},
+    any::{TypeId, type_name},
     borrow::Cow,
     collections::HashMap,
     marker::PhantomData,
@@ -71,7 +71,10 @@ impl<K, I, O, E> ProcedureRef<K, I, O, E> {
         // Function pointers of the same signature have the same TypeId. Capturing
         // closures can also denote different operations with the same type.
         const {
-            assert!(std::mem::size_of::<F>() == 0, "pass a named handler or factory directly, without coercing to a function pointer or capturing state");
+            assert!(
+                std::mem::size_of::<F>() == 0,
+                "pass a named handler or factory directly, without coercing to a function pointer or capturing state"
+            );
         }
         ProcedureRef {
             id: TypeId::of::<Id>(),

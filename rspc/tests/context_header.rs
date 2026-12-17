@@ -1,16 +1,16 @@
 use std::{
     convert::Infallible,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
 use futures_util::stream;
 use rspc::{
-    middleware::{DownstreamErrorKind, Layer, LayerError},
     ContextHeader, ContextHeaderError, Error, Procedure, ProcedureError, ResolverError, Router,
     RouterBuildError, TestCaller, TestError,
+    middleware::{DownstreamErrorKind, Layer, LayerError},
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -458,9 +458,10 @@ fn layers_context_header_around_and_test_caller() {
         ));
 
         let log = observed.lock().unwrap();
-        assert!(log
-            .iter()
-            .any(|(k, err)| k == "profile" && *err == Some((DownstreamErrorKind::Domain, 422))));
+        assert!(
+            log.iter()
+                .any(|(k, err)| k == "profile" && *err == Some((DownstreamErrorKind::Domain, 422)))
+        );
 
         // Mutation & subscription with headers
         let updated: String = caller
@@ -805,7 +806,7 @@ fn router_layers_and_transforms_share_headers_errors_policies_and_factory_identi
 #[test]
 fn generated_manifest_matches_serde_and_the_client_fixture() {
     use rspc::{ProcedureKind, Typescript};
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     #[derive(Deserialize, Serialize, Type)]
     struct Tree<T> {
@@ -911,10 +912,12 @@ fn generated_manifest_matches_serde_and_the_client_fixture() {
             .export_manifest(&types.operation_manifest().unwrap())
             .unwrap()
     );
-    assert!(!exporter
-        .export(&types)
-        .unwrap()
-        .contains("export const manifest"));
+    assert!(
+        !exporter
+            .export(&types)
+            .unwrap()
+            .contains("export const manifest")
+    );
     let domain = serde_json::to_value(RateLimitError {
         retry_after_secs: 5,
         internal_bucket: "private".into(),

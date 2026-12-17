@@ -1,6 +1,6 @@
 #![cfg(all(feature = "upload", feature = "download", feature = "file-typescript"))]
 
-use rspc_axum::{download, upload, FileBindings};
+use rspc_axum::{FileBindings, download, upload};
 use specta::Type;
 use std::{num::NonZeroUsize, time::Duration};
 

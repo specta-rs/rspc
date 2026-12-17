@@ -8,14 +8,14 @@
 use std::{collections::HashMap, sync::Arc};
 
 use rspc_http::{
-    apply_context_headers, apply_sse_headers, context_header_error_response, evaluate_head,
-    format_panic, handle_immediate_error, handle_immediate_error_with_limit,
-    http::{header, HeaderMap, HeaderValue, Method, Request, Response, StatusCode},
-    lookup_procedure, normalize_prefix, timeout_response, unavailable_response, BodyReader,
-    HeadDecision, HeaderMapLookup, SseFramer, UnaryCollector, UnaryStep, DEFAULT_BODY_LIMIT,
-    DEFAULT_MAX_CONCURRENT_MUTATIONS, DEFAULT_RESPONSE_LIMIT, JSON_CACHE_CONTROL,
-    JSON_CONTENT_TYPE, JSON_PRIVATE_CACHE_CONTROL, SSE_CACHE_CONTROL, SSE_KEEPALIVE_COMMENT,
-    SSE_X_ACCEL_BUFFERING,
+    BodyReader, DEFAULT_BODY_LIMIT, DEFAULT_MAX_CONCURRENT_MUTATIONS, DEFAULT_RESPONSE_LIMIT,
+    HeadDecision, HeaderMapLookup, JSON_CACHE_CONTROL, JSON_CONTENT_TYPE,
+    JSON_PRIVATE_CACHE_CONTROL, SSE_CACHE_CONTROL, SSE_KEEPALIVE_COMMENT, SSE_X_ACCEL_BUFFERING,
+    SseFramer, UnaryCollector, UnaryStep, apply_context_headers, apply_sse_headers,
+    context_header_error_response, evaluate_head, format_panic, handle_immediate_error,
+    handle_immediate_error_with_limit,
+    http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header},
+    lookup_procedure, normalize_prefix, timeout_response, unavailable_response,
 };
 use rspc_procedure::{
     ContextHeaderFailure, ContextHeaderParseError, ContextHeaderSpec, DynOutput, HeaderLookup,
@@ -23,7 +23,7 @@ use rspc_procedure::{
     RegisteredContextHeader, ResolverError, State,
 };
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[derive(Debug, Serialize)]
 struct DomainErr {
@@ -387,9 +387,11 @@ fn handle_immediate_error_resolver_uses_res_01_envelope() {
         None::<std::io::Error>,
     )));
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(log_msg
-        .expect("serialization failure should be logged")
-        .contains("failed to serialize domain error"));
+    assert!(
+        log_msg
+            .expect("serialization failure should be logged")
+            .contains("failed to serialize domain error")
+    );
     assert!(!String::from_utf8_lossy(resp.body()).contains("TOP_SECRET"));
 }
 
@@ -424,9 +426,10 @@ fn sse_01_to_09_headers_and_framer_state_machine() {
         "data: {\"type\":\"done\"}\n\n"
     );
     let mut v2 = 2u32;
-    assert!(f
-        .on_next(Some(Ok(DynOutput::new_serialize(&mut v2))))
-        .is_none());
+    assert!(
+        f.on_next(Some(Ok(DynOutput::new_serialize(&mut v2))))
+            .is_none()
+    );
     assert!(f.on_next(None).is_none());
 
     // Domain error is terminal: no done follows (SSE-05)
@@ -595,9 +598,11 @@ fn lim_02_unary_and_immediate_response_limits() {
         panic!("expected immediate 500 Respond when limit is exceeded");
     };
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(log_error
-        .expect("limit violation should be logged")
-        .contains("exceeded limit"));
+    assert!(
+        log_error
+            .expect("limit violation should be logged")
+            .contains("exceeded limit")
+    );
     assert_eq!(
         parse_json(&response),
         json!({ "type": "failure", "code": "Internal", "message": "internal server error" })
@@ -638,9 +643,11 @@ fn lim_02_unary_and_immediate_response_limits() {
         panic!("expected Respond");
     };
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(log_error
-        .expect("limit violation should be logged")
-        .contains("exceeded limit"));
+    assert!(
+        log_error
+            .expect("limit violation should be logged")
+            .contains("exceeded limit")
+    );
 
     // Immediate domain error with response limit
     let (resp, log_msg) = handle_immediate_error_with_limit(
@@ -661,9 +668,11 @@ fn lim_02_unary_and_immediate_response_limits() {
         Some(expected_err_len - 1),
     );
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(log_msg
-        .expect("limit violation should be logged")
-        .contains("exceeded limit"));
+    assert!(
+        log_msg
+            .expect("limit violation should be logged")
+            .contains("exceeded limit")
+    );
     assert!(!String::from_utf8_lossy(resp.body()).contains("E1"));
 }
 
@@ -688,10 +697,12 @@ fn lim_02_and_lim_04_sse_framer_limits_and_shutdown() {
         .unwrap();
     assert!(frame.is_terminal);
     assert!(f.is_finished());
-    assert!(frame
-        .log_error
-        .expect("oversized SSE frame should be logged")
-        .contains("exceeded limit"));
+    assert!(
+        frame
+            .log_error
+            .expect("oversized SSE frame should be logged")
+            .contains("exceeded limit")
+    );
     assert_eq!(
         frame.data,
         r#"{"type":"failure","code":"Internal","message":"internal server error"}"#
@@ -710,10 +721,12 @@ fn lim_02_and_lim_04_sse_framer_limits_and_shutdown() {
     ));
     let frame = f_err.on_next(Some(Err(err))).unwrap();
     assert!(frame.is_terminal);
-    assert!(frame
-        .log_error
-        .expect("oversized SSE error should be logged")
-        .contains("exceeded limit"));
+    assert!(
+        frame
+            .log_error
+            .expect("oversized SSE error should be logged")
+            .contains("exceeded limit")
+    );
     assert_eq!(
         frame.data,
         r#"{"type":"failure","code":"Internal","message":"internal server error"}"#
@@ -1007,7 +1020,7 @@ fn mutation_hints_include_explicit_null_and_obey_the_final_envelope_limit() {
 
 #[test]
 fn sfm_04_reserves_base_bytes_and_counts_only_complete_entries() {
-    use rspc_http::{RefreshBudget, DEFAULT_REFRESH_OUTPUT_LIMIT};
+    use rspc_http::{DEFAULT_REFRESH_OUTPUT_LIMIT, RefreshBudget};
 
     let base = br#"{"type":"ok","data":1,"invalidations":[{"path":["q"]}]}"#;
     let read = Response::new(br#"{"type":"ok","data":null}"#.to_vec());
@@ -1090,10 +1103,10 @@ fn sfm_02_matching_preserves_exact_input_shapes() {
 
 #[test]
 fn freshness_unary_collector_order_and_exact_sfm_tag_classification() {
-    use rspc_http::{classify_candidate, CandidateAction};
+    use rspc_http::{CandidateAction, classify_candidate};
     use rspc_procedure::{
-        freshness::{ChangeEvent, Deps, QueryFreshness},
         Invalidations, ProcedureKind, ProcedurePolicy, StreamFreshness,
+        freshness::{ChangeEvent, Deps, QueryFreshness},
     };
 
     // UnaryCollector: `with_freshness` and `with_invalidations` produce identical envelopes & headers

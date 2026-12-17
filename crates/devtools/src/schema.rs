@@ -3,11 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use rspc::{ProcedureInfo, Types};
 use rspc_json_schema::SchemaConverter;
 use rspc_procedure::{ConcurrencyLimit, ProcedurePolicy, Procedures};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 use crate::types::{
-    kind_str, ContextHeaderMetadata, DevtoolsSchema, PolicyMetadata, ProcedureSchema,
-    SourceLocation,
+    ContextHeaderMetadata, DevtoolsSchema, PolicyMetadata, ProcedureSchema, SourceLocation,
+    kind_str,
 };
 
 /// Build a machine-readable Draft 2020-12 JSON Schema catalog for every procedure in `types`.
@@ -52,10 +52,10 @@ pub fn procedure_schema_bundle(schema: &DevtoolsSchema, key: &str) -> Option<Val
     // Fixed-point expansion for transitive `$ref` dependencies in `$defs`.
     let mut defs = BTreeMap::new();
     while let Some(name) = needed.pop_first() {
-        if let Some(def) = schema.defs.get(name) {
-            if defs.insert(name, def).is_none() {
-                collect_refs(def, &mut needed);
-            }
+        if let Some(def) = schema.defs.get(name)
+            && defs.insert(name, def).is_none()
+        {
+            collect_refs(def, &mut needed);
         }
     }
 
@@ -69,10 +69,10 @@ pub fn procedure_schema_bundle(schema: &DevtoolsSchema, key: &str) -> Option<Val
 fn collect_refs<'a>(value: &'a Value, out: &mut BTreeSet<&'a str>) {
     match value {
         Value::Object(map) => {
-            if let Some(Value::String(r)) = map.get("$ref") {
-                if let Some(name) = r.strip_prefix("#/$defs/") {
-                    out.insert(name);
-                }
+            if let Some(Value::String(r)) = map.get("$ref")
+                && let Some(name) = r.strip_prefix("#/$defs/")
+            {
+                out.insert(name);
             }
             for v in map.values() {
                 collect_refs(v, out);

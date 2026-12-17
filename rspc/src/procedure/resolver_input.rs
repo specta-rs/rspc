@@ -1,5 +1,5 @@
 use serde::de::DeserializeOwned;
-use specta::{datatype::DataType, Type, Types as SpectaTypes};
+use specta::{Type, Types as SpectaTypes, datatype::DataType};
 
 /// Describes a procedure's input type and converts incoming data into it.
 ///

@@ -6,20 +6,21 @@ use std::{
 };
 
 use axum::{
-    body::Body,
-    http::{header, HeaderMap, Request, StatusCode},
-    routing::get,
     Router as AxumRouter,
+    body::Body,
+    http::{HeaderMap, Request, StatusCode, header},
+    routing::get,
 };
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use rspc::{
+    Deps, Freshness, Router, Tag,
     freshness::{ChangeEvent, ChangeLog, ChangeLogError, InMemoryChangeLog, ReplayResult},
-    mutation, query, Deps, Freshness, Router, Tag,
+    mutation, query,
 };
 use rspc_axum::{ChangeCursor, ChangeFeed, Endpoint, SingleFlight};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use specta::Type;
 use tower::ServiceExt;
 
@@ -384,16 +385,20 @@ async fn app_mounted_change_feed_replay_resync_and_shutdown() {
         None,
     )
     .await;
-    assert!(next_sse(&mut resync.into_body().into_data_stream())
-        .await
-        .contains("event: resync"));
+    assert!(
+        next_sse(&mut resync.into_body().into_data_stream())
+            .await
+            .contains("event: resync")
+    );
 
     // 5. Shutdown ends open SSE cleanly at EOF and rejects new connections with 503.
     shutdown.begin_shutdown();
-    assert!(tokio::time::timeout(Duration::from_secs(2), stream.next())
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), stream.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(
         send(&app, "GET", "/rpc/_changes", &acme, None)
             .await
@@ -709,21 +714,27 @@ async fn rfc9110_and_protocol_conformance_matrix() {
     }
 
     // 1. [CTX-01] Protocol-owned headers x-rspc-etag, last-event-id, x-rspc-trace-id are reserved.
-    assert!(Router::<()>::new()
-        .then(ok_mw)
-        .query("a", noop)
-        .build()
-        .is_err());
-    assert!(Router::<()>::new()
-        .then(ok_mw2)
-        .query("b", noop)
-        .build()
-        .is_err());
-    assert!(Router::<()>::new()
-        .then(ok_mw3)
-        .query("c", noop)
-        .build()
-        .is_err());
+    assert!(
+        Router::<()>::new()
+            .then(ok_mw)
+            .query("a", noop)
+            .build()
+            .is_err()
+    );
+    assert!(
+        Router::<()>::new()
+            .then(ok_mw2)
+            .query("b", noop)
+            .build()
+            .is_err()
+    );
+    assert!(
+        Router::<()>::new()
+            .then(ok_mw3)
+            .query("c", noop)
+            .build()
+            .is_err()
+    );
 
     // 2. Scoped freshness query + RFC 9110 header checks + /_changes private headers + Last-Event-ID precedence.
     let todos = sample_todos(2);

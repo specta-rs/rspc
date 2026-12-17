@@ -1,7 +1,7 @@
 use futures_util::{Stream, TryStreamExt};
 use rspc_procedure::{ProcedureError, ProcedureStream};
 use serde::Serialize;
-use specta::{datatype::DataType, Type, Types as SpectaTypes};
+use specta::{Type, Types as SpectaTypes, datatype::DataType};
 
 use crate::Failure;
 

@@ -1,12 +1,12 @@
 use std::{net::SocketAddr, path::PathBuf};
 
 use axum::{
-    http::{header, HeaderName, Method},
+    http::{HeaderName, Method, header},
     routing::get,
 };
 use example_auth_workos::{
     auth::WorkOsVerifier,
-    router::{build_router, export_bindings, AppCtx},
+    router::{AppCtx, build_router, export_bindings},
 };
 use rspc_axum::Endpoint;
 use tower_http::cors::{Any, CorsLayer};

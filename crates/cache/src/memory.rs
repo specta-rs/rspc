@@ -1,6 +1,6 @@
 use moka::sync::Cache;
 
-use crate::{store::Value, Store};
+use crate::{Store, store::Value};
 
 pub struct Memory(Cache<String, Value>);
 

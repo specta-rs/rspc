@@ -1,5 +1,5 @@
 //! Loopback fixture for the TypeScript upload consumer.
-use axum::{body::Bytes, Router};
+use axum::{Router, body::Bytes};
 use rspc_axum::upload::{self, Config, ContextHeaderParseError, Error, Stage};
 use serde::{Deserialize, Serialize};
 use specta::Type;

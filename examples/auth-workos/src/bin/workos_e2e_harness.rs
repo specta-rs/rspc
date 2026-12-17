@@ -14,7 +14,7 @@ use std::{
 
 use example_auth_workos::{
     auth::WorkOsVerifier,
-    router::{build_router, export_bindings, AppCtx},
+    router::{AppCtx, build_router, export_bindings},
 };
 use rspc_axum::Endpoint;
 use serde::Serialize;

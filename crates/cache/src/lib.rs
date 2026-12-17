@@ -12,7 +12,7 @@ mod store;
 
 use std::{
     cell::Cell,
-    future::{poll_fn, Future},
+    future::{Future, poll_fn},
     pin::pin,
 };
 

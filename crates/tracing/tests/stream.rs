@@ -13,7 +13,7 @@ fn router_tracing_enters_each_poll_without_debug_bounds() {
         sync::{Arc, Mutex},
         task::Poll,
     };
-    use tracing_subscriber::{layer::Context, prelude::*, Registry};
+    use tracing_subscriber::{Registry, layer::Context, prelude::*};
 
     #[derive(Default, Clone)]
     struct Capture(Arc<Mutex<Vec<String>>>);

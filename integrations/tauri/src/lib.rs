@@ -11,7 +11,7 @@
 
 use std::{
     collections::HashMap,
-    panic::{catch_unwind, AssertUnwindSafe},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
@@ -20,11 +20,11 @@ use rspc_protocol::{Call, Frame, Outcome};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tauri::{
-    async_runtime::{spawn, JoinHandle},
+    Manager, Window,
+    async_runtime::{JoinHandle, spawn},
     generate_handler,
     ipc::Channel,
     plugin::{Builder, TauriPlugin},
-    Manager, Window,
 };
 
 type CallId = (String, u32);
@@ -273,10 +273,9 @@ where
                 event: tauri::WindowEvent::Destroyed,
                 ..
             } = event
+                && let Some(state) = app.try_state::<State<R>>()
             {
-                if let Some(state) = app.try_state::<State<R>>() {
-                    state.0.disconnect(label);
-                }
+                state.0.disconnect(label);
             }
         })
         .setup(move |app_handle, _| {

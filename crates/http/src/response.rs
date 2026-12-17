@@ -1,9 +1,9 @@
-use http::{header, HeaderMap, HeaderValue, Method, Response, StatusCode};
+use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
 use rspc_procedure::{
     ContextHeaderFailure, DynOutput, ProcedureError, ProcedureKind, RegisteredContextHeader,
 };
-pub use rspc_protocol::{format_panic, format_procedure_error};
 use rspc_protocol::{Encoder, Frame, Outcome};
+pub use rspc_protocol::{format_panic, format_procedure_error};
 use serde::Serialize;
 
 /// `Content-Type` header for unary JSON responses (`RES-01`).
@@ -141,10 +141,10 @@ pub fn frame_response(frame: Frame) -> Response<Vec<u8>> {
             HeaderValue::from_static(JSON_PRIVATE_CACHE_CONTROL),
         );
     }
-    if let Some(tag) = etag {
-        if let Ok(val) = HeaderValue::from_str(&format!("\"{tag}\"")) {
-            resp.headers_mut().insert(header::ETAG, val);
-        }
+    if let Some(tag) = etag
+        && let Ok(val) = HeaderValue::from_str(&format!("\"{tag}\""))
+    {
+        resp.headers_mut().insert(header::ETAG, val);
     }
     resp
 }

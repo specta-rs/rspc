@@ -918,9 +918,11 @@ fn directional_export_source_maps_typecheck_across_layouts() {
         let output = export_with_source_maps(&types, layout, tag);
         assert!(output.d_ts.contains("BidirectionalProfile_Deserialize"));
         assert!(output.d_ts.contains("BidirectionalProfile_Serialize"));
-        assert!(!output
-            .bindings
-            .contains("export type BidirectionalProfile ="));
+        assert!(
+            !output
+                .bindings
+                .contains("export type BidirectionalProfile =")
+        );
         assert_typechecks(&output);
     }
 }
@@ -1059,11 +1061,13 @@ fn single_flight_exports_resolved_paths_in_every_layout() {
         Layout::Namespaces,
         Layout::ModulePrefixedName,
     ] {
-        assert!(Typescript::default()
-            .layout(layout)
-            .export(&types)
-            .unwrap()
-            .contains(manifest));
+        assert!(
+            Typescript::default()
+                .layout(layout)
+                .export(&types)
+                .unwrap()
+                .contains(manifest)
+        );
         let output = export_with_source_maps(&types, layout, "sfm");
         assert!(output.bindings.contains(manifest));
         assert!(!output.d_ts.contains("singleFlight"));
@@ -1073,9 +1077,11 @@ fn single_flight_exports_resolved_paths_in_every_layout() {
         .layout(Layout::Files)
         .export_to(&dir, &types)
         .unwrap();
-    assert!(std::fs::read_to_string(dir.join("index.ts"))
-        .unwrap()
-        .contains(manifest));
+    assert!(
+        std::fs::read_to_string(dir.join("index.ts"))
+            .unwrap()
+            .contains(manifest)
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1104,10 +1110,12 @@ fn manifest_distinguishes_declared_overrides_from_serde_acceptance() {
         panic!("expected fields")
     };
     // This override claims a string, but there is no corresponding Serde conversion.
-    assert!(fields.fields[0]
-        .1
-        .attributes
-        .contains_key("specta:type_override"));
+    assert!(
+        fields.fields[0]
+            .1
+            .attributes
+            .contains_key("specta:type_override")
+    );
     assert!(serde_json::from_value::<TaggedFilter>(json!({"tags":"one"})).is_err());
     let accepted = serde_json::from_value::<TaggedFilter>(json!({"tags":["one"]})).unwrap();
     assert_eq!(
@@ -1128,11 +1136,13 @@ fn manifest_distinguishes_declared_overrides_from_serde_acceptance() {
         )
         .build()
         .unwrap();
-    assert!(unsupported
-        .operation_manifest()
-        .unwrap_err()
-        .to_string()
-        .contains("serialize_with"));
+    assert!(
+        unsupported
+            .operation_manifest()
+            .unwrap_err()
+            .to_string()
+            .contains("serialize_with")
+    );
 }
 
 #[test]
@@ -1149,10 +1159,12 @@ fn manifest_keeps_numeric_widths_and_map_keys_after_language_export() {
         .unwrap();
     let manifest = types.operation_manifest().unwrap();
     let exporter = Typescript::default().bigint(rspc::BigIntExportBehavior::String);
-    assert!(exporter
-        .export_manifest(&manifest)
-        .unwrap()
-        .contains("]: string"));
+    assert!(
+        exporter
+            .export_manifest(&manifest)
+            .unwrap()
+            .contains("]: string")
+    );
     let DataType::Map(map) = &manifest.operations()[0].input else {
         panic!("expected map")
     };

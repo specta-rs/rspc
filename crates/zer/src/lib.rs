@@ -15,12 +15,12 @@ use std::{
 };
 
 use cookie::Cookie;
-use jsonwebtoken::{decode, encode, Algorithm, DecodingKey, EncodingKey, Header, Validation};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use rspc::{ProcedureError, ResolverError};
-use serde::{de::DeserializeOwned, ser::SerializeStruct, Serialize};
+use serde::{Serialize, de::DeserializeOwned, ser::SerializeStruct};
 use specta::{
-    datatype::{DataType, Enum, Field, Struct, Variant},
     Type,
+    datatype::{DataType, Enum, Field, Struct, Variant},
 };
 
 type ResponseCookie = Arc<Mutex<Option<String>>>;

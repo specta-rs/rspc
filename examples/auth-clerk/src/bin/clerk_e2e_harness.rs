@@ -15,11 +15,11 @@ use std::{
 
 use example_auth_clerk::{
     auth::ClerkVerifier,
-    router::{build_router, export_bindings, AppCtx},
+    router::{AppCtx, build_router, export_bindings},
 };
 use rspc_axum::Endpoint;
 use serde::Serialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 #[path = "../../../auth-test/jwks.rs"]

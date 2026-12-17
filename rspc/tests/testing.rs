@@ -87,9 +87,11 @@ fn test_caller_covers_queries_mutations_subscriptions_and_all_error_variants() {
         keys,
         vec!["events.ticks", "panic.boom", "users.create", "users.get"]
     );
-    assert!(infos
-        .iter()
-        .all(|p| p.location.file().ends_with("testing.rs")));
+    assert!(
+        infos
+            .iter()
+            .all(|p| p.location.file().ends_with("testing.rs"))
+    );
 
     let caller = TestCaller::from_procedures(procs);
 
@@ -241,8 +243,8 @@ fn subscription_guards_survive_setup_and_drop_once_on_end_error_or_cancel() {
     use rspc::middleware::Layer;
     use rspc_protocol::{Call, Outcome};
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     };
     struct Guard(Arc<AtomicUsize>);
     impl Drop for Guard {
@@ -292,8 +294,8 @@ fn subscription_guards_survive_setup_and_drop_once_on_end_error_or_cancel() {
 #[test]
 fn stream_observers_nest_and_report_one_outcome_per_call() {
     use rspc::{
-        middleware::{Layer, StreamObserver},
         CallOutcome,
+        middleware::{Layer, StreamObserver},
     };
     use std::{
         sync::{Arc, Mutex},

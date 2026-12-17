@@ -4,23 +4,23 @@
 #![forbid(unsafe_code)]
 
 use rspc_procedure::{
-    freshness::{
-        compute_etag, ChangeEvent, CollectedDeps, FreshnessRuntime, QueryFreshness, Revision,
-        DEFAULT_MAX_TAGS,
-    },
     ConcurrencyLimit, ConcurrencyLimiter, ConcurrencyPermit, DynOutput, Invalidation,
     Invalidations, ProcedureError, ProcedureKind, ProcedurePolicy, ProcedureStream,
     StreamFreshness,
+    freshness::{
+        ChangeEvent, CollectedDeps, DEFAULT_MAX_TAGS, FreshnessRuntime, QueryFreshness, Revision,
+        compute_etag,
+    },
 };
 use serde::Serialize;
 use serde_json::value::RawValue;
 use std::{
-    future::{poll_fn, Future},
+    future::{Future, poll_fn},
     io::Write,
-    panic::{catch_unwind, AssertUnwindSafe},
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::pin,
     sync::Arc,
-    task::{ready, Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 pub const VERSION: u8 = 3;
@@ -225,7 +225,7 @@ impl Frame {
             ProcedureError::Resolver(err) | ProcedureError::Middleware(err)
                 if err.status() >= 500 =>
             {
-                return Self::internal(format!("internal error status {}: {err:?}", err.status()))
+                return Self::internal(format!("internal error status {}: {err:?}", err.status()));
             }
             ProcedureError::Resolver(err) => (err, "error", "domain error", Outcome::Domain),
             ProcedureError::Middleware(err) => {
@@ -623,64 +623,59 @@ impl Call {
             return Frame::timeout();
         };
         let mut frame = frame.unwrap_or_else(|| Frame::internal("missing unary result"));
-        if let Some(pending) = frame.pending_change.take() {
-            if let Some(changelog) = pending.runtime.changelog {
-                // Pre-check projected LIM-02 response size BEFORE advancing the changelog so a
-                // response-limit failure never advances scope revisions or notifies subscribers.
-                if let Some(max) = self.encoder.limit {
-                    let est_from = changelog
-                        .head_sync_hint(&pending.scope)
-                        .unwrap_or_else(|| "0000000000000000:0".to_owned());
-                    let est_rev = Revision::parse(&est_from)
-                        .map(|r| Revision::format(&r.epoch, r.seq.saturating_add(1)))
-                        .unwrap_or_else(|| est_from.clone());
-                    let est_event = ChangeEvent {
-                        scope: Some(pending.scope.clone()),
-                        from: Some(est_from),
-                        rev: Some(est_rev),
-                        tags: pending.deps.writes.clone(),
-                        evict: pending.deps.evicts.clone(),
-                    };
-                    if let Ok(est_json) = serde_json::to_string(&est_event) {
-                        let projected = frame
-                            .json
-                            .len()
-                            .saturating_add(r#","change":"#.len())
-                            .saturating_add(est_json.len());
-                        if projected > max {
-                            let mut err_frame = Frame::internal(format!(
-                                "failed to serialize procedure output: serialized payload exceeded limit of {max} bytes"
-                            ));
-                            err_frame.limit_exceeded = true;
-                            return err_frame;
-                        }
-                    }
-                }
-                let record =
-                    changelog.record(&pending.scope, pending.deps.writes, pending.deps.evicts);
-                match race_deadline(record, deadline.as_mut()).await {
-                    Some(Ok(Some(event))) => frame.attach_change(event, self.encoder.limit),
-                    Some(Ok(None)) => {}
-                    Some(Err(err)) => {
-                        return Frame::internal(format!(
-                            "freshness changelog record failed: {err}"
+        if let Some(pending) = frame.pending_change.take()
+            && let Some(changelog) = pending.runtime.changelog
+        {
+            // Pre-check projected LIM-02 response size BEFORE advancing the changelog so a
+            // response-limit failure never advances scope revisions or notifies subscribers.
+            if let Some(max) = self.encoder.limit {
+                let est_from = changelog
+                    .head_sync_hint(&pending.scope)
+                    .unwrap_or_else(|| "0000000000000000:0".to_owned());
+                let est_rev = Revision::parse(&est_from)
+                    .map(|r| Revision::format(&r.epoch, r.seq.saturating_add(1)))
+                    .unwrap_or_else(|| est_from.clone());
+                let est_event = ChangeEvent {
+                    scope: Some(pending.scope.clone()),
+                    from: Some(est_from),
+                    rev: Some(est_rev),
+                    tags: pending.deps.writes.clone(),
+                    evict: pending.deps.evicts.clone(),
+                };
+                if let Ok(est_json) = serde_json::to_string(&est_event) {
+                    let projected = frame
+                        .json
+                        .len()
+                        .saturating_add(r#","change":"#.len())
+                        .saturating_add(est_json.len());
+                    if projected > max {
+                        let mut err_frame = Frame::internal(format!(
+                            "failed to serialize procedure output: serialized payload exceeded limit of {max} bytes"
                         ));
+                        err_frame.limit_exceeded = true;
+                        return err_frame;
                     }
-                    None => return Frame::timeout(),
                 }
+            }
+            let record = changelog.record(&pending.scope, pending.deps.writes, pending.deps.evicts);
+            match race_deadline(record, deadline.as_mut()).await {
+                Some(Ok(Some(event))) => frame.attach_change(event, self.encoder.limit),
+                Some(Ok(None)) => {}
+                Some(Err(err)) => {
+                    return Frame::internal(format!("freshness changelog record failed: {err}"));
+                }
+                None => return Frame::timeout(),
             }
         }
         frame
     }
 
     fn close(&mut self) {
-        if let Some(stream) = self.stream.take() {
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(stream))) {
-                if let Some(report) = self.report_drop_panic {
-                    let _ =
-                        catch_unwind(AssertUnwindSafe(|| report(format_panic(payload.as_ref()))));
-                }
-            }
+        if let Some(stream) = self.stream.take()
+            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(stream)))
+            && let Some(report) = self.report_drop_panic
+        {
+            let _ = catch_unwind(AssertUnwindSafe(|| report(format_panic(payload.as_ref()))));
         }
     }
 }

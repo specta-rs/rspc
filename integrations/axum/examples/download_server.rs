@@ -1,8 +1,8 @@
 //! Loopback fixture for the TypeScript download tests.
 use std::{io, time::Duration};
 
-use axum::{body::Bytes, Router};
-use futures_util::{stream, StreamExt};
+use axum::{Router, body::Bytes};
+use futures_util::{StreamExt, stream};
 use rspc_axum::download::{self, Download, Limits};
 use serde::Serialize;
 use specta::Type;
