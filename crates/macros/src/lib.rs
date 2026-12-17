@@ -7,7 +7,7 @@
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use syn::{
-    parse_macro_input, spanned::Spanned, Data, DeriveInput, Error, Fields, LitStr, Path, Result,
+    Data, DeriveInput, Error, Fields, LitStr, Path, Result, parse_macro_input, spanned::Spanned,
 };
 
 /// Derive `rspc::Tag` and `rspc::TagSegment` for an **enum**.

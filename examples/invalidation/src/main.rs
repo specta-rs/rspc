@@ -1,14 +1,15 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::{
+    Router as AxumRouter,
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::get,
-    Router as AxumRouter,
 };
 use rspc::{
+    Deps, Freshness, Router, Tag,
     freshness::{ChangeLog, InMemoryChangeLog},
-    mutation, query, Deps, Freshness, Router, Tag,
+    mutation, query,
 };
 use rspc_axum::{ChangeCursor, ChangeFeed, Endpoint, SingleFlight};
 use serde::{Deserialize, Serialize};

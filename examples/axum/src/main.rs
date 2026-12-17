@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use axum::{http::request::Parts, routing::get};
-use example_core::{mount, Ctx};
+use example_core::{Ctx, mount};
 use tower_http::cors::{Any, CorsLayer};
 
 #[tokio::main]

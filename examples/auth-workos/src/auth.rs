@@ -5,13 +5,12 @@ use std::{
 };
 
 use jsonwebtoken::{
-    decode, decode_header,
+    Algorithm, DecodingKey, Validation, decode, decode_header,
     errors::ErrorKind,
     jwk::{Jwk, JwkSet},
-    Algorithm, DecodingKey, Validation,
 };
 use rspc::{
-    middleware::Layer, ContextHeader, ContextHeaderError, Error, ProcedureError, ResolverError,
+    ContextHeader, ContextHeaderError, Error, ProcedureError, ResolverError, middleware::Layer,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -243,8 +242,8 @@ pub fn require_workos_auth() -> Layer<AppCtx, AuthedCtx, WorkOsAccessToken, Work
 }
 
 /// Accepts an optional WorkOS AuthKit access token.
-pub fn optional_workos_auth(
-) -> Layer<AppCtx, OptionalAuthedCtx, Option<WorkOsAccessToken>, WorkOsAuthError> {
+pub fn optional_workos_auth()
+-> Layer<AppCtx, OptionalAuthedCtx, Option<WorkOsAccessToken>, WorkOsAuthError> {
     Layer::map(|ctx: AppCtx, token: Option<WorkOsAccessToken>| async move {
         let identity = match token {
             Some(tok) => Some(ctx.verifier.verify(&tok.0).await?),

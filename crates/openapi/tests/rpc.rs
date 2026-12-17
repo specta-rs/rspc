@@ -3,14 +3,14 @@
 use std::{collections::BTreeMap, convert::Infallible, process::Command};
 
 use axum::{
-    body::{to_bytes, Body},
+    body::{Body, to_bytes},
     http::Request,
 };
 use rspc::{ContextHeader, ContextHeaderError, ProcedureError, ResolverError, Router};
 use rspc_axum::Endpoint;
 use rspc_openapi::export;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use specta::Type;
 use tower::ServiceExt;
 
@@ -284,11 +284,13 @@ async fn generated_consumer() {
         }),
     );
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    assert!(Command::new("node")
-        .current_dir("tests/consumer")
-        .arg("generate.mjs")
-        .arg(format!("http://{addr}"))
-        .status()
-        .unwrap()
-        .success());
+    assert!(
+        Command::new("node")
+            .current_dir("tests/consumer")
+            .arg("generate.mjs")
+            .arg(format!("http://{addr}"))
+            .status()
+            .unwrap()
+            .success()
+    );
 }

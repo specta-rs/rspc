@@ -4,19 +4,19 @@
 use std::{
     io,
     sync::{
-        atomic::{AtomicUsize, Ordering::SeqCst},
         Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
     },
 };
 
 use axum::{
-    body::{to_bytes, Body, Bytes},
-    http::Request,
     Router,
+    body::{Body, Bytes, to_bytes},
+    http::Request,
 };
-use futures_util::{stream, StreamExt};
+use futures_util::{StreamExt, stream};
 use rspc_axum::upload::{self, Config, ContextHeaderParseError, Error, Stage};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tower::ServiceExt;
 
@@ -203,7 +203,9 @@ async fn invalid_end_or_limits_rollback_even_after_staging() {
     let log = Arc::default();
     let router = app(&log, Config::default());
     for tail in [
-        Ok(Bytes::from(format!("\r\n--abc\r\nContent-Disposition: form-data; name=\"file\"; filename=\"extra\"\r\n\r\nx{END}"))),
+        Ok(Bytes::from(format!(
+            "\r\n--abc\r\nContent-Disposition: form-data; name=\"file\"; filename=\"extra\"\r\n\r\nx{END}"
+        ))),
         Ok(Bytes::from_static(b"\r\n--abc\r\nbroken")),
         Ok(Bytes::from_static(b"\r\n--abc--oops")),
         Err(io::Error::other("connection reset")),

@@ -31,7 +31,10 @@ fn errors() {
             Procedure::builder().query(|_, _: ()| async { Ok::<_, Infallible>(()) }),
         ));
 
-    assert_eq!(format!("{:?}", router.build().unwrap_err()), "[Duplicate procedure at path [\"abc\"]. Original: rspc/tests/router.rs:31:13 Duplicate: rspc/tests/router.rs:27:13\n]");
+    assert_eq!(
+        format!("{:?}", router.build().unwrap_err()),
+        "[Duplicate procedure at path [\"abc\"]. Original: rspc/tests/router.rs:31:13 Duplicate: rspc/tests/router.rs:27:13\n]"
+    );
 
     let router = <Router>::new()
         .nest(
@@ -49,7 +52,10 @@ fn errors() {
             ),
         );
 
-    assert_eq!(format!("{:?}", router.build().unwrap_err()), "[Duplicate procedure at path [\"abc\"]. Original: rspc/tests/router.rs:41:17 Duplicate: rspc/tests/router.rs:44:10\n]");
+    assert_eq!(
+        format!("{:?}", router.build().unwrap_err()),
+        "[Duplicate procedure at path [\"abc\"]. Original: rspc/tests/router.rs:44:17 Duplicate: rspc/tests/router.rs:47:10\n]"
+    );
 }
 
 #[test]
@@ -336,7 +342,7 @@ fn middleware_extension_and_builder_setup_hooks_all_run_in_registration_order() 
         sync::{Arc, Mutex},
     };
 
-    use rspc::{middleware::Layer, Extension};
+    use rspc::{Extension, middleware::Layer};
 
     let log = Arc::new(Mutex::new(Vec::<String>::new()));
     let push = |label: &'static str| {
@@ -474,7 +480,7 @@ fn router_rejects_invalid_keys_prefix_overlaps_and_flattened_collisions() {
 
 #[test]
 fn same_context_layers_cover_the_group_and_leave_parent_siblings_alone() {
-    use rspc::{middleware::Layer, LayeredRouter, TestCaller, TestError};
+    use rspc::{LayeredRouter, TestCaller, TestError, middleware::Layer};
 
     let read = || Procedure::builder::<String>().query(|_: (), _: ()| async { Ok(7u32) });
     let group: LayeredRouter = Router::new()
@@ -501,7 +507,7 @@ fn same_context_layers_cover_the_group_and_leave_parent_siblings_alone() {
 
 #[test]
 fn bind_with_state_shares_initial_values_with_setup_and_calls() {
-    use rspc::{middleware::Layer, mutation, query, State, TestCaller};
+    use rspc::{State, TestCaller, middleware::Layer, mutation, query};
 
     async fn read(value: u32) -> Result<u32, String> {
         Ok(value)
@@ -553,7 +559,7 @@ fn bind_with_state_shares_initial_values_with_setup_and_calls() {
 #[cfg(feature = "typescript")]
 #[test]
 fn exporting_a_plan_needs_no_setup_and_matches_build() {
-    use rspc::{query, Typescript};
+    use rspc::{Typescript, query};
     use std::{cell::Cell, rc::Rc};
 
     async fn echo(_: (), value: String) -> Result<String, String> {

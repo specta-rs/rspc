@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 use futures_executor::block_on;
-use futures_util::{stream, FutureExt, StreamExt};
+use futures_util::{FutureExt, StreamExt, stream};
 use rspc_procedure::{
     DynInput, Procedure, ProcedureError, ProcedureKind, ProcedureStream, ResolverError,
 };
@@ -78,8 +78,8 @@ fn panic_mid_stream_yields_items_then_unwind_then_ends() {
 #[test]
 fn setup_leaves_a_ready_first_item_untouched_and_next_can_drive_both_phases() {
     use std::sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     };
 
     for explicit_setup in [true, false] {

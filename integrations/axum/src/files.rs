@@ -1,7 +1,7 @@
 use std::{borrow::Cow, collections::BTreeMap};
 
-use rspc::typescript::{resolve_serde_types, Phase, Resolved};
-use specta::{datatype::DataType, Type, Types};
+use rspc::typescript::{Phase, Resolved, resolve_serde_types};
+use specta::{Type, Types, datatype::DataType};
 use specta_typescript::{Error, Exporter};
 
 struct File {

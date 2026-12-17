@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use rspc::{middleware::Layer, mutation, query, Invalidator, Router, TestCaller, TestError};
+use rspc::{Invalidator, Router, TestCaller, TestError, middleware::Layer, mutation, query};
 
 struct Request(bool);
 struct User(u32);
@@ -265,8 +265,8 @@ fn empty_group_can_set_policy_and_setup_before_optional_registration() {
 #[test]
 fn local_factories_can_share_runtime_state_across_groups() {
     use std::sync::{
-        atomic::{AtomicU32, Ordering},
         Arc,
+        atomic::{AtomicU32, Ordering},
     };
 
     let counter = Arc::new(AtomicU32::new(0));

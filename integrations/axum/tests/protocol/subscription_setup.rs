@@ -1,5 +1,5 @@
 use super::*;
-use rspc::{middleware::Layer, CallEvent, CallObserver, CallOutcome};
+use rspc::{CallEvent, CallObserver, CallOutcome, middleware::Layer};
 use std::sync::Mutex;
 use tokio::time::timeout;
 
@@ -117,9 +117,11 @@ async fn headers_follow_middleware_and_resolver_but_precede_first_item() {
         let (mut tcp, _shutdown) = probe.open(Duration::from_secs(1)).await;
         for gate in [&probe.middleware, &probe.resolver] {
             gate.entered.notified().await;
-            assert!(timeout(Duration::from_millis(30), tcp.read_u8())
-                .await
-                .is_err());
+            assert!(
+                timeout(Duration::from_millis(30), tcp.read_u8())
+                    .await
+                    .is_err()
+            );
             gate.release.notify_one();
         }
         let bytes = read_head(&mut tcp).await;

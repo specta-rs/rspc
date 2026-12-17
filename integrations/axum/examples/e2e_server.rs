@@ -3,8 +3,8 @@
 use std::{
     pin::Pin,
     sync::{
-        atomic::{AtomicU32, Ordering},
         Arc,
+        atomic::{AtomicU32, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -14,8 +14,8 @@ use axum::http::request::Parts;
 use futures_core::Stream;
 use futures_util::stream;
 use rspc::{
-    middleware::Layer, ContextHeader, ContextHeaderError, Error, Procedure, ProcedureError,
-    ResolverError, Router,
+    ContextHeader, ContextHeaderError, Error, Procedure, ProcedureError, ResolverError, Router,
+    middleware::Layer,
 };
 use rspc_axum::Endpoint;
 use serde::{Deserialize, Serialize};

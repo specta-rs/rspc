@@ -1,11 +1,11 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 use super::*;
 use axum::{
-    body::{to_bytes, Body},
+    body::{Body, to_bytes},
     http::Request as HttpRequest,
 };
-use rspc::{middleware::Layer, mutation, Fault, Procedure, Router, TestCaller, TestError};
-use serde_json::{json, Value};
+use rspc::{Fault, Procedure, Router, TestCaller, TestError, middleware::Layer, mutation};
+use serde_json::{Value, json};
 use std::sync::mpsc;
 use tauri::test::mock_app;
 use tower::ServiceExt;
@@ -239,10 +239,12 @@ fn same_router_over_axum_tauri_and_test_caller() {
 
 #[test]
 fn legacy_request_cannot_execute_a_write() {
-    assert!(serde_json::from_value::<Request>(
-        json!({"method":"request","params":{"path":"write","input":null}})
-    )
-    .is_err());
+    assert!(
+        serde_json::from_value::<Request>(
+            json!({"method":"request","params":{"path":"write","input":null}})
+        )
+        .is_err()
+    );
 }
 
 #[test]

@@ -1,7 +1,7 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use specta::{FormatError, Types as SpectaTypes};
 
-use crate::{types::visit_procedures, ProcedureInfo, ProcedureKind, Types};
+use crate::{ProcedureInfo, ProcedureKind, Types, types::visit_procedures};
 
 /// Directional operation signatures and the single registry that resolves their references.
 /// Construct with [Types::operation_manifest]. Explicit Specta overrides need separate

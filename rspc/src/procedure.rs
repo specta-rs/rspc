@@ -17,15 +17,15 @@ use std::{future::Future, marker::PhantomData, panic::Location, sync::Arc, time:
 
 use futures_util::{FutureExt, TryFutureExt, TryStreamExt};
 
-use specta::{datatype::DataType, Type};
+use specta::{Type, datatype::DataType};
 
 use rspc_procedure::{
     ConcurrencyLimit, ConcurrencyLimiter, ContextHeaderSpec, ProcedurePolicy, StreamFreshness,
 };
 
 use crate::{
-    middleware::{CallHandler, DownstreamError, LayerOutput},
     Extension, Failure, ProcedureKind, State,
+    middleware::{CallHandler, DownstreamError, LayerOutput},
 };
 
 // Builder resolvers and registered async functions share the same response path.
@@ -83,8 +83,8 @@ pub struct Procedure<
 impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
     /// Construct a new procedure using [`ProcedureBuilder`].
     #[track_caller]
-    pub fn builder<TError>(
-    ) -> ProcedureBuilder<TError, TCtx, TCtx, TInput, TInput, TOutput, TOutput>
+    pub fn builder<TError>()
+    -> ProcedureBuilder<TError, TCtx, TCtx, TInput, TInput, TOutput, TOutput>
     where
         TCtx: Send + 'static,
         TError: Failure,

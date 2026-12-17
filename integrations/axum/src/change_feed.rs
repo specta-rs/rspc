@@ -11,8 +11,8 @@ use std::{
     future::Future,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, Ordering},
         Arc,
+        atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -21,16 +21,16 @@ use std::{
 use axum::{
     body::Body,
     extract::FromRequestParts,
-    http::{request::Parts, Response},
+    http::{Response, request::Parts},
     response::{
-        sse::{Event, KeepAlive},
         IntoResponse, Sse,
+        sse::{Event, KeepAlive},
     },
 };
 use futures_core::Stream;
 use rspc_http::{
-    apply_private_sse_headers, internal_error_response, parse_query_param, unavailable_response,
-    DEFAULT_KEEP_ALIVE,
+    DEFAULT_KEEP_ALIVE, apply_private_sse_headers, internal_error_response, parse_query_param,
+    unavailable_response,
 };
 use rspc_procedure::freshness::{
     ChangeEvent, ChangeLog, ChangeLogError, ReplayResult, Revision, SubscriptionGuard,
@@ -226,11 +226,7 @@ impl ChangeFeed {
 fn encode_control_sse_event(kind: &str, scope: &str, rev: &str) -> Event {
     let data = serde_json::json!({ "scope": scope, "rev": rev }).to_string();
     let ev = Event::default().event(kind).data(data);
-    if rev.is_empty() {
-        ev
-    } else {
-        ev.id(rev)
-    }
+    if rev.is_empty() { ev } else { ev.id(rev) }
 }
 
 fn encode_change_sse_event(change: &ChangeEvent) -> Option<Event> {
@@ -288,13 +284,13 @@ impl Stream for ChangeFeedStream {
         if matches!(this.phase, FeedPhase::Closed) {
             return Poll::Ready(None);
         }
-        if let Some(shutdown_wait) = this.shutdown_wait.as_mut() {
-            if let Poll::Ready(triggered) = shutdown_wait.as_mut().poll(cx) {
-                this.shutdown_wait = None;
-                if triggered {
-                    this.phase = FeedPhase::Closed;
-                    return Poll::Ready(None);
-                }
+        if let Some(shutdown_wait) = this.shutdown_wait.as_mut()
+            && let Poll::Ready(triggered) = shutdown_wait.as_mut().poll(cx)
+        {
+            this.shutdown_wait = None;
+            if triggered {
+                this.phase = FeedPhase::Closed;
+                return Poll::Ready(None);
             }
         }
         loop {

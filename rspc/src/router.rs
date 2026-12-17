@@ -10,19 +10,19 @@ use std::{
 use specta::Types as SpectaTypes;
 
 use rspc_procedure::{
-    freshness::{normalize_and_collapse_tags, FreshnessRuntime, DEFAULT_MAX_TAGS},
-    is_reserved_header_name, is_valid_context_key, is_valid_header_name, ProcedureFreshness,
-    ProcedurePolicy, Procedures, RegisteredContextHeader,
+    ProcedureFreshness, ProcedurePolicy, Procedures, RegisteredContextHeader,
+    freshness::{DEFAULT_MAX_TAGS, FreshnessRuntime, normalize_and_collapse_tags},
+    is_reserved_header_name, is_valid_context_key, is_valid_header_name,
 };
 
 use crate::{
+    Invalidation, ProcedureKind, ProcedureMeta, State, Types,
     freshness::Freshness,
     handler::Shape,
     middleware::RouterLayer,
     procedure::{BindHandler, BoundFreshness, ErasedProcedure, ProcedureType, SetupHook},
     reference::Targets,
     types::TypesOrType,
-    Invalidation, ProcedureKind, ProcedureMeta, State, Types,
 };
 
 type RouterSetup = Box<dyn FnOnce(&mut State)>;
@@ -893,13 +893,23 @@ impl RouterBuildError {
 impl fmt::Debug for RouterBuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::LateLayer { path, registered, location } => write!(
+            Self::LateLayer {
+                path,
+                registered,
+                location,
+            } => write!(
                 f,
                 "Router::then at {location} would skip '{}' (registered at {registered}). Call .then(...) before registering procedures or wrap the group with .with(...).",
                 path.join(".")
             ),
-            Self::UnregisteredInvalidationTarget { path, target, location } => write!(
-                f, "Mutation '{}' invalidates unregistered query {target} at {location}. Use Router::query for a handler or Router::register for a factory.", path.join(".")
+            Self::UnregisteredInvalidationTarget {
+                path,
+                target,
+                location,
+            } => write!(
+                f,
+                "Mutation '{}' invalidates unregistered query {target} at {location}. Use Router::query for a handler or Router::register for a factory.",
+                path.join(".")
             ),
             Self::DuplicateFactory {
                 path,

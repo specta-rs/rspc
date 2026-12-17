@@ -1,9 +1,9 @@
 use std::{borrow::Cow, collections::BTreeMap, fmt, panic::Location};
 
 use rspc_procedure::ContextHeaderSpec;
-use specta::{datatype::DataType, Types as SpectaTypes};
+use specta::{Types as SpectaTypes, datatype::DataType};
 
-use crate::{procedure::ProcedureType, ProcedureKind};
+use crate::{ProcedureKind, procedure::ProcedureType};
 
 #[derive(Clone)]
 #[allow(clippy::large_enum_variant)]

@@ -1,8 +1,8 @@
 use std::{any::Any, borrow::Cow, error, fmt};
 
 use serde::{
-    ser::{Error, SerializeStruct},
     Serialize, Serializer,
+    ser::{Error, SerializeStruct},
 };
 
 // TODO: Discuss the stability guanrantees of the error handling system. Variant is fixed, message is not.
@@ -114,10 +114,10 @@ impl Serialize for ProcedureError {
     where
         S: Serializer,
     {
-        if let ProcedureError::Resolver(err) | ProcedureError::Middleware(err) = self {
-            if err.status() < 500 {
-                return err.value().serialize(serializer);
-            }
+        if let ProcedureError::Resolver(err) | ProcedureError::Middleware(err) = self
+            && err.status() < 500
+        {
+            return err.value().serialize(serializer);
         }
 
         let mut state = serializer.serialize_struct("ProcedureError", 3)?;

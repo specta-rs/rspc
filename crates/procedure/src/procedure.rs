@@ -1,10 +1,10 @@
 use std::{
     any::type_name,
     fmt,
-    panic::{catch_unwind, AssertUnwindSafe},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -12,11 +12,11 @@ use std::{
 use serde::Deserializer;
 
 use crate::{
-    context_header::{
-        parse_context_headers, ContextHeaderFailure, HeaderLookup, ParsedContextHeaders,
-        RegisteredContextHeader,
-    },
     DynInput, ProcedureError, ProcedureKind, ProcedureStream,
+    context_header::{
+        ContextHeaderFailure, HeaderLookup, ParsedContextHeaders, RegisteredContextHeader,
+        parse_context_headers,
+    },
 };
 
 /// Lock-free, runtime-agnostic concurrency limiter (`PROTOCOL.md` LIM-03).

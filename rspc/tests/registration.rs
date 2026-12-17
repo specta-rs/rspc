@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)]
 
-use rspc::{mutation, query, Invalidator, Router, RouterBuildError, TestCaller, TestError};
+use rspc::{Invalidator, Router, RouterBuildError, TestCaller, TestError, mutation, query};
 
 #[derive(Clone, Copy)]
 struct Db(u32);
@@ -108,12 +108,14 @@ fn context_only_handlers_have_unit_input() {
         let db = Db(5);
         assert_eq!(caller.call(db, query(list).at(())).await.unwrap(), vec![5]);
         assert_eq!(caller.subscription(db, changes, ()).await.unwrap(), vec![5]);
-        assert!(caller
-            .call_with_invalidations(db, mutation(clear).at(()), &[])
-            .await
-            .unwrap()
-            .1
-            .is_empty());
+        assert!(
+            caller
+                .call_with_invalidations(db, mutation(clear).at(()), &[])
+                .await
+                .unwrap()
+                .1
+                .is_empty()
+        );
         assert_eq!(
             caller
                 .call_with_invalidations(db, mutation(reset).at(()), &[])

@@ -18,15 +18,15 @@
 
 use std::marker::PhantomData;
 
-use binario::{encode, Decode, Encode};
+use binario::{Decode, Encode, encode};
 use futures_util::FutureExt;
-use futures_util::{stream, Stream, StreamExt};
+use futures_util::{Stream, StreamExt, stream};
 use rspc::{
-    middleware::{Layer, Transform},
     DynInput, ProcedureError, ProcedureStream, ResolverInput, ResolverOutput,
+    middleware::{Layer, Transform},
 };
 use rspc_procedure::DeserializeError;
-use specta::{datatype::DataType, Type, Types};
+use specta::{Type, Types, datatype::DataType};
 
 /// The raw bytes of a Binario-encoded request.
 ///
@@ -161,8 +161,8 @@ impl<TError, M: 'static, T: sealed::ValidBinarioOutput<M>> ResolverOutput<TError
     }
 }
 
-pub fn binario<TCtx, TInput, TResult, M>(
-) -> Transform<TCtx, TypedBinarioInput<TInput>, TypedBinarioOutput<TResult, M>, TCtx, TInput, TResult>
+pub fn binario<TCtx, TInput, TResult, M>()
+-> Transform<TCtx, TypedBinarioInput<TInput>, TypedBinarioOutput<TResult, M>, TCtx, TInput, TResult>
 where
     TCtx: Send + 'static,
     TInput: Decode + Send + 'static,

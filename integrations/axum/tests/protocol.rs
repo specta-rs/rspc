@@ -10,8 +10,8 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
@@ -26,7 +26,7 @@ use rspc::{
 use rspc_axum::{Endpoint, SingleFlight};
 use rspc_procedure::Procedure as LowLevelProcedure;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use specta::Type;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -2076,11 +2076,13 @@ async fn observer_and_trace_id_header_cover_all_outcomes_and_panicking_observer(
         Some(504)
     );
     let panic_ev = find("panic", CallOutcome::Internal).unwrap();
-    assert!(panic_ev
-        .internal_error
-        .as_deref()
-        .unwrap()
-        .contains("OBSERVER_CAPTURED_PANIC"));
+    assert!(
+        panic_ev
+            .internal_error
+            .as_deref()
+            .unwrap()
+            .contains("OBSERVER_CAPTURED_PANIC")
+    );
     assert_eq!(
         find("cap_mut", CallOutcome::Unavailable)
             .unwrap()
@@ -2095,7 +2097,7 @@ async fn observer_and_trace_id_header_cover_all_outcomes_and_panicking_observer(
 
 #[tokio::test]
 async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
-    use rspc::{middleware::Layer, ContextHeader, ContextHeaderError};
+    use rspc::{ContextHeader, ContextHeaderError, middleware::Layer};
     use rspc_procedure::{CallEvent, CallObserver, CallOutcome};
     use std::{convert::Infallible, sync::Mutex};
 
@@ -2730,7 +2732,7 @@ mod single_flight {
 
 #[tokio::test]
 async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
-    use rspc::{middleware::Layer, ContextHeader, ContextHeaderError};
+    use rspc::{ContextHeader, ContextHeaderError, middleware::Layer};
 
     struct Account(String);
     impl ContextHeader for Account {
@@ -2798,7 +2800,10 @@ async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
     let addr = serve(app).await;
     let request = |path: &str, role: &str, user: &str| {
         let body = r#"{"input":null,"refresh":[{"path":["protected"],"input":2},{"path":["protected"],"input":null},{"path":["protected"],"input":1}]}"#;
-        format!("POST /rpc/{path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Account: {role}\r\nCookie: demo={user}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len())
+        format!(
+            "POST /rpc/{path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Account: {role}\r\nCookie: demo={user}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
     };
     for (path, role, user, allowed) in [
         ("write", "reader", "first", true),

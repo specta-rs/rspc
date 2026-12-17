@@ -6,13 +6,13 @@ use axum::{
     http::{Request, Response},
     routing::MethodRouter,
 };
-use futures_util::{stream, StreamExt};
-use rspc_axum::download::{route, Download, Limits};
+use futures_util::{StreamExt, stream};
+use rspc_axum::download::{Download, Limits, route};
 use std::{
     io,
     sync::{
-        atomic::{AtomicUsize, Ordering::SeqCst},
         Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
     },
     time::Duration,
 };

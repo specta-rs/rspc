@@ -7,21 +7,21 @@
 use std::{
     fmt,
     marker::PhantomData,
-    panic::{catch_unwind, AssertUnwindSafe},
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
-    task::{ready, Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use futures_util::{
-    stream::{FusedStream, Next},
     Stream, StreamExt, TryStreamExt,
+    stream::{FusedStream, Next},
 };
 use rspc_procedure::{
-    freshness::{tags_hit, ChangeEvent, QueryFreshness},
     ContextHeaderFailure, HeaderLookup, HeaderLookupResult, ProcedureKind, Procedures,
+    freshness::{ChangeEvent, QueryFreshness, tags_hit},
 };
-use rspc_protocol::{format_panic, Call as ProtocolCall, Frame, Outcome};
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use rspc_protocol::{Call as ProtocolCall, Frame, Outcome, format_panic};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
     Call, Invalidation, MutationKind, ProcedureRef, ProcedureTarget, QueryKind, Router,
@@ -819,10 +819,10 @@ impl<TCtx> TestCaller<TCtx> {
             .response_limit
             .unwrap_or(Some(rspc_protocol::DEFAULT_RESPONSE_LIMIT));
         // Reject synchronous setup failures without polling for the first event.
-        if expected_kind == ProcedureKind::Subscription {
-            if let Some(err) = stream.take_immediate_error() {
-                decode::<(), TError>(&Frame::error(err, limit))?;
-            }
+        if expected_kind == ProcedureKind::Subscription
+            && let Some(err) = stream.take_immediate_error()
+        {
+            decode::<(), TError>(&Frame::error(err, limit))?;
         }
         Ok(Started {
             call: ProtocolCall::new(stream, expected_kind, limit),
@@ -865,7 +865,7 @@ fn decode<O: DeserializeOwned, E: DeserializeOwned>(frame: &Frame) -> Result<O, 
         Outcome::Ok => {
             return serde_json::from_str::<Success<O>>(&frame.json)
                 .map(|v| v.data)
-                .map_err(invalid)
+                .map_err(invalid);
         }
         Outcome::Domain => TestError::Domain(
             serde_json::from_str::<Failure<E>>(&frame.json)

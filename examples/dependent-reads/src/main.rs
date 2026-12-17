@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
-use rspc::{query, Procedure, Query, Router};
+use rspc::{Procedure, Query, Router, query};
 use rspc_axum::Endpoint;
 use serde::{Deserialize, Serialize};
 use specta::Type;

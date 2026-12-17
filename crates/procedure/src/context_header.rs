@@ -3,7 +3,7 @@ use std::{
     borrow::Cow,
     collections::HashMap,
     fmt,
-    panic::{catch_unwind, AssertUnwindSafe},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::Arc,
 };
 

@@ -4,10 +4,10 @@ use std::{
 };
 
 use rspc::{
-    middleware::{Layer, Transform},
     Procedure, ProcedureBuilder, ResolverInput, ResolverOutput, Router,
+    middleware::{Layer, Transform},
 };
-use rspc_cache::{cache, cache_ttl, CacheState, Memory};
+use rspc_cache::{CacheState, Memory, cache, cache_ttl};
 use rspc_zer::Zer;
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -62,8 +62,8 @@ impl rspc::Error for Error {
 
 pub struct BaseProcedure<TErr = Error>(PhantomData<TErr>);
 impl<TErr> BaseProcedure<TErr> {
-    pub fn builder<TInput, TResult>(
-    ) -> ProcedureBuilder<TErr, Ctx, Ctx, TInput, TInput, TResult, TResult>
+    pub fn builder<TInput, TResult>()
+    -> ProcedureBuilder<TErr, Ctx, Ctx, TInput, TInput, TResult, TResult>
     where
         TErr: rspc::Error,
         TInput: ResolverInput,
@@ -200,8 +200,8 @@ pub fn mount() -> Router<Ctx> {
 // TODO: Debug, etc
 pub struct File<T = ()>(T);
 
-pub fn timing_middleware<TCtx, TInput, TResult>(
-) -> Transform<TCtx, TInput, (TResult, String), TCtx, TInput, TResult>
+pub fn timing_middleware<TCtx, TInput, TResult>()
+-> Transform<TCtx, TInput, (TResult, String), TCtx, TInput, TResult>
 where
     TCtx: Send + 'static,
     TInput: Send + 'static,

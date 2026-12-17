@@ -49,8 +49,8 @@ use std::{fmt, sync::Arc, time::Duration};
 
 pub use rspc_macros::Tag;
 pub use rspc_procedure::freshness::{
-    ChangeEvent, ChangeLog, ChangeLogError, InMemoryChangeLog, QueryFreshness, ReplayResult,
-    Revision, Tag, TagSegment, DEFAULT_MAX_TAGS,
+    ChangeEvent, ChangeLog, ChangeLogError, DEFAULT_MAX_TAGS, InMemoryChangeLog, QueryFreshness,
+    ReplayResult, Revision, Tag, TagSegment,
 };
 
 #[doc(hidden)]

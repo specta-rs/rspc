@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 
-use http::{header, request::Parts, HeaderMap, Method, Response};
+use http::{HeaderMap, Method, Response, header, request::Parts};
 use rspc_procedure::{HeaderLookup, HeaderLookupResult, Procedure, ProcedureKind, Procedures};
-use serde::{de::IgnoredAny, Deserialize};
+use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 
 /// Sans-I/O [`HeaderLookup`] adapter over an [`http::HeaderMap`] (`PROTOCOL.md` CTX-03).
@@ -334,22 +334,20 @@ pub fn classify_candidate<TCtx>(
 ) -> CandidateAction {
     let target = procedures.get(c.path.join(".").as_str());
     // Eviction ALWAYS dominates both freshness tags and explicit invalidation hints.
-    if let Some(change) = change {
-        if !change.evict.is_empty() {
-            if rspc_procedure::freshness::tags_hit(&c.tags, &change.evict) {
-                return CandidateAction::Evict;
-            }
-            if let Some(target) = target {
-                if (target.canonical_path().is_empty()
-                    || target.canonical_path() == c.path.as_slice())
-                    && rspc_procedure::freshness::tags_hit(
-                        target.freshness().static_reads.as_ref(),
-                        &change.evict,
-                    )
-                {
-                    return CandidateAction::Evict;
-                }
-            }
+    if let Some(change) = change
+        && !change.evict.is_empty()
+    {
+        if rspc_procedure::freshness::tags_hit(&c.tags, &change.evict) {
+            return CandidateAction::Evict;
+        }
+        if let Some(target) = target
+            && (target.canonical_path().is_empty() || target.canonical_path() == c.path.as_slice())
+            && rspc_procedure::freshness::tags_hit(
+                target.freshness().static_reads.as_ref(),
+                &change.evict,
+            )
+        {
+            return CandidateAction::Evict;
         }
     }
     let hint_match = hints

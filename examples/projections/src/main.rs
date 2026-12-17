@@ -1,7 +1,7 @@
 mod projects;
 
 use futures_executor::block_on;
-use projects::{detail, details, router, summaries, summary, Context};
+use projects::{Context, detail, details, router, summaries, summary};
 use rspc::{TestCaller, Typescript};
 
 fn main() {

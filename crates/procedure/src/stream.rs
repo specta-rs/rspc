@@ -1,9 +1,9 @@
 use core::fmt;
 use std::{
-    future::{poll_fn, Future},
-    panic::{catch_unwind, AssertUnwindSafe},
+    future::{Future, poll_fn},
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
-    task::{ready, Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use futures_core::Stream;

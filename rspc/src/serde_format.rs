@@ -1,13 +1,13 @@
 //! Shared directional Serde resolution for schema exporters.
-use crate::{types::TypesOrType, Types};
+use crate::{Types, types::TypesOrType};
 use specta::{
+    Format, FormatError, Types as SpectaTypes,
     datatype::{
         Attributes, DataType, Field, Fields, NamedDataType, NamedReference, NamedReferenceType,
         Primitive, Reference,
     },
-    Format, FormatError, Types as SpectaTypes,
 };
-use specta_serde::{select_phase_datatype, Phase, PhasesFormat};
+use specta_serde::{Phase, PhasesFormat, select_phase_datatype};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
@@ -256,12 +256,11 @@ fn merge_identical_halves(types: &mut SpectaTypes) -> HashMap<NamedReference, Na
 // All targets were resolved in merge_identical_halves and are still registered.
 fn redirect_datatype(dt: &mut DataType, merged: &HashMap<NamedReference, NamedReference>) {
     visit_datatype(dt, &mut |node| {
-        if let DataType::Reference(Reference::Named(r)) = node {
-            if let NamedReferenceType::Reference { generics, .. } = &r.inner {
-                if let Some(target) = merged.get(&bare_ref(r)) {
-                    *r = target.with_generics(generics.clone());
-                }
-            }
+        if let DataType::Reference(Reference::Named(r)) = node
+            && let NamedReferenceType::Reference { generics, .. } = &r.inner
+            && let Some(target) = merged.get(&bare_ref(r))
+        {
+            *r = target.with_generics(generics.clone());
         }
         true
     });
@@ -307,10 +306,10 @@ fn strip_non_wire_metadata(dt: &mut DataType) {
 
 fn collect_named_references(dt: &mut DataType, out: &mut Vec<NamedReference>) {
     visit_datatype(dt, &mut |node| {
-        if let DataType::Reference(Reference::Named(r)) = node {
-            if !matches!(r.inner, NamedReferenceType::Inline { .. }) {
-                out.push(r.clone());
-            }
+        if let DataType::Reference(Reference::Named(r)) = node
+            && !matches!(r.inner, NamedReferenceType::Inline { .. })
+        {
+            out.push(r.clone());
         }
         true
     });

@@ -1,5 +1,5 @@
-use super::{error_type, CallHandler, Layer, MiddlewareErrorTypeFn, Transform};
-use crate::{context_header::FromContextHeader, procedure::SetupHook, Extension, Failure};
+use super::{CallHandler, Layer, MiddlewareErrorTypeFn, Transform, error_type};
+use crate::{Extension, Failure, context_header::FromContextHeader, procedure::SetupHook};
 use rspc_procedure::RegisteredContextHeader;
 
 #[derive(Default)]

@@ -1,7 +1,7 @@
 use std::future::Future;
 
 use super::Layer;
-use crate::{handler::Shape, ErasedProcedure, Failure, FromContextHeader};
+use crate::{ErasedProcedure, Failure, FromContextHeader, handler::Shape};
 
 #[diagnostic::on_unimplemented(
     message = "expected an async middleware function or a layer factory",
@@ -13,7 +13,7 @@ pub trait RouterLayer<Args>: Shape<Args> {
     type Next: Send + 'static;
 
     fn into_wrapper(self)
-        -> impl Fn(ErasedProcedure<Self::Next>) -> ErasedProcedure<Self::Context>;
+    -> impl Fn(ErasedProcedure<Self::Next>) -> ErasedProcedure<Self::Context>;
 }
 
 impl<C, N, H, E, F> RouterLayer<()> for F

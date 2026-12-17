@@ -1,6 +1,6 @@
 use super::*;
 use rspc::TestError;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[test]
 fn typed_reads_only_load_notes_for_visible_details() {

@@ -2,18 +2,18 @@
 
 use std::{
     sync::{
-        atomic::{AtomicU32, Ordering},
         Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
     },
     time::Duration,
 };
 
 use futures_executor::block_on;
 use rspc::{
+    Deps, Freshness, Invalidator, Router, Tag, TestCaller,
     freshness::{ChangeEvent, ChangeLog, ChangeLogError, InMemoryChangeLog, ReplayResult},
     mutation, query,
     testing::QueryFreshResult,
-    Deps, Freshness, Invalidator, Router, Tag, TestCaller,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -193,10 +193,12 @@ fn stateless_and_stateful_freshness_tags_etag_and_unversioned() {
         assert_eq!(replica.fresh().unwrap().tags, vec!["AppTag/Todos"]);
 
         // Failed mutation must NOT advance the revision or emit change tags.
-        assert!(caller
-            .mutation_by_key_fresh::<_, Todo, String>(ctx.clone(), "todos.toggle", &999u32, &[])
-            .await
-            .is_err());
+        assert!(
+            caller
+                .mutation_by_key_fresh::<_, Todo, String>(ctx.clone(), "todos.toggle", &999u32, &[])
+                .await
+                .is_err()
+        );
         assert!(log.head_sync("org:acme").ends_with(":0"));
 
         // Successful mutation advances revision 0 -> 1 and emits change tags.

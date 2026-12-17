@@ -3,11 +3,11 @@
 use futures_executor::block_on;
 use futures_util::stream;
 use rspc::{
-    middleware::Layer, DynInput, Error, Procedure, ProcedureError, ProcedureKind, ResolverError,
-    Router,
+    DynInput, Error, Procedure, ProcedureError, ProcedureKind, ResolverError, Router,
+    middleware::Layer,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use specta::Type;
 
 #[allow(dead_code)]

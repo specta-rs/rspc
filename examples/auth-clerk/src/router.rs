@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use crate::auth::{
-    optional_clerk_auth, require_clerk_auth, require_clerk_org, ClerkUser, ClerkVerifier,
+    ClerkUser, ClerkVerifier, optional_clerk_auth, require_clerk_auth, require_clerk_org,
 };
 
 #[derive(Clone)]

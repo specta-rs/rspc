@@ -1,9 +1,9 @@
 use std::{
-    any::{type_name, Any},
+    any::{Any, type_name},
     fmt,
 };
 
-use serde::{de::Error, Deserialize};
+use serde::{Deserialize, de::Error};
 
 use crate::{DeserializeError, DowncastError, ProcedureError};
 

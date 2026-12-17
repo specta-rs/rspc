@@ -1,15 +1,15 @@
 use std::{panic::Location, sync::Arc, time::Duration};
 
 use rspc_procedure::{
-    freshness::{CursorStepper, FreshnessRuntime},
     RegisteredContextHeader,
+    freshness::{CursorStepper, FreshnessRuntime},
 };
-use specta::{datatype::DataType, Types as SpectaTypes};
+use specta::{Types as SpectaTypes, datatype::DataType};
 
 use crate::{
-    context_header::FromContextHeader,
-    middleware::{error_type, ContextLayer, MiddlewareErrorTypeFn, Root},
     Failure, ProcedureKind, ProcedureMeta,
+    context_header::FromContextHeader,
+    middleware::{ContextLayer, MiddlewareErrorTypeFn, Root, error_type},
 };
 
 pub(crate) type Handler<C> = Arc<

@@ -9,11 +9,11 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use rspc_procedure::{ParsedContextHeaders, ProcedureError, ResolverError, State};
-use specta::{datatype::DataType, Type, Types as SpectaTypes};
+use specta::{Type, Types as SpectaTypes, datatype::DataType};
 
 use crate::{
-    context_header::{ContextHeaderError, FromContextHeader},
     Error, Failure, Fault, Internal, ProcedureMeta,
+    context_header::{ContextHeaderError, FromContextHeader},
 };
 
 type CallFuture<T = Opaque> = BoxFuture<'static, Result<LayerOutput<T>, DownstreamError>>;

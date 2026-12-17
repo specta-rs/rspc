@@ -1,5 +1,5 @@
+use example_core::{Ctx, mount};
 use std::path::PathBuf;
-use example_core::{mount, Ctx};
 
 mod api;
 

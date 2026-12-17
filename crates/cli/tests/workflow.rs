@@ -25,10 +25,10 @@ impl Drop for Dev {
 
 fn response(dir: &Path) -> String {
     let mut reply = String::new();
-    if let Ok(addr) = fs::read_to_string(dir.join("address")) {
-        if let Ok(mut stream) = TcpStream::connect(addr) {
-            let _ = stream.read_to_string(&mut reply);
-        }
+    if let Ok(addr) = fs::read_to_string(dir.join("address"))
+        && let Ok(mut stream) = TcpStream::connect(addr)
+    {
+        let _ = stream.read_to_string(&mut reply);
     }
     reply
 }
