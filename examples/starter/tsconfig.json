@@ -1,10 +1,10 @@
 {
-	"compilerOptions": {
-		"strict": true,
-		"module": "NodeNext",
-		"target": "ES2022",
-		"noEmit": true,
-		"allowImportingTsExtensions": true
-	},
-	"include": ["*.ts"]
+  "compilerOptions": {
+    "strict": true,
+    "module": "NodeNext",
+    "target": "ES2022",
+    "noEmit": true,
+    "allowImportingTsExtensions": true
+  },
+  "include": ["*.ts"]
 }

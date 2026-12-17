@@ -214,6 +214,7 @@ These terms have fixed meanings throughout this document:
   Its `message` is always the constant in ENV-04. Panic payloads, error
   sources, type names, and backtraces MUST NOT appear in any response; the
   server SHOULD log them locally.
+
 - **ENV-07** The `message` field is for humans only. Clients MUST NOT branch on
   `message` text.
 
@@ -259,7 +260,11 @@ These terms have fixed meanings throughout this document:
   (LIM-02) and apply only to the calling client.
 
   ```json
-  {"type":"ok","data":{"id":7},"invalidations":[{"path":["users","get"],"input":7},{"path":["users","list"]}]}
+  {
+    "type": "ok",
+    "data": { "id": 7 },
+    "invalidations": [{ "path": ["users", "get"], "input": 7 }, { "path": ["users", "list"] }]
+  }
   ```
 
 - **INV-02** Each entry identifies one query. Its `path` is a nonempty array of
@@ -280,11 +285,21 @@ A client MAY offer query inputs alongside a mutation so the server can return
 fresh query data in the same response.
 
 ```json
-{"input":1,"refresh":[{"path":["todos","list"],"input":false}],"maxReads":1,"timeoutMs":75}
+{
+  "input": 1,
+  "refresh": [{ "path": ["todos", "list"], "input": false }],
+  "maxReads": 1,
+  "timeoutMs": 75
+}
 ```
 
 ```json
-{"type":"ok","data":null,"invalidations":[{"path":["todos","list"]}],"refreshed":[{"index":0,"data":[]}]}
+{
+  "type": "ok",
+  "data": null,
+  "invalidations": [{ "path": ["todos", "list"] }],
+  "refreshed": [{ "index": 0, "data": [] }]
+}
 ```
 
 - **SFM-01** The client opts in by sending `refresh`. Each offer has a
@@ -401,6 +416,7 @@ fresh query data in the same response.
 
   During graceful shutdown, new requests are rejected immediately with
   `503 Unavailable` before step 1 (LIM-04).
+
 - **ORD-02** Steps 1 to 5 MUST NOT execute application code. Step 6 runs only
   pure context header parsers and executes before mutation concurrency limits
   and the context function.
@@ -501,12 +517,12 @@ fresh query data in the same response.
 - **CLIENT-04** An `ok` envelope is a successful result. Every other outcome is
   an `RspcError` with a `kind` field:
 
-  | `kind`       | Case                                                                                                                        | Fields                       |
-  | ------------ | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
-  | `domain`     | `error` envelope                                                                                                            | `error`, `status`            |
-  | `middleware` | `middleware_error` envelope                                                                                                 | `error`, `status`            |
-  | `framework`  | `failure` envelope (or local `ContextHeader` validation failure per CTX-07)                                                 | `code`, `message`, `status`  |
-  | `transport`  | `fetch` rejects; invalid envelope; unknown `type`; `done` outside a stream; incomplete stream (SSE-08)                      | `cause`, `status` (if known) |
+  | `kind`       | Case                                                                                                   | Fields                       |
+  | ------------ | ------------------------------------------------------------------------------------------------------ | ---------------------------- |
+  | `domain`     | `error` envelope                                                                                       | `error`, `status`            |
+  | `middleware` | `middleware_error` envelope                                                                            | `error`, `status`            |
+  | `framework`  | `failure` envelope (or local `ContextHeader` validation failure per CTX-07)                            | `code`, `message`, `status`  |
+  | `transport`  | `fetch` rejects; invalid envelope; unknown `type`; `done` outside a stream; incomplete stream (SSE-08) | `cause`, `status` (if known) |
 
 - **CLIENT-05** The envelope determines the error kind; the HTTP status is
   recorded in `status` without altering error classification. A body that is
@@ -574,12 +590,17 @@ envelope shape of plain RPC calls (procedures without freshness emit no
     `"*"` is the universal wildcard.
   - `maxAgeMs` is omitted unless the query declares a static or dynamic
     freshness TTL.
+
 - **FRESH-02** A query request (`GET` or `POST`) MAY send `X-Rspc-Etag: <etag>`.
   When the computed response `etag` matches, the server returns `200 OK` with
   an unchanged envelope omitting `data`:
 
   ```json
-  { "type": "ok", "unchanged": true, "fresh": { "scope": "...", "rev": "...", "tags": ["..."], "etag": "..." } }
+  {
+    "type": "ok",
+    "unchanged": true,
+    "fresh": { "scope": "...", "rev": "...", "tags": ["..."], "etag": "..." }
+  }
   ```
 
   Using the dedicated `X-Rspc-Etag` header keeps `200 OK { unchanged: true }`
@@ -610,6 +631,7 @@ envelope shape of plain RPC calls (procedures without freshness emit no
   ```
 
   Failed mutations MUST NOT record changes or advance the scope revision.
+
 - **FRESH-04** Tag matching is symmetric hierarchical prefix matching: tag `A`
   matches `B` iff `A == "*"` or `B == "*"` or `A == B` or one is a `/`-delimited
   path prefix of the other.

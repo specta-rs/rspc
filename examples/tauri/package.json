@@ -1,28 +1,28 @@
 {
-	"name": "tauri",
-	"version": "0.1.0",
-	"description": "",
-	"type": "module",
-	"scripts": {
-		"start": "vite",
-		"dev": "vite",
-		"build": "vite build",
-		"serve": "vite preview",
-		"tauri": "tauri"
-	},
-	"license": "MIT",
-	"dependencies": {
-		"@rspc/client": "workspace:*",
-		"@rspc/tauri": "workspace:*",
-		"@solidjs/web": "^2.0.5",
-		"@tauri-apps/api": "^2.13.0",
-		"@tauri-apps/plugin-shell": "^2.6.0",
-		"solid-js": "^2.0.5"
-	},
-	"devDependencies": {
-		"@solidjs/vite-plugin": "^3.0.1",
-		"@tauri-apps/cli": "^2.13.1",
-		"typescript": "^7.0.2",
-		"vite": "^8.4.2"
-	}
+  "name": "tauri",
+  "version": "0.1.0",
+  "description": "",
+  "license": "MIT",
+  "type": "module",
+  "scripts": {
+    "start": "vite",
+    "dev": "vite",
+    "build": "vite build",
+    "serve": "vite preview",
+    "tauri": "tauri"
+  },
+  "dependencies": {
+    "@rspc/client": "workspace:*",
+    "@rspc/tauri": "workspace:*",
+    "@solidjs/web": "^2.0.5",
+    "@tauri-apps/api": "^2.13.0",
+    "@tauri-apps/plugin-shell": "^2.6.0",
+    "solid-js": "^2.0.5"
+  },
+  "devDependencies": {
+    "@solidjs/vite-plugin": "^3.0.1",
+    "@tauri-apps/cli": "^2.13.1",
+    "typescript": "^7.1.1-rc",
+    "vite": "^8.4.2"
+  }
 }

@@ -1,29 +1,17 @@
-import {
-	type Client,
-	type RspcError,
-	createClient,
-	httpTransport,
-} from "@rspc/client";
+import { type Client, type RspcError, createClient, httpTransport } from "@rspc/client";
 import { createTanstackQueryUtils } from "@rspc/tanstack-query";
-import {
-	type SubscriptionStatus,
-	useSubscription,
-} from "@rspc/tanstack-query/react";
-import {
-	QueryClient,
-	QueryClientProvider,
-	useMutation,
-	useQuery,
-} from "@tanstack/react-query";
+import { type SubscriptionStatus, useSubscription } from "@rspc/tanstack-query/react";
+import { QueryClient, QueryClientProvider, useMutation, useQuery } from "@tanstack/react-query";
+
 import type { Error as AppError, Procedures } from "../../bindings";
 
 export const client = createClient<Procedures>({
-	transport: httpTransport({ url: "http://localhost:4000/rspc" }),
+  transport: httpTransport({ url: "http://localhost:4000/rspc" }),
 });
 
 export const utils = createTanstackQueryUtils(client);
 
-function assert<T>(t: T) {}
+function assert<T>(_t: T) {}
 
 // client
 assert<Client<Procedures>>(client);
@@ -33,18 +21,12 @@ const { data, error } = useQuery(utils.newstuff.queryOptions());
 assert<string | undefined>(data);
 assert<RspcError<AppError> | null>(error);
 
-const { data: data2, error: error2 } = useQuery(
-	utils.sendMsg.queryOptions({ input: "Hello!" }),
-);
+const { data: data2, error: error2 } = useQuery(utils.sendMsg.queryOptions({ input: "Hello!" }));
 assert<string | undefined>(data2);
 assert<RspcError<AppError> | null>(error2);
 
 // useMutation
-const {
-	mutate,
-	error: error3,
-	data: data3,
-} = useMutation(utils.setMessage.mutationOptions());
+const { mutate, error: error3, data: data3 } = useMutation(utils.setMessage.mutationOptions());
 mutate({ input: "Hello!" });
 assert<RspcError<AppError> | null>(error3);
 assert<string | undefined>(data3);
@@ -58,10 +40,10 @@ assert<SubscriptionStatus>(pings.status);
 // Provider
 const queryClient = new QueryClient();
 
-function WithProvider() {
-	return (
-		<QueryClientProvider client={queryClient}>
-			<h1>My App</h1>
-		</QueryClientProvider>
-	);
+export function WithProvider() {
+  return (
+    <QueryClientProvider client={queryClient}>
+      <h1>My App</h1>
+    </QueryClientProvider>
+  );
 }

@@ -59,6 +59,7 @@ the client can expose a `bigint` without redefining the router.
 
 ```ts
 import { createClient, httpTransport, type ProcedureCodecs, u64 } from "@rspc/client";
+
 import { manifest, type Procedures } from "./bindings";
 
 const codecs = {

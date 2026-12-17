@@ -1,46 +1,40 @@
 {
-	"name": "@rspc/tauri",
-	"version": "0.5.0-alpha.0",
-	"description": "A blazing fast and easy to use TRPC-like server for Rust.",
-	"keywords": [],
-	"author": "Oscar Beaumont",
-	"license": "MIT",
-	"type": "module",
-	"main": "dist/index.cjs",
-	"types": "dist/index.d.ts",
-	"exports": {
-		"./package.json": "./package.json",
-		".": {
-			"import": {
-				"types": "./dist/index.d.ts",
-				"default": "./dist/index.js"
-			},
-			"require": {
-				"types": "./dist/index.d.cts",
-				"default": "./dist/index.cjs"
-			}
-		}
-	},
-	"files": [
-		"dist"
-	],
-	"scripts": {
-		"dev": "tsdown --watch",
-		"build": "tsdown",
-		"test": "vitest run src/index.test.ts",
-		"typecheck": "tsc --noEmit",
-		"prepare": "tsdown"
-	},
-	"dependencies": {
-		"@rspc/client": "workspace:*"
-	},
-	"devDependencies": {
-		"@tauri-apps/api": "^2.13.0",
-		"tsdown": "^0.23.10",
-		"typescript": "^7.0.2",
-		"vitest": "^5.1.2"
-	},
-	"peerDependencies": {
-		"@tauri-apps/api": "^2.1.1"
-	}
+  "name": "@rspc/tauri",
+  "version": "0.5.0-alpha.0",
+  "description": "A blazing fast and easy to use TRPC-like server for Rust.",
+  "keywords": [],
+  "license": "MIT",
+  "author": "Oscar Beaumont",
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    "./package.json": "./package.json",
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "dev": "tsdown --watch",
+    "build": "tsdown",
+    "test": "vitest run src/index.test.ts",
+    "typecheck": "tsc --noEmit",
+    "prepare": "tsdown"
+  },
+  "dependencies": {
+    "@rspc/client": "workspace:*"
+  },
+  "devDependencies": {
+    "@tauri-apps/api": "^2.13.0",
+    "tsdown": "^0.23.10",
+    "typescript": "^7.1.1-rc",
+    "vitest": "^5.1.2"
+  },
+  "peerDependencies": {
+    "@tauri-apps/api": "^2.1.1"
+  }
 }

@@ -25,6 +25,7 @@ the exact cursor used to reconnect.
 
 ```ts
 import { contextHeader, createClient, httpTransport } from "@rspc/client";
+
 import { contextHeaders, type Procedures } from "./bindings";
 import { counterFeed } from "./recovery";
 

@@ -1,92 +1,78 @@
 {
-	"name": "@rspc/tanstack-query",
-	"version": "0.5.0-alpha.0",
-	"description": "Framework-agnostic TanStack Query v5 integration for rspc",
-	"keywords": [
-		"rspc",
-		"tanstack-query",
-		"react-query",
-		"rust",
-		"typescript",
-		"solid-query"
-	],
-	"author": "Oscar Beaumont",
-	"license": "MIT",
-	"type": "module",
-	"sideEffects": false,
-	"main": "dist/index.cjs",
-	"types": "dist/index.d.ts",
-	"exports": {
-		"./package.json": "./package.json",
-		".": {
-			"import": {
-				"types": "./dist/index.d.ts",
-				"default": "./dist/index.js"
-			},
-			"require": {
-				"types": "./dist/index.d.cts",
-				"default": "./dist/index.cjs"
-			}
-		},
-		"./react": {
-			"import": {
-				"types": "./dist/react.d.ts",
-				"default": "./dist/react.js"
-			},
-			"require": {
-				"types": "./dist/react.d.cts",
-				"default": "./dist/react.cjs"
-			}
-		},
-		"./solid": {
-			"import": {
-				"types": "./dist/solid.d.ts",
-				"default": "./dist/solid.js"
-			}
-		}
-	},
-	"files": [
-		"dist"
-	],
-	"scripts": {
-		"dev": "tsdown --watch",
-		"build": "tsdown",
-		"test": "vitest run src/index.test.ts src/architecture.test.ts src/freshness.test.ts src/freshness.model.test.ts src/freshness.sim.test.ts src/react.test.tsx src/subscription.test.ts && vitest run --config vitest.solid.config.ts",
-		"test:e2e": "vitest run src/e2e.test.ts",
-		"typecheck": "tsc --noEmit",
-		"prepare": "tsdown"
-	},
-	"engines": {
-		"node": ">=22.0.0"
-	},
-	"peerDependencies": {
-		"@rspc/client": "workspace:^",
-		"@tanstack/query-core": "^5.108.7",
-		"react": ">=18.0.0",
-		"solid-js": "^2.0.0"
-	},
-	"peerDependenciesMeta": {
-		"react": {
-			"optional": true
-		},
-		"solid-js": {
-			"optional": true
-		}
-	},
-	"devDependencies": {
-		"@rspc/client": "workspace:*",
-		"@tanstack/query-core": "^5.108.7",
-		"@tanstack/react-query": "^5.108.7",
-		"@tanstack/vue-query": "5.108.7",
-		"@types/node": "^26.6.12",
-		"@types/react": "^19.3.3",
-		"@types/react-dom": "^19.3.0",
-		"react": "^19.3.1",
-		"react-dom": "^19.3.1",
-		"solid-js": "^2.0.5",
-		"tsdown": "^0.23.10",
-		"typescript": "^7.0.2",
-		"vitest": "^5.1.2",
-		"vue": "3.5.47"
-	}
+  "name": "@rspc/tanstack-query",
+  "version": "0.5.0-alpha.0",
+  "description": "Framework-agnostic TanStack Query v5 integration for rspc",
+  "keywords": [
+    "react-query",
+    "rspc",
+    "rust",
+    "solid-query",
+    "tanstack-query",
+    "typescript"
+  ],
+  "license": "MIT",
+  "author": "Oscar Beaumont",
+  "files": [
+    "dist"
+  ],
+  "type": "module",
+  "sideEffects": false,
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    "./package.json": "./package.json",
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./react": {
+      "types": "./dist/react.d.ts",
+      "default": "./dist/react.js"
+    },
+    "./solid": {
+      "types": "./dist/solid.d.ts",
+      "default": "./dist/solid.js"
+    }
+  },
+  "scripts": {
+    "dev": "tsdown --watch",
+    "build": "tsdown",
+    "test": "vitest run src/index.test.ts src/architecture.test.ts src/freshness.test.ts src/freshness.model.test.ts src/freshness.sim.test.ts src/react.test.tsx src/subscription.test.ts && vitest run --config vitest.solid.config.ts",
+    "test:e2e": "vitest run src/e2e.test.ts",
+    "typecheck": "tsc --noEmit",
+    "prepare": "tsdown"
+  },
+  "devDependencies": {
+    "@rspc/client": "workspace:*",
+    "@tanstack/query-core": "^5.108.7",
+    "@tanstack/react-query": "^5.108.7",
+    "@tanstack/vue-query": "5.108.7",
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "solid-js": "^2.0.5",
+    "tsdown": "^0.23.10",
+    "typescript": "^7.1.1-rc",
+    "vitest": "^5.1.2",
+    "vue": "3.5.47"
+  },
+  "peerDependencies": {
+    "@rspc/client": "workspace:^",
+    "@tanstack/query-core": "^5.108.7",
+    "react": ">=18.0.0",
+    "solid-js": "^2.0.0"
+  },
+  "peerDependenciesMeta": {
+    "react": {
+      "optional": true
+    },
+    "solid-js": {
+      "optional": true
+    }
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
 }

@@ -75,11 +75,11 @@ preserves the context type.
 
 Each of these forms runs `a` before `b`.
 
-| Where | In request order |
-| --- | --- |
-| Reusable router | `Router::new().then(a).then(b)` |
-| Completed router | `router.with(b).with(a)` |
-| Configured route | `query(get).with(b()).with(a())` |
+| Where             | In request order                           |
+| ----------------- | ------------------------------------------ |
+| Reusable router   | `Router::new().then(a).then(b)`            |
+| Completed router  | `router.with(b).with(a)`                   |
+| Configured route  | `query(get).with(b()).with(a())`           |
 | Procedure builder | `Procedure::builder().with(a()).with(b())` |
 
 Router methods accept async functions and layer factories. A configured

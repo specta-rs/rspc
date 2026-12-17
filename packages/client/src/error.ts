@@ -1,14 +1,14 @@
 /** Framework failure codes defined by PROTOCOL.md ENV-04. */
 export type KnownFailureCode =
-	| "NotFound"
-	| "MethodNotAllowed"
-	| "UnsupportedMediaType"
-	| "PayloadTooLarge"
-	| "BadInput"
-	| "ContextHeader"
-	| "Internal"
-	| "Timeout"
-	| "Unavailable";
+  | "NotFound"
+  | "MethodNotAllowed"
+  | "UnsupportedMediaType"
+  | "PayloadTooLarge"
+  | "BadInput"
+  | "ContextHeader"
+  | "Internal"
+  | "Timeout"
+  | "Unavailable";
 
 /**
  * Failure code returned in a `failure` envelope.
@@ -19,22 +19,20 @@ export type FailureCode = KnownFailureCode | (string & {});
 const RSPC_ERROR_BRAND = Symbol.for("rspc.error");
 
 function applicationMessage(error: unknown, fallback: string): string {
-	const message =
-		typeof error === "object" &&
-		error !== null &&
-		Object.hasOwn(error, "message")
-			? (error as { message: unknown }).message
-			: error;
-	return typeof message === "string" && message.trim() ? message : fallback;
+  const message =
+    typeof error === "object" && error !== null && Object.hasOwn(error, "message")
+      ? (error as { message: unknown }).message
+      : error;
+  return typeof message === "string" && message.trim() ? message : fallback;
 }
 
 abstract class RspcErrorBase extends Error {
-	readonly [RSPC_ERROR_BRAND] = true as const;
-	abstract readonly kind: "domain" | "middleware" | "framework" | "transport";
+  readonly [RSPC_ERROR_BRAND] = true as const;
+  abstract readonly kind: "domain" | "middleware" | "framework" | "transport";
 
-	static [Symbol.hasInstance](value: unknown): boolean {
-		return isRspcError(value);
-	}
+  static [Symbol.hasInstance](value: unknown): boolean {
+    return isRspcError(value);
+  }
 }
 
 /**
@@ -42,23 +40,23 @@ abstract class RspcErrorBase extends Error {
  * See PROTOCOL.md ENV-03 and CLIENT-04.
  */
 export class RspcDomainError<TError = unknown> extends RspcErrorBase {
-	readonly kind = "domain" as const;
-	readonly error: TError;
-	readonly status: number;
+  readonly kind = "domain" as const;
+  readonly error: TError;
+  readonly status: number;
 
-	override get name(): string {
-		return "RspcDomainError";
-	}
+  override get name(): string {
+    return "RspcDomainError";
+  }
 
-	constructor(error: TError, status: number) {
-		super(applicationMessage(error, "rspc domain error"));
-		this.error = error;
-		this.status = status;
-	}
+  constructor(error: TError, status: number) {
+    super(applicationMessage(error, "rspc domain error"));
+    this.error = error;
+    this.status = status;
+  }
 
-	static override [Symbol.hasInstance](value: unknown): boolean {
-		return isRspcError(value) && value.kind === "domain";
-	}
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return isRspcError(value) && value.kind === "domain";
+  }
 }
 
 /**
@@ -69,26 +67,24 @@ export class RspcDomainError<TError = unknown> extends RspcErrorBase {
  * terminal `middleware_error` frames emitted inside an open SSE subscription `status` is `200`.
  * Match on `err.kind === "middleware"` and `err.error` rather than relying solely on `err.status`.
  */
-export class RspcMiddlewareError<
-	TMiddlewareError = unknown,
-> extends RspcErrorBase {
-	readonly kind = "middleware" as const;
-	readonly error: TMiddlewareError;
-	readonly status: number;
+export class RspcMiddlewareError<TMiddlewareError = unknown> extends RspcErrorBase {
+  readonly kind = "middleware" as const;
+  readonly error: TMiddlewareError;
+  readonly status: number;
 
-	override get name(): string {
-		return "RspcMiddlewareError";
-	}
+  override get name(): string {
+    return "RspcMiddlewareError";
+  }
 
-	constructor(error: TMiddlewareError, status: number) {
-		super(applicationMessage(error, "rspc middleware error"));
-		this.error = error;
-		this.status = status;
-	}
+  constructor(error: TMiddlewareError, status: number) {
+    super(applicationMessage(error, "rspc middleware error"));
+    this.error = error;
+    this.status = status;
+  }
 
-	static override [Symbol.hasInstance](value: unknown): boolean {
-		return isRspcError(value) && value.kind === "middleware";
-	}
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return isRspcError(value) && value.kind === "middleware";
+  }
 }
 
 /**
@@ -96,23 +92,23 @@ export class RspcMiddlewareError<
  * See PROTOCOL.md ENV-04, CLIENT-04, and CLIENT-06.
  */
 export class RspcFrameworkError extends RspcErrorBase {
-	readonly kind = "framework" as const;
-	readonly code: FailureCode;
-	readonly status: number;
+  readonly kind = "framework" as const;
+  readonly code: FailureCode;
+  readonly status: number;
 
-	override get name(): string {
-		return "RspcFrameworkError";
-	}
+  override get name(): string {
+    return "RspcFrameworkError";
+  }
 
-	constructor(code: FailureCode, message: string, status: number) {
-		super(message);
-		this.code = code;
-		this.status = status;
-	}
+  constructor(code: FailureCode, message: string, status: number) {
+    super(message);
+    this.code = code;
+    this.status = status;
+  }
 
-	static override [Symbol.hasInstance](value: unknown): boolean {
-		return isRspcError(value) && value.kind === "framework";
-	}
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return isRspcError(value) && value.kind === "framework";
+  }
 }
 
 /**
@@ -120,35 +116,32 @@ export class RspcFrameworkError extends RspcErrorBase {
  * See PROTOCOL.md CLIENT-04, CLIENT-05, and SSE-08.
  */
 export class RspcTransportError extends RspcErrorBase {
-	readonly kind = "transport" as const;
-	/** A subscription lost its connection. Never authorizes retrying a write. */
-	readonly reconnectable: boolean;
-	readonly status: number | undefined;
-	declare readonly cause?: unknown;
+  readonly kind = "transport" as const;
+  /** A subscription lost its connection. Never authorizes retrying a write. */
+  readonly reconnectable: boolean;
+  readonly status: number | undefined;
+  declare readonly cause?: unknown;
 
-	override get name(): string {
-		return "RspcTransportError";
-	}
+  override get name(): string {
+    return "RspcTransportError";
+  }
 
-	constructor(
-		message: string,
-		options?: {
-			cause?: unknown;
-			status?: number | undefined;
-			reconnectable?: boolean;
-		},
-	) {
-		super(
-			message,
-			options?.cause !== undefined ? { cause: options.cause } : undefined,
-		);
-		this.status = options?.status;
-		this.reconnectable = options?.reconnectable ?? false;
-	}
+  constructor(
+    message: string,
+    options?: {
+      cause?: unknown;
+      status?: number | undefined;
+      reconnectable?: boolean;
+    },
+  ) {
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
+    this.status = options?.status;
+    this.reconnectable = options?.reconnectable ?? false;
+  }
 
-	static override [Symbol.hasInstance](value: unknown): boolean {
-		return isRspcError(value) && value.kind === "transport";
-	}
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return isRspcError(value) && value.kind === "transport";
+  }
 }
 
 /**
@@ -159,19 +152,17 @@ export class RspcTransportError extends RspcErrorBase {
  * middleware layers), the `"middleware"` branch collapses out of the union.
  */
 export type RspcError<TError = unknown, TMiddlewareError = never> =
-	| RspcDomainError<TError>
-	| ([TMiddlewareError] extends [never]
-			? never
-			: RspcMiddlewareError<TMiddlewareError>)
-	| RspcFrameworkError
-	| RspcTransportError;
+  | RspcDomainError<TError>
+  | ([TMiddlewareError] extends [never] ? never : RspcMiddlewareError<TMiddlewareError>)
+  | RspcFrameworkError
+  | RspcTransportError;
 
 /**
  * Base constructor for `instanceof RspcError` checks at runtime.
  * Works across ESM/CJS boundaries via a global brand symbol and narrows to `RspcError`.
  */
 export const RspcError = RspcErrorBase as unknown as abstract new (
-	...args: never[]
+  ...args: never[]
 ) => RspcError<unknown, unknown>;
 
 /**
@@ -179,11 +170,11 @@ export const RspcError = RspcErrorBase as unknown as abstract new (
  * Uses a global symbol brand so it works across dual ESM/CJS module graphs.
  */
 export function isRspcError<TError = unknown, TMiddlewareError = unknown>(
-	value: unknown,
+  value: unknown,
 ): value is RspcError<TError, TMiddlewareError> {
-	return (
-		typeof value === "object" &&
-		value !== null &&
-		(value as Record<symbol, unknown>)[RSPC_ERROR_BRAND] === true
-	);
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as Record<symbol, unknown>)[RSPC_ERROR_BRAND] === true
+  );
 }

@@ -143,6 +143,7 @@ origin, use the path you mounted above.
 
 ```ts
 import { createClient, httpTransport } from "@rspc/client";
+
 import type { Procedures } from "./bindings";
 
 const client = createClient<Procedures>({
@@ -168,10 +169,10 @@ specific todo that changed.
 changes.invalidate(get, id).map_err(|e| e.to_string())?;
 ```
 
-| Target | What happens in the [todo example](examples/invalidation) |
-| --- | --- |
+| Target                        | What happens in the [todo example](examples/invalidation)               |
+| ----------------------------- | ----------------------------------------------------------------------- |
 | `changes.invalidate(get, id)` | The response includes the active detail for todo 1. Todo 2 stays fresh. |
-| `.invalidates_all(list)` | Both inactive lists become stale. Each refreshes on its next read. |
+| `.invalidates_all(list)`      | Both inactive lists become stale. Each refreshes on its next read.      |
 
 The [TanStack Query adapter](packages/tanstack-query/README.md#mutation-invalidation)
 applies these hints automatically. To include active queries in the same
@@ -277,33 +278,33 @@ Use `err.kind` and the original typed `err.error` for application logic.
 
 ## Explore
 
-| I want to… | Start here |
-| --- | --- |
-| Build a UI with React, Vue, Solid or Svelte | [TanStack Query](packages/tanstack-query/README.md) |
-| Stream updates over Server-Sent Events | [Subscriptions](packages/tanstack-query/README.md#streamed-subscriptions-streamedqueryoptions) |
-| Resume an SSE subscription from the last applied event | [Cursor recovery example](examples/cursor-recovery) |
-| Render on the server | [Next.js App Router](examples/nextjs) |
-| Fetch posts and authors in one request | [Dependent reads](examples/dependent-reads) |
-| Authenticate requests | [Clerk](examples/auth-clerk) or [WorkOS](examples/auth-workos) |
-| Protect a subrouter or validate inputs | [Middleware and migration](rspc/middleware.md) |
-| Test procedures without a server | [TestCaller examples](rspc/tests/references.rs) |
-| Understand HTTP, SSE and Tauri IPC | [Protocol](PROTOCOL.md) |
+| I want to…                                             | Start here                                                                                     |
+| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
+| Build a UI with React, Vue, Solid or Svelte            | [TanStack Query](packages/tanstack-query/README.md)                                            |
+| Stream updates over Server-Sent Events                 | [Subscriptions](packages/tanstack-query/README.md#streamed-subscriptions-streamedqueryoptions) |
+| Resume an SSE subscription from the last applied event | [Cursor recovery example](examples/cursor-recovery)                                            |
+| Render on the server                                   | [Next.js App Router](examples/nextjs)                                                          |
+| Fetch posts and authors in one request                 | [Dependent reads](examples/dependent-reads)                                                    |
+| Authenticate requests                                  | [Clerk](examples/auth-clerk) or [WorkOS](examples/auth-workos)                                 |
+| Protect a subrouter or validate inputs                 | [Middleware and migration](rspc/middleware.md)                                                 |
+| Test procedures without a server                       | [TestCaller examples](rspc/tests/references.rs)                                                |
+| Understand HTTP, SSE and Tauri IPC                     | [Protocol](PROTOCOL.md)                                                                        |
 
 <details>
 <summary><strong>Where does the code live?</strong></summary>
 
-| Package | Role |
-| --- | --- |
-| [`rspc`](rspc) | Router, procedures, middleware, testing and TypeScript export |
-| [`rspc-procedure`](crates/procedure) | Procedure execution, limits and observation |
-| [`rspc-protocol`](crates/protocol) | Shared outcomes, limits, stream state and JSON envelopes |
-| [`tauri-plugin-rspc`](integrations/tauri) and [`@rspc/tauri`](packages/tauri) | Tauri IPC |
-| [`rspc-http`](crates/http) | HTTP and Server-Sent Events protocol |
-| [`rspc-axum`](integrations/axum) | Axum endpoints, request handling and graceful shutdown |
-| [`rspc-devtools`](crates/devtools) | Experimental schema inspection, traces and statistics |
-| [`rspc-tracing`](crates/tracing) | Tracing middleware and observer |
-| [`@rspc/client`](packages/client) | TypeScript client and HTTP transport |
-| [`@rspc/tanstack-query`](packages/tanstack-query) | TanStack Query options and React context helpers |
+| Package                                                                       | Role                                                          |
+| ----------------------------------------------------------------------------- | ------------------------------------------------------------- |
+| [`rspc`](rspc)                                                                | Router, procedures, middleware, testing and TypeScript export |
+| [`rspc-procedure`](crates/procedure)                                          | Procedure execution, limits and observation                   |
+| [`rspc-protocol`](crates/protocol)                                            | Shared outcomes, limits, stream state and JSON envelopes      |
+| [`tauri-plugin-rspc`](integrations/tauri) and [`@rspc/tauri`](packages/tauri) | Tauri IPC                                                     |
+| [`rspc-http`](crates/http)                                                    | HTTP and Server-Sent Events protocol                          |
+| [`rspc-axum`](integrations/axum)                                              | Axum endpoints, request handling and graceful shutdown        |
+| [`rspc-devtools`](crates/devtools)                                            | Experimental schema inspection, traces and statistics         |
+| [`rspc-tracing`](crates/tracing)                                              | Tracing middleware and observer                               |
+| [`@rspc/client`](packages/client)                                             | TypeScript client and HTTP transport                          |
+| [`@rspc/tanstack-query`](packages/tanstack-query)                             | TanStack Query options and React context helpers              |
 
 </details>
 

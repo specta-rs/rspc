@@ -1,0 +1,75 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "options": {
+    "typeAware": true,
+    "reportUnusedDisableDirectives": "error",
+    "denyWarnings": true
+  },
+  "plugins": ["eslint", "typescript", "unicorn", "oxc", "import", "promise"],
+  "categories": {
+    "correctness": "error",
+    "suspicious": "error",
+    "perf": "error"
+  },
+  "rules": {
+    "eslint/eqeqeq": ["error", "always", { "null": "ignore" }],
+    "eslint/no-await-in-loop": "off",
+    "eslint/no-var": "error",
+    "eslint/prefer-const": "error",
+    "import/no-unassigned-import": ["error", { "allow": ["**/*.css"] }],
+    "typescript/consistent-return": "off",
+    "typescript/consistent-type-imports": [
+      "error",
+      { "prefer": "type-imports", "fixStyle": "inline-type-imports" }
+    ],
+    "typescript/no-explicit-any": "off",
+    "typescript/no-unnecessary-type-parameters": "off",
+    "typescript/no-unsafe-type-assertion": "off"
+  },
+  "overrides": [
+    {
+      "files": [
+        "packages/tanstack-query/src/react.ts",
+        "packages/tanstack-query/src/react.test.tsx",
+        "examples/nextjs/**/*.{ts,tsx}",
+        "examples/auth-clerk/**/*.{ts,tsx}",
+        "examples/auth-workos/**/*.{ts,tsx}",
+        "examples/astro/src/components/react.tsx",
+        "examples/astro/test/react.test.tsx"
+      ],
+      "plugins": ["react"],
+      "rules": {
+        "react/react-in-jsx-scope": "off"
+      }
+    },
+    {
+      "files": ["**/*.test.{ts,tsx}", "**/*.test-helpers.ts"],
+      "plugins": ["vitest"],
+      "rules": {
+        "unicorn/consistent-function-scoping": "off",
+        "vitest/no-conditional-expect": "off",
+        "vitest/require-mock-type-parameters": "off",
+        "vitest/require-to-throw-message": "off",
+        "vitest/valid-expect": ["error", { "maxArgs": 2 }]
+      }
+    },
+    {
+      "files": ["**/*.d.ts"],
+      "rules": {
+        "typescript/triple-slash-reference": "off"
+      }
+    }
+  ],
+  "ignorePatterns": [
+    "**/dist/**",
+    "**/.next/**",
+    "**/.astro/**",
+    "**/next-env.d.ts",
+    "target/**",
+    "**/bindings.ts",
+    "examples/bindings*.ts",
+    "packages/client/test/operations.ts",
+    "packages/client/test/upload.ts",
+    "packages/client/test/download.ts"
+  ]
+}

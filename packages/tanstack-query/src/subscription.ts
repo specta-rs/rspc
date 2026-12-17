@@ -1,8 +1,4 @@
-import type {
-	RspcError,
-	SubscriptionObserver,
-	Unsubscribable,
-} from "@rspc/client";
+import type { RspcError, SubscriptionObserver, Unsubscribable } from "@rspc/client";
 import { hashKey, type SkipToken, skipToken } from "@tanstack/query-core";
 
 /**
@@ -12,20 +8,19 @@ import { hashKey, type SkipToken, skipToken } from "@tanstack/query-core";
  * - `complete`: the server ended the stream. `data` keeps the last value.
  * - `error`: the stream failed. `data` keeps the last value received before the error.
  */
-export type SubscriptionStatus =
-	"idle" | "connecting" | "active" | "complete" | "error";
+export type SubscriptionStatus = "idle" | "connecting" | "active" | "complete" | "error";
 
 export interface SubscriptionState<TData, TError> {
-	status: SubscriptionStatus;
-	/** The most recent value from the stream. */
-	data: TData | undefined;
-	error: TError | undefined;
+  status: SubscriptionStatus;
+  /** The most recent value from the stream. */
+  data: TData | undefined;
+  error: TError | undefined;
 }
 
 export const IDLE_STATE: SubscriptionState<never, never> = Object.freeze({
-	status: "idle",
-	data: undefined,
-	error: undefined,
+  status: "idle",
+  data: undefined,
+  error: undefined,
 });
 
 /**
@@ -33,15 +28,15 @@ export const IDLE_STATE: SubscriptionState<never, never> = Object.freeze({
  * stored state belongs to an earlier input.
  */
 export interface TaggedSubscriptionState {
-	hash: string | null;
-	client: unknown;
-	state: SubscriptionState<unknown, unknown>;
+  hash: string | null;
+  client: unknown;
+  state: SubscriptionState<unknown, unknown>;
 }
 
 const CONNECTING_STATE: SubscriptionState<never, never> = Object.freeze({
-	status: "connecting",
-	data: undefined,
-	error: undefined,
+  status: "connecting",
+  data: undefined,
+  error: undefined,
 });
 
 /**
@@ -50,86 +45,81 @@ const CONNECTING_STATE: SubscriptionState<never, never> = Object.freeze({
  * effect hasn't run yet), report a fresh state instead of the previous stream's data.
  */
 export function stateForHash(
-	stored: TaggedSubscriptionState,
-	hash: string | null,
-	client: unknown,
+  stored: TaggedSubscriptionState,
+  hash: string | null,
+  client: unknown,
 ): SubscriptionState<unknown, unknown> {
-	if (stored.hash === hash && stored.client === client) return stored.state;
-	return hash === null ? IDLE_STATE : CONNECTING_STATE;
+  if (stored.hash === hash && stored.client === client) return stored.state;
+  return hash === null ? IDLE_STATE : CONNECTING_STATE;
 }
 
 type StreamError = RspcError<unknown, unknown>;
-export type Reconnect<E> =
-	false | ((attempt: number, error: E | null) => number | false);
+export type Reconnect<E> = false | ((attempt: number, error: E | null) => number | false);
 
-export type SubscribeOptions = Partial<
-	SubscriptionObserver<unknown, unknown, unknown>
-> & {
-	reconnect?: Reconnect<StreamError>;
-	input?: unknown;
-	context?: unknown;
-	[key: string]: unknown;
+export type SubscribeOptions = Partial<SubscriptionObserver<unknown, unknown, unknown>> & {
+  reconnect?: Reconnect<StreamError>;
+  input?: unknown;
+  context?: unknown;
+  [key: string]: unknown;
 };
 
 /**
  * Reads the root `@rspc/client` instance shared by sibling views. `Symbol.for` keeps it
  * the same symbol across the separately bundled entry points.
  */
-export const UTILS_CLIENT: unique symbol = Symbol.for(
-	"@rspc/tanstack-query/client",
-);
+export const UTILS_CLIENT: unique symbol = Symbol.for("@rspc/tanstack-query/client");
 
 /** The parts of a subscription procedure's utils the hooks use. */
 export interface SubscribableUtils {
-	readonly [UTILS_CLIENT]?: unknown;
-	subscribe(opts: SubscribeOptions): Unsubscribable;
-	subscriptionKey(opts: { input?: unknown; context?: unknown }): unknown;
+  readonly [UTILS_CLIENT]?: unknown;
+  subscribe(opts: SubscribeOptions): Unsubscribable;
+  subscriptionKey(opts: { input?: unknown; context?: unknown }): unknown;
 }
 
 export function isSkipToken(value: unknown): value is SkipToken {
-	// Recognise both the local `skipToken` and a `skipToken` symbol imported from
-	// another ESM/CJS copy of `@tanstack/query-core`.
-	return value === skipToken || typeof value === "symbol";
+  // Recognise both the local `skipToken` and a `skipToken` symbol imported from
+  // another ESM/CJS copy of `@tanstack/query-core`.
+  return value === skipToken || typeof value === "symbol";
 }
 
 /** Stable identity for the subscription, or `null` when skipped. Changes resubscribe. */
 export function subscriptionHash(
-	procedure: SubscribableUtils,
-	opts: SubscribeOptions | SkipToken | undefined,
+  procedure: SubscribableUtils,
+  opts: SubscribeOptions | SkipToken | undefined,
 ): string | null {
-	if (isSkipToken(opts)) return null;
-	return hashKey(
-		procedure.subscriptionKey({
-			input: opts?.input,
-			context: opts?.context,
-		}) as readonly unknown[],
-	);
+  if (isSkipToken(opts)) return null;
+  return hashKey(
+    procedure.subscriptionKey({
+      input: opts?.input,
+      context: opts?.context,
+    }) as readonly unknown[],
+  );
 }
 
 /** Keep callback exceptions out of the transport, which would close the stream. */
 function call<A extends unknown[], R>(
-	fn: ((...args: A) => R) | undefined,
-	...args: A
+  fn: ((...args: A) => R) | undefined,
+  ...args: A
 ): R | undefined {
-	try {
-		return fn?.(...args);
-	} catch (err) {
-		const reporter = globalThis.reportError;
-		if (typeof reporter === "function") reporter(err);
-		else console.error("rspc: subscription callback threw an error", err);
-	}
+  try {
+    return fn?.(...args);
+  } catch (err) {
+    const reporter = globalThis.reportError;
+    if (typeof reporter === "function") reporter(err);
+    else console.error("rspc: subscription callback threw an error", err);
+  }
 }
 
 function defaultReconnect(attempt: number, error: StreamError | null) {
-	if (
-		!(error?.kind === "transport" && error.reconnectable) &&
-		!(error?.kind === "framework" && error.code === "Unavailable")
-	)
-		return false;
+  if (
+    !(error?.kind === "transport" && error.reconnectable) &&
+    !(error?.kind === "framework" && error.code === "Unavailable")
+  )
+    return false;
 
-	// Leave room for jitter even at the 30-second ceiling.
-	const delay = Math.min(1_000 * 2 ** attempt, 25_000);
-	return Math.round(delay * (1 + Math.random() * 0.2));
+  // Leave room for jitter even at the 30-second ceiling.
+  const delay = Math.min(1_000 * 2 ** attempt, 25_000);
+  return Math.round(delay * (1 + Math.random() * 0.2));
 }
 
 /**
@@ -139,76 +129,75 @@ function defaultReconnect(attempt: number, error: StreamError | null) {
  * keeps running. Returns a function that closes the subscription.
  */
 export function runSubscription(
-	procedure: Pick<SubscribableUtils, "subscribe">,
-	getOptions: () => SubscribeOptions,
-	setState: (state: SubscriptionState<unknown, unknown>) => void,
+  procedure: Pick<SubscribableUtils, "subscribe">,
+  getOptions: () => SubscribeOptions,
+  setState: (state: SubscriptionState<unknown, unknown>) => void,
 ): () => void {
-	let disposed = false;
-	let attempt = 0;
-	let timer: ReturnType<typeof setTimeout> | undefined;
-	let sub: Unsubscribable | undefined;
-	let state: SubscriptionState<unknown, unknown> = CONNECTING_STATE;
-	const update = (next: Partial<SubscriptionState<unknown, unknown>>) => {
-		state = { ...state, ...next };
-		setState(state);
-	};
+  let disposed = false;
+  let attempt = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let sub: Unsubscribable | undefined;
+  let state: SubscriptionState<unknown, unknown> = CONNECTING_STATE;
+  const update = (next: Partial<SubscriptionState<unknown, unknown>>) => {
+    state = { ...state, ...next };
+    setState(state);
+  };
 
-	function connect(customRetry = false) {
-		if (disposed) return;
-		timer = undefined;
-		// A hook owns cancellation. Keep its reconnect policy out of the transport.
-		const { signal: _signal, reconnect, ...options } = getOptions();
-		// A new render may have disabled reconnects or switched keys before cleanup.
-		if (attempt > 0 && (reconnect === false || (customRetry && !reconnect)))
-			return;
-		update({ status: "connecting", error: undefined });
-		let ended = false;
-		function finish(error: StreamError | null) {
-			if (disposed || ended) return;
-			ended = true;
-			if (error === null) {
-				update({ status: "complete" });
-				call(getOptions().onComplete);
-			} else {
-				update({ status: "error", error });
-				call(getOptions().onError, error);
-			}
-			const { reconnect } = getOptions();
-			if (reconnect === false || disposed) return;
-			const delay = call(reconnect ?? defaultReconnect, attempt++, error);
-			if (disposed || typeof delay !== "number") return;
-			if (!Number.isFinite(delay) || delay < 0) return;
-			timer = setTimeout(
-				() => connect(reconnect !== undefined),
-				Math.min(delay, 2_147_483_647),
-			);
-		}
-		const current = procedure.subscribe({
-			...options,
-			onStarted() {
-				if (disposed || ended) return;
-				update({ status: "active" });
-				call(getOptions().onStarted);
-			},
-			onData(value) {
-				if (disposed || ended) return;
-				attempt = 0;
-				update({ status: "active", data: value });
-				call(getOptions().onData, value);
-			},
-			onError: finish,
-			onComplete: () => finish(null),
-		});
-		// A synchronous callback during a retry can dispose the owner before
-		// subscribe returns its handle.
-		if (disposed) current.unsubscribe();
-		else sub = current;
-	}
+  function connect(customRetry = false) {
+    if (disposed) return;
+    timer = undefined;
+    // A hook owns cancellation. Keep its reconnect policy out of the transport.
+    const { signal: _signal, reconnect, ...options } = getOptions();
+    // A new render may have disabled reconnects or switched keys before cleanup.
+    if (attempt > 0 && (reconnect === false || (customRetry && !reconnect))) return;
+    update({ status: "connecting", error: undefined });
+    let ended = false;
+    function finish(error: StreamError | null) {
+      if (disposed || ended) return;
+      ended = true;
+      if (error === null) {
+        update({ status: "complete" });
+        call(getOptions().onComplete);
+      } else {
+        update({ status: "error", error });
+        call(getOptions().onError, error);
+      }
+      const { reconnect: latestReconnect } = getOptions();
+      if (latestReconnect === false || disposed) return;
+      const delay = call(latestReconnect ?? defaultReconnect, attempt++, error);
+      if (disposed || typeof delay !== "number") return;
+      if (!Number.isFinite(delay) || delay < 0) return;
+      timer = setTimeout(
+        () => connect(latestReconnect !== undefined),
+        Math.min(delay, 2_147_483_647),
+      );
+    }
+    const current = procedure.subscribe({
+      ...options,
+      onStarted() {
+        if (disposed || ended) return;
+        update({ status: "active" });
+        call(getOptions().onStarted);
+      },
+      onData(value) {
+        if (disposed || ended) return;
+        attempt = 0;
+        update({ status: "active", data: value });
+        call(getOptions().onData, value);
+      },
+      onError: finish,
+      onComplete: () => finish(null),
+    });
+    // A synchronous callback during a retry can dispose the owner before
+    // subscribe returns its handle.
+    if (disposed) current.unsubscribe();
+    else sub = current;
+  }
 
-	connect();
-	return () => {
-		disposed = true;
-		clearTimeout(timer);
-		sub?.unsubscribe();
-	};
+  connect();
+  return () => {
+    disposed = true;
+    clearTimeout(timer);
+    sub?.unsubscribe();
+  };
 }

@@ -1,28 +1,28 @@
 {
-	"name": "@rspc/examples-astro",
-	"version": "0.0.0",
-	"description": "A project to test the RSPC frontend libraries",
-	"keywords": [],
-	"author": "Oscar Beaumont",
-	"license": "MIT",
-	"private": true,
-	"scripts": {
-		"dev": "astro dev"
-	},
-	"dependencies": {
-		"@rspc/client": "workspace:*",
-		"@rspc/tanstack-query": "workspace:*",
-		"@solidjs/web": "^2.0.5",
-		"@tanstack/react-query": "^5.108.7",
-		"@tanstack/solid-query": "6.0.0-rc.6",
-		"astro": "7.5.1",
-		"react": "^19.3.1",
-		"react-dom": "^19.3.1",
-		"solid-js": "^2.0.5"
-	},
-	"devDependencies": {
-		"@astrojs/react": "^7.1.10",
-		"@astrojs/solid-js": "^8.0.1",
-		"@types/react": "^19.3.3"
-	}
+  "name": "@rspc/examples-astro",
+  "version": "0.0.0",
+  "private": true,
+  "description": "A project to test the RSPC frontend libraries",
+  "keywords": [],
+  "license": "MIT",
+  "author": "Oscar Beaumont",
+  "scripts": {
+    "dev": "astro dev"
+  },
+  "dependencies": {
+    "@rspc/client": "workspace:*",
+    "@rspc/tanstack-query": "workspace:*",
+    "@solidjs/web": "^2.0.5",
+    "@tanstack/react-query": "^5.108.7",
+    "@tanstack/solid-query": "6.0.0-rc.6",
+    "astro": "7.5.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "solid-js": "^2.0.5"
+  },
+  "devDependencies": {
+    "@astrojs/react": "^7.1.10",
+    "@astrojs/solid-js": "^8.0.1",
+    "@types/react": "^19.3.3"
+  }
 }

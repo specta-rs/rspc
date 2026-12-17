@@ -214,6 +214,7 @@ rspc::Typescript::default().export_manifest_to("bindings.ts", &contract)?;
 
 ```ts
 import { createClient, httpTransport } from "@rspc/client";
+
 import { manifest } from "./bindings";
 
 const client = createClient({
@@ -271,13 +272,13 @@ The same function can be mounted once in each role.
 These are prototype spellings. Each let the router use a single
 `.procedure("get", get)` entry point, at a cost to the handler or its callers.
 
-| Where the kind lived | Example | Tradeoff |
-| --- | --- | --- |
-| Extra argument | `async fn get(db: Db, id: u32, _: kind::Query)` | Normal `Result` and `get.at(id)`, but direct calls need a marker. A mutation could use an invalidator as its marker. |
-| Input wrapper | `async fn get(db: Db, Query(id): Query<u32>)` | Keeps two arguments. Direct calls wrap the input and unit handlers still need `_: Query`. |
-| Opaque reply | `async fn get(db: Db, id: u32) -> impl Query<Todo, AppError>` | The body can use `?`, but callers need `.await.result()?` to recover the concrete result. |
-| Tagged future | `fn get(db: Db, id: u32) -> impl Query<Todo, AppError>` | Restores `.await?` at the cost of wrapping the body in `rpc(async move { … })`. Exposing only `IntoFuture` also complicates future combinators. |
-| Attribute | `#[rspc::query]` | Generated a named factory, introduced a macro dependency and changed direct Rust calls. |
+| Where the kind lived | Example                                                       | Tradeoff                                                                                                                                        |
+| -------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| Extra argument       | `async fn get(db: Db, id: u32, _: kind::Query)`               | Normal `Result` and `get.at(id)`, but direct calls need a marker. A mutation could use an invalidator as its marker.                            |
+| Input wrapper        | `async fn get(db: Db, Query(id): Query<u32>)`                 | Keeps two arguments. Direct calls wrap the input and unit handlers still need `_: Query`.                                                       |
+| Opaque reply         | `async fn get(db: Db, id: u32) -> impl Query<Todo, AppError>` | The body can use `?`, but callers need `.await.result()?` to recover the concrete result.                                                       |
+| Tagged future        | `fn get(db: Db, id: u32) -> impl Query<Todo, AppError>`       | Restores `.await?` at the cost of wrapping the body in `rpc(async move { … })`. Exposing only `IntoFuture` also complicates future combinators. |
+| Attribute            | `#[rspc::query]`                                              | Generated a named factory, introduced a macro dependency and changed direct Rust calls.                                                         |
 
 The opaque reply prototype implemented several kinds for an ordinary
 `Result`. Inference rejected an ambiguous registration, but explicitly

@@ -8,8 +8,9 @@
 Support for [validator](https://docs.rs/validator) with rspc for easy input validation.
 
 Features:
- - Return validator errors to the client.
- - JavaScript client for typesafe parsing of errors. // TODO
+
+- Return validator errors to the client.
+- JavaScript client for typesafe parsing of errors. // TODO
 
 ## Example
 

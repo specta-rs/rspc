@@ -8,9 +8,10 @@
 Provides a simple way to cache the results of rspc queries with pluggable backends.
 
 Features:
- - Simple to use
- - Pluggable backends (memory, redis, etc.)
- - Configurable cache TTL
+
+- Simple to use
+- Pluggable backends (memory, redis, etc.)
+- Configurable cache TTL
 
 ## Example
 

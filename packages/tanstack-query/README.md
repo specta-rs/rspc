@@ -27,11 +27,11 @@ override:
 
 ```json
 {
-	"pnpm": {
-		"overrides": {
-			"@tanstack/query-core": "^5.108.7"
-		}
-	}
+  "pnpm": {
+    "overrides": {
+      "@tanstack/query-core": "^5.108.7"
+    }
+  }
 }
 ```
 
@@ -57,6 +57,7 @@ older bindings before using `withContext`.
 ```ts
 import { contextHeader, createClient, httpTransport, withContext } from "@rspc/client";
 import { createTanstackQueryUtils } from "@rspc/tanstack-query";
+
 import { rpc, type Procedures } from "./bindings";
 
 const root = createClient<Procedures>({ ...rpc, transport: httpTransport({ url: "/rspc" }) });
@@ -203,11 +204,11 @@ Use `singleFlight: true` to accept the server defaults. Each client limit
 is optional and also works on the plain client's `.execute()` call with
 `refresh`. A zero value disables offers. Use non-negative safe integers.
 
-| Client option | What it controls |
-| --- | --- |
+| Client option   | What it controls                                                                                             |
+| --------------- | ------------------------------------------------------------------------------------------------------------ |
 | `maxCandidates` | How many inputs the client offers, newest data first in TanStack. The protocol allows up to 32 within 8 KiB. |
-| `maxReads` | How many eligible matches the server attempts after checking hints and removing duplicates. |
-| `timeoutMs` | How long to spend on all optional reads after the write, excluding the write and fallback refetches. |
+| `maxReads`      | How many eligible matches the server attempts after checking hints and removing duplicates.                  |
+| `timeoutMs`     | How long to spend on all optional reads after the write, excluding the write and fallback refetches.         |
 
 The server can configure its own limits. For example, with procedures
 enabled via `.single_flight(true)` on the Rust router, configure Axum as follows.
@@ -291,19 +292,17 @@ Subscriptions can stream Server-Sent Events straight into TanStack Query cache v
 
 ```ts
 // Default: accumulates streamed chunks into `TOutput[]`
-const { data } = useQuery(
-	utils.events.ticks.streamedQueryOptions({ input: 5 }),
-);
+const { data } = useQuery(utils.events.ticks.streamedQueryOptions({ input: 5 }));
 
 // Custom reducer: fold chunks into any accumulated shape
 const { data: total } = useQuery(
-	utils.events.ticks.streamedQueryOptions({
-		input: 5,
-		reducerKey: "sum-v1-seed-0",
-		initialValue: 0,
-		reducer: (acc, chunk) => acc + chunk,
-		refetchMode: "reset",
-	}),
+  utils.events.ticks.streamedQueryOptions({
+    input: 5,
+    reducerKey: "sum-v1-seed-0",
+    initialValue: 0,
+    reducer: (acc, chunk) => acc + chunk,
+    refetchMode: "reset",
+  }),
 );
 ```
 
@@ -346,17 +345,15 @@ latest value, the error and a status of `idle`, `connecting`, `active`,
 import { useSubscription } from "@rspc/tanstack-query/react";
 
 const pings = useSubscription(utils.pings, {
-	input: 10,
-	onData: (value) => console.log(value),
+  input: 10,
+  onData: (value) => console.log(value),
 });
 ```
 
 ```tsx
 import { createSubscription } from "@rspc/tanstack-query/solid";
 
-const pings = createSubscription(utils.pings, () =>
-	enabled() ? { input: 10 } : skipToken,
-);
+const pings = createSubscription(utils.pings, () => (enabled() ? { input: 10 } : skipToken));
 ```
 
 Pass `skipToken` to stay disconnected. The stream reopens when the input or
@@ -389,11 +386,9 @@ milliseconds or `false` to stop.
 
 ```ts
 useSubscription(utils.notifications, {
-    input: null,
-    reconnect: (attempt, error) =>
-        error?.kind === "transport" && error.reconnectable && attempt < 3
-            ? 5000
-            : false,
+  input: null,
+  reconnect: (attempt, error) =>
+    error?.kind === "transport" && error.reconnectable && attempt < 3 ? 5000 : false,
 });
 ```
 
@@ -407,10 +402,10 @@ entry stays Server Component safe).
 "use client";
 
 import { createRspcContext } from "@rspc/tanstack-query/react";
+
 import type { Procedures } from "./bindings";
 
-export const { RspcProvider, useRspc, useRspcClient } =
-	createRspcContext<Procedures>();
+export const { RspcProvider, useRspc, useRspcClient } = createRspcContext<Procedures>();
 ```
 
 Wrap your app in `<QueryClientProvider>` and `<RspcProvider client={client}>`,
@@ -420,12 +415,13 @@ then read the memoized query helpers or raw client anywhere in the tree:
 "use client";
 
 import { useQuery } from "@tanstack/react-query";
+
 import { useRspc } from "./rspc/client";
 
 export function UserProfile({ id }: { id: number }) {
-	const rspc = useRspc();
-	const { data } = useQuery(rspc.users.byId.queryOptions({ input: { id } }));
-	return <p>{data?.name}</p>;
+  const rspc = useRspc();
+  const { data } = useQuery(rspc.users.byId.queryOptions({ input: { id } }));
+  return <p>{data?.name}</p>;
 }
 ```
 
@@ -439,33 +435,31 @@ use `React.cache()` on the server so each request gets its own `QueryClient` and
 // src/rspc/server.ts (Server Component module — no "use client")
 import { createTanstackQueryUtils } from "@rspc/tanstack-query";
 import { cache } from "react";
+
 import { createRspcClient, makeQueryClient } from "./shared";
 
 export const getQueryClient = cache(makeQueryClient);
-export const getServerRspc = cache(() =>
-	createTanstackQueryUtils(createRspcClient()),
-);
+export const getServerRspc = cache(() => createTanstackQueryUtils(createRspcClient()));
 ```
 
 ```tsx
 // app/page.tsx (Server Component)
 import { dehydrate, HydrationBoundary } from "@tanstack/react-query";
+
 import { getQueryClient, getServerRspc } from "../src/rspc/server";
 import { UserProfile } from "./user-profile";
 
 export default async function Page() {
-	const queryClient = getQueryClient();
-	const rspc = getServerRspc();
+  const queryClient = getQueryClient();
+  const rspc = getServerRspc();
 
-	await queryClient.prefetchQuery(
-		rspc.users.byId.queryOptions({ input: { id: 1 } }),
-	);
+  await queryClient.prefetchQuery(rspc.users.byId.queryOptions({ input: { id: 1 } }));
 
-	return (
-		<HydrationBoundary state={dehydrate(queryClient)}>
-			<UserProfile id={1} />
-		</HydrationBoundary>
-	);
+  return (
+    <HydrationBoundary state={dehydrate(queryClient)}>
+      <UserProfile id={1} />
+    </HydrationBoundary>
+  );
 }
 ```
 

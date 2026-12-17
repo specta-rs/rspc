@@ -11,10 +11,10 @@ detail satisfies ProjectDetail;
 details.map((project) => project.notes) satisfies string[];
 
 // @ts-expect-error Only the wire name is public.
-summary.name;
+summary.name satisfies unknown;
 // @ts-expect-error A summary never carries notes.
 summaries.map((project) => project.notes);
 // @ts-expect-error Even a detail omits the private lookup key.
-detail.notes_key;
+detail.notes_key satisfies unknown;
 // @ts-expect-error Team membership stays on the server.
 details.map((project) => project.team_id);

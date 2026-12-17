@@ -34,6 +34,7 @@ the RPC manifest, RPC OpenAPI export, IPC, cache keys and refreshes.
 
 ```ts
 import { createDownload } from "@rspc/client";
+
 import { files } from "./files";
 
 const download = createDownload(files.photo, { baseUrl });

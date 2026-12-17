@@ -6,13 +6,13 @@ import { useMemo } from "react";
  * Pass Clerk's `useAuth()` result directly without any extra wrapper.
  */
 export interface ClerkAuthLike {
-	readonly isLoaded: boolean;
-	readonly userId: string | null | undefined;
-	readonly orgId?: string | null | undefined;
-	readonly getToken: (options?: {
-		template?: string;
-		skipCache?: boolean;
-	}) => Promise<string | null>;
+  readonly isLoaded: boolean;
+  readonly userId: string | null | undefined;
+  readonly orgId?: string | null | undefined;
+  readonly getToken: (options?: {
+    template?: string;
+    skipCache?: boolean;
+  }) => Promise<string | null>;
 }
 
 /**
@@ -24,19 +24,19 @@ export interface ClerkAuthLike {
  * - `value()` calls `getToken()` fresh on every call, refetch, retry, and page fetch.
  */
 export function clerkAuthContext(
-	userId: string,
-	getToken: ClerkAuthLike["getToken"],
-	orgId?: string | null,
+  userId: string,
+  getToken: ClerkAuthLike["getToken"],
+  orgId?: string | null,
 ): ContextHeaderValue<"clerkAuth"> {
-	return contextHeader("clerkAuth", {
-		id: orgId ? `${userId}:${orgId}` : userId,
-		value: async () => {
-			const token = await getToken();
-			// Empty string causes `@rspc/client` to reject locally with `ContextHeader`
-			// instead of sending a broken `Authorization: Bearer null` header.
-			return token ? `Bearer ${token}` : "";
-		},
-	});
+  return contextHeader("clerkAuth", {
+    id: orgId ? `${userId}:${orgId}` : userId,
+    value: async () => {
+      const token = await getToken();
+      // Empty string causes `@rspc/client` to reject locally with `ContextHeader`
+      // instead of sending a broken `Authorization: Bearer null` header.
+      return token ? `Bearer ${token}` : "";
+    },
+  });
 }
 
 /**
@@ -45,13 +45,13 @@ export function clerkAuthContext(
  * - Signed in -> `{ clerkAuth }`
  */
 export function useClerkRequiredAuth(
-	auth: ClerkAuthLike,
+  auth: ClerkAuthLike,
 ): { clerkAuth: ContextHeaderValue<"clerkAuth"> } | undefined {
-	const { isLoaded, userId, orgId, getToken } = auth;
-	return useMemo(() => {
-		if (!isLoaded || !userId) return undefined;
-		return { clerkAuth: clerkAuthContext(userId, getToken, orgId) };
-	}, [isLoaded, userId, orgId, getToken]);
+  const { isLoaded, userId, orgId, getToken } = auth;
+  return useMemo(() => {
+    if (!isLoaded || !userId) return undefined;
+    return { clerkAuth: clerkAuthContext(userId, getToken, orgId) };
+  }, [isLoaded, userId, orgId, getToken]);
 }
 
 /**
@@ -61,13 +61,13 @@ export function useClerkRequiredAuth(
  * - Signed in -> `{ clerkAuth }`
  */
 export function useClerkOptionalAuth(
-	auth: ClerkAuthLike,
+  auth: ClerkAuthLike,
 ): { clerkAuth: ContextHeaderValue<"clerkAuth"> | null } | undefined {
-	const { isLoaded, userId, orgId, getToken } = auth;
-	return useMemo(() => {
-		if (!isLoaded) return undefined;
-		return {
-			clerkAuth: userId ? clerkAuthContext(userId, getToken, orgId) : null,
-		};
-	}, [isLoaded, userId, orgId, getToken]);
+  const { isLoaded, userId, orgId, getToken } = auth;
+  return useMemo(() => {
+    if (!isLoaded) return undefined;
+    return {
+      clerkAuth: userId ? clerkAuthContext(userId, getToken, orgId) : null,
+    };
+  }, [isLoaded, userId, orgId, getToken]);
 }

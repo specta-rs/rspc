@@ -2,285 +2,285 @@ import { createClient, RspcFrameworkError } from "@rspc/client";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const { invokeMock, channels, MockChannel } = vi.hoisted(() => {
-	const channels: MockChannel[] = [];
-	let nextId = 1;
+  const createdChannels: ChannelMock[] = [];
+  let nextId = 1;
 
-	class MockChannel {
-		id = nextId++;
-		onmessage: (message: unknown) => void = () => {};
+  class ChannelMock {
+    id = nextId++;
+    onmessage: (message: unknown) => void = () => {};
 
-		constructor() {
-			channels.push(this);
-		}
-	}
+    constructor() {
+      createdChannels.push(this);
+    }
+  }
 
-	return { invokeMock: vi.fn(), channels, MockChannel };
+  return {
+    invokeMock: vi.fn(),
+    channels: createdChannels,
+    MockChannel: ChannelMock,
+  };
 });
 
 vi.mock("@tauri-apps/api/core", () => ({
-	invoke: invokeMock,
-	Channel: MockChannel,
+  invoke: invokeMock,
+  Channel: MockChannel,
 }));
 
 const { tauriTransport } = await import("./index");
 
 beforeEach(() => {
-	invokeMock.mockReset();
-	invokeMock.mockResolvedValue({ type: "started" });
-	channels.length = 0;
+  invokeMock.mockReset();
+  invokeMock.mockResolvedValue({ type: "started" });
+  channels.length = 0;
 });
 
 const NOT_FOUND = {
-	type: "failure",
-	code: "NotFound",
-	message: "procedure not found",
+  type: "failure",
+  code: "NotFound",
+  message: "procedure not found",
 } as const;
 
 const BAD_INPUT = {
-	type: "failure",
-	code: "BadInput",
-	message: "invalid type: string",
+  type: "failure",
+  code: "BadInput",
+  message: "invalid type: string",
 } as const;
 
 function deferred<T>() {
-	let resolve!: (value: T) => void;
-	let reject!: (reason?: unknown) => void;
-	const promise = new Promise<T>((res, rej) => {
-		resolve = res;
-		reject = rej;
-	});
-	return { promise, resolve, reject };
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
 function subscribe() {
-	const events: string[] = [];
-	const errors: unknown[] = [];
-	const data: unknown[] = [];
+  const events: string[] = [];
+  const errors: unknown[] = [];
+  const data: unknown[] = [];
 
-	const sub = tauriTransport().subscription(["users", "live"], null, {
-		onStarted: () => {
-			events.push("started");
-		},
-		onData: (value) => {
-			events.push("data");
-			data.push(value);
-		},
-		onError: (err) => {
-			events.push("error");
-			errors.push(err);
-		},
-		onComplete: () => {
-			events.push("complete");
-		},
-	});
+  const sub = tauriTransport().subscription(["users", "live"], null, {
+    onStarted: () => {
+      events.push("started");
+    },
+    onData: (value) => {
+      events.push("data");
+      data.push(value);
+    },
+    onError: (err) => {
+      events.push("error");
+      errors.push(err);
+    },
+    onComplete: () => {
+      events.push("complete");
+    },
+  });
 
-	return { sub, events, errors, data };
+  return { sub, events, errors, data };
 }
 
 describe("tauriTransport subscriptions", () => {
-	it("cancels an overflowing iterator once after startup", async () => {
-		const client = createClient<{
-			live: { kind: "subscription"; input: null; output: number; error: never };
-		}>({ transport: tauriTransport() });
-		const stream = client.live.iterate(null, { capacity: 1 });
-		const first = stream.next();
-		const send = (data: number) =>
-			channels[0]!.onmessage({
-				status: 200,
-				envelope: { type: "ok", data },
-			});
-		send(1);
-		expect((await first).value).toBe(1);
-		send(2);
-		expect(invokeMock).toHaveBeenCalledOnce();
-		send(3);
-		send(4);
-		await expect(stream.next()).rejects.toThrow("subscription buffer overflow");
-		expect((await stream.next()).done).toBe(true);
-		expect(invokeMock).toHaveBeenCalledTimes(2);
-		expect(invokeMock.mock.calls[1]?.[1].req.method).toBe("abort");
-	});
+  it("cancels an overflowing iterator once after startup", async () => {
+    const client = createClient<{
+      live: { kind: "subscription"; input: null; output: number; error: never };
+    }>({ transport: tauriTransport() });
+    const stream = client.live.iterate(null, { capacity: 1 });
+    const first = stream.next();
+    const send = (data: number) =>
+      channels[0].onmessage({
+        status: 200,
+        envelope: { type: "ok", data },
+      });
+    send(1);
+    expect((await first).value).toBe(1);
+    send(2);
+    expect(invokeMock).toHaveBeenCalledOnce();
+    send(3);
+    send(4);
+    await expect(stream.next()).rejects.toThrow("subscription buffer overflow");
+    expect((await stream.next()).done).toBe(true);
+    expect(invokeMock).toHaveBeenCalledTimes(2);
+    expect(invokeMock.mock.calls[1]?.[1].req.method).toBe("abort");
+  });
 
-	it("delivers an unknown-path failure via onError without onStarted", async () => {
-		invokeMock.mockResolvedValueOnce({
-			type: "failed",
-			frame: { status: 404, envelope: NOT_FOUND },
-		});
+  it("delivers an unknown-path failure via onError without onStarted", async () => {
+    invokeMock.mockResolvedValueOnce({
+      type: "failed",
+      frame: { status: 404, envelope: NOT_FOUND },
+    });
 
-		const { events, errors } = subscribe();
+    const { events, errors } = subscribe();
 
-		await vi.waitFor(() => expect(events).toContain("error"));
-		expect(events).not.toContain("started");
-		expect(errors[0]).toBeInstanceOf(RspcFrameworkError);
-		expect((errors[0] as RspcFrameworkError).code).toBe("NotFound");
-		expect((errors[0] as RspcFrameworkError).status).toBe(404);
-	});
+    await vi.waitFor(() => expect(events).toContain("error"));
+    expect(events).not.toContain("started");
+    expect(errors[0]).toBeInstanceOf(RspcFrameworkError);
+    expect((errors[0] as RspcFrameworkError).code).toBe("NotFound");
+    expect((errors[0] as RspcFrameworkError).status).toBe(404);
+  });
 
-	it("delivers a bad-input failure via onError without onStarted", async () => {
-		invokeMock.mockResolvedValueOnce({
-			type: "failed",
-			frame: { status: 400, envelope: BAD_INPUT },
-		});
+  it("delivers a bad-input failure via onError without onStarted", async () => {
+    invokeMock.mockResolvedValueOnce({
+      type: "failed",
+      frame: { status: 400, envelope: BAD_INPUT },
+    });
 
-		const { events, errors } = subscribe();
+    const { events, errors } = subscribe();
 
-		await vi.waitFor(() => expect(events).toContain("error"));
-		expect(events).not.toContain("started");
-		expect(errors[0]).toBeInstanceOf(RspcFrameworkError);
-		expect((errors[0] as RspcFrameworkError).code).toBe("BadInput");
-	});
+    await vi.waitFor(() => expect(events).toContain("error"));
+    expect(events).not.toContain("started");
+    expect(errors[0]).toBeInstanceOf(RspcFrameworkError);
+    expect((errors[0] as RspcFrameworkError).code).toBe("BadInput");
+  });
 
-	it("calls onStarted before buffered frames for a running subscription", async () => {
-		const start = deferred<unknown>();
-		invokeMock.mockResolvedValue({ type: "started" });
-		invokeMock.mockReturnValueOnce(start.promise);
+  it("calls onStarted before buffered frames for a running subscription", async () => {
+    const start = deferred<unknown>();
+    invokeMock.mockResolvedValue({ type: "started" });
+    invokeMock.mockReturnValueOnce(start.promise);
 
-		const { events, data } = subscribe();
-		const channel = channels.at(-1);
-		expect(channel).toBeDefined();
+    const { events, data } = subscribe();
+    const channel = channels.at(-1);
+    expect(channel).toBeDefined();
 
-		// Frames arrive before invoke resolves and must be buffered.
-		channel?.onmessage({ status: 200, envelope: { type: "ok", data: 1 } });
-		channel?.onmessage({ status: 200, envelope: { type: "done" } });
-		expect(events).toEqual([]);
+    // Frames arrive before invoke resolves and must be buffered.
+    channel?.onmessage({ status: 200, envelope: { type: "ok", data: 1 } });
+    channel?.onmessage({ status: 200, envelope: { type: "done" } });
+    expect(events).toEqual([]);
 
-		start.resolve({ type: "started" });
+    start.resolve({ type: "started" });
 
-		await vi.waitFor(() => expect(events).toContain("complete"));
-		expect(events).toEqual(["started", "data", "complete"]);
-		expect(data).toEqual([1]);
-	});
+    await vi.waitFor(() => expect(events).toContain("complete"));
+    expect(events).toEqual(["started", "data", "complete"]);
+    expect(data).toEqual([1]);
+  });
 });
 
 describe("tauriTransport unary calls", () => {
-	it("rejects with the pre-execution failure from the command result", async () => {
-		invokeMock.mockResolvedValueOnce({
-			type: "failed",
-			frame: { status: 404, envelope: NOT_FOUND },
-		});
+  it("rejects with the pre-execution failure from the command result", async () => {
+    invokeMock.mockResolvedValueOnce({
+      type: "failed",
+      frame: { status: 404, envelope: NOT_FOUND },
+    });
 
-		const outcome = await Promise.race([
-			tauriTransport()
-				.query(["missing"], null)
-				.then(
-					() => "resolved",
-					(err) => err,
-				),
-			new Promise((resolve) => setTimeout(() => resolve("timeout"), 250)),
-		]);
+    const outcome = await Promise.race([
+      tauriTransport()
+        .query(["missing"], null)
+        .then(
+          () => "resolved",
+          (err) => err,
+        ),
+      new Promise((resolve) => setTimeout(() => resolve("timeout"), 250)),
+    ]);
 
-		expect(outcome).toBeInstanceOf(RspcFrameworkError);
-		expect((outcome as RspcFrameworkError).code).toBe("NotFound");
-	});
+    expect(outcome).toBeInstanceOf(RspcFrameworkError);
+    expect((outcome as RspcFrameworkError).code).toBe("NotFound");
+  });
 
-	it("resolves from a frame that arrives before invoke resolves", async () => {
-		const start = deferred<unknown>();
-		invokeMock.mockResolvedValue({ type: "started" });
-		invokeMock.mockReturnValueOnce(start.promise);
+  it("resolves from a frame that arrives before invoke resolves", async () => {
+    const start = deferred<unknown>();
+    invokeMock.mockResolvedValue({ type: "started" });
+    invokeMock.mockReturnValueOnce(start.promise);
 
-		const result = tauriTransport().query(["version"], null);
-		const channel = channels.at(-1);
-		channel?.onmessage({
-			status: 200,
-			envelope: { type: "ok", data: "0.5.0" },
-		});
-		start.resolve({ type: "started" });
+    const result = tauriTransport().query(["version"], null);
+    const channel = channels.at(-1);
+    channel?.onmessage({
+      status: 200,
+      envelope: { type: "ok", data: "0.5.0" },
+    });
+    start.resolve({ type: "started" });
 
-		await expect(result).resolves.toBe("0.5.0");
-	});
+    await expect(result).resolves.toBe("0.5.0");
+  });
 });
 
 it("keeps typed middleware failures terminal even with buffered frames", async () => {
-	const { events, errors } = subscribe();
-	const ch = channels[0]!;
-	ch.onmessage({
-		status: 403,
-		envelope: { type: "middleware_error", error: "denied" },
-	});
-	ch.onmessage({ status: 200, envelope: { type: "done" } });
-	await vi.waitFor(() => expect(events).toEqual(["started", "error"]));
-	expect(errors[0]).toMatchObject({
-		kind: "middleware",
-		error: "denied",
-		status: 403,
-	});
-	expect(invokeMock).toHaveBeenCalledTimes(1);
+  const { events, errors } = subscribe();
+  const ch = channels[0];
+  ch.onmessage({
+    status: 403,
+    envelope: { type: "middleware_error", error: "denied" },
+  });
+  ch.onmessage({ status: 200, envelope: { type: "done" } });
+  await vi.waitFor(() => expect(events).toEqual(["started", "error"]));
+  expect(errors[0]).toMatchObject({
+    kind: "middleware",
+    error: "denied",
+    status: 403,
+  });
+  expect(invokeMock).toHaveBeenCalledTimes(1);
 });
 
 it("preserves application data resembling a legacy failure", async () => {
-	const result = tauriTransport().query(["get"], null);
-	const error = { "~rspc": true, variant: "NotFound" };
-	channels[0]!.onmessage({ status: 422, envelope: { type: "error", error } });
-	await expect(result).rejects.toMatchObject({ kind: "domain", error });
+  const result = tauriTransport().query(["get"], null);
+  const error = { "~rspc": true, variant: "NotFound" };
+  channels[0].onmessage({ status: 422, envelope: { type: "error", error } });
+  await expect(result).rejects.toMatchObject({ kind: "domain", error });
 });
 
 it("sends a versioned mutation once and keeps invalidations without refreshes", async () => {
-	const result = tauriTransport().mutation(["write"], 1);
-	expect(invokeMock.mock.calls[0]?.[1].req).toEqual({
-		method: "requestV3",
-		params: { path: "write", input: 1, kind: "mutation" },
-	});
-	const invalidations = [{ path: ["get"], input: 1 }];
-	channels[0]!.onmessage({
-		status: 200,
-		envelope: { type: "ok", data: null, invalidations },
-	});
-	await expect(result).resolves.toEqual({
-		data: null,
-		invalidations,
-		refreshed: [],
-	});
-	expect(invokeMock).toHaveBeenCalledTimes(1);
+  const result = tauriTransport().mutation(["write"], 1);
+  expect(invokeMock.mock.calls[0]?.[1].req).toEqual({
+    method: "requestV3",
+    params: { path: "write", input: 1, kind: "mutation" },
+  });
+  const invalidations = [{ path: ["get"], input: 1 }];
+  channels[0].onmessage({
+    status: 200,
+    envelope: { type: "ok", data: null, invalidations },
+  });
+  await expect(result).resolves.toEqual({
+    data: null,
+    invalidations,
+    refreshed: [],
+  });
+  expect(invokeMock).toHaveBeenCalledTimes(1);
 });
 
 it("cancels once even when unsubscribed before registration", async () => {
-	const { sub, events } = subscribe();
-	sub.unsubscribe();
-	sub.unsubscribe();
-	await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(2));
-	expect(invokeMock.mock.calls[1]?.[1].req).toEqual({
-		method: "abort",
-		params: channels[0]!.id,
-	});
-	expect(events).toEqual([]);
+  const { sub, events } = subscribe();
+  sub.unsubscribe();
+  sub.unsubscribe();
+  await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(2));
+  expect(invokeMock.mock.calls[1]?.[1].req).toEqual({
+    method: "abort",
+    params: channels[0].id,
+  });
+  expect(events).toEqual([]);
 });
 
 it("rejects HTTP-only call options before dispatching", async () => {
-	const client = tauriTransport();
-	await expect(
-		client.mutation(["write"], null, { headers: { "x-example": "value" } }),
-	).rejects.toMatchObject({ kind: "framework", code: "ContextHeader" });
-	const onError = vi.fn();
-	client.subscription(["live"], null, { context: { tenant: null }, onError });
-	await Promise.resolve();
-	expect(onError).toHaveBeenCalledWith(
-		expect.objectContaining({ code: "ContextHeader" }),
-	);
-	expect(invokeMock).not.toHaveBeenCalled();
+  const client = tauriTransport();
+  await expect(
+    client.mutation(["write"], null, { headers: { "x-example": "value" } }),
+  ).rejects.toMatchObject({ kind: "framework", code: "ContextHeader" });
+  const onError = vi.fn();
+  client.subscription(["live"], null, { context: { tenant: null }, onError });
+  await Promise.resolve();
+  expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: "ContextHeader" }));
+  expect(invokeMock).not.toHaveBeenCalled();
 });
 
 it("never retries a write on a version mismatch", async () => {
-	invokeMock.mockRejectedValueOnce(new Error("unknown method"));
-	await expect(
-		tauriTransport().mutation(["write"], null),
-	).rejects.toMatchObject({ kind: "transport" });
-	expect(invokeMock).toHaveBeenCalledTimes(1);
+  invokeMock.mockRejectedValueOnce(new Error("unknown method"));
+  await expect(tauriTransport().mutation(["write"], null)).rejects.toMatchObject({
+    kind: "transport",
+  });
+  expect(invokeMock).toHaveBeenCalledTimes(1);
 });
 
 it("bounds frames before startup and aborts once registration succeeds", async () => {
-	const start = deferred<unknown>();
-	invokeMock.mockReturnValueOnce(start.promise);
-	const { events, errors, sub } = subscribe();
-	for (let i = 0; i < 1025; i++)
-		channels
-			.at(-1)
-			?.onmessage({ status: 200, envelope: { type: "ok", data: i } });
-	expect(events).toEqual(["error"]);
-	expect(errors[0]).toMatchObject({ kind: "transport", reconnectable: false });
-	sub.unsubscribe();
-	expect(invokeMock).toHaveBeenCalledTimes(1);
-	start.resolve({ type: "started" });
-	await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(2));
-	expect(invokeMock.mock.calls[1]?.[1].req.method).toBe("abort");
-	expect(events).toEqual(["error"]);
+  const start = deferred<unknown>();
+  invokeMock.mockReturnValueOnce(start.promise);
+  const { events, errors, sub } = subscribe();
+  for (let i = 0; i < 1025; i++)
+    channels.at(-1)?.onmessage({ status: 200, envelope: { type: "ok", data: i } });
+  expect(events).toEqual(["error"]);
+  expect(errors[0]).toMatchObject({ kind: "transport", reconnectable: false });
+  sub.unsubscribe();
+  expect(invokeMock).toHaveBeenCalledTimes(1);
+  start.resolve({ type: "started" });
+  await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(2));
+  expect(invokeMock.mock.calls[1]?.[1].req.method).toBe("abort");
+  expect(events).toEqual(["error"]);
 });

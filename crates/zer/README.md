@@ -8,8 +8,9 @@
 Authorization library for rspc.
 
 Features:
- - Secure session managemen with short-lived JWT tokens.
- - OAuth maybe?
+
+- Secure session managemen with short-lived JWT tokens.
+- OAuth maybe?
 
 ## Example
 
