@@ -63,6 +63,17 @@ impl OperationManifest {
                     descriptor["invalidatesAll"] = json!(op.invalidates_all);
                 }
             }
+            if op.kind == ProcedureKind::Query {
+                if !op.freshness_reads.is_empty() {
+                    descriptor["reads"] = json!(op.freshness_reads);
+                }
+                if op.paginated {
+                    descriptor["paginated"] = true.into();
+                }
+                if let Some(ms) = op.max_age_ms {
+                    descriptor["maxAgeMs"] = json!(ms);
+                }
+            }
             operations.push(descriptor);
         });
         let mut runtime = json!({ "schemaVersion": Self::SCHEMA_VERSION });

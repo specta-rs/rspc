@@ -1,0 +1,200 @@
+import {
+	type ChangeEvent,
+	type ChangeFeedEvent,
+	type ClientOptions,
+	createClient,
+	type MutationResult,
+	type Procedures,
+	type QueryResult,
+	type RefreshedEntry,
+	type Transport,
+} from "@rspc/client";
+import {
+	type DefaultOptions,
+	type QueryCache,
+	QueryClient,
+} from "@tanstack/query-core";
+import {
+	MAX_GAP_RANGES,
+	MAX_SCOPE_RING,
+	MAX_SEEN_OLD_EPOCHS,
+	type ScopeMachineState,
+	type ScopePhase,
+} from "./freshness-machine";
+import { createTanstackQueryUtils } from "./index";
+
+export const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+
+/** Minimal mock `Transport` factory eliminating repeated query/subscription/mutation stubs. */
+export function mockTransport(handlers: {
+	queryFresh: NonNullable<Transport["queryFresh"]>;
+	mutation?: Transport["mutation"];
+	changeFeed?: Transport["changeFeed"];
+}): { transport: Transport; emit: (ev: ChangeFeedEvent) => void } {
+	let feedEmit: ((ev: ChangeFeedEvent) => void) | undefined;
+	const transport: Transport = {
+		async query() {
+			throw new Error("unused");
+		},
+		queryFresh: handlers.queryFresh,
+		mutation:
+			handlers.mutation ??
+			(async (): Promise<MutationResult> => ({
+				data: null,
+				invalidations: [],
+				refreshed: [],
+			})),
+		subscription: () => ({ unsubscribe() {} }),
+		changeFeed(opts) {
+			feedEmit = opts?.onEvent;
+			return (
+				handlers.changeFeed?.(opts) ?? {
+					unsubscribe() {
+						feedEmit = undefined;
+					},
+				}
+			);
+		},
+	};
+	return { transport, emit: (ev) => feedEmit?.(ev) };
+}
+
+export const freshOk = (
+	data: unknown,
+	rev: string,
+	tags: string[],
+	etag: string,
+	scope = "s1",
+): QueryResult => ({ data, fresh: { scope, rev, tags, etag } });
+
+export const freshUnchanged = (
+	rev: string,
+	tags: string[],
+	etag: string,
+	scope = "s1",
+): QueryResult => ({ unchanged: true, fresh: { scope, rev, tags, etag } });
+
+export const changeEv = (
+	from: string,
+	rev: string,
+	tags: string[] = [],
+	evict: string[] = [],
+	scope = "s1",
+): ChangeEvent => ({ scope, from, rev, tags, evict });
+
+export const mutOk = (
+	change?: ChangeEvent,
+	refreshed: RefreshedEntry[] = [],
+	data: unknown = null,
+): MutationResult => ({
+	data,
+	invalidations: [],
+	refreshed,
+	...(change ? { change } : {}),
+});
+
+export function setupFreshness<P extends Procedures>(
+	transport: Transport,
+	opts?: {
+		client?: Omit<ClientOptions<P>, "transport">;
+		utils?: Parameters<typeof createTanstackQueryUtils>[1];
+		queries?: DefaultOptions["queries"];
+		queryCache?: QueryCache;
+	},
+) {
+	const client = createClient<P>({
+		transport,
+		...opts?.client,
+	} as ClientOptions<P>);
+	const utils = createTanstackQueryUtils(client, opts?.utils);
+	const qc = new QueryClient({
+		...(opts?.queryCache ? { queryCache: opts.queryCache } : {}),
+		defaultOptions: {
+			queries: { staleTime: Infinity, ...opts?.queries },
+		},
+	});
+	return { client, utils, qc };
+}
+
+/** Runtime/formal structural invariant checker over `ScopePhase` or `ScopeMachineState` (test-only). */
+export function assertScopeInvariants(
+	input: ScopePhase | ScopeMachineState | undefined,
+	currentEpochGen: number,
+): void {
+	if (!input) return;
+	let state: ScopePhase | undefined;
+	if ("phase" in input) {
+		if (input.conn) {
+			if (
+				input.conn.id < 0 ||
+				input.conn.attempt < 0 ||
+				input.conn.syncedEpochGen < 0 ||
+				input.conn.syncedEpochGen > currentEpochGen
+			) {
+				throw new Error("Invariant violation: invalid FeedConnection bounds");
+			}
+		}
+		state = input.phase;
+	} else {
+		state = input;
+	}
+	if (!state) return;
+	if (state.epochGen > currentEpochGen) {
+		throw new Error(
+			`Invariant violation: state.epochGen (${state.epochGen}) > currentEpochGen (${currentEpochGen})`,
+		);
+	}
+	if (
+		state.seenOldEpochs.includes(state.epoch) ||
+		state.seenOldEpochs.length > MAX_SEEN_OLD_EPOCHS ||
+		new Set(state.seenOldEpochs).size !== state.seenOldEpochs.length
+	) {
+		throw new Error("Invariant violation: invalid seenOldEpochs");
+	}
+	if (state.kind === "unattached") {
+		if (
+			state.observedMinSeq < 0 ||
+			state.observedMaxSeq < 0 ||
+			state.observedMinSeq > state.observedMaxSeq ||
+			(state.monitoredFromSeq !== undefined && state.monitoredFromSeq < 0)
+		) {
+			throw new Error("Invariant violation: invalid unattached seq bounds");
+		}
+		return;
+	}
+	if (
+		state.appliedSeq < 0 ||
+		state.minCoveredSeq > state.appliedSeq ||
+		state.ring.length > MAX_SCOPE_RING ||
+		state.gapRanges.length > MAX_GAP_RANGES
+	) {
+		throw new Error("Invariant violation: invalid attached bounds");
+	}
+	let prevSeq = -1;
+	for (const item of state.ring) {
+		if (
+			item.epoch !== state.epoch ||
+			item.seq <= prevSeq ||
+			item.seq > state.appliedSeq
+		) {
+			throw new Error(
+				"Invariant violation: ring not strictly monotonic in epoch",
+			);
+		}
+		prevSeq = item.seq;
+	}
+	let prevGapTo = -1;
+	for (const g of state.gapRanges) {
+		if (
+			g.from < 0 ||
+			g.from >= g.to ||
+			g.to > state.appliedSeq ||
+			g.from <= prevGapTo
+		) {
+			throw new Error(
+				`Invariant violation: gapRanges invalid or unmerged (${g.from}, ${g.to}] vs prevTo=${prevGapTo}`,
+			);
+		}
+		prevGapTo = g.to;
+	}
+}

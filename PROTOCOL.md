@@ -1,112 +1,109 @@
 # rspc protocol, version 3
 
-The [sans-I/O core](crates/protocol) defines one call across HTTP/SSE,
-Tauri IPC and Rust's in-process test caller. The HTTP profile keeps version
-2's wire format. Tauri requires matching versions of the plugin and
-`@rspc/tauri`. Clients MUST NOT retry a write to detect the server version.
+The [sans-I/O core](crates/protocol) defines a single call model shared across
+HTTP/SSE, Tauri IPC, and Rust's in-process test caller. HTTP has no wire
+version negotiation; Tauri IPC tags requests with `"method":"requestV3"` and
+requires matching plugin and client versions. Clients MUST NOT retry a mutation
+to probe server capabilities.
 
-The keywords `MUST`, `MUST NOT`, `SHOULD`, and `MAY` have the meanings
-in RFC 2119. Rule IDs are stable across versions.
+The keywords `MUST`, `MUST NOT`, `SHOULD`, and `MAY` have the meanings defined
+in RFC 2119. Each rule has a stable identifier.
 
 ## Shared contract
 
 - **CORE-01** Each call selects one procedure and one input. Drivers resolve
-  the kind from the router. If a caller supplies a kind, the driver MUST
-  check it before execution. Apply declared admission limits before building
-  context. The driver owns timers, cancellation, supervision and I/O.
-- **CORE-02** All profiles use the outcomes in ENV-01 and the unary
-  cardinality rule in RES-02. Return the mutation's hints only after the
-  producer ends successfully. A failed or skipped optional refresh MUST
-  preserve the original write and its hints.
-- **CORE-03** Once started, a subscription emits zero or more values and
-  one terminal outcome. Normal exhaustion emits `done`. The first error or
-  failure terminates the stream. Never append `done` after an error.
-  Cancellation can stop delivery before the terminal outcome. Drop the
-  producer on termination or cancellation, subject to CANCEL-01.
-- **CORE-04** Measure the UTF-8 bytes of the JSON envelope, including hints,
-  before adding transport framing. Apply LIM-02 to each value or typed error.
-  A catchable application panic or serialization failure produces a fixed
-  `Internal` envelope. Keep diagnostics local. A panic while dropping a
-  producer cannot replace a result that has already been decided.
+  the procedure kind from the router. If a caller supplies a kind, the driver
+  MUST verify it before execution. Declared admission limits MUST be enforced
+  before building context. The driver owns timers, cancellation, supervision,
+  and I/O.
+- **CORE-02** All profiles use the outcomes in ENV-01 and the unary cardinality
+  rule in RES-02. A mutation emits `invalidations` or `change` metadata only
+  after its producer completes with `ok`. A failed or skipped optional refresh
+  MUST preserve the original write outcome and its metadata.
+- **CORE-03** Once started, a subscription emits zero or more `ok` items and at
+  most one terminal outcome. Normal exhaustion emits `done`. The first error or
+  failure terminates the stream; the server MUST NOT emit `done` after it.
+  Cancellation MAY stop delivery before a terminal outcome. The driver MUST
+  drop the producer on termination or cancellation, subject to CANCEL-01.
+- **CORE-04** Envelope size (LIM-02) is measured as the UTF-8 byte length of
+  the serialized JSON envelope—including optional metadata (`invalidations`,
+  `refreshed`, `fresh`, `unchanged`, `change`)—before adding transport framing,
+  and applies to every emitted value and typed error. A catchable application
+  panic or serialization failure produces a fixed `Internal` envelope;
+  diagnostics remain local. A panic while dropping a producer MUST NOT replace
+  an already-decided result.
 
 ### Tauri IPC
 
-- **IPC-01** Invoke `plugin:rspc|handle_rpc` with a fresh channel and
+- **IPC-01** Clients invoke `plugin:rspc|handle_rpc` with a fresh channel and
   `req` shaped like `{"method":"requestV3","params":{"path":"users.get","kind":"query","input":7}}`.
-  Reject older request methods before dispatch. Reject the wrong kind as
-  `BadInput`. Procedures that declare HTTP context headers fail with
-  `ContextHeader` before context construction. The TypeScript adapter rejects
-  per-call HTTP headers and context locally. IPC does not execute inline
-  refreshes. Use the invalidation hints to refetch.
+  Unknown request methods MUST be rejected before dispatch. A mismatched kind
+  MUST fail with `BadInput`. Procedures that declare HTTP context headers MUST
+  fail with `ContextHeader` before context construction. Clients MUST reject
+  per-call HTTP headers and context headers locally. IPC does not execute
+  inline single-flight refreshes; clients refetch from `invalidations` or
+  `change` metadata.
 - **IPC-02** The command returns `{"type":"started"}` or
   `{"type":"failed","frame":...}`. A failed start sends no channel messages.
-  Each frame has the shape `{"status":200,"envelope":{"type":"ok","data":7}}`.
-  The status follows RES-01 per frame, with 200 for `done`. An open SSE
-  response instead keeps its original HTTP status. Clients buffer early
-  subscription frames until the start acknowledgement. The TypeScript
-  adapter buffers up to 1,024 frames. On overflow it reports a local
-  transport error and sends one abort once registration succeeds.
-- **IPC-03** Send `{"method":"abort","params":<channel id>}` to cancel.
-  The plugin scopes IDs to the window. Destroying a window cancels its
-  remaining calls. Supervised writes can finish without delivering results.
+  Each channel frame has the shape
+  `{"status":200,"envelope":{"type":"ok","data":7}}`. The per-frame `status`
+  follows RES-01, with `200` for `done`. Clients MUST buffer subscription
+  frames arriving before the start acknowledgement (default cap: 1,024 frames).
+  On buffer overflow, the client reports a local `transport` error and sends
+  one abort once registration succeeds.
+- **IPC-03** To cancel a call, clients send
+  `{"method":"abort","params":<channel id>}`, which is acknowledged with
+  `{"type":"aborted"}`. Channel IDs are scoped to the window; destroying a
+  window cancels its remaining calls. Supervised mutations MAY finish without
+  delivering results.
 
 ### In-process calls
 
-`TestCaller` takes context directly and accepts explicit header pairs. It
-decodes values and domain errors into Rust types, reports typed middleware
-failures separately, and retains private diagnostics for local assertions.
-It applies declared limits. Dropping a unary test future drops the call.
-There is no detached executor or optional refresh work.
+The in-process test profile (`TestCaller`) passes context directly and accepts
+explicit header pairs without HTTP framing or network I/O. It decodes output
+values and domain errors into Rust types, surfaces middleware errors
+separately, enforces declared limits, and retains local diagnostics for
+assertions. Dropping a unary call future drops the call; detached supervision
+and inline single-flight refreshes do not run.
 
-`caller.subscribe(ctx, events.at(input))?` checks registration and input
-before returning a handle. Use `subscribe_with_headers` to supply context
-headers. Async setup starts on the first poll. Each `next().await` drives
-the subscription on demand and returns
-`Some(Ok(item))`, one terminal `Some(Err(error))`, or `None` at EOF. Reads
-after either terminal result return `None`. Dropping a pending read leaves
-the handle open. Dropping the handle cancels the subscription.
-
-The handle implements `Stream` and `FusedStream`. Use `handle.collect_up_to(n).await`
-to consume at most `n` more items and cancel without waiting for another frame.
-Each read can still wait indefinitely. Use `caller.collect(ctx, events.at(input)).await`
-only for finite streams. See the [examples](docs/procedure-api.md#testing-live-subscriptions)
-for borrowing a stream and setting a deadline.
+Subscriptions validate procedure registration and input on creation and begin
+async setup on the first poll. Polling drives the stream on demand, yielding
+`Some(Ok(item))`, at most one terminal `Some(Err(error))`, and fused `None`
+thereafter. Dropping a pending read leaves the subscription open; dropping the
+subscription handle cancels the producer.
 
 ## HTTP and SSE
 
 The remaining sections specify the HTTP profile. There is no HTTP version
-negotiation. HTTP-specific routing, status codes, header handling, SSE
-framing, keepalives and shutdown apply to this profile only.
+negotiation. HTTP routing, status codes, header handling, SSE framing,
+keepalives, and graceful shutdown apply to this profile only.
 
 ## 1. Terms
 
-These technical names and technical verbs have fixed meanings in this document:
+These terms have fixed meanings throughout this document:
 
 - **Prefix**: the URL path where the server mounts the transport, for example
   `/rspc`.
 - **Key**: the dot-joined name of a procedure, for example `users.get`.
-- **Kind**: `query`, `mutation`, or `subscription`. The router sets the kind
-  when it builds the procedures.
-- **Item**: one output value or one error that a procedure produces.
-- **Envelope**: one of the JSON objects in Section 4.
+- **Kind**: `query`, `mutation`, or `subscription`, determined by the router.
+- **Item**: one output value or one error produced by a procedure.
+- **Envelope**: one of the JSON objects defined in Section 4.
 - **Application code**: the context function, middleware, resolvers, and their
-  `Serialize` and `Deserialize` implementations.
+  input/output serialization logic.
 - **Context header**: typed per-call request metadata sent in an HTTP header
   declared by a procedure's middleware chain.
-- **Drop** (verb): stop a procedure, stop all polls of its future or stream,
-  and run its destructors.
+- **Drop** (verb): stop a procedure, stop polling its future or stream, and run
+  its destructors.
 
 ## 2. Routing and methods
 
-- **HTTP-01** The server maps a procedure with key `K` to `{prefix}/{K}`. The
-  server gets the single path segment after the prefix and applies
-  percent-decoding to it. The server compares the decoded segment byte for byte
-  against each procedure key. This comparison is case-sensitive. A client
-  cannot call a key that contains `/`.
+- **HTTP-01** The server maps a procedure with key `K` to `{prefix}/{K}`. It
+  extracts the single path segment after the prefix, percent-decodes it, and
+  compares the decoded bytes case-sensitively against each registered procedure
+  key. Procedure keys MUST NOT contain `/`.
 - **HTTP-02** For every other path under the prefix, the server sends status
-  `404` with code `NotFound`. This applies for any HTTP method. Other paths
-  include an unknown key, an empty segment, extra segments, and a `/` at the
-  end.
+  `404` with code `NotFound` for any HTTP method. Other paths include unknown
+  keys, an empty segment, extra segments, and a trailing `/`.
 - **HTTP-03** Permitted HTTP methods depend only on the procedure kind:
 
   | Kind           | Permitted methods | `Allow` header value |
@@ -115,64 +112,61 @@ These technical names and technical verbs have fixed meanings in this document:
   | `mutation`     | `POST`            | `POST`               |
   | `subscription` | `GET`, `POST`     | `GET, POST`          |
 
-- **HTTP-04** For any other HTTP method on a procedure in the router, the
-  server sends status `405` with code `MethodNotAllowed`. The server includes
-  the `Allow` header from HTTP-03. This includes `HEAD`, `OPTIONS`, `PUT`,
-  `PATCH`, `DELETE`, and `GET` on a mutation.
-- **HTTP-05** For a `HEAD` request, the server sends the status and headers
-  from HTTP-02 or HTTP-04 with an empty body.
-- **HTTP-06** The server does not use the `Accept` header. The response format
-  depends only on the procedure kind and the result (RES-01, RES-03, SSE-01).
+- **HTTP-04** For any other HTTP method on a registered procedure, the server
+  sends status `405` with code `MethodNotAllowed` and the `Allow` header from
+  HTTP-03. This includes `HEAD`, `OPTIONS`, `PUT`, `PATCH`, `DELETE`, and `GET`
+  on a mutation.
+- **HTTP-05** For a `HEAD` request, the server sends the applicable status and
+  headers (HTTP-02, HTTP-04, or LIM-04) with an empty body.
+- **HTTP-06** The server ignores the `Accept` header. The response format
+  depends only on the procedure kind and outcome (RES-01, RES-03, SSE-01).
 
 ## 3. Input
 
-- **IN-01** Each procedure uses one JSON value as input. If input is not
-  present, the server uses `null`.
-- **IN-02** On `GET`, the server reads the input from the `input` query
-  parameter. The server decodes it as `application/x-www-form-urlencoded` with
-  strict percent-decoding and UTF-8 checks. If a `%` escape is incorrect or the
-  bytes are not UTF-8, the server sends `400 BadInput`. If `input` is missing
-  or empty, the server uses `null`. If the query string contains more than one
-  `input` parameter, the server sends `400 BadInput`. The server does not use
-  other query parameters. The server does not read the request body.
-- **IN-03** On `POST`, the request MUST include a `Content-Type` header. Its
-  media type MUST be `application/json` (case-insensitive). The server does not
-  use parameters after `;`, for example `; charset=utf-8`. If not, the server
-  sends status `415` with code `UnsupportedMediaType`. This check applies even
-  when the body is empty. This check is a CSRF guard. An HTML form cannot send
-  `application/json`, and a cross-origin `fetch` causes a CORS preflight.
-- **IN-04** On `POST`, the body MUST be a JSON object with exactly one
-  `input` field, including `{"input":null}` for unit. A mutation MAY also have
-  one `refresh` array with optional sibling fields `maxReads` and `timeoutMs` (SFM-01).
-  Empty bodies, duplicate or unknown envelope fields and other shapes give
-  `400 BadInput` before application code runs.
-  Preserve the original JSON of `input` for typed deserialization. Ignore
-  the query string.
-- **IN-05** The default body limit is 2 MiB (2,097,152 bytes). You can change
-  this limit. If a body is larger than the limit, the server sends status `413`
-  with code `PayloadTooLarge`. If `Content-Length` is larger than the limit,
-  the server rejects the request and does not read the body. The server MUST
-  NOT buffer more bytes than the limit. For every mutation the initial
-  limit includes the separate SFM-01 allowance, even when SFM is disabled.
-  Check the base limit again after decoding the envelope.
-- **IN-06** Non-empty input MUST be UTF-8 text that contains one JSON value
-  (RFC 8259). The server permits optional whitespace before or after the value. If not,
-  the server sends status `400` with code `BadInput`. Input that contains only
-  whitespace is not empty and gets `400 BadInput`. If the server gets an error
-  when it reads the request body, it sends `400 BadInput`. Examples include
-  incorrect chunk framing and an incomplete body. The HTTP layer can reject
-  incorrect HTTP framing before routing, for example non-numeric
-  `Content-Length` or non-UTF-8 URI bytes. In those cases, the HTTP layer MAY
-  send a plain `400` response with no envelope.
-- **IN-07** The server deserializes the JSON value into the input type of the
-  procedure. If deserialization fails, the server sends status `400` with code
-  `BadInput`. The server completes this check before it sends any response byte
-  for every kind. `BadInput` MUST NOT occur inside an SSE stream.
+- **IN-01** Each procedure accepts one JSON value as input. If input is absent,
+  the server uses `null`.
+- **IN-02** On `GET`, the server reads input from the `input` query parameter,
+  decoded as `application/x-www-form-urlencoded` with strict percent-decoding
+  and UTF-8 validation. Malformed `%` escapes or invalid UTF-8 produce
+  `400 BadInput`. A missing or empty `input` parameter decodes as `null`. More
+  than one `input` parameter produces `400 BadInput`. Other query parameters
+  are ignored, and the request body is not read.
+- **IN-03** On `POST`, the request MUST include a `Content-Type` header whose
+  media type is `application/json` (case-insensitive). Parameters after `;`
+  (such as `; charset=utf-8`) are ignored. Otherwise the server sends status
+  `415` with code `UnsupportedMediaType`, even when the body is empty. This
+  check acts as a CSRF guard because HTML forms cannot send `application/json`
+  and cross-origin `fetch` triggers a CORS preflight.
+- **IN-04** On `POST`, the body MUST be a JSON object with exactly one `input`
+  field (including `{"input":null}` for unit input). A mutation MAY also
+  include one `refresh` array with optional sibling fields `maxReads` and
+  `timeoutMs` (SFM-01). Empty bodies, duplicate or unknown top-level fields,
+  and all other JSON shapes MUST produce `400 BadInput` before application code
+  runs. The server MUST preserve the raw JSON of `input` for typed
+  deserialization and ignore the query string.
+- **IN-05** The default body limit is 2 MiB (2,097,152 bytes; configurable). A
+  body exceeding the limit produces status `413` with code `PayloadTooLarge`.
+  If `Content-Length` exceeds the limit, the server MUST reject the request
+  without reading the body. The server MUST NOT buffer more bytes than the
+  limit. For every mutation, the initial read cap includes the separate SFM-01
+  allowance even when SFM is disabled, and the base body limit is re-checked
+  after decoding the envelope.
+- **IN-06** Non-empty input MUST be valid UTF-8 containing a single JSON value
+  (RFC 8259) with optional surrounding whitespace. Anything else—including
+  whitespace-only input or body read errors such as malformed chunk framing or
+  truncated bodies—produces `400 BadInput`. The underlying HTTP layer MAY
+  reject malformed HTTP framing before routing (for example non-numeric
+  `Content-Length` or non-UTF-8 URI bytes) with a plain `400` response and no
+  envelope.
+- **IN-07** The server deserializes the JSON value into the procedure's input
+  type. Deserialization failure produces `400 BadInput`. This check MUST
+  complete before any response bytes are sent for every procedure kind;
+  `BadInput` MUST NOT occur inside an SSE stream.
 
 ## 4. Envelope
 
-- **ENV-01** Each JSON response body and each SSE `data` payload is one
-  envelope:
+- **ENV-01** Each JSON response body and each procedure SSE `data` payload is
+  one envelope:
 
   | `type`             | Shape                                         | Meaning                                    |
   | ------------------ | --------------------------------------------- | ------------------------------------------ |
@@ -180,15 +174,17 @@ These technical names and technical verbs have fixed meanings in this document:
   | `error`            | `{"type":"error","error":<E>}`                | One typed error from the procedure.        |
   | `middleware_error` | `{"type":"middleware_error","error":<M>}`     | One typed error from a middleware layer.   |
   | `failure`          | `{"type":"failure","code":<C>,"message":<S>}` | The framework could not complete the call. |
-  | `done`             | `{"type":"done"}`                             | The stream ended normally.       |
+  | `done`             | `{"type":"done"}`                             | The stream ended normally.                 |
 
-- **ENV-02** The server sends only the keys shown in ENV-01 and the optional
-  `invalidations` (INV-01) and `refreshed` (SFM-04) fields. The `data` and `error` keys MUST
-  be present even when their value is `null`.
-- **ENV-03** `<E>` is the serialized domain error value of the procedure. `<M>`
-  is the serialized error value of a middleware layer. The server MUST NOT
-  create an `error` or `middleware_error` envelope by itself.
-- **ENV-04** The `code` value is one of the codes in this table.
+- **ENV-02** The server sends only the keys shown in ENV-01 plus the optional
+  `ok`-envelope fields `invalidations` (INV-01), `refreshed` (SFM-04), `fresh`
+  (FRESH-01), `unchanged` (FRESH-02), and `change` (FRESH-03). On `ok`, `data`
+  MUST be present (even when `null`) unless `unchanged` is `true` (FRESH-02).
+  On `error` and `middleware_error`, `error` MUST be present (even when `null`).
+- **ENV-03** `<E>` is the serialized domain error of the procedure; `<M>` is
+  the serialized error of a middleware layer. The server MUST NOT synthesize an
+  `error` or `middleware_error` envelope on its own.
+- **ENV-04** The `code` field of a `failure` envelope uses these values:
 
   | `code`                 | HTTP status | `message`                               |
   | ---------------------- | ----------- | --------------------------------------- |
@@ -196,90 +192,92 @@ These technical names and technical verbs have fixed meanings in this document:
   | `MethodNotAllowed`     | `405`       | `method not allowed`                    |
   | `UnsupportedMediaType` | `415`       | `content-type must be application/json` |
   | `PayloadTooLarge`      | `413`       | `request body too large`                |
-  | `BadInput`             | `400`       | changes, refer to ENV-05                |
-  | `ContextHeader`        | `400`–`499` | changes, refer to CTX-04                |
+  | `BadInput`             | `400`       | varies (ENV-05)                         |
+  | `ContextHeader`        | `400`–`499` | varies (CTX-04)                         |
   | `Internal`             | `500`       | `internal server error`                 |
   | `Timeout`              | `504`       | `procedure timed out`                   |
   | `Unavailable`          | `503`       | `service unavailable`                   |
 
-- **ENV-05** The `BadInput` message is text for humans. The server builds it
-  only from the request input and the deserializer error. Its text is not
-  stable across versions.
+- **ENV-05** The `BadInput` message is human-readable diagnostic text derived
+  only from the request input and deserializer error. Its exact text is not part
+  of the wire contract.
 - **ENV-06** `Internal` applies to these failures:
   - A context build failure.
   - A panic in application code or a context header parser.
   - A context header parser error or middleware error with status `>= 500`.
-  - A failure to serialize a value, a domain error, or a middleware error.
-  - A serialized response or SSE frame larger than the configured response limit (LIM-02).
-  - A failure to obey RES-02.
-  - Any other error that is not a domain error, not a middleware error, not `ContextHeader`, and not `BadInput`.
+  - A failure to serialize a value, domain error, or middleware error.
+  - A serialized response or SSE frame exceeding the response limit (LIM-02).
+  - A violation of unary cardinality (RES-02).
+  - Any other failure that is not a domain error, middleware error,
+    `ContextHeader`, or `BadInput`.
 
   Its `message` is always the constant in ENV-04. Panic payloads, error
-  sources, type names, and backtraces MUST NOT be in any response. The server
-  SHOULD log them.
-- **ENV-07** The `message` field is for humans. Clients MUST NOT use `message`
-  to select program logic.
+  sources, type names, and backtraces MUST NOT appear in any response; the
+  server SHOULD log them locally.
+- **ENV-07** The `message` field is for humans only. Clients MUST NOT branch on
+  `message` text.
 
 ## 5. Query and mutation responses
 
-- **RES-01** For a query or a mutation, the server sends one JSON response. The
-  response includes `Content-Type: application/json`, `Cache-Control: no-store`
-  (or `Cache-Control: private, no-store` per RES-04, CTX-05 or SFM-04), and one envelope in the
-  body. The HTTP status is `200` for `ok`, `422` for `error`, `400`–`499`
-  (default `422`) for `middleware_error`, and the ENV-04 status for `failure`.
-  The server completes serialization of the full body before it sends the
-  status.
-- **RES-02** A query or a mutation MUST produce one item. A query or a mutation
-  does not support `rspc::Stream`.
+- **RES-01** For a query or mutation, the server sends one JSON response with
+  `Content-Type: application/json`, `Cache-Control: no-store` (or
+  `Cache-Control: private, no-store` per RES-04, CTX-05, SFM-04, or scoped
+  FRESH-01), and one envelope in the body. The HTTP status is `200` for `ok`,
+  `422` for `error`, `400`–`499` (default `422`) for `middleware_error`, and
+  the ENV-04 status for `failure`. The server MUST finish serializing the full
+  body before sending the status.
+- **RES-02** A query or mutation produces a single result, not a stream:
   - If the first item is a domain error or middleware error, the server sends
     the error response immediately and drops the procedure.
-  - If the first item is a value, the server polls the stream one more time. If
-    the stream ends, the server sends `200`. If the stream produces a second
-    item of any type, the server drops the procedure and sends `500 Internal`.
-  - If the stream produces no items, the server sends `500 Internal`.
-- **RES-03** Failures in ORD-01 steps 1 to 8 and failures during subscription
-  setup (SSE-01) use the RES-01 JSON format and HTTP statuses.
-- **RES-04** The HTTP driver MAY let a primary query, mutation or subscription setup stage
-  application headers. Validate names and values at assignment. Support
-  replacement and explicit append. Emit each cookie as a separate `Set-Cookie`
-  field. The transport owns status, framing, content type and encoding,
-  cache controls, `Vary`, trace and SSE fields.
-  - For unary calls, publish ordinary fields only on `ok` after serialization,
-    LIM-02 and RES-02 succeed. For subscriptions, publish them when setup
-    succeeds and seal them before polling items.
-  - A field scoped to a middleware rejection applies only to
-    `middleware_error` with that exact 4xx status. Discard all other writes.
-  - Seal the fields before optional reads. Optional reads MUST NOT
+  - If the first item is a value, the server polls the producer once more. If
+    it ends, the server sends `200`. If it yields a second item of any kind,
+    the server drops the procedure and sends `500 Internal`.
+  - If the producer ends with no items, the server sends `500 Internal`.
+- **RES-03** Failures in ORD-01 steps 1 to 8 and subscription setup failures
+  (SSE-01) use the RES-01 JSON format and HTTP status codes.
+- **RES-04** The HTTP driver MAY allow a primary query, mutation, or
+  subscription setup to stage application response headers. Header names and
+  values MUST be validated at assignment, supporting both replacement and
+  explicit append, with each cookie emitted as a separate `Set-Cookie` field.
+  The transport owns status, framing, content type and encoding, cache
+  controls, `Vary`, trace, and SSE fields.
+  - For unary calls, ordinary staged fields are published only on `ok` after
+    serialization, LIM-02, and RES-02 succeed. For subscriptions, they are
+    published when setup succeeds and sealed before polling items.
+  - A field scoped to a middleware rejection applies only to a
+    `middleware_error` with that exact 4xx status; all other staged writes are
+    discarded.
+  - Staged fields MUST be sealed before optional inline reads, which MUST NOT
     receive a writable handle. Any `Set-Cookie` requires
-    `Cache-Control: private, no-store`. Skip inline reads on cookie or identity
-    changes and keep all invalidation hints (SFM-04).
+    `Cache-Control: private, no-store`, skips inline single-flight reads, and
+    preserves all invalidation metadata (SFM-04).
 
 ### Mutation invalidation
 
-- **INV-01** Only a successful mutation MAY include `invalidations` in its
-  `ok` envelope. Omit the field when there are no hints. The hints count
-  towards the response limit (LIM-02). They apply only to the calling client.
+- **INV-01** Only a successful mutation MAY include `invalidations` in its `ok`
+  envelope. Omit the field when empty. Hints count toward the response limit
+  (LIM-02) and apply only to the calling client.
 
   ```json
   {"type":"ok","data":{"id":7},"invalidations":[{"path":["users","get"],"input":7},{"path":["users","list"]}]}
   ```
 
-- **INV-02** Each entry identifies one query. Its `path` is a nonempty array
-  of nonempty router segments in order. A literal dot stays in its segment.
-  An `input` value selects that exact JSON input, including `null`. Without
-  `input`, the entry selects all inputs for that query. The server MUST NOT
-  send credentials or context headers in a hint. It SHOULD combine duplicate
-  entries and omit exact inputs covered by a whole-query entry.
-- **INV-03** Clients MAY ignore hints. A client that uses them MUST restrict
+- **INV-02** Each entry identifies one query. Its `path` is a nonempty array of
+  nonempty router segments in order; literal dots stay within their segment. An
+  `input` value selects that exact JSON input (including `null`); omitting
+  `input` selects all inputs for that query. The server MUST NOT send
+  credentials or context headers in a hint. It SHOULD deduplicate entries and
+  omit exact-input hints already covered by a whole-query hint.
+- **INV-03** Clients MAY ignore hints. A client that applies them MUST scope
   them to the calling API and matching cache identities. A hint grants no
-  permission to read data. Each refetch is a new query with its own context.
-  A malformed hint or a failed refresh MUST NOT turn a successful mutation
-  into an error or cause the client to retry the mutation.
+  permission to read data; each refetch is a separate query with its own
+  context. A malformed hint or failed refetch MUST NOT turn a successful
+  mutation into an error or trigger a mutation retry.
 
 ### Single-flight mutations
 
-A client can offer query inputs with a mutation. The server MAY return
-successful query data in the same response.
+A client MAY offer query inputs alongside a mutation so the server can return
+fresh query data in the same response.
 
 ```json
 {"input":1,"refresh":[{"path":["todos","list"],"input":false}],"maxReads":1,"timeoutMs":75}
@@ -290,90 +288,104 @@ successful query data in the same response.
 ```
 
 - **SFM-01** The client opts in by sending `refresh`. Each offer has a
-  segmented path (INV-02) and an explicit `input`. Credentials stay in HTTP
-  headers. Only a mutation with `refresh` MAY include `maxReads` (maximum
-  matching reads to attempt) and `timeoutMs` (total optional read time in
-  milliseconds after the write). Both are optional unsigned 64-bit JSON
-  integers. Omission leaves the server limit in force. Zero disables reads.
-  Invalid framing gives `400 BadInput` before dispatch.
-  The array, optional integers and their field markers (`,"refresh":`,
-  `,"maxReads":`, `,"timeoutMs":`) together MUST fit in 8192 UTF-8 bytes.
-  Excess data gives `413 PayloadTooLarge`. All other bytes count against
-  IN-05. A server with SFM disabled MUST ignore well-formed offers within
-  this allowance. Inspect only the first 32 offers. Skip invalid entries
-  and preserve their positions. The TS client's `maxCandidates` limits
-  what it offers locally and never appears on the wire.
-- **SFM-02** Run reads only after a successful mutation passes RES-02, its
-  response including hints fits LIM-02, and mutation permits and supervision
-  have ended. Both procedures MUST opt in. Require an INV-02 match on all
-  path segments and, for exact hints, the JSON input. Object member order
-  has no effect. Missing members and explicit nulls differ. Skip ambiguous
-  inputs and use only the first index of identical offers.
-- **SFM-03** Each read MUST be a query with a fresh context. Require every
-  declared query header key, including optional keys, to be declared by the
-  mutation. Parse the query's headers from this request and run the query's
-  middleware, input checks and limits. Axum extracts once per request and
-  clones the root context before mutation middleware runs. Each read gets
-  its own clone of that snapshot. Skip reads if cloning fails. After matching, deduplication and eligibility checks, attempt
-  reads in offer order up to the smaller of the endpoint limit and the
-  client's `maxReads`. Apply the shorter of the server deadline and
-  `timeoutMs` to the whole read phase. Axum defaults to 32 matches, two
-  reads concurrently per mutation, 64 shared slots per endpoint and 100 ms
-  total after the write. Configure these with `Endpoint::single_flight`.
-  Skip work when full or shutting down. Disconnect cancels the reads.
-- **SFM-04** Keep every hint. Only an `ok` mutation MAY carry `refreshed`.
-  Each item contains the zero-based offer `index` and successful query
-  `data`, which can be null. Order has no meaning. Omit empty arrays.
-  Use `Cache-Control: private, no-store` when including reads. Additional
-  bytes including framing MUST fit both the configured optional response
-  limit (Axum default 256 KiB) and the space left under LIM-02. A failed,
-  denied, cancelled or oversized read MUST NOT change the mutation outcome
-  or remove other successful reads.
-- **SFM-05** Results belong only to the original reply. Never replay a
-  write or resume its reads. Ignore malformed, duplicate, out-of-range or
-  unhinted results. Cache adapters MUST apply data only to the same unchanged
-  entry and identity. On conflicting writes or intervening cache updates,
-  discard the result. The TanStack adapter tracks overlapping writes unless
-  generated metadata explicitly identifies a non-invalidating mutation.
-  Always honor received hints even if metadata is stale. Apply INV-03 to
-  every match that did not receive data.
+  segmented `path` (INV-02), an explicit `input`, and optional freshness fields
+  `etag`, `tags`, `pages` (positive integer; `0` is invalid), and `etags`
+  (FRESH-06). Unknown candidate fields are rejected as invalid offers.
+  Credentials remain in HTTP headers. Only a mutation with `refresh` MAY
+  include `maxReads` (maximum matching reads to attempt) and `timeoutMs` (total
+  optional read budget in milliseconds after the write), both optional unsigned
+  64-bit JSON integers. Omission leaves server limits in force; zero disables
+  reads. Malformed framing produces `400 BadInput` before dispatch. The
+  `refresh` array, optional integers, and their JSON field markers
+  (`,"refresh":`, `,"maxReads":`, `,"timeoutMs":`) MUST together fit within
+  8,192 UTF-8 bytes; excess bytes produce `413 PayloadTooLarge`. All other
+  request bytes count against IN-05. A server with SFM disabled MUST ignore
+  well-formed offers within this allowance. The server inspects at most the
+  first 32 offers, skipping invalid entries while preserving indices.
+  Client-side offer caps are local and never appear on the wire.
+- **SFM-02** Inline reads run only after a successful mutation passes RES-02,
+  its response (including hints and `change`) fits LIM-02, and mutation permits
+  and supervision have ended. Both the mutation and target query MUST opt in.
+  Offers match against explicit invalidation hints (INV-01/INV-02, exact path
+  segments and JSON input when specified) or freshness `change.tags`
+  (FRESH-04), EXCEPT that any match against `change.evict` (via candidate
+  `tags` or target static reads) MUST suppress inline refresh even if an
+  explicit invalidation hint matches (FRESH-05). JSON object key order has no
+  effect; missing keys and explicit `null` differ. Ambiguous inputs are
+  skipped, and identical `(path, input, pages)` offers are deduplicated by
+  keeping only the first index.
+- **SFM-03** Each inline read MUST execute a query with a fresh context cloned
+  from a root context snapshot captured before mutation middleware ran (skip
+  reads if cloning fails). Every declared context header of the target query,
+  including optional ones, MUST also be declared by the mutation; the server
+  re-parses those headers from the same HTTP request and runs the query's
+  middleware, input checks, and limits. After matching, deduplication, and
+  eligibility checks, the server attempts reads in offer order up to the
+  smaller of the server limit and `maxReads`, bounded by the shorter of the
+  server read deadline and `timeoutMs`. Reads are skipped when capacity is
+  exhausted or the server is shutting down, and cancelled if the client
+  disconnects. Default reference-server limits (configurable): 32 matches, 2
+  concurrent reads per mutation, 64 shared read slots per endpoint, and 100 ms
+  total read time after the write.
+- **SFM-04** All `invalidations` and `change` metadata MUST be preserved. Only
+  an `ok` mutation MAY carry `refreshed`. Each entry contains the zero-based
+  offer `index`, optional `fresh` metadata (FRESH-01), and one of `data` (which
+  MAY be `null`), `unchanged: true` (FRESH-06), or `pages` (cursor-chained
+  infinite pages per FRESH-07). Entry order has no meaning; omit `refreshed`
+  when empty. Responses containing inline reads MUST set
+  `Cache-Control: private, no-store`. Additional bytes including framing MUST
+  fit within both the configured optional response limit (default 256 KiB) and
+  the remaining space under LIM-02. A failed, denied, cancelled, or oversized
+  read MUST NOT alter the mutation outcome or drop other successful reads.
+- **SFM-05** Inline results belong strictly to their mutation reply. Clients
+  MUST NOT replay a write or resume its inline reads. Clients MUST ignore
+  malformed, duplicate, out-of-range, unmatched (neither hinted by
+  `invalidations` nor triggered by `change`), or evicted (FRESH-05) entries.
+  Cache adapters MUST apply inline data only to the same unchanged entry and
+  cache identity, discarding results on conflicting overlapping writes or
+  intervening cache updates (adapters MAY skip conflict tracking for mutations
+  whose generated metadata explicitly marks them non-invalidating, but MUST
+  still honor any `invalidations` or `change` received on the wire). Clients
+  MUST apply INV-03 (or FRESH-05 eviction) to every match that did not receive
+  inline data.
 
 ## 6. Subscription responses (SSE)
 
 - **SSE-01** After ORD-01 steps 1 to 8, the server awaits subscription
-  middleware and resolver setup (LIM-01). If setup fails, send JSON (RES-03).
-  On success, commit `200` with `Content-Type: text/event-stream` and
-  `X-Accel-Buffering: no` before polling the first item. Use
-  `Cache-Control: no-cache, no-transform`, or `private, no-store, no-transform`
-  when setting a cookie. Once open, the status stays `200`.
-- **SSE-02** Each frame is `data: <envelope>\n\n`, with the JSON envelope on
-  one line. The server MUST NOT send `event:`, `id:`, or `retry:` fields. The
-  envelope `type` field is the only field that identifies the frame type.
-- **SSE-03** A stream contains zero or more `ok` frames, then one terminal
-  frame. The terminal frame is `done`, `error`, `middleware_error`, or
-  `failure`.
-- **SSE-04** The server sends `done` when the procedure stream ends normally.
+  middleware and resolver setup within the setup deadline (LIM-01). Setup
+  failure returns JSON (RES-03). On success, the server commits status `200`
+  with `Content-Type: text/event-stream` and `X-Accel-Buffering: no` before
+  polling the first item, using `Cache-Control: no-cache, no-transform` (or
+  `Cache-Control: private, no-store, no-transform` when setting a cookie). Once
+  open, the HTTP status stays `200`.
+- **SSE-02** Each frame is `data: <envelope>\n\n`, with the JSON envelope on a
+  single line. The server MUST NOT emit `event:`, `id:`, or `retry:` fields;
+  the envelope `type` field alone identifies the frame kind.
+- **SSE-03** A stream contains zero or more `ok` frames followed by one
+  terminal frame (`done`, `error`, `middleware_error`, or `failure`).
+- **SSE-04** The server emits `done` when the procedure stream ends normally.
 - **SSE-05** The first domain error or middleware error is terminal. The server
-  sends the `error` or `middleware_error` frame and drops the procedure. The
-  server MUST NOT send `done` after it. This includes an error from the first item.
-- **SSE-06** A panic, a serialization failure, a middleware error with status
-  `>= 500`, an oversized frame (LIM-02), or any other non-domain error after
-  the stream starts is terminal. The server sends a `failure` frame with code
-  `Internal` and drops the procedure. If the server starts graceful shutdown
-  (LIM-04), the server sends a terminal `failure` frame with code `Unavailable`
-  and drops the procedure. The server MUST NOT send `done` after a `failure`
-  frame. Only `Internal` and `Unavailable` can occur in a stream.
-- **SSE-07** After the server sends the terminal frame, it closes the response
-  body and sends no more bytes.
-- **SSE-08** If a response body ends with no terminal frame, the stream is
-  incomplete. An incomplete stream is not a normal completion.
-- **SSE-09** The default keepalive interval is 15 seconds. You can change this
-  interval. After opening SSE, the server sends a keepalive after each idle
-  interval using the comment `: keepalive\n\n`. Comments have no effect on the stream state.
+  emits the `error` or `middleware_error` frame, drops the procedure, and MUST
+  NOT emit `done` after it. This includes an error on the first item.
+- **SSE-06** A panic, serialization failure, middleware error with status
+  `>= 500`, oversized frame (LIM-02), or any other non-domain error after the
+  stream opens is terminal: the server emits a `failure` frame with code
+  `Internal` and drops the procedure. On graceful shutdown (LIM-04), the server
+  emits a terminal `failure` frame with code `Unavailable` and drops the
+  procedure. The server MUST NOT emit `done` after a `failure` frame. Only
+  `Internal` and `Unavailable` can occur inside a stream.
+- **SSE-07** After sending the terminal frame, the server closes the response
+  body and sends no further bytes.
+- **SSE-08** A response body that ends without a terminal frame is an
+  incomplete stream, not a normal completion.
+- **SSE-09** The default keepalive interval is 15 seconds (configurable). After
+  opening SSE, the server sends the comment `: keepalive\n\n` after each idle
+  interval. Comments do not affect stream state.
 
 ## 7. Order of checks
 
-- **ORD-01** The server runs these checks in order and sends the first failure:
+- **ORD-01** For procedure calls, the server runs these checks in order and
+  returns the first failure:
 
   | Step | Check                                  | Failure                                     |
   | ---- | -------------------------------------- | ------------------------------------------- |
@@ -382,169 +394,344 @@ successful query data in the same response.
   | 3    | `POST` content type (IN-03)            | `415 UnsupportedMediaType`                  |
   | 4    | `POST` body size (IN-05)               | `413 PayloadTooLarge`                       |
   | 5    | Input is one JSON value (IN-02, IN-06) | `400 BadInput`                              |
-  | 6    | Context headers valid (CTX-03)  | `400`–`499 ContextHeader` or `500 Internal` |
+  | 6    | Context headers valid (CTX-03)         | `400`–`499 ContextHeader` or `500 Internal` |
   | 7    | Context build succeeds                 | `500 Internal`                              |
   | 8    | Input deserializes (IN-07)             | `400 BadInput`                              |
-  | 9    | Execute procedure or set up stream     | RES-01 to RES-03 or Sec. 6                   |
+  | 9    | Execute procedure or set up stream     | RES-01 to RES-03 or Sec. 6                  |
 
-- **ORD-02** Steps 1 to 5 MUST NOT run any application code. Step 6 runs only
-  pure context header parsers and runs before mutation concurrency limits and
-  the context function.
+  During graceful shutdown, new requests are rejected immediately with
+  `503 Unavailable` before step 1 (LIM-04).
+- **ORD-02** Steps 1 to 5 MUST NOT execute application code. Step 6 runs only
+  pure context header parsers and executes before mutation concurrency limits
+  and the context function.
 - **ORD-03** A panic in application code or a context header parser MUST NOT
-  close the connection with no response and MUST NOT stop the server. The
-  server changes the panic into `Internal` (RES-01 or SSE-06).
+  drop the connection without a response or crash the server; it MUST be
+  converted into `Internal` (RES-01 or SSE-06).
 
 ## 8. Context header
 
 - **CTX-01** A procedure MAY declare zero or more context headers. Each context
   header has a unique key within the procedure, a lowercase RFC 9110 header
   name, and a required flag. Across a router, keys and header names map 1:1.
-  The router build MUST reject invalid keys, invalid or uppercase header names,
-  and reserved header names (`cookie`, `set-cookie`, `content-type`, `accept`,
+  Router construction MUST reject invalid keys, invalid or uppercase header
+  names, and reserved header names (`cookie`, `set-cookie`, `content-type`,
+  `accept`, `rspc-protocol`, `x-rspc-etag`, `x-rspc-trace-id`, `last-event-id`,
   Fetch forbidden headers, `proxy-*`, `sec-*`).
-- **CTX-02** Context header travels only in HTTP request headers. The server
-  MUST NOT read context header from query parameters, JSON bodies, or cookies.
+- **CTX-02** Context headers travel exclusively in HTTP request headers. The
+  server MUST NOT read them from query parameters, JSON bodies, or cookies.
 - **CTX-03** At ORD-01 step 6, the server inspects each declared context
   header:
-  - If the header appears more than once or contains bytes outside RFC 9110
-    section 5.5 field-value syntax, the server sends `400 ContextHeader`.
-  - If a required header is absent, the server sends `401 ContextHeader`.
-  - If an optional header is absent, the procedure receives `None`.
-  - If an optional header is present, the server parses it. A parse failure
-    sends `ContextHeader` and MUST NOT degrade to `None`.
+  - Multiple occurrences or bytes outside RFC 9110 §5.5 field-value syntax
+    produce `400 ContextHeader`.
+  - An absent required header produces `401 ContextHeader`.
+  - An absent optional header supplies `None`.
+  - A present optional header is parsed normally; a parse failure produces
+    `ContextHeader` and MUST NOT degrade to `None`.
 - **CTX-04** A context header parser error with status `400`–`499` sends a
-  `failure` envelope with code `ContextHeader` and that HTTP status. Status
-  values below `400` become `400`. Status values `>= 500` and caught panics
-  become `500 Internal` (ENV-06). Error messages MUST NOT echo the raw header
-  value.
-- **CTX-05** For every non-SSE response of a procedure that declares context
-  headers, the server MUST set `Cache-Control: private, no-store` and, on
-  `GET`, include every declared context header name in `Vary`. Active
-  SSE responses follow SSE-01.
+  `failure` envelope with code `ContextHeader` and that HTTP status. Statuses
+  below `400` become `400`; statuses `>= 500` and caught panics become
+  `500 Internal` (ENV-06). Error messages MUST NOT echo the raw header value.
+- **CTX-05** Every non-SSE response for a procedure declaring context headers
+  MUST set `Cache-Control: private, no-store` and, on `GET`, include every
+  declared context header name in `Vary`. Active SSE responses follow SSE-01.
 - **CTX-06** A client MUST resolve transport headers and all non-null context
-  header values concurrently (`Promise.all`) once per HTTP request, passing the call's
-  `AbortSignal` to each `value({ signal })` callback. The client MUST strip
-  every header name declared in `contextHeaders` from static and per-call
-  `headers` before applying per-call context headers. Each inline query
-  checks authorization again with the received values. A follow-up HTTP
-  fetch resolves its providers again.
+  header providers concurrently (`Promise.all`) once per HTTP request, passing
+  the call's `AbortSignal` to each `value({ signal })` callback. The client
+  MUST strip every declared context header name from static and per-call
+  `headers` before applying resolved context headers. Inline single-flight
+  queries re-authorize against the received request headers; follow-up HTTP
+  fetches resolve providers again.
 - **CTX-07** If a context header `value()` callback throws or rejects on a
   unary call, the client rethrows that error unchanged (or the abort reason if
   aborted). If `value()` resolves to a non-string or empty string, the client
-  rejects locally with `ContextHeader` (status `0`) without sending an HTTP
-  request and without including the value in the error message. A middleware
-  rejection during subscription setup uses its HTTP status (RES-03). A later
-  `middleware_error` frame retains the open stream's status `200` (SSE-01). Clients SHOULD inspect
-  `kind === "middleware"` and the typed error payload.
+  MUST reject locally with `ContextHeader` (status `0`) without sending an HTTP
+  request and without echoing the value in the error message. A middleware
+  rejection during subscription setup carries its HTTP status (RES-03); a
+  later `middleware_error` frame retains the open stream's status `200`
+  (SSE-01). Clients SHOULD inspect `kind === "middleware"` and the typed error
+  payload.
 
 ## 9. Cancellation, limits, and shutdown
 
-- **CANCEL-01** By default, when the client closes the connection before the
-  response ends, the server drops the procedure. A server MAY configure
-  mutations (at the endpoint, router, or procedure level) to run to completion
-  after the client disconnects (supervised mutations).
+- **CANCEL-01** By default, closing the client connection before the response
+  completes drops the procedure. A server MAY configure mutations (at the
+  endpoint, router, or procedure level) to run to completion after disconnect
+  (supervised mutations).
 - **CANCEL-02** The server detects a closed connection no later than its next
-  write. As a result, the server drops an open idle subscription within one
-  keepalive interval.
-- **CANCEL-03** The HTTP profile has no cancel message. To cancel a call, the
-  client closes the connection.
+  write, dropping an idle open subscription within one keepalive interval.
+- **CANCEL-03** The HTTP profile has no cancel message; closing the connection
+  cancels the call.
 - **LIM-01** A server MAY enforce a unary execution timeout (at the endpoint,
-  router, or procedure level). More specific settings override outer defaults.
-  If a query or a mutation does not finish before the timeout, the server drops
-  the procedure and sends `504` with code `Timeout`.
-  Subscription setup has a separate finite, cooperative deadline (default
-  15 seconds, configurable). It starts before context construction (ORD-01
-  step 7) and ends when setup succeeds. On expiry, drop pending setup and
-  send `504 Timeout`. This deadline never applies to stream items.
+  router, or procedure level; narrower scopes override outer defaults). Expiry
+  drops the procedure and returns `504 Timeout`. Subscription setup has a
+  separate finite cooperative deadline (default 15 seconds, configurable) from
+  before context construction (ORD-01 step 7) until setup completes; expiry
+  drops setup and returns `504 Timeout`. The setup deadline never applies to
+  stream items.
 - **LIM-02** A server MAY enforce a maximum serialized byte size for unary
-  responses and SSE event payloads (default 8 MiB, configurable at the
-  endpoint, router, or procedure level). If a serialized envelope is larger
-  than the limit, the server drops the procedure and sends `500 Internal`
-  (RES-01) or a terminal `Internal` frame (SSE-06).
-- **LIM-03** A server MAY limit the count of concurrent mutations (at the
-  endpoint, router, or procedure level). If the count reaches the limit, the
-  server does not execute the mutation and sends `503` with code `Unavailable`.
+  responses and SSE event payloads (default 8 MiB; configurable at the
+  endpoint, router, or procedure level). Exceeding the limit drops the
+  procedure and sends `500 Internal` (RES-01) or a terminal `Internal` frame
+  (SSE-06).
+- **LIM-03** A server MAY cap concurrent mutations (at the endpoint, router, or
+  procedure level). Reaching the limit rejects new mutations without executing
+  them and returns `503 Unavailable`.
 - **LIM-04** During graceful shutdown, the server rejects new calls and pending
-  subscription setups with `503 Unavailable`. It ends active SSE subscriptions
-  with a terminal `Unavailable` frame (SSE-06) and drops them. It waits for
-  in-flight supervised mutations to finish before shutdown completes.
+  subscription setups with `503 Unavailable`. It terminates active procedure SSE
+  subscriptions with a terminal `Unavailable` frame (SSE-06) and drops them,
+  closes active change-feed streams (FRESH-08, FRESH-10) with clean EOF so
+  clients reconnect to a healthy instance, and waits for in-flight supervised
+  mutations to finish before shutdown completes.
 
 ## 10. Client rules
 
 - **CLIENT-01** Queries use `GET` by default and MAY use `POST`. Mutations use
-  `POST`. Subscriptions use `GET` or `POST`. On `GET`, if the input is `null`
-  or `undefined`, the client does not include the `input` parameter. If not,
-  the URL ends with `?input=` + `encodeURIComponent(JSON.stringify(input))`. On
-  `POST`, the client sends `Content-Type: application/json` and the body
-  `{"input":…}` (IN-04), serializing the value with
-  `JSON.stringify(input ?? null)`. Mutations can include SFM-01 offers.
-- **CLIENT-02** Subscriptions MUST use `fetch` and read the response
-  `ReadableStream` through an SSE parser (`eventsource-parser`). The client
-  MUST NOT use `EventSource`.
-- **CLIENT-03** If the response `Content-Type` is `text/event-stream`, the
-  client reads SSE frames (Section 6). If not, the client reads the full body
-  as one envelope. A subscription request can get either format (RES-03). If a
-  query or a mutation gets `text/event-stream`, the client cancels the body and
-  reports a `transport` error.
-- **CLIENT-04** An `ok` envelope is a successful result. Every other result is
+  `POST`. Subscriptions use `GET` or `POST`. On `GET`, `null` or `undefined`
+  input omits the `input` query parameter; otherwise the URL appends
+  `?input=` + `encodeURIComponent(JSON.stringify(input))`. On `POST`, the
+  client sends `Content-Type: application/json` with body `{"input":…}`
+  (IN-04), serializing `input ?? null`. Mutations MAY include SFM-01 offers.
+- **CLIENT-02** Subscriptions MUST use `fetch` and parse the response
+  `ReadableStream` as Server-Sent Events. Clients MUST NOT use `EventSource`.
+- **CLIENT-03** If response `Content-Type` is `text/event-stream`, the client
+  reads SSE frames (Section 6); otherwise it reads the full body as a single
+  envelope. A subscription request can receive either format (RES-03). If a
+  query or mutation receives `text/event-stream`, the client cancels the body
+  and reports a `transport` error.
+- **CLIENT-04** An `ok` envelope is a successful result. Every other outcome is
   an `RspcError` with a `kind` field:
 
   | `kind`       | Case                                                                                                                        | Fields                       |
   | ------------ | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------- |
   | `domain`     | `error` envelope                                                                                                            | `error`, `status`            |
   | `middleware` | `middleware_error` envelope                                                                                                 | `error`, `status`            |
-  | `framework`  | `failure` envelope (or client-side `ContextHeader` validation failure per CTX-07)                                           | `code`, `message`, `status`  |
-  | `transport`  | `fetch` rejects; body or frame is not a correct envelope; unknown `type`; `done` outside a stream; incomplete stream (SSE-08) | `cause`, `status` (if known) |
+  | `framework`  | `failure` envelope (or local `ContextHeader` validation failure per CTX-07)                                                 | `code`, `message`, `status`  |
+  | `transport`  | `fetch` rejects; invalid envelope; unknown `type`; `done` outside a stream; incomplete stream (SSE-08)                      | `cause`, `status` (if known) |
 
-- **CLIENT-05** The envelope determines the error kind. The client records the
-  HTTP status in `status`. The client does not use `status` to determine the
-  error kind. If a body is not a correct envelope, the client produces a
-  `transport` error. One example is an HTML error page from a proxy.
-- **CLIENT-06** A `failure` envelope with a `code` outside ENV-04 is a
-  `framework` error. The client keeps the same `code` value.
-- **CLIENT-07** The client passes the caller `AbortSignal` to `fetch`. When the
-  signal aborts, the client MUST NOT create an `RspcError`. A query or a
-  mutation rejects with the exact abort value from `fetch` or the body read. A
-  subscription sends no more callbacks.
-- **CLIENT-08** The client cancels the body reader if a subscription aborts,
-  unsubscribes, gets a terminal frame, or gets a transport error. This closes
-  the connection (CANCEL-01). The client disregards any bytes after a terminal
-  frame.
-- **CLIENT-09** The client disregards SSE comments and the `event`, `id`, and
-  `retry` fields.
-- **CLIENT-10** The raw client MUST NOT retry or reconnect. A caller such as a
-  UI hook MAY open a new subscription after a disconnect. Each attempt is
-  independent and MUST resolve its request metadata again. No event replay
-  or deduplication is implied.
-- **CLIENT-11** The client MUST be safe during server-side rendering. It keeps
-  no module-level mutable state and reads or changes no globals at import time.
-  It MUST NOT use `window`, `document`, or `EventSource`. The caller can give a
-  custom `fetch` function. By default, the client reads `globalThis.fetch` on
-  each call.
+- **CLIENT-05** The envelope determines the error kind; the HTTP status is
+  recorded in `status` without altering error classification. A body that is
+  not a valid envelope (such as a proxy HTML error page) produces a `transport`
+  error.
+- **CLIENT-06** A `failure` envelope whose `code` is not listed in ENV-04
+  remains a `framework` error preserving the received `code`.
+- **CLIENT-07** The client passes the caller's `AbortSignal` to `fetch`. On
+  abort, the client MUST NOT wrap the abort in `RspcError`: a query or mutation
+  rejects with the exact abort value from `fetch` or the body read, and a
+  subscription delivers no further callbacks.
+- **CLIENT-08** The client cancels the response body reader when a subscription
+  aborts, unsubscribes, receives a terminal frame, or encounters a transport
+  error (closing the connection per CANCEL-01), and ignores any bytes after a
+  terminal frame.
+- **CLIENT-09** On procedure subscriptions (Section 6), the client ignores SSE
+  comments and `event`, `id`, and `retry` fields. (Change-feed streams in
+  Section 11.4 use `event` and `id`.)
+- **CLIENT-10** For unary procedures and procedure subscriptions, the raw
+  client MUST NOT automatically retry or reconnect. Higher-level callers such
+  as UI hooks MAY start a new subscription after disconnect; each attempt is
+  independent, re-resolves its request metadata, and implies no replay or
+  deduplication. (The change-feed client in Section 11.4 auto-reconnects with
+  cursor replay unless disabled.)
+- **CLIENT-11** The client MUST be safe during server-side rendering: it holds
+  no module-level mutable state, touches no globals at import time, and MUST
+  NOT rely on `window`, `document`, or `EventSource`. Callers MAY supply a
+  custom `fetch`; otherwise the client reads `globalThis.fetch` on each call.
 
-## 11. Non-goals in version 3
+## 11. Cache Freshness (Tags, ETags, Infinite SFM, and Change Feed SSE)
 
-Version 3 excludes the following features.
+Procedures and routers MAY opt into cache freshness without changing the
+envelope shape of plain RPC calls (procedures without freshness emit no
+`fresh`, `change`, or `unchanged` fields).
+
+### 11.1 Query Freshness (`fresh`) & Conditional `X-Rspc-Etag`
+
+- **FRESH-01** When freshness is enabled on a query, its confirmed `ok`
+  envelope carries a `fresh` object:
+
+  ```json
+  {
+    "type": "ok",
+    "data": { "id": 1, "done": false },
+    "fresh": {
+      "scope": "tenant:acme",
+      "rev": "a1b2c3d4e5f60718:4",
+      "tags": ["AppTag/Todos/Id/1"],
+      "etag": "9f86d081884c7d659a2feaa0",
+      "maxAgeMs": 30000
+    }
+  }
+  ```
+
+  - `etag` is a deterministic 96-bit SHA-256 hex content hash of the serialized
+    `data` JSON. HTTP drivers also emit an informational `ETag: "<etag>"`
+    response header matching `fresh.etag`.
+  - `scope` and `rev` (`<epoch>:<seq>`) are included when a change log and
+    scope extractor are configured and the query is not marked unversioned.
+    Scoped query responses MUST set `Cache-Control: private, no-store`
+    (RES-01).
+  - `rev` MUST be captured **before** executing the query resolver (pre-read
+    watermark: `data_snapshot >= rev`).
+  - `tags` are `/`-delimited canonical hierarchical paths (`%2F`-escaped).
+    `"*"` is the universal wildcard.
+  - `maxAgeMs` is omitted unless the query declares a static or dynamic
+    freshness TTL.
+- **FRESH-02** A query request (`GET` or `POST`) MAY send `X-Rspc-Etag: <etag>`.
+  When the computed response `etag` matches, the server returns `200 OK` with
+  an unchanged envelope omitting `data`:
+
+  ```json
+  { "type": "ok", "unchanged": true, "fresh": { "scope": "...", "rev": "...", "tags": ["..."], "etag": "..." } }
+  ```
+
+  Using the dedicated `X-Rspc-Etag` header keeps `200 OK { unchanged: true }`
+  strictly separate from RFC 9110 §13.1.2 `If-None-Match` (`304`/`412`) HTTP
+  precondition semantics. Servers MUST NOT treat `If-None-Match` as a
+  `200 { unchanged: true }` trigger. Clients preserve the exact cached value
+  reference on `unchanged: true`. After a manual optimistic cache write, the
+  client MUST suppress `X-Rspc-Etag` until fresh server data is committed (or
+  rolled back to a deeply identical prior value).
+
+### 11.2 Mutation Changes (`change`) & Evictions (`evict`)
+
+- **FRESH-03** When a freshness-enabled mutation succeeds with `ok` and records
+  write or eviction tags, its `ok` envelope carries a `change` object:
+
+  ```json
+  {
+    "type": "ok",
+    "data": { "id": 1, "done": true },
+    "change": {
+      "scope": "tenant:acme",
+      "from": "a1b2c3d4e5f60718:4",
+      "rev": "a1b2c3d4e5f60718:5",
+      "tags": ["AppTag/Todos/Id/1", "AppTag/Todos/Bucket/true"],
+      "evict": ["AppTag/Notice"]
+    }
+  }
+  ```
+
+  Failed mutations MUST NOT record changes or advance the scope revision.
+- **FRESH-04** Tag matching is symmetric hierarchical prefix matching: tag `A`
+  matches `B` iff `A == "*"` or `B == "*"` or `A == B` or one is a `/`-delimited
+  path prefix of the other.
+- **FRESH-05** Tags listed in `change.evict` dominate both `change.tags` and
+  explicit invalidation hints (`invalidations`, INV-01). Clients MUST cancel
+  in-flight fetches, clear cached `data` immediately (`undefined`) on mounted
+  observers (keeping observers alive to refetch cleanly without displaying
+  evicted values), remove inactive matching entries from cache immediately, and
+  MUST NOT refresh evicted entries inline via SFM.
+
+### 11.3 Single-Flight Extensions (`etag`, `tags`, and Infinite Cursor-Chained SFM)
+
+- **FRESH-06** Each SFM `refresh` candidate MAY additionally include:
+  - `etag`: client's cached ETag; when unchanged after the mutation, the server
+    returns `{"index": i, "unchanged": true, "fresh": {...}}` without
+    re-sending `data`.
+  - `tags`: client's previously observed dynamic tags for server-side tag
+    matching alongside static reads.
+  - `pages` (positive integer) and `etags` (array of optional per-page ETags)
+    for paginated infinite queries, with `input` set to the client's first
+    loaded page cursor.
+- **FRESH-07** For an eligible infinite candidate whose requested `pages` is
+  within the server's configured infinite-page cap (default 5), the server
+  chains cursors across `pages` pages in one round trip and emits an atomic
+  slot (candidates requesting more than the cap MUST be refused rather than
+  silently truncated so clients fall back to normal invalidation):
+
+  ```json
+  {
+    "index": 1,
+    "pages": [
+      { "unchanged": true, "etag": "..." },
+      { "data": { "items": [...], "nextCursor": 4 }, "etag": "..." },
+      { "unchanged": true, "etag": "..." }
+    ],
+    "fresh": { "scope": "...", "rev": "...", "tags": ["..."], "etag": "..." }
+  }
+  ```
+
+  Clients preserve exact object references for unchanged pages and reconstruct
+  page cursors.
+
+### 11.4 Live Change Feed SSE
+
+- **FRESH-08** Applications MAY mount a scoped change-feed SSE endpoint
+  (conventionally `GET {prefix}/_changes`, or any application-chosen route)
+  backed by a router's change log. The application owns routing, scope
+  determination, and any request access control; the server MUST NOT trust an
+  unvalidated client-supplied scope. Open change-feed SSE responses MUST
+  include `Content-Type: text/event-stream`,
+  `Cache-Control: private, no-store, no-transform`, and `X-Accel-Buffering: no`.
+- **FRESH-09** The server MUST subscribe to the scope's change log **before**
+  reading head or replaying missed events, deduplicating overlapping sequence
+  numbers so no committed event is dropped. A non-empty `Last-Event-ID` request
+  header takes precedence over `?after=` when both are present.
+- **FRESH-10** A change-feed SSE stream emits typed events:
+  - `event: ready` (with `id: <rev>` when non-empty) —
+    `{"scope":"...","rev":"<epoch>:<seq>"}`, emitted on fresh connect and as
+    the end-of-replay marker after replaying missed `change` events.
+  - `event: change` (with `id: <rev>`) — serialized `ChangeEvent`.
+  - `event: resync` (with `id: <rev>` when non-empty) —
+    `{"scope":"...","rev":"<epoch>:<seq>"}` whenever the requested `after`
+    revision has a mismatched epoch (server restart or eviction), exceeds
+    retention, hits a non-contiguous gap, or triggers bounded subscriber buffer
+    overflow (emitted with the fresh head revision after draining buffered
+    items).
+  - On graceful shutdown (LIM-04), the stream closes cleanly at EOF without a
+    terminal error frame so clients reconnect to another healthy instance.
+- **FRESH-11** Clients uphold per-scope causal freshness invariants across
+  queries, mutations, and live change-feed streams:
+  - Incoming changes MUST be deduplicated only by contiguously applied change
+    revisions (never by the highest revision observed by an unrelated query), so
+    an unrelated query observing a newer revision never swallows an in-flight
+    change or eviction.
+  - Epoch transitions MUST ignore frames from retired epochs, superseded feed
+    connections, lagging handshakes, or regressed same-epoch `resync`
+    watermarks, preventing delayed frames across server restarts from
+    resurrecting an old epoch or rejecting the live epoch.
+  - Once a feed requests replay from `<epoch>:<seq>`, any query response
+    arriving later in that epoch with `rev.seq < seq` MUST be rejected as
+    causally unmonitored; reconnects MUST dynamically recompute a gap-aware
+    replay cursor.
+  - Sequence gaps (`from.seq > appliedSeq`), late `ready` watermarks ahead of
+    cached queries, epoch transitions, or `ready` arriving while SSR-hydrated
+    queries lack freshness metadata MUST trigger conservative
+    resynchronization.
+  - Query responses whose `fresh.rev` predates a conflicting change or belongs
+    to a superseded epoch MUST be rejected **before** cache insertion; if
+    retries remain causally stale, the query MUST fail with a retryable
+    `transport` error rather than caching stale data.
+
+## 12. Non-goals
+
+The protocol excludes the following features:
 
 - **NG-01** WebSockets.
-- **NG-02** Compatibility with the pre-v3 Tauri channel format.
-- **NG-03** Independent batch or multiplex requests. SFM reads depend on one write.
-- **NG-04** `Last-Event-ID`, resumable streams, and automatic reconnect in the raw transport.
-- **NG-05** Multipart requests and binary responses on the RPC endpoint.
-  Standalone [uploads](docs/http-upload.md) and [downloads](docs/downloads.md)
-  use separate HTTP routes and bindings.
-- **NG-06** Compatibility with the `rspc-legacy` JSON-RPC protocol.
-- **NG-07** Stream results from queries or mutations (RES-02).
-- **NG-08** Application-controlled HTTP status, early `flush` and changes after response commitment. RES-04 covers staged headers and cookies.
-- **NG-09** CORS. Applications put a CORS layer before the transport. That
-  layer sends responses to preflight `OPTIONS` requests before HTTP-04 applies.
+- **NG-02** Independent batch or multiplexed requests (SFM reads depend on one
+  mutation).
+- **NG-03** `Last-Event-ID`, resumable streams, and automatic reconnect on
+  procedure subscriptions (Section 11.4 defines an optional resumable
+  change-feed SSE stream separately).
+- **NG-04** Multipart requests and binary responses on the RPC endpoint.
+  Standalone [uploads](docs/http-upload.md) and
+  [downloads](docs/downloads.md) use separate HTTP routes and bindings.
+- **NG-05** Stream results from queries or mutations (RES-02).
+- **NG-06** Application-controlled HTTP status codes, early response flushes,
+  or header mutation after commitment (RES-04 covers staged headers and
+  cookies).
+- **NG-07** Built-in CORS handling. Applications mount a CORS layer ahead of
+  the transport so preflight `OPTIONS` requests are handled before HTTP-04
+  applies.
 
-## 12. Examples
+## 13. Examples
 
 ```text
 GET /rspc/users.get?input=%7B%22id%22%3A1%7D
 200  application/json
 {"type":"ok","data":{"id":1,"name":"Ada"}}
+
+GET /rspc/users.get?input=%7B%22id%22%3A1%7D   X-Rspc-Etag: 9f86d081884c7d659a2feaa0
+200  application/json
+{"type":"ok","unchanged":true,"fresh":{"scope":"tenant:acme","rev":"a1b2c3d4e5f60718:4","tags":["AppTag/Users/Id/1"],"etag":"9f86d081884c7d659a2feaa0"}}
 
 POST /rspc/users.create        Content-Type: text/plain
 415  application/json
@@ -561,4 +748,14 @@ data: {"type":"ok","data":"hello"}
 : keepalive
 
 data: {"type":"done"}
+
+GET /rspc/_changes?after=a1b2c3d4e5f60718:4
+200  text/event-stream
+event: change
+id: a1b2c3d4e5f60718:5
+data: {"scope":"tenant:acme","from":"a1b2c3d4e5f60718:4","rev":"a1b2c3d4e5f60718:5","tags":["AppTag/Users/Id/1"]}
+
+event: ready
+id: a1b2c3d4e5f60718:5
+data: {"scope":"tenant:acme","rev":"a1b2c3d4e5f60718:5"}
 ```

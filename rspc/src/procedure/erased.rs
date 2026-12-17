@@ -1,6 +1,9 @@
-use std::{panic::Location, sync::Arc};
+use std::{panic::Location, sync::Arc, time::Duration};
 
-use rspc_procedure::RegisteredContextHeader;
+use rspc_procedure::{
+    freshness::{CursorStepper, FreshnessRuntime},
+    RegisteredContextHeader,
+};
 use specta::{datatype::DataType, Types as SpectaTypes};
 
 use crate::{
@@ -19,8 +22,50 @@ pub(crate) type Handler<C> = Arc<
         + Sync,
 >;
 
-pub(crate) type BindHandler<C> =
-    Box<dyn FnOnce(ProcedureMeta, Option<Vec<rspc_procedure::Invalidation>>) -> Handler<C>>;
+#[derive(Default, Clone)]
+pub(crate) struct ErasedFreshness {
+    pub(crate) static_reads: Vec<String>,
+    pub(crate) static_writes: Vec<String>,
+    pub(crate) static_evicts: Vec<String>,
+    pub(crate) has_deps: bool,
+    pub(crate) cursor_stepper: Option<CursorStepper>,
+    pub(crate) max_age: Option<Duration>,
+    pub(crate) unversioned: bool,
+}
+
+impl ErasedFreshness {
+    pub(crate) fn is_configured(&self) -> bool {
+        !self.static_reads.is_empty()
+            || !self.static_writes.is_empty()
+            || !self.static_evicts.is_empty()
+            || self.has_deps
+            || self.cursor_stepper.is_some()
+            || self.max_age.is_some()
+            || self.unversioned
+    }
+
+    pub(crate) fn has_writes(&self) -> bool {
+        !self.static_writes.is_empty() || !self.static_evicts.is_empty() || self.has_deps
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct BoundFreshness {
+    pub(crate) runtime: Option<FreshnessRuntime>,
+    pub(crate) static_reads: Vec<String>,
+    pub(crate) static_writes: Vec<String>,
+    pub(crate) static_evicts: Vec<String>,
+    pub(crate) max_age: Option<Duration>,
+    pub(crate) unversioned: bool,
+}
+
+pub(crate) type BindHandler<C> = Box<
+    dyn FnOnce(
+        ProcedureMeta,
+        Option<Vec<rspc_procedure::Invalidation>>,
+        Option<BoundFreshness>,
+    ) -> Handler<C>,
+>;
 
 pub struct ErasedProcedure<TCtx> {
     pub(crate) factory: Option<(std::any::TypeId, Location<'static>)>,
@@ -30,6 +75,7 @@ pub struct ErasedProcedure<TCtx> {
     pub(crate) location: Location<'static>,
     pub(crate) kind: ProcedureKind,
     pub(crate) policy: rspc_procedure::ProcedurePolicy,
+    pub(crate) freshness: ErasedFreshness,
     pub(crate) context_headers: Vec<RegisteredContextHeader>,
     pub(crate) middleware_errors: Vec<MiddlewareErrorTypeFn>,
     pub(crate) signature: fn(&mut SpectaTypes) -> (DataType, DataType, DataType),
@@ -57,11 +103,12 @@ impl<C: Send + 'static> ErasedProcedure<C> {
             location: self.location,
             kind: self.kind,
             policy: self.policy,
+            freshness: self.freshness,
             context_headers: self.context_headers,
             middleware_errors: self.middleware_errors,
             signature: self.signature,
-            bind: Box::new(move |meta, changes| {
-                let handler = (self.bind)(meta, changes);
+            bind: Box::new(move |meta, changes, freshness| {
+                let handler = (self.bind)(meta, changes, freshness);
                 Arc::new(move |ctx, input, parsed| handler(ctx.wrap(layer.clone()), input, parsed))
             }),
         }

@@ -178,12 +178,20 @@ pub struct Post {
     pub timeout_ms: Option<u64>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Candidate {
     pub index: usize,
     pub path: Vec<String>,
     pub input: String,
     value: serde_json::Value,
+    /// Optional cached ETag for ordinary single-page SFM (`unchanged: true` shortcut).
+    pub etag: Option<String>,
+    /// Optional forwarded read tags (for dynamic/repo-tracked queries).
+    pub tags: Vec<String>,
+    /// Optional loaded page count for server-side cursor-chained infinite SFM.
+    pub pages: Option<usize>,
+    /// Optional per-page ETags for infinite SFM (`etags[i]` corresponds to page `i`).
+    pub etags: Vec<Option<String>>,
 }
 
 impl Candidate {
@@ -194,12 +202,30 @@ impl Candidate {
             path: Vec<String>,
             #[serde(borrow)]
             input: &'a RawValue,
+            #[serde(default)]
+            etag: Option<String>,
+            #[serde(default)]
+            tags: Vec<String>,
+            #[serde(default)]
+            pages: Option<usize>,
+            #[serde(default)]
+            etags: Vec<Option<String>>,
         }
         if !text.starts_with('{') {
             return None;
         }
-        let Descriptor { path, input } = serde_json::from_str(text).ok()?;
+        let Descriptor {
+            path,
+            input,
+            etag,
+            tags,
+            pages,
+            etags,
+        } = serde_json::from_str(text).ok()?;
         if path.is_empty() || path.iter().any(String::is_empty) {
+            return None;
+        }
+        if pages == Some(0) {
             return None;
         }
         let input = input.get().to_owned();
@@ -212,6 +238,10 @@ impl Candidate {
             path,
             input,
             value,
+            etag: etag.filter(|s| !s.is_empty()),
+            tags: tags.into_iter().filter(|s| !s.is_empty()).collect(),
+            pages,
+            etags,
         })
     }
 }
@@ -279,8 +309,144 @@ pub fn matching_candidates<'a>(
             .any(|h| h.path == c.path && h.input.as_ref().is_none_or(|v| *v == c.value));
         let duplicate = candidates[..i]
             .iter()
-            .any(|prev| prev.path == c.path && prev.value == c.value);
+            .any(|prev| prev.path == c.path && prev.value == c.value && prev.pages == c.pages);
         (matches && !duplicate).then_some(c)
+    })
+}
+
+/// Exhaustive policy decision for an SFM candidate against hints and freshness events.
+///
+/// `Evict` is structurally evaluated before `Refresh`, making hint-over-evict bypasses impossible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CandidateAction {
+    Evict,
+    Refresh,
+    Ignore,
+}
+
+/// Classify a single SFM candidate against explicit [`rspc_procedure::Invalidation`] hints and
+/// freshness [`rspc_procedure::freshness::ChangeEvent`] tags/evictions.
+pub fn classify_candidate<TCtx>(
+    c: &Candidate,
+    hints: &[rspc_procedure::Invalidation],
+    change: Option<&rspc_procedure::freshness::ChangeEvent>,
+    procedures: &Procedures<TCtx>,
+) -> CandidateAction {
+    let target = procedures.get(c.path.join(".").as_str());
+    // Eviction ALWAYS dominates both freshness tags and explicit invalidation hints.
+    if let Some(change) = change {
+        if !change.evict.is_empty() {
+            if rspc_procedure::freshness::tags_hit(&c.tags, &change.evict) {
+                return CandidateAction::Evict;
+            }
+            if let Some(target) = target {
+                if (target.canonical_path().is_empty()
+                    || target.canonical_path() == c.path.as_slice())
+                    && rspc_procedure::freshness::tags_hit(
+                        target.freshness().static_reads.as_ref(),
+                        &change.evict,
+                    )
+                {
+                    return CandidateAction::Evict;
+                }
+            }
+        }
+    }
+    let hint_match = hints
+        .iter()
+        .any(|h| h.path == c.path && h.input.as_ref().is_none_or(|v| *v == c.value));
+    if hint_match {
+        return CandidateAction::Refresh;
+    }
+    let Some(change) = change else {
+        return CandidateAction::Ignore;
+    };
+    if change.tags.is_empty() {
+        return CandidateAction::Ignore;
+    }
+    let Some(target) = target else {
+        return CandidateAction::Ignore;
+    };
+    // Verify canonical segmented path equality so literal dots cannot collide.
+    if !target.canonical_path().is_empty() && target.canonical_path() != c.path.as_slice() {
+        return CandidateAction::Ignore;
+    }
+    let static_reads = target.freshness().static_reads.as_ref();
+    let tag_match = rspc_procedure::freshness::tags_hit(static_reads, &change.tags)
+        || rspc_procedure::freshness::tags_hit(&c.tags, &change.tags);
+    if tag_match {
+        CandidateAction::Refresh
+    } else {
+        CandidateAction::Ignore
+    }
+}
+
+/// Match SFM candidates against explicit [`rspc_procedure::Invalidation`] hints OR freshness
+/// [`rspc_procedure::freshness::ChangeEvent`] tags (against target static reads and candidate
+/// forwarded tags).
+///
+/// Evicted tags (`change.evict`) never trigger inline SFM refresh — clients remove evicted entries.
+#[deny(clippy::wildcard_enum_match_arm)]
+pub fn matching_candidates_with_freshness<'a, TCtx>(
+    candidates: &'a [Candidate],
+    hints: &'a [rspc_procedure::Invalidation],
+    change: Option<&'a rspc_procedure::freshness::ChangeEvent>,
+    procedures: &'a Procedures<TCtx>,
+) -> impl Iterator<Item = &'a Candidate> {
+    candidates.iter().enumerate().filter_map(move |(i, c)| {
+        let duplicate = candidates[..i]
+            .iter()
+            .any(|prev| prev.path == c.path && prev.value == c.value && prev.pages == c.pages);
+        if duplicate {
+            return None;
+        }
+        match classify_candidate(c, hints, change, procedures) {
+            CandidateAction::Refresh => Some(c),
+            CandidateAction::Evict | CandidateAction::Ignore => None,
+        }
+    })
+}
+
+/// Dedicated RPC ETag validator request header (`PROTOCOL.md` FRESH-02).
+///
+/// Preferred over `If-None-Match` so conditional RPC queries returning `200 OK { unchanged: true }`
+/// on GET or POST never conflict with RFC 9110 §13.1.2 HTTP precondition semantics (`304`/`412`).
+pub const RSPC_ETAG_HEADER: &str = "x-rspc-etag";
+
+fn parse_etag_token(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return None;
+    }
+    let stripped = trimmed.strip_prefix("W/").unwrap_or(trimmed).trim();
+    let unquoted = stripped
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(stripped);
+    (!unquoted.is_empty()).then(|| unquoted.to_owned())
+}
+
+/// Extract the RPC query validator ETag from `X-Rspc-Etag` (GET or POST, `PROTOCOL.md` FRESH-02).
+///
+/// Intentionally does NOT treat `If-None-Match` as an RPC `200 { unchanged: true }` trigger so
+/// `If-None-Match` stays strictly compliant with RFC 9110 §13.1.2 (`304 Not Modified`) semantics.
+pub fn extract_validator_etag(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(RSPC_ETAG_HEADER)?.to_str().ok()?;
+    parse_etag_token(raw)
+}
+
+/// Parse a non-empty percent-decoded query string parameter by exact key (`+` decoded as space).
+pub fn parse_query_param(query: Option<&str>, name: &str) -> Option<String> {
+    query?.split('&').find_map(|pair| {
+        let (k, raw) = pair.split_once('=').unwrap_or((pair, ""));
+        if k != name {
+            return None;
+        }
+        let plus_as_space = raw.replace('+', " ");
+        let decoded = percent_encoding::percent_decode_str(&plus_as_space)
+            .decode_utf8_lossy()
+            .into_owned();
+        (!decoded.is_empty()).then_some(decoded)
     })
 }
 

@@ -6,6 +6,7 @@ use specta::{datatype::DataType, Types as SpectaTypes};
 use crate::{procedure::ProcedureType, ProcedureKind};
 
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum TypesOrType {
     Type(ProcedureType),
     Types(BTreeMap<Cow<'static, str>, TypesOrType>),
@@ -36,6 +37,12 @@ pub struct ProcedureInfo {
     pub invalidates: bool,
     /// Query families always invalidated on success. Dynamic hints are additional.
     pub invalidates_all: Vec<Vec<String>>,
+    /// Static freshness read tags declared on this query.
+    pub freshness_reads: Vec<String>,
+    /// Whether this query declares a server-side cursor stepper for 1-RTT infinite SFM.
+    pub paginated: bool,
+    /// Optional static max-age in milliseconds for time-dependent queries.
+    pub max_age_ms: Option<u64>,
     /// Rust source location where the procedure builder was constructed (`#[track_caller]`).
     pub location: Location<'static>,
 }
@@ -71,6 +78,9 @@ impl Types {
                 single_flight: ty.single_flight,
                 invalidates: ty.invalidates,
                 invalidates_all: ty.invalidates_all.clone(),
+                freshness_reads: ty.freshness_reads.clone(),
+                paginated: ty.paginated,
+                max_age_ms: ty.max_age_ms,
                 kind: ty.kind,
                 input: ty.input.clone(),
                 output: ty.output.clone(),

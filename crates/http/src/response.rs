@@ -117,6 +117,12 @@ pub fn unavailable_response() -> Response<Vec<u8>> {
 
 /// Project a v3 outcome onto HTTP without reserializing the envelope.
 pub fn frame_response(frame: Frame) -> Response<Vec<u8>> {
+    let etag = frame.fresh.as_ref().map(|f| f.etag.clone());
+    let has_scope = frame
+        .fresh
+        .as_ref()
+        .and_then(|f| f.scope.as_ref())
+        .is_some();
     let status = match frame.outcome {
         Outcome::Ok | Outcome::Done => StatusCode::OK,
         Outcome::Domain => StatusCode::UNPROCESSABLE_ENTITY,
@@ -128,7 +134,19 @@ pub fn frame_response(frame: Frame) -> Response<Vec<u8>> {
         Outcome::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         Outcome::Internal => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    json_response(false, status, None, frame.json)
+    let mut resp = json_response(false, status, None, frame.json);
+    if has_scope {
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(JSON_PRIVATE_CACHE_CONTROL),
+        );
+    }
+    if let Some(tag) = etag {
+        if let Ok(val) = HeaderValue::from_str(&format!("\"{tag}\"")) {
+            resp.headers_mut().insert(header::ETAG, val);
+        }
+    }
+    resp
 }
 
 /// Build a `ContextHeader` failure response (`PROTOCOL.md` CTX-03, CTX-04, ENV-04, ENV-06).
@@ -224,9 +242,26 @@ pub enum UnaryStep {
         response: Response<Vec<u8>>,
         /// The exact hints serialized into a confirmed success, empty on all failures.
         invalidations: Vec<rspc_procedure::Invalidation>,
+        /// Confirmed freshness metadata on a successful query.
+        fresh: Option<Box<rspc_procedure::freshness::QueryFreshness>>,
+        /// Confirmed change metadata on a successful mutation.
+        change: Option<Box<rspc_procedure::freshness::ChangeEvent>>,
+        /// True when a conditional query matched the client's ETag.
+        unchanged: bool,
+        /// Raw serialized `data` JSON for freshness-enabled queries.
+        data_json: Option<String>,
+        /// Async mutation deps pending recording into a `ChangeLog`.
+        pending_change: Option<Box<rspc_protocol::PendingChange>>,
         /// Populated for `500 Internal` responses so the driver can log the cause (`ENV-06`).
         log_error: Option<String>,
     },
+}
+
+#[derive(Debug, Clone)]
+struct CollectorFreshness {
+    kind: ProcedureKind,
+    freshness: Option<rspc_procedure::StreamFreshness>,
+    expected_etag: Option<String>,
 }
 
 /// HTTP projection of the shared unary state machine.
@@ -234,6 +269,8 @@ pub enum UnaryStep {
 pub struct UnaryCollector {
     encoder: Encoder,
     limit: Option<usize>,
+    hints: Option<rspc_procedure::Invalidations>,
+    freshness: Option<CollectorFreshness>,
 }
 impl Default for UnaryCollector {
     fn default() -> Self {
@@ -249,22 +286,73 @@ impl UnaryCollector {
         Self {
             encoder: Encoder::unary(limit, None),
             limit,
+            hints: None,
+            freshness: None,
         }
     }
+    fn rebuild_encoder(&mut self) {
+        self.encoder = match &self.freshness {
+            Some(f) => Encoder::unary_with_freshness(
+                self.limit,
+                self.hints.clone(),
+                f.kind,
+                f.freshness.clone(),
+                f.expected_etag.clone(),
+            ),
+            None => Encoder::unary(self.limit, self.hints.clone()),
+        };
+    }
     pub fn with_invalidations(mut self, hints: Option<rspc_procedure::Invalidations>) -> Self {
-        self.encoder = Encoder::unary(self.limit, hints);
+        self.hints = hints;
+        self.rebuild_encoder();
+        self
+    }
+    pub fn with_freshness(
+        mut self,
+        kind: ProcedureKind,
+        freshness: Option<rspc_procedure::StreamFreshness>,
+        expected_etag: Option<String>,
+    ) -> Self {
+        self.freshness = Some(CollectorFreshness {
+            kind,
+            freshness,
+            expected_etag,
+        });
+        self.rebuild_encoder();
         self
     }
     pub fn on_next(&mut self, item: Option<Result<DynOutput, ProcedureError>>) -> UnaryStep {
         match self.encoder.on_next(item) {
             None => UnaryStep::PollEnd,
-            Some(mut frame) => UnaryStep::Respond {
-                invalidations: std::mem::take(&mut frame.invalidations),
-                log_error: frame.log_error.take(),
-                response: frame_response(frame),
-            },
+            Some(mut frame) => {
+                let invalidations = std::mem::take(&mut frame.invalidations);
+                let fresh = frame.fresh.clone().map(Box::new);
+                let change = frame.change.take().map(Box::new);
+                let unchanged = frame.unchanged;
+                let data_json = frame.data_json.take();
+                let pending_change = frame.pending_change.take();
+                let log_error = frame.log_error.take();
+                let response = frame_response(frame);
+                UnaryStep::Respond {
+                    invalidations,
+                    fresh,
+                    change,
+                    unchanged,
+                    data_json,
+                    pending_change,
+                    log_error,
+                    response,
+                }
+            }
         }
     }
+}
+
+/// One page outcome inside a cursor-chained infinite SFM refresh entry.
+#[derive(Debug, Clone)]
+pub enum InfinitePageRefresh {
+    Changed { data_json: String, etag: String },
+    Unchanged { etag: String },
 }
 
 /// Default aggregate optional output cap, including framing, independent of LIM-02.
@@ -290,20 +378,66 @@ impl RefreshBudget {
         self.remaining
     }
 
-    /// Append a complete successful query to a confirmed mutation. Never reserialize
-    /// the base or partially extend it when a result cannot fit.
+    fn commit_entry(&mut self, base: &mut Response<Vec<u8>>, payload: &[u8]) -> bool {
+        if base.status() != StatusCode::OK {
+            return false;
+        }
+        let first = self.first;
+        if !base.body().ends_with(if first { b"}" } else { b"]}" }) {
+            return false;
+        }
+        let prefix = if first {
+            br#","refreshed":["#.as_slice()
+        } else {
+            b",".as_slice()
+        };
+        let extra = prefix.len() + payload.len() + usize::from(first);
+        if extra > self.remaining {
+            return false;
+        }
+        self.first = false;
+        self.remaining -= extra;
+        let bytes = base.body_mut();
+        bytes.truncate(bytes.len() - if first { 1 } else { 2 });
+        bytes.extend_from_slice(prefix);
+        bytes.extend_from_slice(payload);
+        bytes.extend_from_slice(b"]}");
+        let len = bytes.len();
+        base.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+        base.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(JSON_PRIVATE_CACHE_CONTROL),
+        );
+        true
+    }
+
+    /// Append a complete successful query (changed or `unchanged: true`, with optional `fresh`)
+    /// to a confirmed mutation. Never reserializes the base or partially extends it when full.
     pub fn append(
         &mut self,
         base: &mut Response<Vec<u8>>,
         read: &Response<Vec<u8>>,
         index: usize,
     ) -> bool {
+        fn raw_present<'de, D>(
+            deserializer: D,
+        ) -> Result<Option<&'de serde_json::value::RawValue>, D::Error>
+        where
+            D: serde::Deserializer<'de>,
+        {
+            serde::Deserialize::deserialize(deserializer).map(Some)
+        }
         #[derive(serde::Deserialize)]
         struct Success<'a> {
             #[serde(rename = "type")]
             kind: &'a str,
-            #[serde(borrow)]
-            data: &'a serde_json::value::RawValue,
+            #[serde(default, borrow, deserialize_with = "raw_present")]
+            data: Option<&'a serde_json::value::RawValue>,
+            #[serde(default)]
+            unchanged: bool,
+            #[serde(default, borrow)]
+            fresh: Option<&'a serde_json::value::RawValue>,
         }
         if read.status() != StatusCode::OK || base.status() != StatusCode::OK {
             return false;
@@ -314,30 +448,68 @@ impl RefreshBudget {
         if result.kind != "ok" {
             return false;
         }
-        let first = self.first;
-        if !base.body().ends_with(if first { b"}" } else { b"]}" }) {
+        let mut entry = Vec::with_capacity(64 + result.data.map_or(0, |d| d.get().len()));
+        entry.extend_from_slice(format!(r#"{{"index":{index}"#).as_bytes());
+        if result.unchanged {
+            entry.extend_from_slice(br#","unchanged":true"#);
+        } else if let Some(data) = result.data {
+            entry.extend_from_slice(br#","data":"#);
+            entry.extend_from_slice(data.get().as_bytes());
+        } else {
             return false;
         }
-        let prefix = if first { r#","refreshed":["# } else { "," };
-        let entry = format!(r#"{prefix}{{"index":{index},"data":"#);
-        let extra = entry.len() + result.data.get().len() + 1 + usize::from(first);
-        if extra > self.remaining {
-            return false;
+        if let Some(fresh) = result.fresh {
+            entry.extend_from_slice(br#","fresh":"#);
+            entry.extend_from_slice(fresh.get().as_bytes());
         }
-        self.first = false;
-        self.remaining -= extra;
-        let bytes = base.body_mut();
-        bytes.truncate(bytes.len() - if first { 1 } else { 2 });
-        bytes.extend_from_slice(entry.as_bytes());
-        bytes.extend_from_slice(result.data.get().as_bytes());
-        bytes.extend_from_slice(b"}]}");
-        let len = bytes.len();
-        base.headers_mut()
-            .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-        base.headers_mut().insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static(JSON_PRIVATE_CACHE_CONTROL),
-        );
-        true
+        entry.push(b'}');
+        self.commit_entry(base, &entry)
+    }
+
+    /// Append a cursor-chained infinite-query SFM refresh slot with per-page data/unchanged entries.
+    pub fn append_infinite(
+        &mut self,
+        base: &mut Response<Vec<u8>>,
+        index: usize,
+        pages: &[InfinitePageRefresh],
+        fresh: Option<&rspc_procedure::freshness::QueryFreshness>,
+    ) -> bool {
+        let mut entry = Vec::with_capacity(128);
+        entry.extend_from_slice(format!(r#"{{"index":{index},"pages":["#).as_bytes());
+        for (i, page) in pages.iter().enumerate() {
+            if i > 0 {
+                entry.push(b',');
+            }
+            match page {
+                InfinitePageRefresh::Unchanged { etag } => {
+                    let Ok(etag_json) = serde_json::to_string(etag) else {
+                        return false;
+                    };
+                    entry.extend_from_slice(br#"{"unchanged":true,"etag":"#);
+                    entry.extend_from_slice(etag_json.as_bytes());
+                    entry.push(b'}');
+                }
+                InfinitePageRefresh::Changed { data_json, etag } => {
+                    let Ok(etag_json) = serde_json::to_string(etag) else {
+                        return false;
+                    };
+                    entry.extend_from_slice(br#"{"data":"#);
+                    entry.extend_from_slice(data_json.as_bytes());
+                    entry.extend_from_slice(br#","etag":"#);
+                    entry.extend_from_slice(etag_json.as_bytes());
+                    entry.push(b'}');
+                }
+            }
+        }
+        entry.push(b']');
+        if let Some(fresh) = fresh {
+            let Ok(fresh_json) = serde_json::to_string(fresh) else {
+                return false;
+            };
+            entry.extend_from_slice(br#","fresh":"#);
+            entry.extend_from_slice(fresh_json.as_bytes());
+        }
+        entry.push(b'}');
+        self.commit_entry(base, &entry)
     }
 }

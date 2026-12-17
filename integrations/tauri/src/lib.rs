@@ -140,6 +140,20 @@ where
                 let Ok(ctx) = catch_unwind(AssertUnwindSafe(|| (self.ctx_fn)(window))) else {
                     return CommandResult::failed(Frame::internal("context construction panicked"));
                 };
+                let pre_scope = procedure.extract_scope(&ctx);
+                let pre_rev = if kind == ProcedureKind::Query && !procedure.freshness().unversioned
+                {
+                    pre_scope.as_deref().and_then(|scope| {
+                        procedure
+                            .freshness()
+                            .runtime
+                            .as_ref()
+                            .and_then(|r| r.changelog.as_ref())
+                            .and_then(|cl| cl.head_sync_hint(scope))
+                    })
+                } else {
+                    None
+                };
                 let mut stream = match input {
                     Some(i) => procedure.exec_with_deserializer(ctx, i.as_ref()),
                     None => procedure.exec_with_deserializer(ctx, serde_json::Value::Null),
@@ -147,6 +161,7 @@ where
                 if let Some(err) = stream.take_immediate_error() {
                     return CommandResult::failed(Frame::error(err, limit));
                 }
+                stream.set_freshness_context(pre_scope, pre_rev);
                 let mut call = Call::new(stream, kind, limit);
 
                 // Register before the task can send. A replaced task cannot

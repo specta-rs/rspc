@@ -1,22 +1,833 @@
 import {
 	type CallOptions,
+	type ChangeEvent,
+	type ChangeFeedEvent,
+	type ChangeFeedOptions,
 	type ClientRuntime,
+	connectChangeFeed,
 	extractContextIds,
 	type Invalidation,
+	parseRevision,
+	type QueryFreshness,
+	type RefreshedEntry,
 	type RefreshRequest,
+	RspcTransportError,
 	type SingleFlightOptions,
+	type Unsubscribable,
 } from "@rspc/client";
 import {
 	hashKey,
+	type InfiniteData,
 	type Query,
 	type QueryClient,
 	type QueryFilters,
 } from "@tanstack/query-core";
+import {
+	assertNever,
+	baseFresh,
+	type ChangeOrigin,
+	type CommittedMeta,
+	clampSafeTimeoutMs,
+	classifyQueryEffects,
+	committedRev,
+	committedScope,
+	committedTags,
+	computeReconnectAfter,
+	conditionalEtagFor,
+	EMPTY_SCOPE_MACHINE,
+	type FreshCommitted,
+	type Ids,
+	isQueryRevStale,
+	isSameCacheValue,
+	type QueryEntry,
+	type QueryEvalDecision,
+	type ResolvedQueryDeps,
+	reduceScope,
+	type ScopeEffect,
+	type ScopeEvent,
+	type ScopeMachineState,
+	type ScopePhase,
+	type StagedFetch,
+	transitionEvictCommitted,
+	transitionManualWrite,
+} from "./freshness-machine";
 
-type Ids = Record<string, string | null>;
+export { isSameCacheValue };
 
-// Keep segment boundaries, including literal dots. TanStack's partial key
-// matcher would treat {id: 1} as a match for {id: 1, page: 2}.
+type Providers = CallOptions["context"];
+
+const DEFAULT_MAX_INFINITE_SFM_PAGES = 5;
+const MAX_DEFERRED_EVENTS_PER_SCOPE = 128;
+
+interface DeferredFeedItem {
+	runtime: ClientRuntime;
+	baseKey: readonly unknown[];
+	event: ChangeFeedEvent;
+}
+
+export type Owner = {
+	runtime: ClientRuntime;
+	queryHash: string;
+	context: Providers;
+	request: RefreshRequest;
+	infinite?: boolean | undefined;
+	initialPageParam?: unknown;
+	inputFor?: ((param: unknown) => unknown) | undefined;
+	getNextPageParam?:
+		| ((
+				lastPage: unknown,
+				allPages: unknown[],
+				lastPageParam: unknown,
+				allPageParams: unknown[],
+		  ) => unknown)
+		| undefined;
+};
+
+const owners = new WeakMap<object, Owner>();
+export function markQuery(fn: object, owner: Owner) {
+	owners.set(fn, owner);
+}
+const ownerOf = (fn: unknown) =>
+	typeof fn === "function" ? owners.get(fn) : undefined;
+
+const findExactQuery = (
+	client: QueryClient,
+	queryKey: readonly unknown[],
+	defaultHash: string,
+) =>
+	client.getQueryCache().get(defaultHash) ??
+	client.getQueryCache().find({ queryKey, exact: true });
+
+class FreshnessStore {
+	readonly machines = new Map<string, ScopeMachineState>();
+	/** Unified per-Query WeakMap (committed + staged) — zero string-hash drift or leaks. */
+	readonly entries = new WeakMap<Query, QueryEntry>();
+	readonly rspcManualWrites = new WeakSet<Query>();
+	readonly maxAgeTimers = new WeakMap<Query, ReturnType<typeof setTimeout>>();
+	epochGeneration = 0;
+	feedGeneration = 0;
+	inFlightLocalWrites = 0;
+	readonly deferred = new Map<
+		string,
+		| DeferredFeedItem[]
+		| { overflow: true; runtime: ClientRuntime; baseKey: readonly unknown[] }
+	>();
+
+	/** Read-only view of scope phase (retained for diagnostics/test invariant checks). */
+	getScopePhase(scope: string): ScopePhase | undefined {
+		return this.machines.get(scope)?.phase;
+	}
+
+	getScopeMachine(scope: string): ScopeMachineState | undefined {
+		return this.machines.get(scope);
+	}
+
+	constructor(
+		private readonly client: QueryClient,
+		private readonly runtime: ClientRuntime,
+	) {
+		client.getQueryCache().subscribe((event) => {
+			const query = event.query;
+			if (event.type === "removed") {
+				this.clearMaxAgeTimer(query);
+				this.entries.delete(query);
+				return;
+			}
+			if (event.type !== "updated") return;
+
+			switch (event.action.type) {
+				case "error": {
+					const entry = this.entries.get(query);
+					if (entry) entry.staged = undefined;
+					return;
+				}
+				case "setState": {
+					if (!this.rspcManualWrites.has(query)) {
+						const entry = this.entries.get(query);
+						if (entry) entry.staged = undefined;
+					}
+					return;
+				}
+				case "failed":
+					// Preserve staged pages across TanStack's retryable `failed` action.
+					return;
+				case "fetch": {
+					// TanStack only dispatches `"fetch"` on a new fetch attempt (never on retries).
+					const entry = this.entries.get(query);
+					if (entry) entry.staged = undefined;
+					return;
+				}
+				case "success": {
+					const entry = this.entries.get(query);
+					if (!event.action.manual) {
+						if (entry?.staged) {
+							const staged = entry.staged;
+							entry.staged = undefined;
+							const committed = this.commitStagedMeta(
+								query,
+								entry.committed,
+								staged,
+							);
+							if (committed) {
+								entry.committed = committed;
+								this.scheduleMaxAge(query, committed.maxAgeMs);
+								return;
+							}
+						}
+						if (entry?.committed.kind === "fresh") {
+							entry.committed = {
+								...entry.committed,
+								lastKnownData: query.state.data,
+							};
+						}
+						return;
+					}
+					if (!this.rspcManualWrites.has(query) && entry) {
+						entry.committed = transitionManualWrite(
+							entry.committed,
+							event.action.data,
+						);
+					}
+					return;
+				}
+				case "invalidate":
+				case "pause":
+				case "continue":
+					return;
+				default:
+					return assertNever(event.action);
+			}
+		});
+	}
+
+	withManualWrite<T>(query: Query, fn: () => T): T {
+		this.rspcManualWrites.add(query);
+		try {
+			return fn();
+		} finally {
+			this.rspcManualWrites.delete(query);
+		}
+	}
+
+	private commitStagedMeta(
+		query: Query,
+		prev: CommittedMeta,
+		staged: StagedFetch,
+	): FreshCommitted | undefined {
+		if (staged.signal?.aborted) return undefined;
+		if (!staged.infinite) {
+			if (!staged.single) return undefined;
+			const { fresh, effectiveTags } = staged.single;
+			return {
+				kind: "fresh",
+				scope: fresh.scope,
+				rev: fresh.rev,
+				tags: effectiveTags,
+				etag: fresh.etag,
+				maxAgeMs: fresh.maxAgeMs,
+				lastKnownData: query.state.data,
+			};
+		}
+		const pages = staged.pages;
+		if (!pages?.length) return undefined;
+		const infData = query.state.data as
+			| InfiniteData<unknown, unknown>
+			| undefined;
+		const prevFresh = baseFresh(prev);
+		const fullReplace =
+			pages.length >= (infData?.pages?.length ?? pages.length);
+		const pageEtagsByParam =
+			!fullReplace && prevFresh?.pageEtagsByParam
+				? new Map(prevFresh.pageEtagsByParam)
+				: new Map<string, string>();
+		let tags: readonly string[] = !fullReplace ? (prevFresh?.tags ?? []) : [];
+		let scope = fullReplace ? undefined : prevFresh?.scope;
+		let rev = fullReplace ? undefined : prevFresh?.rev;
+		let maxAgeMs = fullReplace ? undefined : prevFresh?.maxAgeMs;
+		let etag = prevFresh?.etag;
+
+		for (const item of pages) {
+			pageEtagsByParam.set(item.paramHash, item.fresh.etag);
+			tags = mergeTags(tags, item.effectiveTags);
+			if (item.fresh.scope !== undefined) scope = item.fresh.scope;
+			if (rev === undefined && item.fresh.rev !== undefined)
+				rev = item.fresh.rev;
+			if (item.fresh.maxAgeMs !== undefined) {
+				maxAgeMs =
+					maxAgeMs !== undefined
+						? Math.min(maxAgeMs, item.fresh.maxAgeMs)
+						: item.fresh.maxAgeMs;
+			}
+			etag = item.fresh.etag;
+		}
+		// Exact bijection: retain ETags only for `pageParams` present in the loaded window.
+		if (infData?.pageParams) {
+			const live = new Set(infData.pageParams.map((p) => hashKey([p])));
+			for (const k of pageEtagsByParam.keys()) {
+				if (!live.has(k)) pageEtagsByParam.delete(k);
+			}
+		}
+		return {
+			kind: "fresh",
+			scope,
+			rev,
+			tags,
+			etag,
+			pageEtagsByParam,
+			maxAgeMs,
+			lastKnownData: query.state.data,
+		};
+	}
+
+	getCommitted = (query: Query): CommittedMeta =>
+		this.entries.get(query)?.committed ?? { kind: "hydrated" };
+
+	getStaged = (query: Query): StagedFetch | undefined =>
+		this.entries.get(query)?.staged;
+
+	stageFetchResult(
+		query: Query | undefined,
+		item: {
+			signal: AbortSignal | undefined;
+			infinite: boolean;
+			paramHash: string;
+			fresh: QueryFreshness;
+			effectiveTags: readonly string[];
+		},
+	) {
+		if (!query || item.signal?.aborted) return;
+		let entry = this.entries.get(query);
+		if (!entry) {
+			entry = { committed: { kind: "hydrated" } };
+			this.entries.set(query, entry);
+		}
+		const promise = query.promise;
+		if (!item.infinite) {
+			entry.staged = {
+				signal: item.signal,
+				promise,
+				infinite: false,
+				single: { fresh: item.fresh, effectiveTags: item.effectiveTags },
+			};
+			return;
+		}
+		const page = {
+			paramHash: item.paramHash,
+			fresh: item.fresh,
+			effectiveTags: item.effectiveTags,
+		};
+		const prev = entry.staged;
+		if (
+			prev?.infinite &&
+			prev.signal === item.signal &&
+			prev.promise === promise &&
+			prev.pages
+		) {
+			const idx = prev.pages.findIndex((p) => p.paramHash === item.paramHash);
+			if (idx !== -1) prev.pages[idx] = page;
+			else prev.pages.push(page);
+		} else {
+			entry.staged = {
+				signal: item.signal,
+				promise,
+				infinite: true,
+				pages: [page],
+			};
+		}
+	}
+
+	setFreshCommitted(query: Query, committed: FreshCommitted) {
+		this.entries.set(query, { committed, staged: undefined });
+		this.scheduleMaxAge(query, committed.maxAgeMs);
+	}
+
+	markEvicted(query: Query, keepObserved: boolean) {
+		this.clearMaxAgeTimer(query);
+		const prev = this.entries.get(query);
+		if (!keepObserved) {
+			this.entries.delete(query);
+		} else {
+			this.entries.set(query, {
+				committed: transitionEvictCommitted(prev),
+				staged: undefined,
+			});
+		}
+	}
+
+	clearStaged(query: Query) {
+		const entry = this.entries.get(query);
+		if (entry) entry.staged = undefined;
+	}
+
+	private clearMaxAgeTimer(query: Query) {
+		const prev = this.maxAgeTimers.get(query);
+		if (prev !== undefined) {
+			clearTimeout(prev);
+			this.maxAgeTimers.delete(query);
+		}
+	}
+
+	private scheduleMaxAge(query: Query, maxAgeMs: number | undefined) {
+		this.clearMaxAgeTimer(query);
+		const safeDelay = clampSafeTimeoutMs(maxAgeMs);
+		if (safeDelay === undefined) return;
+		const cache = this.client.getQueryCache();
+		const timer = setTimeout(() => {
+			this.maxAgeTimers.delete(query);
+			if (cache.get(query.queryHash) !== query) return;
+			query.invalidate();
+			if (
+				query.isActive() &&
+				!query.isStatic() &&
+				query.state.fetchStatus === "idle"
+			) {
+				void query.fetch().catch(() => undefined);
+			}
+		}, safeDelay);
+		if (typeof timer === "object" && timer !== null && "unref" in timer) {
+			(timer as { unref?: () => void }).unref?.();
+		}
+		this.maxAgeTimers.set(query, timer);
+	}
+
+	deferFeedEvent(scope: string | undefined, item: DeferredFeedItem) {
+		const key = scope ?? "";
+		const cur = this.deferred.get(key);
+		if (cur && !Array.isArray(cur)) return;
+		const queue = cur ?? [];
+		if (queue.length >= MAX_DEFERRED_EVENTS_PER_SCOPE) {
+			this.deferred.set(key, {
+				overflow: true,
+				runtime: item.runtime,
+				baseKey: item.baseKey,
+			});
+			return;
+		}
+		queue.push(item);
+		this.deferred.set(key, queue);
+	}
+
+	takeDeferredBefore(
+		scope: string,
+		localRevStr: string | undefined,
+	): { earlier: ChangeEvent[]; overflowed: boolean } {
+		const cur = this.deferred.get(scope);
+		if (!cur) return { earlier: [], overflowed: false };
+		if (!Array.isArray(cur)) {
+			this.deferred.delete(scope);
+			return { earlier: [], overflowed: true };
+		}
+		const localRev = parseRevision(localRevStr);
+		if (!localRev) return { earlier: [], overflowed: false };
+		const earlier: { seq: number; event: ChangeEvent }[] = [];
+		const remaining: DeferredFeedItem[] = [];
+		for (const item of cur) {
+			const evRev =
+				item.event.type === "change"
+					? parseRevision(item.event.event.rev)
+					: undefined;
+			if (evRev && evRev.epoch === localRev.epoch && evRev.seq < localRev.seq) {
+				earlier.push({
+					seq: evRev.seq,
+					event: (item.event as Extract<ChangeFeedEvent, { type: "change" }>)
+						.event,
+				});
+			} else {
+				remaining.push(item);
+			}
+		}
+		if (remaining.length) this.deferred.set(scope, remaining);
+		else this.deferred.delete(scope);
+		earlier.sort((a, b) => a.seq - b.seq);
+		return { earlier: earlier.map((e) => e.event), overflowed: false };
+	}
+
+	private minCachedSeqInScope(
+		scope: string,
+		epoch: string,
+	): number | undefined {
+		let minSeq: number | undefined;
+		for (const query of this.client.getQueryCache().getAll()) {
+			const committed = this.getCommitted(query);
+			if (committedScope(committed) !== scope) continue;
+			const parsed = parseRevision(committedRev(committed));
+			if (
+				parsed?.epoch === epoch &&
+				(minSeq === undefined || parsed.seq < minSeq)
+			) {
+				minSeq = parsed.seq;
+			}
+		}
+		return minSeq;
+	}
+
+	private dispatchScope(
+		scope: string | undefined,
+		event: ScopeEvent,
+	): {
+		readonly effects: readonly ScopeEffect[];
+		readonly decision: QueryEvalDecision | undefined;
+	} {
+		const prev =
+			scope !== undefined
+				? (this.machines.get(scope) ?? EMPTY_SCOPE_MACHINE)
+				: EMPTY_SCOPE_MACHINE;
+		const res = reduceScope(prev, this.epochGeneration, event);
+		this.epochGeneration = res.nextEpochGen;
+		if (scope !== undefined) {
+			if (res.nextMachine.phase || res.nextMachine.conn) {
+				this.machines.set(scope, res.nextMachine);
+			} else {
+				this.machines.delete(scope);
+			}
+		}
+		return { effects: res.effects, decision: res.decision };
+	}
+
+	evaluateQuery(
+		scope: string,
+		rev: string,
+		tags: readonly string[],
+		fetchStartEpochGen: number,
+	): QueryEvalDecision {
+		return (
+			this.dispatchScope(scope, {
+				kind: "query-response",
+				scope,
+				rev,
+				tags,
+				fetchStartEpochGen,
+			}).decision ?? { kind: "accept" }
+		);
+	}
+
+	isResponseStale(
+		scope: string,
+		rev: string,
+		tags: readonly string[],
+		fetchStartEpochGen = Number.MAX_SAFE_INTEGER,
+	): boolean {
+		return isQueryRevStale(
+			this.machines.get(scope)?.phase,
+			rev,
+			tags,
+			fetchStartEpochGen,
+		);
+	}
+
+	applyReady(
+		scope: string,
+		rev: string,
+		opts: {
+			connId: number | undefined;
+			hasHydratedQueries: boolean;
+		},
+	): readonly ScopeEffect[] {
+		const parsed = parseRevision(rev);
+		const cachedMinSeq = parsed
+			? this.minCachedSeqInScope(scope, parsed.epoch)
+			: undefined;
+		return this.dispatchScope(scope, {
+			kind: "ready",
+			connId: opts.connId,
+			scope,
+			rev,
+			cachedMinSeq,
+			hasHydratedQueries: opts.hasHydratedQueries,
+		}).effects;
+	}
+
+	applyResync(
+		scope: string,
+		rev: string,
+		connId: number | undefined,
+	): readonly ScopeEffect[] {
+		return this.dispatchScope(scope, {
+			kind: "resync",
+			connId,
+			scope,
+			rev,
+		}).effects;
+	}
+
+	markFeedConnect(
+		scope: string,
+		connId: number,
+		attempt: number,
+		after: string | undefined,
+		handshakeStartEpochGen = this.epochGeneration,
+	): void {
+		this.dispatchScope(scope, {
+			kind: "feed-connect",
+			connId,
+			attempt,
+			after,
+			handshakeStartEpochGen,
+		});
+	}
+
+	markFeedDisconnect(scope: string, connId: number): void {
+		this.dispatchScope(scope, {
+			kind: "feed-disconnect",
+			connId,
+		});
+	}
+
+	hasHydratedQueries(
+		runtime: ClientRuntime,
+		baseKey: readonly unknown[],
+	): boolean {
+		for (const query of this.client.getQueryCache().getAll()) {
+			if (query.state.status !== "success") continue;
+			const deps = resolveQueryDeps(this, runtime, baseKey, query);
+			if (deps?.committed.kind === "hydrated") return true;
+		}
+		return false;
+	}
+
+	applyChange(
+		scope: string | undefined,
+		change: ChangeEvent,
+		origin: ChangeOrigin,
+		opts: {
+			connId: number | undefined;
+			hasHydratedQueries: boolean;
+		},
+	): readonly ScopeEffect[] {
+		const parsed = scope !== undefined ? parseRevision(change.rev) : undefined;
+		const cachedMinSeq =
+			scope !== undefined && parsed
+				? this.minCachedSeqInScope(scope, parsed.epoch)
+				: undefined;
+		return this.dispatchScope(scope, {
+			kind: "change",
+			connId: opts.connId,
+			scope,
+			change,
+			origin,
+			cachedMinSeq,
+			hasHydratedQueries: opts.hasHydratedQueries,
+		}).effects;
+	}
+
+	reconnectAfterRev(scope: string): string | undefined {
+		const phase = this.machines.get(scope)?.phase;
+		if (!phase) return undefined;
+		const cachedMinSeq =
+			phase.kind === "unattached"
+				? this.minCachedSeqInScope(scope, phase.epoch)
+				: undefined;
+		return computeReconnectAfter(phase, cachedMinSeq);
+	}
+}
+
+const stores = new WeakMap<QueryClient, WeakMap<object, FreshnessStore>>();
+
+export function getFreshnessStore(
+	client: QueryClient,
+	runtime: ClientRuntime,
+): FreshnessStore {
+	let byRuntime = stores.get(client);
+	if (!byRuntime) {
+		byRuntime = new WeakMap();
+		stores.set(client, byRuntime);
+	}
+	let store = byRuntime.get(runtime.root);
+	if (!store) {
+		store = new FreshnessStore(client, runtime);
+		byRuntime.set(runtime.root, store);
+	}
+	return store;
+}
+
+const samePath = (a: readonly string[], b: readonly string[]) =>
+	a.length === b.length && a.every((seg, i) => seg === b[i]);
+
+const queryStaticReads = (runtime: ClientRuntime, path: readonly string[]) =>
+	runtime.freshness?.queries.find((q) => samePath(q.path, path))?.reads ?? [];
+
+function extractQueryPath(
+	queryKey: readonly unknown[],
+	baseKey: readonly unknown[],
+): readonly string[] | undefined {
+	if (
+		queryKey.length <= baseKey.length + 1 ||
+		hashKey(queryKey.slice(0, baseKey.length)) !== hashKey(baseKey)
+	) {
+		return undefined;
+	}
+	const segments = queryKey.slice(baseKey.length, -1);
+	return segments.every((s): s is string => typeof s === "string")
+		? segments
+		: undefined;
+}
+
+function mergeTags(
+	runtimeTags: readonly string[] | undefined,
+	staticTags: readonly string[],
+): readonly string[] {
+	if (!runtimeTags?.length) return staticTags;
+	if (!staticTags.length) return runtimeTags;
+	return [...new Set([...runtimeTags, ...staticTags])];
+}
+
+function findExistingInfinitePageValue(
+	prevInf: InfiniteData<unknown, unknown> | undefined,
+	pageParamHash: string,
+	pageParam: unknown,
+): unknown {
+	if (!prevInf?.pages?.length || !prevInf.pageParams?.length) return undefined;
+	const exact = prevInf.pageParams.indexOf(pageParam);
+	if (exact !== -1) return prevInf.pages[exact];
+	const idx = prevInf.pageParams.findIndex(
+		(p) => hashKey([p]) === pageParamHash,
+	);
+	return idx !== -1 ? prevInf.pages[idx] : undefined;
+}
+
+export interface ExecuteFreshQueryParams {
+	client: QueryClient;
+	runtime: ClientRuntime;
+	baseKey: readonly unknown[];
+	path: readonly string[];
+	queryKey: readonly unknown[];
+	input: unknown;
+	call: CallOptions;
+	signal?: AbortSignal | undefined;
+	infinite: boolean;
+	pageParam?: unknown;
+	initialPageParam?: unknown;
+	inputFor?: ((param: unknown) => unknown) | undefined;
+}
+
+export async function executeFreshQuery(
+	params: ExecuteFreshQueryParams,
+): Promise<unknown> {
+	const {
+		client,
+		runtime,
+		baseKey,
+		path,
+		queryKey,
+		input,
+		call,
+		signal,
+		infinite,
+		pageParam,
+	} = params;
+	const store = getFreshnessStore(client, runtime);
+	const defaultHash = hashKey(queryKey);
+	const staticReads = queryStaticReads(runtime, path);
+	const pageParamHash = infinite ? hashKey([pageParam]) : "";
+
+	for (let attempt = 0; attempt < 3; attempt++) {
+		const query = findExactQuery(client, queryKey, defaultHash);
+		const committed = query
+			? store.getCommitted(query)
+			: ({ kind: "hydrated" } as const);
+		const existingValue = infinite
+			? findExistingInfinitePageValue(
+					query?.state.data as InfiniteData<unknown, unknown> | undefined,
+					pageParamHash,
+					pageParam,
+				)
+			: query?.state.data;
+		const expectedEtag =
+			attempt === 0 && existingValue !== undefined
+				? conditionalEtagFor(committed, infinite ? pageParamHash : undefined)
+				: undefined;
+
+		const epochGenBefore = store.epochGeneration;
+		const res = await runtime.queryFresh(path, input, {
+			...call,
+			signal,
+			...(expectedEtag ? { etag: expectedEtag } : {}),
+		});
+
+		// Never evaluate or stage a cancelled/superseded fetch (prevents ETag poisoning).
+		if (signal?.aborted) {
+			throw (
+				signal.reason ??
+				new DOMException("The operation was aborted.", "AbortError")
+			);
+		}
+
+		const fresh = res.fresh;
+		const effectiveTags = mergeTags(fresh?.tags, staticReads);
+
+		if (fresh?.scope && fresh.rev) {
+			const decision = store.evaluateQuery(
+				fresh.scope,
+				fresh.rev,
+				effectiveTags,
+				epochGenBefore,
+			);
+			switch (decision.kind) {
+				case "reject-stale":
+					if (attempt < 2) continue;
+					throw new RspcTransportError(
+						"rspc query returned causally stale data after retries",
+					);
+				case "accept-new-epoch": {
+					const cur = findExactQuery(client, queryKey, defaultHash);
+					void runScopeEffects(
+						client,
+						store,
+						runtime,
+						baseKey,
+						[{ kind: "resync-all", scope: decision.scope }],
+						{ exclude: cur },
+					).catch(report);
+					break;
+				}
+				case "accept":
+					break;
+				default:
+					return assertNever(decision);
+			}
+		}
+
+		const activeQuery = findExactQuery(client, queryKey, defaultHash);
+		if (infinite && activeQuery) {
+			const staged = store.getStaged(activeQuery);
+			if (
+				staged?.infinite &&
+				staged.signal === signal &&
+				staged.promise === activeQuery.promise &&
+				staged.pages?.some(
+					(p) =>
+						p.fresh.scope !== undefined &&
+						p.fresh.rev !== undefined &&
+						store.isResponseStale(p.fresh.scope, p.fresh.rev, p.effectiveTags),
+				)
+			) {
+				store.clearStaged(activeQuery);
+				throw new RspcTransportError(
+					"rspc infinite query became causally stale while fetching pages",
+				);
+			}
+		}
+
+		if (res.unchanged && existingValue === undefined) {
+			if (attempt < 2) continue;
+			throw new RspcTransportError(
+				"rspc conditional query returned unchanged without cached data",
+			);
+		}
+		if (fresh) {
+			store.stageFetchResult(activeQuery, {
+				signal,
+				infinite,
+				paramHash: pageParamHash,
+				fresh,
+				effectiveTags,
+			});
+		}
+		return res.unchanged ? existingValue : res.data;
+	}
+	throw new RspcTransportError("rspc query exhausted freshness retries");
+}
+
 function hintPredicate(
 	baseKey: readonly unknown[],
 	ids: Ids | undefined,
@@ -32,7 +843,6 @@ function hintPredicate(
 			Object.hasOwn(hint, "input") ? inputs.add(hashKey([hint.input])) : "all",
 		);
 	}
-
 	return ({ queryKey }) => {
 		const meta = queryKey.at(-1) as
 			| { type?: string; skipped?: boolean; input?: unknown; context?: Ids }
@@ -45,8 +855,6 @@ function hintPredicate(
 			return false;
 		const inputs = targets.get(hashKey(queryKey.slice(0, -1)));
 		if (!inputs) return false;
-		// Public queries are shared. Every declared context must agree with
-		// the identity captured for this mutation, including optional nulls.
 		if (
 			meta.context &&
 			!Object.entries(meta.context).every(
@@ -61,21 +869,53 @@ function hintPredicate(
 	};
 }
 
-type Providers = CallOptions["context"];
-type Owner = {
-	runtime: ClientRuntime;
-	queryHash: string;
-	context: Providers;
-	request: RefreshRequest;
-};
-const owners = new WeakMap<object, Owner>();
+function resolveQueryDeps(
+	store: FreshnessStore,
+	runtime: ClientRuntime,
+	baseKey: readonly unknown[],
+	query: Query,
+): ResolvedQueryDeps | undefined {
+	const keyMeta = query.queryKey.at(-1) as
+		| { type?: string; skipped?: boolean; context?: Ids }
+		| undefined;
+	if (
+		!keyMeta ||
+		keyMeta.skipped ||
+		(keyMeta.type !== "query" && keyMeta.type !== "infinite")
+	) {
+		return undefined;
+	}
+	const owner = ownerOf(query.options.queryFn);
+	if (owner && owner.runtime.root !== runtime.root) return undefined;
+	const path = owner?.request.path ?? extractQueryPath(query.queryKey, baseKey);
+	if (!path) return undefined;
 
-export function markQuery(fn: object, owner: Owner) {
-	owners.set(fn, owner);
-}
-
-function ownerOf(fn: unknown) {
-	return typeof fn === "function" ? owners.get(fn) : undefined;
+	const committed = store.getCommitted(query);
+	const staged = store.getStaged(query);
+	const staticTags = queryStaticReads(runtime, path);
+	let tags = mergeTags(committedTags(committed), staticTags);
+	let stagedScope: string | undefined;
+	let hasStaged = false;
+	if (staged) {
+		const items = !staged.infinite
+			? staged.single
+				? [staged.single]
+				: []
+			: (staged.pages ?? []);
+		for (const item of items) {
+			hasStaged = true;
+			tags = mergeTags(tags, item.effectiveTags);
+			stagedScope ??= item.fresh.scope;
+		}
+	}
+	return {
+		committed,
+		stagedScope,
+		tags,
+		hasStaged,
+		staticTagCount: staticTags.length,
+		queryContext: keyMeta.context,
+	};
 }
 
 function eligible(
@@ -83,7 +923,7 @@ function eligible(
 	runtime: ClientRuntime,
 	baseKey: readonly unknown[],
 	context: Providers,
-) {
+): Owner | undefined {
 	const current = ownerOf(query.options.queryFn);
 	if (
 		!current ||
@@ -94,40 +934,111 @@ function eligible(
 		query.state.isInvalidated ||
 		query.queryHash !== hashKey(query.queryKey)
 	)
-		return false;
+		return undefined;
 	const belongs = (owner: Owner | undefined) =>
 		owner?.runtime.root === runtime.root &&
 		owner.queryHash === query.queryHash &&
 		hashKey([...baseKey, ...owner.request.path]) ===
 			hashKey(query.queryKey.slice(0, -1)) &&
 		Object.entries(owner.context ?? {}).every(
-			([k, provider]) =>
-				provider !== undefined &&
+			([k, p]) =>
+				p !== undefined &&
 				context &&
 				Object.hasOwn(context, k) &&
-				context[k] === provider,
+				context[k] === p,
 		);
-	return (
-		belongs(current) &&
-		query.observers.every((o) => belongs(ownerOf(o.options.queryFn))) &&
-		current.request
-	);
+	return belongs(current) &&
+		query.observers.every((o) => belongs(ownerOf(o.options.queryFn)))
+		? current
+		: undefined;
+}
+
+interface SnapshotEntry {
+	query: Query;
+	state: Query["state"];
+	owner: Owner;
+	request: RefreshRequest;
 }
 
 function snapshot(
 	client: QueryClient,
+	store: FreshnessStore,
 	runtime: ClientRuntime,
 	baseKey: readonly unknown[],
 	context: Providers,
 	maxCandidates?: number,
-) {
+	maxInfinitePages = DEFAULT_MAX_INFINITE_SFM_PAGES,
+): SnapshotEntry[] {
 	try {
 		return client
 			.getQueryCache()
 			.getAll()
-			.flatMap((query) => {
-				const request = eligible(query, runtime, baseKey, context);
-				return request ? [{ query, state: query.state, request }] : [];
+			.flatMap((query): SnapshotEntry[] => {
+				const owner = eligible(query, runtime, baseKey, context);
+				if (!owner) return [];
+				const committed = store.getCommitted(query);
+				const dynTags = committedTags(committed);
+				const tags = dynTags.length ? dynTags : undefined;
+
+				if (owner.infinite) {
+					if (
+						maxInfinitePages <= 0 ||
+						!owner.inputFor ||
+						!owner.getNextPageParam
+					)
+						return [];
+					const data = query.state.data as
+						| InfiniteData<unknown, unknown>
+						| undefined;
+					const pageCount = data?.pages?.length ?? 0;
+					if (
+						pageCount < 1 ||
+						pageCount > maxInfinitePages ||
+						!Array.isArray(data?.pageParams) ||
+						data.pageParams.length !== pageCount
+					)
+						return [];
+					const firstParam = data.pageParams[0];
+					const startInput =
+						firstParam === owner.initialPageParam ||
+						hashKey([firstParam]) === hashKey([owner.initialPageParam])
+							? owner.request.input
+							: owner.inputFor(firstParam);
+					const mapped =
+						committed.kind === "fresh" && committed.pageEtagsByParam?.size
+							? data.pageParams.map(
+									(p) => conditionalEtagFor(committed, hashKey([p])) ?? null,
+								)
+							: undefined;
+					const etags = mapped?.some((e) => e !== null) ? mapped : undefined;
+					return [
+						{
+							query,
+							state: query.state,
+							owner,
+							request: {
+								...owner.request,
+								input: startInput,
+								pages: pageCount,
+								...(etags ? { etags } : {}),
+								...(tags ? { tags } : {}),
+							},
+						},
+					];
+				}
+				const etag = conditionalEtagFor(committed);
+				return [
+					{
+						query,
+						state: query.state,
+						owner,
+						request: {
+							...owner.request,
+							...(etag ? { etag } : {}),
+							...(tags ? { tags } : {}),
+						},
+					},
+				];
 			})
 			.sort(
 				(a, b) =>
@@ -145,17 +1056,330 @@ function snapshot(
 	}
 }
 
-function isPaused(query: Query) {
-	return query.state.fetchStatus === "paused";
+const staleInfinite = new WeakMap<QueryClient, WeakSet<Query>>();
+function trackInfiniteStale(client: QueryClient, query: Query) {
+	let tracked = staleInfinite.get(client);
+	if (!tracked) {
+		const set = new WeakSet<Query>();
+		tracked = set;
+		staleInfinite.set(client, set);
+		const cache = client.getQueryCache();
+		cache.subscribe((event) => {
+			if (event.type === "removed") {
+				set.delete(event.query);
+				return;
+			}
+			if (
+				event.type !== "updated" ||
+				event.action.type !== "success" ||
+				!set.has(event.query)
+			)
+				return;
+			const fetchMore = (
+				event.query.state.fetchMeta as { fetchMore?: unknown } | null
+			)?.fetchMore;
+			if (!event.action.manual && fetchMore) {
+				const target = event.query;
+				target.invalidate();
+				queueMicrotask(() => {
+					if (
+						set.has(target) &&
+						cache.get(target.queryHash) === target &&
+						target.isActive() &&
+						!target.isStatic() &&
+						target.state.fetchStatus === "idle"
+					) {
+						void target.fetch().catch(() => undefined);
+					}
+				});
+			} else {
+				set.delete(event.query);
+			}
+		});
+	}
+	tracked.add(query);
 }
+
+const isPaused = (query: Query) => query.state.fetchStatus === "paused";
 
 function report(error: unknown) {
 	try {
 		const host = globalThis as { reportError?: (error: unknown) => void };
 		if (typeof host.reportError === "function") host.reportError(error);
 		else console.error("rspc cache reconciliation failed", error);
-	} catch {
-		// Throwing here would let TanStack retry a write that already succeeded.
+	} catch {}
+}
+
+async function invalidateMatchedQueries(
+	client: QueryClient,
+	predicate: (query: Query) => boolean,
+	applied: Set<Query>,
+): Promise<void> {
+	const filters: QueryFilters = {
+		predicate: (q) => !applied.has(q) && predicate(q),
+	};
+	const cache = client.getQueryCache();
+	const pending: Promise<unknown>[] = [];
+	for (const query of cache.findAll(filters)) {
+		if (
+			(query.queryKey.at(-1) as { type?: string } | undefined)?.type ===
+			"infinite"
+		) {
+			trackInfiniteStale(client, query);
+		}
+		if (query.state.fetchStatus !== "fetching") continue;
+		const prevPromise = query.promise;
+		if (query.getObserversCount() && (query.isDisabled() || query.isStatic())) {
+			void query.cancel({ revert: true });
+			if (prevPromise && query.state.fetchStatus === "fetching") {
+				pending.push(
+					prevPromise.then(
+						() => {
+							if (
+								cache.get(query.queryHash) === query &&
+								query.state.fetchStatus === "idle"
+							) {
+								query.invalidate();
+							}
+						},
+						() => undefined,
+					),
+				);
+			}
+			continue;
+		}
+		void query.cancel({ silent: true, revert: true });
+		query.invalidate();
+		if (cache.get(query.queryHash) !== query) continue;
+		applied.add(query);
+		if (prevPromise && query.state.fetchStatus === "fetching") {
+			pending.push(
+				prevPromise
+					.catch(() => undefined)
+					.then(() => {
+						if (cache.get(query.queryHash) !== query) return;
+						query.invalidate();
+						if (
+							query.getObserversCount() &&
+							(query.isDisabled() || query.isStatic())
+						)
+							return;
+						if (query.state.fetchStatus !== "idle") {
+							return query.promise?.catch(() => undefined);
+						}
+						const next = query.fetch().catch(() => undefined);
+						return isPaused(query) ? undefined : next;
+					}),
+			);
+			continue;
+		}
+		const refreshed = query.fetch().catch(() => undefined);
+		if (!isPaused(query)) pending.push(refreshed);
+	}
+	await Promise.all([...pending, client.invalidateQueries(filters)]);
+}
+
+async function evictMatchedQueries(
+	client: QueryClient,
+	store: FreshnessStore,
+	predicate: (query: Query) => boolean,
+): Promise<Set<Query>> {
+	const matched = client.getQueryCache().findAll({ predicate });
+	const evicted = new Set<Query>(matched);
+	if (!matched.length) return evicted;
+	const toRemove: Query[] = [];
+	for (const query of matched) {
+		const observed = query.getObserversCount() > 0;
+		void query.cancel({ silent: true });
+		store.markEvicted(query, observed);
+		query.setState({
+			data: undefined,
+			dataUpdatedAt: 0,
+			status: "pending",
+			fetchStatus: "idle",
+			error: null,
+			isInvalidated: true,
+		});
+		if (!observed) toRemove.push(query);
+		else if (query.isActive() && !query.isStatic())
+			void query.fetch().catch(() => undefined);
+	}
+	if (toRemove.length)
+		client.removeQueries({ predicate: (q) => toRemove.includes(q) });
+	return evicted;
+}
+
+function applyRefreshedSlot(
+	client: QueryClient,
+	store: FreshnessStore,
+	runtime: ClientRuntime,
+	entry: SnapshotEntry,
+	slot: RefreshedEntry,
+	baseKey: readonly unknown[],
+	providers: Providers,
+	matches: (query: Query) => boolean,
+): boolean {
+	const { query, state, owner } = entry;
+	if (
+		client.getQueryCache().get(query.queryHash) !== query ||
+		query.state !== state ||
+		!matches(query) ||
+		!eligible(query, runtime, baseKey, providers)
+	) {
+		return false;
+	}
+	const effectiveTags = mergeTags(
+		slot.fresh?.tags,
+		queryStaticReads(runtime, owner.request.path),
+	);
+	if (
+		slot.fresh?.scope &&
+		slot.fresh.rev &&
+		store.isResponseStale(slot.fresh.scope, slot.fresh.rev, effectiveTags)
+	) {
+		return false;
+	}
+
+	const prevScope = committedScope(store.getCommitted(query));
+	const commitSlot = (
+		nextData: unknown,
+		writeData: boolean,
+		pageEtagsByParam?: ReadonlyMap<string, string>,
+	) => {
+		if (writeData) {
+			store.withManualWrite(query, () =>
+				query.setData(nextData, { manual: true }),
+			);
+		}
+		if (slot.fresh) {
+			if (slot.fresh.scope && slot.fresh.rev) {
+				store.evaluateQuery(
+					slot.fresh.scope,
+					slot.fresh.rev,
+					effectiveTags,
+					store.epochGeneration,
+				);
+			}
+			store.setFreshCommitted(query, {
+				kind: "fresh",
+				scope: slot.fresh.scope ?? prevScope,
+				rev: slot.fresh.rev,
+				tags: effectiveTags,
+				etag: slot.fresh.etag,
+				...(pageEtagsByParam ? { pageEtagsByParam } : {}),
+				maxAgeMs: slot.fresh.maxAgeMs,
+				lastKnownData: nextData,
+			});
+		}
+		return true;
+	};
+
+	if (slot.pages) {
+		const prevData = query.state.data as
+			| InfiniteData<unknown, unknown>
+			| undefined;
+		if (
+			!prevData ||
+			!Array.isArray(prevData.pages) ||
+			!Array.isArray(prevData.pageParams) ||
+			!prevData.pageParams.length ||
+			!owner.inputFor ||
+			!owner.getNextPageParam
+		)
+			return false;
+		const pages: unknown[] = [];
+		const pageParams: unknown[] = [];
+		const pageEtags = new Map<string, string>();
+		for (let i = 0; i < slot.pages.length; i++) {
+			const pageSlot = slot.pages[i];
+			if (!pageSlot) return false;
+			const param =
+				i === 0
+					? prevData.pageParams[0]
+					: owner.getNextPageParam(
+							pages[i - 1],
+							pages,
+							pageParams[i - 1],
+							pageParams,
+						);
+			if (i > 0 && (param === undefined || param === null)) return false;
+			pageParams.push(param);
+			if (pageSlot.unchanged) {
+				if (
+					i >= prevData.pages.length ||
+					(i > 0 && hashKey([param]) !== hashKey([prevData.pageParams[i]]))
+				) {
+					return false;
+				}
+				pages.push(prevData.pages[i]);
+			} else {
+				pages.push(pageSlot.data);
+			}
+			pageEtags.set(hashKey([param]), pageSlot.etag);
+		}
+		return commitSlot({ pages, pageParams }, true, pageEtags);
+	}
+
+	if (slot.unchanged) return commitSlot(query.state.data, false);
+	if (slot.data === undefined) return false;
+	return commitSlot(slot.data, true);
+}
+
+/** Single-pass unified effect executor shared by scoped & unscoped mutations and SSE events. */
+async function runScopeEffects(
+	client: QueryClient,
+	store: FreshnessStore,
+	runtime: ClientRuntime,
+	baseKey: readonly unknown[],
+	effects: readonly ScopeEffect[],
+	opts?: {
+		exclude?: Query | undefined;
+		hintMatch?: ((q: Query) => boolean) | undefined;
+		beforeInvalidate?: (
+			matches: (q: Query) => boolean,
+			applied: Set<Query>,
+		) => void;
+	},
+): Promise<void> {
+	const applied = new Set<Query>(opts?.exclude ? [opts.exclude] : []);
+	const toEvict: Query[] = [];
+	const toDropInactive: Query[] = [];
+	const toInvalidate = new Set<Query>();
+
+	for (const query of client.getQueryCache().getAll()) {
+		if (applied.has(query)) continue;
+		const deps = effects.length
+			? resolveQueryDeps(store, runtime, baseKey, query)
+			: undefined;
+		const cls = deps ? classifyQueryEffects(deps, effects) : "none";
+		if (cls === "evict") {
+			toEvict.push(query);
+		} else if (cls === "resync") {
+			if (query.getObserversCount() === 0) toDropInactive.push(query);
+			else toInvalidate.add(query);
+		} else if (cls === "invalidate" || opts?.hintMatch?.(query)) {
+			toInvalidate.add(query);
+		}
+	}
+
+	if (toEvict.length) {
+		const evictSet = new Set(toEvict);
+		const evicted = await evictMatchedQueries(client, store, (q) =>
+			evictSet.has(q),
+		);
+		for (const q of evicted) applied.add(q);
+	}
+	if (toDropInactive.length) {
+		for (const q of toDropInactive) {
+			store.markEvicted(q, false);
+			applied.add(q);
+		}
+		client.removeQueries({ predicate: (q) => toDropInactive.includes(q) });
+	}
+	const matches = (q: Query) => toInvalidate.has(q);
+	opts?.beforeInvalidate?.(matches, applied);
+	if (toInvalidate.size) {
+		await invalidateMatchedQueries(client, matches, applied);
 	}
 }
 
@@ -171,83 +1395,330 @@ export async function executeMutation(
 ) {
 	const providers = call?.context && { ...call.context };
 	const ids = extractContextIds(providers);
+	const localOrigin: ChangeOrigin = { kind: "local", ids };
 	const writes = runtime.writes.get(client) ?? { generation: 0, active: 0 };
 	runtime.writes.set(client, writes);
+	const store = getFreshnessStore(client, runtime);
 	const tracked = mode !== "nonInvalidating";
 	const offer = typeof mode === "object" && writes.active === 0;
 	if (tracked) {
 		writes.active++;
 		writes.generation++;
+		store.inFlightLocalWrites++;
 	}
 	const generation = writes.generation;
 	try {
 		const entries = offer
-			? snapshot(client, runtime, baseKey, providers, mode.maxCandidates)
+			? snapshot(
+					client,
+					store,
+					runtime,
+					baseKey,
+					providers,
+					mode.maxCandidates,
+					mode.maxInfinitePages ?? DEFAULT_MAX_INFINITE_SFM_PAGES,
+				)
 			: [];
 		const opts =
 			offer && entries.length
 				? { ...call, ...mode, refresh: entries.map((e) => e.request) }
 				: call;
-		const { data, invalidations, refreshed } = await runtime.mutation(
+		const { data, invalidations, refreshed, change } = await runtime.mutation(
 			path,
 			input,
 			opts,
 		);
-		if (!invalidations.length) return data;
-		// Stale bindings can miss a newly added invalidator. Honor its hints and
-		// prevent other pending writes from applying older inline data.
+		if (!invalidations.length && !change) return data;
 		if (!tracked) writes.generation++;
 		try {
-			const matches = hintPredicate(baseKey, ids, invalidations);
-			const applied = new Set<Query>();
-			for (const { index, data: value } of refreshed) {
-				const entry = entries[index];
-				if (!entry || value === undefined || writes.generation !== generation)
-					continue;
-				try {
-					const { query, state } = entry;
-					if (
-						client.getQueryCache().get(query.queryHash) !== query ||
-						query.state !== state ||
-						!matches(query) ||
-						!eligible(query, runtime, baseKey, providers)
-					)
-						continue;
-					query.setData(value, { manual: true });
-					applied.add(query);
-				} catch (err) {
-					report(err);
+			const effects: ScopeEffect[] = [];
+			if (change?.scope) {
+				const { earlier, overflowed } = store.takeDeferredBefore(
+					change.scope,
+					change.rev,
+				);
+				if (overflowed)
+					effects.push({ kind: "resync-all", scope: change.scope });
+				for (const prevChange of earlier) {
+					effects.push(
+						...store.applyChange(
+							change.scope,
+							prevChange,
+							{ kind: "remote" },
+							{
+								connId: undefined,
+								hasHydratedQueries: store.hasHydratedQueries(runtime, baseKey),
+							},
+						),
+					);
 				}
 			}
-			const filters: QueryFilters = {
-				predicate: (q) => !applied.has(q) && matches(q),
-			};
-			// A loader awaiting fetchQuery must follow the replacement. TanStack
-			// forwards silent cancellation only if the new fetch starts synchronously.
-			const cache = client.getQueryCache();
-			const pending: Promise<unknown>[] = [];
-			for (const query of cache.findAll(filters)) {
-				if (query.state.fetchStatus !== "fetching") continue;
-				if (
-					query.getObserversCount() &&
-					(query.isDisabled() || query.isStatic())
-				) {
-					void query.cancel({ revert: true });
-					continue;
-				}
-				void query.cancel({ silent: true, revert: true });
-				query.invalidate();
-				if (cache.get(query.queryHash) !== query) continue;
-				applied.add(query);
-				const refreshed = query.fetch().catch(() => undefined);
-				if (!isPaused(query)) pending.push(refreshed);
+			if (change) {
+				effects.push(
+					...store.applyChange(change.scope, change, localOrigin, {
+						connId: undefined,
+						hasHydratedQueries: store.hasHydratedQueries(runtime, baseKey),
+					}),
+				);
 			}
-			await Promise.all([...pending, client.invalidateQueries(filters)]);
+			await runScopeEffects(client, store, runtime, baseKey, effects, {
+				hintMatch: invalidations.length
+					? hintPredicate(baseKey, ids, invalidations)
+					: undefined,
+				beforeInvalidate: (matches, applied) => {
+					for (const slot of refreshed) {
+						const entry = entries[slot.index];
+						if (!entry || writes.generation !== generation) continue;
+						try {
+							if (
+								applyRefreshedSlot(
+									client,
+									store,
+									runtime,
+									entry,
+									slot,
+									baseKey,
+									providers,
+									matches,
+								)
+							) {
+								applied.add(entry.query);
+							}
+						} catch (err) {
+							report(err);
+						}
+					}
+				},
+			});
 		} catch (err) {
 			report(err);
 		}
 		return data;
 	} finally {
-		if (tracked) writes.active--;
+		if (tracked) {
+			writes.active--;
+			store.inFlightLocalWrites = Math.max(0, store.inFlightLocalWrites - 1);
+			if (store.inFlightLocalWrites === 0 && store.deferred.size) {
+				const pending = [...store.deferred.entries()];
+				store.deferred.clear();
+				for (const [scopeKey, value] of pending) {
+					if (!Array.isArray(value)) {
+						if (scopeKey) {
+							void runScopeEffects(
+								client,
+								store,
+								value.runtime,
+								value.baseKey,
+								[{ kind: "resync-all", scope: scopeKey }],
+							).catch(report);
+						}
+					} else {
+						for (const item of value) {
+							void applyChangeFeedEvent(
+								client,
+								item.runtime,
+								item.baseKey,
+								item.event,
+							).catch(report);
+						}
+					}
+				}
+			}
+		}
 	}
+}
+
+export interface AttachChangeFeedOptions
+	extends Omit<ChangeFeedOptions, "url" | "after" | "onEvent"> {
+	/** Optional explicit base URL when the transport does not expose `changeFeed`. */
+	url?: string | undefined;
+	/** Optional observer callback invoked for every received feed event (`ready`, `change`, `resync`). */
+	onEvent?: ((event: ChangeFeedEvent) => void) | undefined;
+}
+
+/** Apply an out-of-band or SSE [`ChangeFeedEvent`] directly into a TanStack `QueryClient`. */
+export async function applyChangeFeedEvent(
+	client: QueryClient,
+	runtime: ClientRuntime,
+	baseKey: readonly unknown[],
+	feedEvent: ChangeFeedEvent,
+	connId?: number,
+): Promise<void> {
+	const store = getFreshnessStore(client, runtime);
+	let effects: readonly ScopeEffect[];
+	switch (feedEvent.type) {
+		case "ready":
+			effects =
+				feedEvent.scope && feedEvent.rev
+					? store.applyReady(feedEvent.scope, feedEvent.rev, {
+							connId,
+							hasHydratedQueries: store.hasHydratedQueries(runtime, baseKey),
+						})
+					: [];
+			break;
+		case "resync":
+			effects = feedEvent.scope
+				? store.applyResync(feedEvent.scope, feedEvent.rev, connId)
+				: [];
+			break;
+		case "change": {
+			const change = feedEvent.event;
+			if (store.inFlightLocalWrites > 0 && change.evict.length === 0) {
+				store.deferFeedEvent(change.scope, {
+					runtime,
+					baseKey,
+					event: feedEvent,
+				});
+				return;
+			}
+			effects = store.applyChange(
+				change.scope,
+				change,
+				{ kind: "remote" },
+				{
+					connId,
+					hasHydratedQueries: store.hasHydratedQueries(runtime, baseKey),
+				},
+			);
+			break;
+		}
+		default:
+			return assertNever(feedEvent);
+	}
+	if (effects.length) {
+		await runScopeEffects(client, store, runtime, baseKey, effects);
+	}
+}
+
+export function connectRuntimeChangeFeed(
+	client: QueryClient,
+	runtime: ClientRuntime,
+	baseKey: readonly unknown[],
+	options?: AttachChangeFeedOptions,
+): Unsubscribable {
+	const store = getFreshnessStore(client, runtime);
+	let active = true;
+	let activeConnId = ++store.feedGeneration;
+	let boundScope: string | undefined;
+	let tentativeScope: string | undefined =
+		store.machines.size === 1 ? store.machines.keys().next().value : undefined;
+	let attachStartEpochGen = store.epochGeneration;
+	let lastRequestedAfter: string | undefined = tentativeScope
+		? store.reconnectAfterRev(tentativeScope)
+		: undefined;
+	if (tentativeScope) {
+		store.markFeedConnect(
+			tentativeScope,
+			activeConnId,
+			0,
+			lastRequestedAfter,
+			attachStartEpochGen,
+		);
+	} else {
+		store.epochGeneration++;
+	}
+
+	let connectAttempt = 0;
+	const resolveAfter = () => {
+		const attempt = connectAttempt++;
+		if (attempt === 0) {
+			return lastRequestedAfter;
+		}
+		activeConnId = ++store.feedGeneration;
+		attachStartEpochGen = store.epochGeneration;
+		const targetScope =
+			boundScope ??
+			tentativeScope ??
+			(store.machines.size === 1
+				? store.machines.keys().next().value
+				: undefined);
+		if (!boundScope) tentativeScope = targetScope;
+		const next = targetScope ? store.reconnectAfterRev(targetScope) : undefined;
+		lastRequestedAfter = next;
+		if (targetScope) {
+			store.markFeedConnect(
+				targetScope,
+				activeConnId,
+				attempt,
+				next,
+				attachStartEpochGen,
+			);
+		} else {
+			store.epochGeneration++;
+		}
+		return next;
+	};
+
+	const onEvent = (ev: ChangeFeedEvent) => {
+		if (!active) return;
+		const eventScope =
+			ev.type === "change" ? ev.event.scope : ev.scope || undefined;
+		// Bind the connection lazily to the scope reported by the server's feed events.
+		if (!boundScope && eventScope) {
+			if (tentativeScope && tentativeScope !== eventScope) {
+				store.markFeedDisconnect(tentativeScope, activeConnId);
+				store.markFeedConnect(
+					eventScope,
+					activeConnId,
+					Math.max(0, connectAttempt - 1),
+					undefined,
+					attachStartEpochGen,
+				);
+			} else if (!tentativeScope) {
+				store.markFeedConnect(
+					eventScope,
+					activeConnId,
+					Math.max(0, connectAttempt - 1),
+					lastRequestedAfter,
+					attachStartEpochGen,
+				);
+			}
+			boundScope = eventScope;
+			tentativeScope = undefined;
+		}
+		const connId =
+			boundScope && eventScope && eventScope !== boundScope
+				? undefined
+				: activeConnId;
+		void applyChangeFeedEvent(client, runtime, baseKey, ev, connId).catch(
+			report,
+		);
+		if (options?.onEvent) {
+			try {
+				options.onEvent(ev);
+			} catch (err) {
+				report(err);
+			}
+		}
+	};
+
+	const feedOpts: Omit<ChangeFeedOptions, "url"> & {
+		url?: string | undefined;
+	} = {
+		...options,
+		after: resolveAfter,
+		onEvent,
+	};
+	const sub =
+		runtime.changeFeed && !options?.url
+			? runtime.changeFeed(feedOpts)
+			: (() => {
+					if (!options?.url) {
+						throw new TypeError(
+							"attachChangeFeed requires an HTTP transport or an explicit `url` option",
+						);
+					}
+					return connectChangeFeed({ ...feedOpts, url: options.url });
+				})();
+	return {
+		unsubscribe() {
+			if (!active) return;
+			active = false;
+			const target = boundScope ?? tentativeScope;
+			if (target) {
+				store.markFeedDisconnect(target, activeConnId);
+			}
+			sub.unsubscribe();
+		},
+	};
 }

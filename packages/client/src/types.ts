@@ -61,6 +61,56 @@ export interface CallOptions {
 	contextHeaders?: Readonly<Record<string, string>> | undefined;
 }
 
+/** Options for freshness-aware query calls supporting conditional `X-Rspc-Etag`. */
+export interface FreshQueryOptions extends CallOptions {
+	/** Optional cached ETag sent via `X-Rspc-Etag` on conditional queries. */
+	etag?: string | undefined;
+}
+
+/** Freshness metadata returned alongside a query result (`fresh`). */
+export interface QueryFreshness {
+	readonly scope?: string | undefined;
+	readonly rev?: string | undefined;
+	readonly tags: readonly string[];
+	readonly etag: string;
+	readonly maxAgeMs?: number | undefined;
+}
+
+/** Change metadata emitted by a committed mutation (`change`) or the SSE `/_changes` feed. */
+export interface ChangeEvent {
+	readonly scope?: string | undefined;
+	readonly from?: string | undefined;
+	readonly rev?: string | undefined;
+	readonly tags: readonly string[];
+	readonly evict: readonly string[];
+}
+
+/** Discriminated result of a freshness-aware query, supporting conditional `unchanged: true`. */
+export type QueryResult<T = unknown> =
+	| {
+			readonly data: T;
+			readonly unchanged?: false | undefined;
+			readonly fresh?: QueryFreshness | undefined;
+	  }
+	| {
+			readonly unchanged: true;
+			readonly fresh?: QueryFreshness | undefined;
+	  };
+
+/** One page slot inside a cursor-chained infinite SFM refresh entry. */
+export type InfiniteRefreshPage<T = unknown> =
+	| { readonly unchanged: true; readonly etag: string }
+	| { readonly unchanged?: false; readonly data: T; readonly etag: string };
+
+/** One refreshed slot returned inline alongside a mutation. */
+export interface RefreshedEntry<T = unknown> {
+	readonly index: number;
+	readonly data?: T;
+	readonly unchanged?: boolean | undefined;
+	readonly fresh?: QueryFreshness | undefined;
+	readonly pages?: readonly InfiniteRefreshPage<T>[] | undefined;
+}
+
 /** An absent input selects every input. An explicit null selects only the unit input. */
 export interface Invalidation {
 	readonly path: readonly string[];
@@ -70,6 +120,10 @@ export interface Invalidation {
 export interface RefreshRequest {
 	readonly path: readonly string[];
 	readonly input: unknown;
+	readonly etag?: string | undefined;
+	readonly tags?: readonly string[] | undefined;
+	readonly pages?: number | undefined;
+	readonly etags?: readonly (string | null)[] | undefined;
 }
 
 export interface SingleFlightOptions {
@@ -79,6 +133,8 @@ export interface SingleFlightOptions {
 	timeoutMs?: number | undefined;
 	/** Request at most this many matching reads. Zero skips all offers. */
 	maxReads?: number | undefined;
+	/** Maximum cursor-chained pages offered inline per paginated infinite query (default 5). */
+	maxInfinitePages?: number | undefined;
 }
 
 export interface MutationCallOptions extends CallOptions, SingleFlightOptions {
@@ -88,7 +144,8 @@ export interface MutationCallOptions extends CallOptions, SingleFlightOptions {
 export interface MutationResult<T = unknown> {
 	readonly data: T;
 	readonly invalidations: readonly Invalidation[];
-	readonly refreshed: readonly { index: number; data: unknown }[];
+	readonly refreshed: readonly RefreshedEntry[];
+	readonly change?: ChangeEvent | undefined;
 }
 
 export interface SingleFlight {
@@ -96,6 +153,53 @@ export interface SingleFlight {
 	readonly mutations: readonly (readonly string[])[];
 	/** Only explicit entries may bypass overlap tracking. */
 	readonly nonInvalidatingMutations?: readonly (readonly string[])[];
+}
+
+export interface QueryFreshnessDescriptor {
+	readonly path: readonly string[];
+	readonly reads: readonly string[];
+	readonly paginated?: boolean | undefined;
+	readonly maxAgeMs?: number | undefined;
+}
+
+/** Generated static freshness metadata exported under `rpc.freshness`. */
+export interface FreshnessMetadata {
+	readonly queries: readonly QueryFreshnessDescriptor[];
+}
+
+export type ChangeFeedEvent =
+	| { readonly type: "ready"; readonly scope: string; readonly rev: string }
+	| { readonly type: "change"; readonly event: ChangeEvent }
+	| { readonly type: "resync"; readonly scope: string; readonly rev: string };
+
+export interface ChangeFeedOptions {
+	/** Base rspc endpoint URL (e.g. "/rspc" or "https://api.example.com/rspc"). */
+	url: string;
+	/**
+	 * Optional revision token (`<epoch>:<seq>`) or dynamic resolver called right before each
+	 * connect/reconnect attempt to replay missed changes after.
+	 */
+	after?: string | (() => string | undefined) | undefined;
+	/** Static or dynamic request headers. */
+	headers?: HeadersInput | undefined;
+	/** Custom fetch implementation. Defaults to `globalThis.fetch`. */
+	fetch?: FetchLike | undefined;
+	/** Fetch credentials mode (`"include"`, `"same-origin"`, `"omit"`). */
+	credentials?: RequestCredentialsMode | undefined;
+	/** Abort signal to close the feed. */
+	signal?: AbortSignal | undefined;
+	/** Maximum buffered SSE frame size in characters (default 16 MiB). */
+	maxSseBufferSize?: number | undefined;
+	/**
+	 * Automatic reconnect policy (default `true` with jittered exponential backoff; stops on 4xx
+	 * responses other than 408/429). Passing a custom function overrides the default retry rule.
+	 */
+	reconnect?:
+		| boolean
+		| ((attempt: number, error?: unknown) => number | false)
+		| undefined;
+	onEvent?: ((event: ChangeFeedEvent) => void) | undefined;
+	onError?: ((error: RspcError<unknown, unknown>) => void) | undefined;
 }
 
 export interface SubscriptionObserver<
@@ -135,6 +239,12 @@ export interface Transport {
 		input: unknown,
 		opts?: CallOptions,
 	): Promise<unknown>;
+	/** Optional freshness-aware query returning `{ data, fresh }` or `{ unchanged: true, fresh }`. */
+	queryFresh?(
+		path: readonly string[],
+		input: unknown,
+		opts?: FreshQueryOptions,
+	): Promise<QueryResult>;
 	mutation(
 		path: readonly string[],
 		input: unknown,
@@ -144,6 +254,10 @@ export interface Transport {
 		path: readonly string[],
 		input: unknown,
 		opts?: TransportSubscriptionOptions,
+	): Unsubscribable;
+	/** Optional live SSE `/_changes` feed reusing transport URL, headers, fetch, and credentials. */
+	changeFeed?(
+		opts?: Omit<ChangeFeedOptions, "url"> & { url?: string | undefined },
 	): Unsubscribable;
 }
 

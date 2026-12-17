@@ -1,0 +1,1540 @@
+//! Freshness tags, causal `epoch:rev` change logs, ETag hashing, and cursor-chained infinite SFM.
+//!
+//! All user-facing tags are enum-only (enforced via the sealed [`Tag`] trait and `#[derive(Tag)]`).
+//! Internally, encoded hierarchical tag paths use `%2F`-escaped `/`-delimited segments so prefix
+//! matching (`a == b || a.starts_with(b + "/") || b.starts_with(a + "/")`) is collision-proof and
+//! identical in both Rust and TypeScript.
+
+use sha2::{Digest, Sha256};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    fmt,
+    future::Future,
+    num::{
+        NonZeroI128, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI8, NonZeroIsize, NonZeroU128,
+        NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU8, NonZeroUsize,
+    },
+    pin::Pin,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+/// Universal scope wildcard tag (matches every tag in the same scope).
+pub const WILDCARD_TAG: &str = "*";
+
+/// Default maximum distinct tags emitted per query or mutation before collapsing siblings upward.
+pub const DEFAULT_MAX_TAGS: usize = 32;
+
+/// Default soft cap on active idle scopes kept in [`InMemoryChangeLog`] before LRU eviction.
+/// Scopes with live subscribers remain pinned until their subscribers disconnect.
+pub const DEFAULT_MAX_SCOPES: usize = 10_000;
+
+/// Default maximum retained events per scope in [`InMemoryChangeLog`].
+pub const DEFAULT_MAX_EVENTS_PER_SCOPE: usize = 1_024;
+
+/// Default idle TTL for scopes in [`InMemoryChangeLog`].
+pub const DEFAULT_SCOPE_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// Maximum revision sequence number representable identically in Rust (`u64`) and JavaScript
+/// (`Number.MAX_SAFE_INTEGER`, `2^53 - 1`).
+pub const MAX_REVISION_SEQ: u64 = 9_007_199_254_740_991;
+
+/// Hard bound on pending per-scope live delivery events queued while a drain loop is active.
+const MAX_PENDING_DELIVERY_EVENTS: usize = 4_096;
+
+#[doc(hidden)]
+pub mod __private {
+    /// Sealed marker trait implemented only by `#[derive(Tag)]` on enums.
+    pub trait SealedTag {}
+
+    impl<T: SealedTag + ?Sized> SealedTag for &T {}
+
+    /// Internal router binding hook for pre-validated enum static read tags.
+    pub fn push_static_read(deps: &super::Deps, canonical: String) {
+        deps.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reads
+            .push(canonical);
+    }
+
+    /// Internal router binding hook for pre-validated enum static write tags.
+    pub fn push_static_write(deps: &super::Deps, canonical: String) {
+        deps.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .writes
+            .push(canonical);
+    }
+
+    /// Internal router binding hook for pre-validated enum static eviction tags.
+    pub fn push_static_evict(deps: &super::Deps, canonical: String) {
+        deps.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .evicts
+            .push(canonical);
+    }
+}
+
+/// Canonical escaped path builder for hierarchical [`Tag`] values.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct TagPath {
+    segments: Vec<String>,
+}
+
+impl TagPath {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Append one canonical segment, escaping `%` and `/` so user values can never forge separators.
+    pub fn push_segment(&mut self, seg: impl AsRef<str>) {
+        self.segments.push(escape_segment(seg.as_ref()));
+    }
+
+    pub fn segments(&self) -> &[String] {
+        &self.segments
+    }
+
+    pub fn into_wire(self) -> String {
+        if self.segments.is_empty() {
+            WILDCARD_TAG.to_owned()
+        } else {
+            self.segments.join("/")
+        }
+    }
+}
+
+/// Escape `%` and `/` inside a single tag segment.
+pub fn escape_segment(raw: &str) -> String {
+    if !raw.contains('%') && !raw.contains('/') {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len() + 4);
+    for ch in raw.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '/' => out.push_str("%2F"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Sealed enum-only freshness tag.
+///
+/// Derive with `#[derive(rspc::Tag)]` on an enum. Raw strings and structs cannot implement `Tag`.
+pub trait Tag: __private::SealedTag {
+    /// Root namespace name of this tag enum.
+    const ROOT_NAME: &'static str;
+
+    /// Encode this tag's canonical hierarchical segments into `out`.
+    fn write_tag(&self, out: &mut TagPath);
+
+    /// Encode this tag as its canonical wire/storage key (e.g. `"TodoTag/Project/A"`).
+    fn canonical_key(&self) -> String {
+        let mut path = TagPath::new();
+        self.write_tag(&mut path);
+        path.into_wire()
+    }
+}
+
+impl<T: Tag + ?Sized> Tag for &T {
+    const ROOT_NAME: &'static str = T::ROOT_NAME;
+
+    fn write_tag(&self, out: &mut TagPath) {
+        (**self).write_tag(out);
+    }
+}
+
+/// Valid payload field inside a `#[derive(Tag)]` enum variant.
+///
+/// Implemented for strings, booleans, integers, `char`, and nested `#[derive(Tag)]` enums.
+/// Floats and arbitrary unannotated structs are intentionally excluded.
+pub trait TagSegment {
+    fn write_segment(&self, out: &mut TagPath);
+}
+
+impl<T: TagSegment + ?Sized> TagSegment for &T {
+    fn write_segment(&self, out: &mut TagPath) {
+        (**self).write_segment(out);
+    }
+}
+
+impl TagSegment for str {
+    fn write_segment(&self, out: &mut TagPath) {
+        out.push_segment(self);
+    }
+}
+
+impl TagSegment for String {
+    fn write_segment(&self, out: &mut TagPath) {
+        out.push_segment(self.as_str());
+    }
+}
+
+impl TagSegment for Cow<'_, str> {
+    fn write_segment(&self, out: &mut TagPath) {
+        out.push_segment(self.as_ref());
+    }
+}
+
+impl TagSegment for bool {
+    fn write_segment(&self, out: &mut TagPath) {
+        out.push_segment(if *self { "true" } else { "false" });
+    }
+}
+
+impl TagSegment for char {
+    fn write_segment(&self, out: &mut TagPath) {
+        let mut buf = [0u8; 4];
+        out.push_segment(self.encode_utf8(&mut buf));
+    }
+}
+
+macro_rules! impl_int_segment {
+    ($($ty:ty),* $(,)?) => {
+        $(
+            impl TagSegment for $ty {
+                fn write_segment(&self, out: &mut TagPath) {
+                    out.push_segment(self.to_string());
+                }
+            }
+        )*
+    };
+}
+
+impl_int_segment!(
+    u8,
+    u16,
+    u32,
+    u64,
+    u128,
+    usize,
+    i8,
+    i16,
+    i32,
+    i64,
+    i128,
+    isize,
+    NonZeroU8,
+    NonZeroU16,
+    NonZeroU32,
+    NonZeroU64,
+    NonZeroU128,
+    NonZeroUsize,
+    NonZeroI8,
+    NonZeroI16,
+    NonZeroI32,
+    NonZeroI64,
+    NonZeroI128,
+    NonZeroIsize,
+);
+
+/// Symmetric hierarchical prefix matcher over canonical wire tags.
+///
+/// - `"*"` matches everything.
+/// - `"TodoTag/Project/A"` matches `"TodoTag/Project/A"` and `"TodoTag/Project/A/Rows/false"`,
+///   and does NOT match `"TodoTag/Project/A2"`.
+pub fn tag_matches(a: &str, b: &str) -> bool {
+    if a == WILDCARD_TAG || b == WILDCARD_TAG || a == b {
+        return true;
+    }
+    a.strip_prefix(b).is_some_and(|rest| rest.starts_with('/'))
+        || b.strip_prefix(a).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Returns `true` if any read tag matches any write/evict tag.
+pub fn tags_hit(reads: &[String], writes: &[String]) -> bool {
+    reads
+        .iter()
+        .any(|r| writes.iter().any(|w| tag_matches(r, w)))
+}
+
+/// Deduplicate, prune ancestor-subsumed tags, and deterministically collapse siblings upward if
+/// count exceeds `max_tags`.
+///
+/// Collapsing only widens coverage, so soundness is preserved even on high-cardinality lists.
+pub fn normalize_and_collapse_tags(tags: Vec<String>, max_tags: usize) -> Vec<String> {
+    let max_tags = max_tags.max(1);
+    let mut set: BTreeSet<String> = tags.into_iter().filter(|t| !t.is_empty()).collect();
+    if set.is_empty() {
+        return Vec::new();
+    }
+    if set.contains(WILDCARD_TAG) {
+        return vec![WILDCARD_TAG.to_owned()];
+    }
+
+    // Remove tags subsumed by a shorter ancestor prefix already in the set.
+    let pruned: Vec<String> = set
+        .iter()
+        .filter(|tag| {
+            !set.iter().any(|other| {
+                other.len() < tag.len()
+                    && tag
+                        .strip_prefix(other.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+        })
+        .cloned()
+        .collect();
+    set = pruned.into_iter().collect();
+
+    while set.len() > max_tags {
+        // Deterministically find the deepest parent prefix shared by multiple entries (breaking
+        // ties lexicographically so identical tag sets always collapse identically).
+        let mut parent_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for tag in &set {
+            if let Some((parent, _)) = tag.rsplit_once('/') {
+                *parent_counts.entry(parent.to_owned()).or_insert(0) += 1;
+            }
+        }
+        let best_parent = parent_counts
+            .into_iter()
+            .max_by(|(p1, c1), (p2, c2)| {
+                (*c1 > 1, p1.matches('/').count(), *c1, std::cmp::Reverse(p1)).cmp(&(
+                    *c2 > 1,
+                    p2.matches('/').count(),
+                    *c2,
+                    std::cmp::Reverse(p2),
+                ))
+            })
+            .map(|(p, _)| p);
+
+        let Some(parent) = best_parent else {
+            // Even top-level root namespaces exceed `max_tags` -> collapse to universal wildcard.
+            return vec![WILDCARD_TAG.to_owned()];
+        };
+        let prefix = format!("{parent}/");
+        set.retain(|t| !t.starts_with(&prefix));
+        set.insert(parent);
+    }
+
+    set.into_iter().collect()
+}
+
+/// Compute a deterministic, collision-resistant 24-hex-char (96-bit) SHA-256 ETag of JSON bytes.
+pub fn compute_etag(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(24);
+    let digest: [u8; 32] = Sha256::digest(bytes).into();
+    use std::fmt::Write;
+    for byte in &digest[..12] {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// Parsed causal revision token `<epoch>:<seq>`.
+///
+/// `epoch` MUST match `[A-Za-z0-9_-]+` and `seq` MUST be an unsigned decimal integer in
+/// `0..=MAX_REVISION_SEQ` (`2^53 - 1`, matching JS `Number.MAX_SAFE_INTEGER`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revision {
+    pub epoch: String,
+    pub seq: u64,
+}
+
+impl Revision {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let (epoch, seq_raw) = raw.split_once(':')?;
+        if epoch.is_empty()
+            || !epoch
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            return None;
+        }
+        if seq_raw.is_empty() || !seq_raw.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let seq = seq_raw.parse::<u64>().ok()?;
+        if seq > MAX_REVISION_SEQ {
+            return None;
+        }
+        Some(Self {
+            epoch: epoch.to_owned(),
+            seq,
+        })
+    }
+
+    pub fn format(epoch: &str, seq: u64) -> String {
+        format!("{epoch}:{seq}")
+    }
+}
+
+impl fmt::Display for Revision {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.epoch, self.seq)
+    }
+}
+
+/// Generate a unique epoch identifier that never repeats across server restarts or LRU evictions.
+pub fn fresh_epoch() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let count = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let mut x = nanos ^ count.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    format!("{x:016x}")
+}
+
+/// Freshness metadata returned alongside a query result (`fresh`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueryFreshness {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    pub etag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_age_ms: Option<u64>,
+}
+
+/// Change metadata returned by a mutation (`change`) or pushed over the SSE `/_changes` feed.
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evict: Vec<String>,
+}
+
+impl ChangeEvent {
+    pub fn is_empty(&self) -> bool {
+        self.tags.is_empty() && self.evict.is_empty()
+    }
+}
+
+/// Result of replaying missed changes since a client's last known `<epoch>:<seq>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReplayResult {
+    /// Contiguous events strictly after `after_rev`.
+    Events(Vec<ChangeEvent>),
+    /// Gap detected, epoch mismatch (restart/eviction), or retention exceeded -> client must resync.
+    Resync { rev: String },
+}
+
+/// Error returned by a fallible [`ChangeLog`] backend (e.g. Postgres / Redis failure).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangeLogError(String);
+
+impl ChangeLogError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+
+    pub fn message(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ChangeLogError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ChangeLogError {}
+
+impl From<String> for ChangeLogError {
+    fn from(message: String) -> Self {
+        Self(message)
+    }
+}
+
+impl From<&str> for ChangeLogError {
+    fn from(message: &str) -> Self {
+        Self(message.to_owned())
+    }
+}
+
+/// Boxed future helper for runtime-agnostic async [`ChangeLog`] implementations.
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Listener invoked for each live [`ChangeEvent`] in a scope. Returning `false` unregisters it.
+pub type ChangeListener = Arc<dyn Fn(ChangeEvent) -> bool + Send + Sync>;
+
+/// RAII handle that unregisters a live change listener on drop.
+pub struct SubscriptionGuard {
+    cleanup: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl SubscriptionGuard {
+    pub fn new(cleanup: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            cleanup: Some(Box::new(cleanup)),
+        }
+    }
+
+    pub fn noop() -> Self {
+        Self { cleanup: None }
+    }
+}
+
+impl Drop for SubscriptionGuard {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup();
+        }
+    }
+}
+
+/// Pluggable per-scope causal revision & replay backend.
+///
+/// Use [`InMemoryChangeLog`] for single-node apps, or implement this trait over Postgres / Redis
+/// for multi-node durable replay.
+pub trait ChangeLog: Send + Sync + 'static {
+    /// Current head revision `<epoch>:<seq>` for `scope` (creates a fresh epoch if absent).
+    fn head<'a>(&'a self, scope: &'a str) -> BoxFuture<'a, Result<String, ChangeLogError>>;
+
+    /// Record a committed change in `scope`, advancing its revision and notifying live subscribers.
+    fn record<'a>(
+        &'a self,
+        scope: &'a str,
+        tags: Vec<String>,
+        evict: Vec<String>,
+    ) -> BoxFuture<'a, Result<Option<ChangeEvent>, ChangeLogError>>;
+
+    /// Replay events strictly after `after_rev`, or return [`ReplayResult::Resync`] on any gap or
+    /// epoch mismatch.
+    fn since<'a>(
+        &'a self,
+        scope: &'a str,
+        after_rev: &'a str,
+    ) -> BoxFuture<'a, Result<ReplayResult, ChangeLogError>>;
+
+    /// Register a live subscriber for `scope` BEFORE calling [`Self::since`] so no events can slip
+    /// between replay and live delivery.
+    fn subscribe(&self, scope: &str, listener: ChangeListener) -> SubscriptionGuard;
+
+    /// Optional synchronous fast-path for reading the current head revision of `scope` on
+    /// transports whose setup is synchronous (e.g. Tauri IPC) or for response-size estimation.
+    fn head_sync_hint(&self, _scope: &str) -> Option<String> {
+        None
+    }
+}
+
+struct ScopeRing {
+    epoch: String,
+    seq: u64,
+    last_used: Instant,
+    events: VecDeque<ChangeEvent>,
+}
+
+impl ScopeRing {
+    fn new(now: Instant) -> Self {
+        Self {
+            epoch: fresh_epoch(),
+            seq: 0,
+            last_used: now,
+            events: VecDeque::new(),
+        }
+    }
+
+    fn head_rev(&self) -> String {
+        Revision::format(&self.epoch, self.seq)
+    }
+}
+
+struct SubscriberEntry {
+    id: u64,
+    listener: ChangeListener,
+}
+
+#[derive(Default)]
+struct ScopeDelivery {
+    draining: bool,
+    pending: VecDeque<ChangeEvent>,
+}
+
+struct InMemoryState {
+    scopes: HashMap<String, ScopeRing>,
+    subscribers: HashMap<String, Vec<SubscriberEntry>>,
+    deliveries: HashMap<String, ScopeDelivery>,
+    next_sub_id: u64,
+    ops_since_prune: u64,
+}
+
+impl InMemoryState {
+    fn retain_subscribers(&mut self, scope: &str, keep: impl FnMut(&SubscriberEntry) -> bool) {
+        if let Some(list) = self.subscribers.get_mut(scope) {
+            list.retain(keep);
+            if list.is_empty() {
+                self.subscribers.remove(scope);
+            }
+        }
+    }
+}
+
+/// Panic-safe guard ensuring `ScopeDelivery::draining` is cleared even if a listener panics.
+struct DrainGuard<'a> {
+    state: &'a Mutex<InMemoryState>,
+    scope: &'a str,
+    active: bool,
+}
+
+impl Drop for DrainGuard<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(delivery) = state.deliveries.get_mut(self.scope) {
+            delivery.draining = false;
+            if delivery.pending.is_empty() {
+                state.deliveries.remove(self.scope);
+            }
+        }
+    }
+}
+
+/// Bounded in-memory [`ChangeLog`] with soft LRU scope eviction, TTL expiration, and fresh epochs
+/// on boot or eviction (preventing stale-client revision reuse).
+///
+/// `max_scopes` is a soft cap on idle scopes: scopes with active live subscribers stay pinned
+/// until their subscribers disconnect.
+pub struct InMemoryChangeLog {
+    max_scopes: usize,
+    max_events_per_scope: usize,
+    scope_ttl: Duration,
+    state: Arc<Mutex<InMemoryState>>,
+}
+
+impl Default for InMemoryChangeLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for InMemoryChangeLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InMemoryChangeLog")
+            .field("max_scopes", &self.max_scopes)
+            .field("max_events_per_scope", &self.max_events_per_scope)
+            .field("scope_ttl", &self.scope_ttl)
+            .finish()
+    }
+}
+
+impl InMemoryChangeLog {
+    pub fn new() -> Self {
+        Self {
+            max_scopes: DEFAULT_MAX_SCOPES,
+            max_events_per_scope: DEFAULT_MAX_EVENTS_PER_SCOPE,
+            scope_ttl: DEFAULT_SCOPE_TTL,
+            state: Arc::new(Mutex::new(InMemoryState {
+                scopes: HashMap::new(),
+                subscribers: HashMap::new(),
+                deliveries: HashMap::new(),
+                next_sub_id: 1,
+                ops_since_prune: 0,
+            })),
+        }
+    }
+
+    pub fn max_scopes(mut self, max_scopes: usize) -> Self {
+        self.max_scopes = max_scopes.max(1);
+        self
+    }
+
+    pub fn max_events_per_scope(mut self, max_events: usize) -> Self {
+        self.max_events_per_scope = max_events.max(1);
+        self
+    }
+
+    pub fn scope_ttl(mut self, ttl: Duration) -> Self {
+        self.scope_ttl = ttl;
+        self
+    }
+
+    /// Out-of-band publish for cron jobs, webhooks, or background workers outside RPC handlers.
+    pub fn publish<T: Tag>(
+        &self,
+        scope: &str,
+        tags: impl IntoIterator<Item = T>,
+    ) -> Option<ChangeEvent> {
+        let encoded = normalize_and_collapse_tags(
+            tags.into_iter().map(|t| t.canonical_key()).collect(),
+            DEFAULT_MAX_TAGS,
+        );
+        self.record_sync(scope, encoded, Vec::new())
+    }
+
+    /// Out-of-band cache eviction publish (e.g. external resource deletion webhook).
+    pub fn publish_evict<T: Tag>(
+        &self,
+        scope: &str,
+        evict: impl IntoIterator<Item = T>,
+    ) -> Option<ChangeEvent> {
+        let encoded = normalize_and_collapse_tags(
+            evict.into_iter().map(|t| t.canonical_key()).collect(),
+            DEFAULT_MAX_TAGS,
+        );
+        self.record_sync(scope, Vec::new(), encoded)
+    }
+
+    /// Number of currently tracked active scopes (useful for diagnostics & tests).
+    pub fn active_scope_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .scopes
+            .len()
+    }
+
+    fn touch_scope<'a>(
+        &self,
+        state: &'a mut InMemoryState,
+        now: Instant,
+        scope: &str,
+    ) -> &'a mut ScopeRing {
+        self.prune_expired_and_lru(state, now, scope);
+        let ring = state
+            .scopes
+            .entry(scope.to_owned())
+            .or_insert_with(|| ScopeRing::new(now));
+        ring.last_used = now;
+        ring
+    }
+
+    fn prune_expired_and_lru(&self, state: &mut InMemoryState, now: Instant, incoming_scope: &str) {
+        let ttl = self.scope_ttl;
+        // Always check the accessed scope itself for TTL expiration so idle scopes immediately
+        // rotate to a fresh epoch on next access without paying an O(N) table sweep every call.
+        let incoming_has_subs = state
+            .subscribers
+            .get(incoming_scope)
+            .is_some_and(|subs| !subs.is_empty());
+        if !incoming_has_subs
+            && state
+                .scopes
+                .get(incoming_scope)
+                .is_some_and(|ring| now.saturating_duration_since(ring.last_used) > ttl)
+        {
+            state.scopes.remove(incoming_scope);
+        }
+
+        state.ops_since_prune = state.ops_since_prune.wrapping_add(1);
+        let at_capacity =
+            state.scopes.len() >= self.max_scopes && !state.scopes.contains_key(incoming_scope);
+        if !at_capacity && !state.ops_since_prune.is_multiple_of(64) {
+            return;
+        }
+
+        state.scopes.retain(|scope, ring| {
+            scope == incoming_scope
+                || now.saturating_duration_since(ring.last_used) <= ttl
+                || state
+                    .subscribers
+                    .get(scope)
+                    .is_some_and(|subs| !subs.is_empty())
+        });
+        while state.scopes.len() >= self.max_scopes && !state.scopes.contains_key(incoming_scope) {
+            let victim = state
+                .scopes
+                .iter()
+                .filter(|(s, _)| {
+                    s.as_str() != incoming_scope
+                        && state.subscribers.get(*s).is_none_or(|subs| subs.is_empty())
+                })
+                .min_by_key(|(_, ring)| ring.last_used)
+                .map(|(s, _)| s.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            state.scopes.remove(&victim);
+        }
+    }
+
+    pub fn head_sync(&self, scope: &str) -> String {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.touch_scope(&mut state, now, scope).head_rev()
+    }
+
+    pub fn record_sync(
+        &self,
+        scope: &str,
+        tags: Vec<String>,
+        evict: Vec<String>,
+    ) -> Option<ChangeEvent> {
+        let tag_cap = tags.len().max(DEFAULT_MAX_TAGS);
+        let evict_cap = evict.len().max(DEFAULT_MAX_TAGS);
+        let tags = normalize_and_collapse_tags(tags, tag_cap);
+        let evict = normalize_and_collapse_tags(evict, evict_cap);
+        if tags.is_empty() && evict.is_empty() {
+            return None;
+        }
+        let now = Instant::now();
+        let (event, should_drain) = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let ring = self.touch_scope(&mut state, now, scope);
+            if ring.seq >= MAX_REVISION_SEQ {
+                ring.epoch = fresh_epoch();
+                ring.seq = 0;
+                ring.events.clear();
+            }
+            let from = ring.head_rev();
+            ring.seq += 1;
+            let event = ChangeEvent {
+                scope: Some(scope.to_owned()),
+                from: Some(from),
+                rev: Some(ring.head_rev()),
+                tags,
+                evict,
+            };
+            if ring.events.len() >= self.max_events_per_scope {
+                ring.events.pop_front();
+            }
+            ring.events.push_back(event.clone());
+
+            let has_subs = state
+                .subscribers
+                .get(scope)
+                .is_some_and(|list| !list.is_empty());
+            let should_drain = if has_subs {
+                let delivery = state.deliveries.entry(scope.to_owned()).or_default();
+                if delivery.pending.len() >= MAX_PENDING_DELIVERY_EVENTS {
+                    // Bound memory under slow listeners; live SSE streams detect the resulting
+                    // non-contiguous `from` vs `last_emitted` and automatically emit `resync`.
+                    delivery.pending.pop_front();
+                }
+                delivery.pending.push_back(event.clone());
+                !std::mem::replace(&mut delivery.draining, true)
+            } else {
+                false
+            };
+            (event, should_drain)
+        };
+
+        if should_drain {
+            let mut guard = DrainGuard {
+                state: &self.state,
+                scope,
+                active: true,
+            };
+            loop {
+                let (next_event, listeners) = {
+                    let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let next_event = state
+                        .deliveries
+                        .get_mut(scope)
+                        .and_then(|d| d.pending.pop_front());
+                    let Some(next_event) = next_event else {
+                        state.deliveries.remove(scope);
+                        guard.active = false;
+                        break;
+                    };
+                    let listeners: Vec<(u64, ChangeListener)> = state
+                        .subscribers
+                        .get(scope)
+                        .map(|list| {
+                            list.iter()
+                                .map(|e| (e.id, Arc::clone(&e.listener)))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    (next_event, listeners)
+                };
+
+                if !listeners.is_empty() {
+                    let mut dead = Vec::new();
+                    for (id, listener) in listeners {
+                        if !listener(next_event.clone()) {
+                            dead.push(id);
+                        }
+                    }
+                    if !dead.is_empty() {
+                        self.state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .retain_subscribers(scope, |e| !dead.contains(&e.id));
+                    }
+                }
+            }
+        }
+
+        Some(event)
+    }
+
+    pub fn since_sync(&self, scope: &str, after_rev: &str) -> ReplayResult {
+        let now = Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let ring = self.touch_scope(&mut state, now, scope);
+        let resync = || ReplayResult::Resync {
+            rev: ring.head_rev(),
+        };
+
+        let Some(parsed) = Revision::parse(after_rev) else {
+            return resync();
+        };
+        if parsed.epoch != ring.epoch || parsed.seq > ring.seq {
+            return resync();
+        }
+        if parsed.seq == ring.seq {
+            return ReplayResult::Events(Vec::new());
+        }
+        let min_from = ring
+            .events
+            .front()
+            .and_then(|e| e.from.as_deref())
+            .and_then(Revision::parse)
+            .map(|r| r.seq);
+        if min_from.is_none_or(|min| parsed.seq < min) {
+            return resync();
+        }
+
+        let missed: Vec<ChangeEvent> = ring
+            .events
+            .iter()
+            .filter(|e| {
+                e.rev
+                    .as_deref()
+                    .and_then(Revision::parse)
+                    .is_some_and(|r| r.seq > parsed.seq)
+            })
+            .cloned()
+            .collect();
+        ReplayResult::Events(missed)
+    }
+}
+
+impl ChangeLog for InMemoryChangeLog {
+    fn head<'a>(&'a self, scope: &'a str) -> BoxFuture<'a, Result<String, ChangeLogError>> {
+        let rev = self.head_sync(scope);
+        Box::pin(std::future::ready(Ok(rev)))
+    }
+
+    fn record<'a>(
+        &'a self,
+        scope: &'a str,
+        tags: Vec<String>,
+        evict: Vec<String>,
+    ) -> BoxFuture<'a, Result<Option<ChangeEvent>, ChangeLogError>> {
+        let event = self.record_sync(scope, tags, evict);
+        Box::pin(std::future::ready(Ok(event)))
+    }
+
+    fn since<'a>(
+        &'a self,
+        scope: &'a str,
+        after_rev: &'a str,
+    ) -> BoxFuture<'a, Result<ReplayResult, ChangeLogError>> {
+        let res = self.since_sync(scope, after_rev);
+        Box::pin(std::future::ready(Ok(res)))
+    }
+
+    fn subscribe(&self, scope: &str, listener: ChangeListener) -> SubscriptionGuard {
+        let scope_owned = scope.to_owned();
+        let id = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let id = state.next_sub_id;
+            state.next_sub_id = state.next_sub_id.wrapping_add(1);
+            state
+                .subscribers
+                .entry(scope_owned.clone())
+                .or_default()
+                .push(SubscriberEntry { id, listener });
+            id
+        };
+        let state = Arc::clone(&self.state);
+        SubscriptionGuard::new(move || {
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .retain_subscribers(&scope_owned, |e| e.id != id);
+        })
+    }
+
+    fn head_sync_hint(&self, scope: &str) -> Option<String> {
+        Some(self.head_sync(scope))
+    }
+}
+
+#[derive(Debug, Default)]
+struct DepsInner {
+    reads: Vec<String>,
+    writes: Vec<String>,
+    evicts: Vec<String>,
+    max_age: Option<Duration>,
+    unversioned: bool,
+}
+
+/// Snapshot drained from a request-scoped [`Deps`] collector once a procedure succeeds.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct CollectedDeps {
+    pub reads: Vec<String>,
+    pub writes: Vec<String>,
+    pub evicts: Vec<String>,
+    pub max_age: Option<Duration>,
+    pub unversioned: bool,
+}
+
+/// Request-scoped dependency recorder shared across handlers, middleware, and repositories.
+///
+/// Public methods only accept enum-derived [`Tag`] values — raw strings are forbidden.
+#[derive(Clone, Default, Debug)]
+pub struct Deps(Arc<Mutex<DepsInner>>);
+
+impl Deps {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, DepsInner> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Record a read dependency tag (queries).
+    pub fn read(&self, tag: impl Tag) {
+        self.read_all([tag]);
+    }
+
+    /// Record multiple read dependency tags (queries).
+    pub fn read_all<T: Tag>(&self, tags: impl IntoIterator<Item = T>) {
+        self.lock()
+            .reads
+            .extend(tags.into_iter().map(|t| t.canonical_key()));
+    }
+
+    /// Record a write invalidation tag (mutations). Released only on `Ok`.
+    pub fn write(&self, tag: impl Tag) {
+        self.write_all([tag]);
+    }
+
+    /// Record multiple write invalidation tags (mutations). Released only on `Ok`.
+    pub fn write_all<T: Tag>(&self, tags: impl IntoIterator<Item = T>) {
+        self.lock()
+            .writes
+            .extend(tags.into_iter().map(|t| t.canonical_key()));
+    }
+
+    /// Record a cache eviction tag (mutations, e.g. deleting a resource). Released only on `Ok`.
+    pub fn evict(&self, tag: impl Tag) {
+        self.evict_all([tag]);
+    }
+
+    /// Record multiple cache eviction tags (mutations). Released only on `Ok`.
+    pub fn evict_all<T: Tag>(&self, tags: impl IntoIterator<Item = T>) {
+        self.lock()
+            .evicts
+            .extend(tags.into_iter().map(|t| t.canonical_key()));
+    }
+
+    /// Declare a maximum age for time-dependent queries (e.g. `WHERE due_at < NOW()`).
+    pub fn max_age(&self, duration: Duration) {
+        let mut inner = self.lock();
+        inner.max_age = Some(inner.max_age.map_or(duration, |prev| prev.min(duration)));
+    }
+
+    /// Mark this query read as unversioned (e.g. read from a lagging read replica) so rspc omits
+    /// `rev` instead of certifying stale data.
+    pub fn unversioned(&self) {
+        self.lock().unversioned = true;
+    }
+
+    /// Drain all collected dependencies and normalize/collapse them to bounded wire form.
+    pub fn finalize(&self, max_tags: usize) -> CollectedDeps {
+        let mut inner = self.lock();
+        CollectedDeps {
+            reads: normalize_and_collapse_tags(std::mem::take(&mut inner.reads), max_tags),
+            writes: normalize_and_collapse_tags(std::mem::take(&mut inner.writes), max_tags),
+            evicts: normalize_and_collapse_tags(std::mem::take(&mut inner.evicts), max_tags),
+            max_age: inner.max_age.take(),
+            unversioned: inner.unversioned,
+        }
+    }
+}
+
+/// Type-erased cursor stepper for server-side cursor-chained infinite SFM.
+///
+/// Given `(current_input_json, page_output_data_json)`:
+/// - `Ok(Some(next_input_json))` advances to the next page.
+/// - `Ok(None)` signals normal end of pagination.
+/// - `Err(reason)` aborts the entire inline infinite slot rather than truncating partial pages.
+pub type CursorStepper = Arc<dyn Fn(&str, &str) -> Result<Option<String>, String> + Send + Sync>;
+
+/// Scope extraction function attached to a router/procedure runtime.
+pub type ScopeExtractor<TCtx> = Arc<dyn Fn(&TCtx) -> Option<String> + Send + Sync>;
+
+/// Runtime freshness configuration attached to a [`crate::Procedure`] / [`crate::Procedures`].
+#[derive(Clone)]
+pub struct FreshnessRuntime {
+    pub changelog: Option<Arc<dyn ChangeLog>>,
+    pub max_tags: usize,
+}
+
+impl Default for FreshnessRuntime {
+    fn default() -> Self {
+        Self {
+            changelog: None,
+            max_tags: DEFAULT_MAX_TAGS,
+        }
+    }
+}
+
+impl fmt::Debug for FreshnessRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FreshnessRuntime")
+            .field("has_changelog", &self.changelog.is_some())
+            .field("max_tags", &self.max_tags)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    fn rev(raw: &str) -> Revision {
+        Revision::parse(raw).unwrap()
+    }
+
+    #[test]
+    fn escaped_prefix_matching_prevents_separator_spoofing() {
+        let mut a = TagPath::new();
+        a.push_segment("Todo");
+        a.push_segment("a/b");
+        let ka = a.into_wire();
+        assert_eq!(ka, "Todo/a%2Fb");
+
+        let mut b = TagPath::new();
+        b.push_segment("Todo");
+        b.push_segment("a");
+        let kb = b.into_wire();
+        assert_eq!(kb, "Todo/a");
+
+        assert!(!tag_matches(&ka, &kb));
+        assert!(tag_matches(&ka, "Todo"));
+        assert!(tag_matches("Todo/Project/A/Rows/false", "Todo/Project/A"));
+        assert!(!tag_matches("Todo/Project/A2/Rows/false", "Todo/Project/A"));
+    }
+
+    #[test]
+    fn tag_collapse_is_deterministic_and_widens_deepest_siblings() {
+        let mut raw: Vec<String> = (1..=40).map(|i| format!("UserTag/Id/{i}")).collect();
+        raw.extend([
+            "TodoTag/Project/A".into(),
+            "TodoTag/Project/A/Rows/false".into(),
+        ]);
+        let collapsed = normalize_and_collapse_tags(raw, 8);
+        assert_eq!(collapsed, vec!["TodoTag/Project/A", "UserTag/Id"]);
+        assert!(tags_hit(&collapsed, &["UserTag/Id/27".into()]));
+        assert!(tags_hit(
+            &collapsed,
+            &["TodoTag/Project/A/Rows/false".into()]
+        ));
+        assert!(!tags_hit(&collapsed, &["TodoTag/Project/B".into()]));
+
+        // Ties between equal-count equal-depth parents collapse deterministically.
+        let tied = vec!["B/1".into(), "B/2".into(), "A/1".into(), "A/2".into()];
+        let first = normalize_and_collapse_tags(tied.clone(), 3);
+        for _ in 0..16 {
+            assert_eq!(normalize_and_collapse_tags(tied.clone(), 3), first);
+        }
+        assert_eq!(first, vec!["A", "B/1", "B/2"]);
+    }
+
+    #[test]
+    fn revision_parse_enforces_js_safe_integer_and_epoch_grammar() {
+        assert_eq!(
+            Revision::parse("abc_1-Z:0"),
+            Some(Revision {
+                epoch: "abc_1-Z".into(),
+                seq: 0
+            })
+        );
+        assert_eq!(
+            Revision::parse(&format!("e1:{MAX_REVISION_SEQ}")),
+            Some(Revision {
+                epoch: "e1".into(),
+                seq: MAX_REVISION_SEQ
+            })
+        );
+        assert_eq!(
+            Revision::parse(&format!("e1:{}", MAX_REVISION_SEQ + 1)),
+            None
+        );
+        assert_eq!(Revision::parse("bad epoch:1"), None);
+        assert_eq!(Revision::parse("e1:+1"), None);
+        assert_eq!(Revision::parse("e1:-1"), None);
+        assert_eq!(Revision::parse(":1"), None);
+        assert_eq!(Revision::parse("e1:"), None);
+    }
+
+    #[test]
+    fn in_memory_changelog_handles_replay_gap_and_eviction_epoch_rotation() {
+        let log = InMemoryChangeLog::new()
+            .max_scopes(2)
+            .max_events_per_scope(2);
+        let h0 = log.head_sync("org:1");
+        let e1 = log
+            .record_sync("org:1", vec!["Todo/1".into()], vec![])
+            .unwrap();
+        let e2 = log
+            .record_sync("org:1", vec!["Todo/2".into()], vec![])
+            .unwrap();
+        assert_eq!(
+            log.since_sync("org:1", &h0),
+            ReplayResult::Events(vec![e1.clone(), e2.clone()])
+        );
+        // Push 3rd event -> evicts e1 from 2-slot ring -> h0 must now resync!
+        let e3 = log
+            .record_sync("org:1", vec!["Todo/3".into()], vec![])
+            .unwrap();
+        assert!(matches!(
+            log.since_sync("org:1", &h0),
+            ReplayResult::Resync { .. }
+        ));
+        assert_eq!(
+            log.since_sync("org:1", e1.rev.as_deref().unwrap()),
+            ReplayResult::Events(vec![e2, e3.clone()])
+        );
+        // Force LRU eviction of org:1 -> fresh epoch -> old rev MUST resync!
+        let _ = (log.head_sync("org:2"), log.head_sync("org:3"));
+        match log.since_sync("org:1", e3.rev.as_deref().unwrap()) {
+            ReplayResult::Resync { rev: next } => {
+                assert_ne!(rev(&next).epoch, rev(e3.rev.as_deref().unwrap()).epoch);
+            }
+            ReplayResult::Events(_) => panic!("expected resync after scope eviction"),
+        }
+    }
+
+    #[test]
+    fn etag_is_deterministic_and_sensitive() {
+        let a = compute_etag(br#"{"total":3}"#);
+        assert_eq!(a.len(), 24);
+        assert_eq!(a, compute_etag(br#"{"total":3}"#));
+        assert_ne!(a, compute_etag(br#"{"total":4}"#));
+    }
+
+    #[test]
+    fn in_memory_changelog_concurrent_writers_deliver_strictly_monotonic_to_listeners() {
+        let log = Arc::new(InMemoryChangeLog::new().max_events_per_scope(1024));
+        let received = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let cb = Arc::clone(&received);
+        let _guard = log.subscribe(
+            "org:stress",
+            Arc::new(move |ev| {
+                cb.lock().unwrap().push(rev(ev.rev.as_deref().unwrap()).seq);
+                true
+            }),
+        );
+
+        let barrier = Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8usize)
+            .map(|t| {
+                let (log, barrier) = (Arc::clone(&log), Arc::clone(&barrier));
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for i in 0..100usize {
+                        log.record_sync("org:stress", vec![format!("Todo/{t}/{i}")], Vec::new());
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(*received.lock().unwrap(), (1..=800u64).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn in_memory_changelog_rotates_epoch_immediately_after_scope_ttl_expires() {
+        let log = InMemoryChangeLog::new().scope_ttl(Duration::from_millis(15));
+        let ep1 = rev(&log.head_sync("org:ttl")).epoch;
+        std::thread::sleep(Duration::from_millis(30));
+        assert_ne!(ep1, rev(&log.head_sync("org:ttl")).epoch);
+    }
+
+    #[test]
+    fn in_memory_changelog_panicking_listener_does_not_deadlock_delivery() {
+        let log = InMemoryChangeLog::new();
+        let healthy = Arc::new(Mutex::new(Vec::<u64>::new()));
+        let cb = Arc::clone(&healthy);
+        let _bad = log.subscribe(
+            "org:fault",
+            Arc::new(|ev| {
+                assert_ne!(rev(ev.rev.as_deref().unwrap()).seq, 2, "injected panic");
+                true
+            }),
+        );
+        let _good = log.subscribe(
+            "org:fault",
+            Arc::new(move |ev| {
+                cb.lock().unwrap().push(rev(ev.rev.as_deref().unwrap()).seq);
+                true
+            }),
+        );
+        log.record_sync("org:fault", vec!["T/1".into()], vec![]);
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            log.record_sync("org:fault", vec!["T/2".into()], vec![]);
+        }))
+        .is_err());
+        for i in 3..=10 {
+            log.record_sync("org:fault", vec![format!("T/{i}")], vec![]);
+        }
+        assert_eq!(*healthy.lock().unwrap(), vec![1, 3, 4, 5, 6, 7, 8, 9, 10]);
+    }
+
+    #[test]
+    fn in_memory_changelog_seeded_fault_injection_preserves_monotonicity_and_replay_soundness() {
+        #[derive(Clone, Debug)]
+        enum Op {
+            Write { scope: usize, evict: bool },
+            Replay { scope: usize, pick: usize },
+            RotateSub { scope: usize },
+            Head { scope: usize },
+        }
+
+        // [contiguous_replay, ring_overflow_resync, lru_epoch_rotation_resync,
+        //  eviction_replayed_intact, live_subscriber_pinned_epoch]
+        type Catalog = [usize; 5];
+
+        struct ActiveSub {
+            scope: &'static str,
+            pinned_epoch: String,
+            guard: SubscriptionGuard,
+            seen: Arc<Mutex<Vec<(String, u64)>>>,
+        }
+
+        fn run_ops(ops: &[Op], cat: &mut Catalog) -> Result<(), String> {
+            let log = InMemoryChangeLog::new()
+                .max_scopes(2)
+                .max_events_per_scope(4);
+            let scopes = ["s0", "s1", "s2", "s3"];
+            let mut oracle: HashMap<(&str, String), Vec<(u64, bool)>> = HashMap::new();
+            let mut saved: HashMap<&str, Vec<String>> = HashMap::new();
+            let mut active_sub: Option<ActiveSub> = None;
+
+            for (step, op) in ops.iter().enumerate() {
+                match *op {
+                    Op::Write { scope: si, evict } => {
+                        let scope = scopes[si];
+                        let before = log.head_sync(scope);
+                        let (tags, evicts) = if evict {
+                            (vec![], vec![format!("Secret/{step}")])
+                        } else {
+                            (vec![format!("Item/{step}")], vec![])
+                        };
+                        let ev = log
+                            .record_sync(scope, tags, evicts)
+                            .ok_or("non-empty record_sync returned None")?;
+                        let after = ev.rev.clone().unwrap();
+                        let (b, a) = (rev(&before), rev(&after));
+                        if a.epoch == b.epoch
+                            && (a.seq != b.seq + 1 || ev.from.as_deref() != Some(before.as_str()))
+                        {
+                            return Err(format!(
+                                "non-contiguous write: {before} -> {after} ({:?})",
+                                ev.from
+                            ));
+                        }
+                        oracle
+                            .entry((scope, a.epoch))
+                            .or_default()
+                            .push((a.seq, evict));
+                        saved.entry(scope).or_default().push(after);
+                    }
+                    Op::Replay { scope: si, pick } => {
+                        let scope = scopes[si];
+                        let Some(revs) = saved.get(scope).filter(|r| !r.is_empty()) else {
+                            continue;
+                        };
+                        let target = &revs[pick % revs.len()];
+                        let (t_rev, cur_head) = (rev(target), rev(&log.head_sync(scope)));
+                        match log.since_sync(scope, target) {
+                            ReplayResult::Events(events) => {
+                                if cur_head.epoch != t_rev.epoch {
+                                    return Err(format!(
+                                        "replayed across rotated epoch: {target} vs {cur_head}"
+                                    ));
+                                }
+                                let expected: Vec<_> = oracle
+                                    .get(&(scope, t_rev.epoch.clone()))
+                                    .into_iter()
+                                    .flatten()
+                                    .copied()
+                                    .filter(|(s, _)| *s > t_rev.seq)
+                                    .collect();
+                                if events.len() != expected.len() {
+                                    return Err(format!(
+                                        "replay count mismatch: got {} want {}",
+                                        events.len(),
+                                        expected.len()
+                                    ));
+                                }
+                                if !events.is_empty() {
+                                    cat[0] += 1;
+                                }
+                                let mut prev = t_rev.seq;
+                                for (ev, (exp_seq, exp_evict)) in events.into_iter().zip(expected) {
+                                    let r = rev(ev.rev.as_deref().unwrap());
+                                    let f = rev(ev.from.as_deref().unwrap());
+                                    if r.epoch != t_rev.epoch
+                                        || f.seq != prev
+                                        || r.seq != prev + 1
+                                        || r.seq != exp_seq
+                                    {
+                                        return Err(format!(
+                                            "broken replay chain: {:?}->{:?}",
+                                            ev.from, ev.rev
+                                        ));
+                                    }
+                                    if exp_evict {
+                                        if ev.evict.is_empty() {
+                                            return Err(format!("eviction lost at seq {}", r.seq));
+                                        }
+                                        cat[3] += 1;
+                                    }
+                                    prev = r.seq;
+                                }
+                            }
+                            ReplayResult::Resync { rev: r_str } => {
+                                let r = Revision::parse(&r_str)
+                                    .ok_or_else(|| format!("invalid resync rev: {r_str}"))?;
+                                cat[if r.epoch != t_rev.epoch { 2 } else { 1 }] += 1;
+                            }
+                        }
+                    }
+                    Op::RotateSub { scope: si } => {
+                        let scope = scopes[si];
+                        if let Some(sub) = active_sub.take() {
+                            let head = rev(&log.head_sync(sub.scope));
+                            if head.epoch != sub.pinned_epoch {
+                                return Err(format!(
+                                    "subscribed scope {} evicted: {} vs {}",
+                                    sub.scope, sub.pinned_epoch, head.epoch
+                                ));
+                            }
+                            cat[4] += 1;
+                            drop(sub.guard);
+                            let list = sub.seen.lock().unwrap();
+                            if list
+                                .windows(2)
+                                .any(|p| p[0].0 == p[1].0 && p[1].1 <= p[0].1)
+                            {
+                                return Err(format!("non-monotonic subscriber seq: {:?}", *list));
+                            }
+                        }
+                        let seen = Arc::new(Mutex::new(Vec::<(String, u64)>::new()));
+                        let cb = Arc::clone(&seen);
+                        let pinned_epoch = rev(&log.head_sync(scope)).epoch;
+                        let guard = log.subscribe(
+                            scope,
+                            Arc::new(move |ev| {
+                                let r = rev(ev.rev.as_deref().unwrap());
+                                cb.lock().unwrap().push((r.epoch, r.seq));
+                                true
+                            }),
+                        );
+                        active_sub = Some(ActiveSub {
+                            scope,
+                            pinned_epoch,
+                            guard,
+                            seen,
+                        });
+                    }
+                    Op::Head { scope: si } => {
+                        let scope = scopes[si];
+                        saved.entry(scope).or_default().push(log.head_sync(scope));
+                    }
+                }
+            }
+            Ok(())
+        }
+
+        fn shrink_ops(failing: &[Op]) -> (Vec<Op>, String) {
+            let mut cur = failing.to_vec();
+            let mut err = run_ops(&cur, &mut [0; 5]).unwrap_err();
+            let mut changed = true;
+            while changed && cur.len() > 1 {
+                changed = false;
+                let mut chunk = cur.len() / 2;
+                while chunk >= 1 && !changed {
+                    for start in (0..=cur.len() - chunk).step_by(chunk) {
+                        let cand = [&cur[..start], &cur[start + chunk..]].concat();
+                        if let Err(e) = run_ops(&cand, &mut [0; 5]) {
+                            (cur, err, changed) = (cand, e, true);
+                            break;
+                        }
+                    }
+                    chunk /= 2;
+                }
+            }
+            (cur, err)
+        }
+
+        const PROFILES: [(usize, u64, [u64; 3]); 3] =
+            [(2, 3, [5, 8, 9]), (4, 4, [3, 5, 7]), (4, 3, [4, 7, 9])];
+        let mut cat: Catalog = [0; 5];
+        for run in 0..40u64 {
+            let mut seed = 0x5EED_F00D_CAFE_1234u64 ^ run.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut next = || {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                seed
+            };
+            let (n_scopes, ev_mod, [w, rep, sub]) = PROFILES[(run % 3) as usize];
+            let ops: Vec<Op> = (0..48)
+                .map(|_| {
+                    let scope = (next() as usize) % n_scopes;
+                    let r = next() % 10;
+                    if r < w {
+                        Op::Write {
+                            scope,
+                            evict: next() % ev_mod == 0,
+                        }
+                    } else if r < rep {
+                        Op::Replay {
+                            scope,
+                            pick: next() as usize,
+                        }
+                    } else if r < sub {
+                        Op::RotateSub { scope }
+                    } else {
+                        Op::Head { scope }
+                    }
+                })
+                .collect();
+            if let Err(err) = run_ops(&ops, &mut cat) {
+                let (minimal, shrunk_err) = shrink_ops(&ops);
+                panic!(
+                    "Rust changelog simulation run {run} failed: {err}\nShrunk ({} ops): {minimal:?}\nShrunk error: {shrunk_err}",
+                    minimal.len()
+                );
+            }
+        }
+        let labels = [
+            "contiguous_replay",
+            "ring_overflow_resync",
+            "lru_epoch_rotation_resync",
+            "eviction_replayed_intact",
+            "live_subscriber_pinned_epoch",
+        ];
+        for (label, count) in labels.into_iter().zip(cat) {
+            assert!(count > 0, "SOMETIMES missed: {label}");
+        }
+    }
+}

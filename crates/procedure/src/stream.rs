@@ -23,12 +23,14 @@ enum Inner {
 pub struct ProcedureStream {
     inner: Inner,
     invalidations: Option<crate::Invalidations>,
+    freshness: Option<StreamFreshness>,
 }
 
 impl From<ProcedureError> for ProcedureStream {
     fn from(err: ProcedureError) -> Self {
         Self {
             invalidations: None,
+            freshness: None,
             inner: Inner::Value(Some(err)),
         }
     }
@@ -48,6 +50,17 @@ fn serialize_item<T: Serialize + Send + Sync>(
     DynOutput::new_serialize(value)
 }
 
+/// Metadata carried on a [`ProcedureStream`] for freshness encoding after a unary call succeeds.
+#[derive(Debug, Clone)]
+pub struct StreamFreshness {
+    pub deps: crate::freshness::Deps,
+    pub runtime: Option<crate::freshness::FreshnessRuntime>,
+    pub scope: Option<String>,
+    pub rev: Option<String>,
+    pub unversioned: bool,
+    pub max_age: Option<std::time::Duration>,
+}
+
 impl ProcedureStream {
     /// Attach the optional mutation-local queue to its response stream.
     pub fn with_invalidations(mut self, changes: Option<crate::Invalidations>) -> Self {
@@ -58,6 +71,28 @@ impl ProcedureStream {
     /// Take the queue before polling and inspect it only after a successful mutation.
     pub fn take_invalidations(&mut self) -> Option<crate::Invalidations> {
         self.invalidations.take()
+    }
+
+    /// Attach request-scoped freshness metadata to this stream.
+    pub fn with_freshness(mut self, freshness: Option<StreamFreshness>) -> Self {
+        self.freshness = freshness;
+        self
+    }
+
+    /// Set the resolved freshness scope and pre-read causal revision watermark on this stream.
+    pub fn set_freshness_context(&mut self, scope: Option<String>, rev: Option<String>) {
+        if let Some(freshness) = &mut self.freshness {
+            if scope.is_some() {
+                freshness.scope = scope;
+            }
+            freshness.rev = rev;
+        }
+    }
+
+    /// Take the request-scoped freshness context before polling so the protocol encoder can
+    /// finalize it only after the procedure confirms `Ok`.
+    pub fn take_freshness(&mut self) -> Option<StreamFreshness> {
+        self.freshness.take()
     }
 
     /// Wrap a stream of serializable items.
@@ -123,6 +158,7 @@ impl ProcedureStream {
     {
         Self {
             invalidations: None,
+            freshness: None,
             inner: Inner::Dyn(Box::pin(GenericDynReturnValue {
                 inner: s,
                 poll: |s, cx| s.poll_next(cx),
@@ -150,6 +186,7 @@ impl ProcedureStream {
 
         Self {
             invalidations: None,
+            freshness: None,
             inner: Inner::Dyn(Box::pin(GenericDynReturnValue {
                 inner: Repr { inner: Some(f) },
                 poll: |f, cx| {
@@ -190,6 +227,7 @@ impl ProcedureStream {
     ) -> Self {
         Self {
             invalidations: None,
+            freshness: None,
             inner: Inner::Setup(Box::pin(setup)),
         }
     }

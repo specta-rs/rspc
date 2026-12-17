@@ -17,6 +17,7 @@ use futures_util::{
     Stream, StreamExt, TryStreamExt,
 };
 use rspc_procedure::{
+    freshness::{tags_hit, ChangeEvent, QueryFreshness},
     ContextHeaderFailure, HeaderLookup, HeaderLookupResult, ProcedureKind, Procedures,
 };
 use rspc_protocol::{format_panic, Call as ProtocolCall, Frame, Outcome};
@@ -26,6 +27,84 @@ use crate::{
     Call, Invalidation, MutationKind, ProcedureRef, ProcedureTarget, QueryKind, Router,
     RouterBuildError, SubscriptionKind, Unary,
 };
+
+/// Result of a freshness-aware query invoked through [`TestCaller`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QueryFreshResult<O> {
+    /// Fresh query response carrying decoded data and optional freshness metadata.
+    Data {
+        data: O,
+        fresh: Option<QueryFreshness>,
+    },
+    /// Conditional `X-Rspc-Etag` match omitting data (`unchanged: true`).
+    Unchanged { fresh: Option<QueryFreshness> },
+}
+
+impl<O> QueryFreshResult<O> {
+    pub fn data(&self) -> Option<&O> {
+        match self {
+            Self::Data { data, .. } => Some(data),
+            Self::Unchanged { .. } => None,
+        }
+    }
+
+    pub fn into_data(self) -> Option<O> {
+        match self {
+            Self::Data { data, .. } => Some(data),
+            Self::Unchanged { .. } => None,
+        }
+    }
+
+    pub fn is_unchanged(&self) -> bool {
+        matches!(self, Self::Unchanged { .. })
+    }
+
+    pub fn fresh(&self) -> Option<&QueryFreshness> {
+        match self {
+            Self::Data { fresh, .. } | Self::Unchanged { fresh } => fresh.as_ref(),
+        }
+    }
+}
+
+/// Result of a freshness-aware mutation invoked through [`TestCaller`].
+#[derive(Debug, Clone)]
+pub struct MutationFreshResult<O> {
+    /// Decoded mutation output payload.
+    pub data: O,
+    /// Explicit procedure-level invalidation hints.
+    pub invalidations: Vec<Invalidation>,
+    /// Committed freshness change event emitted by this mutation.
+    pub change: Option<ChangeEvent>,
+}
+
+/// Outcome of [`TestCaller::verify_invalidation`], comparing a query's output ETag before and
+/// after a mutation against the mutation's freshness tags, evictions, and explicit invalidation
+/// hints.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidationReport {
+    /// True when the query's output ETag changed after the mutation ran.
+    pub changed: bool,
+    /// True when the mutation's freshness tags, evictions, or explicit invalidation hints
+    /// covered the query.
+    pub invalidated: bool,
+    pub prev_etag: String,
+    pub new_etag: String,
+    pub query_tags: Vec<String>,
+    pub mutation_tags: Vec<String>,
+    pub mutation_evicts: Vec<String>,
+}
+
+impl InvalidationReport {
+    /// True when the query's output changed without any matching tag, eviction, or hint.
+    pub fn is_missed(&self) -> bool {
+        self.changed && !self.invalidated
+    }
+
+    /// True when the mutation invalidated the query even though its output stayed identical.
+    pub fn is_excess(&self) -> bool {
+        !self.changed && self.invalidated
+    }
+}
 
 /// Error returned by [`TestCaller`] when invoking a procedure in tests.
 #[derive(Debug)]
@@ -263,9 +342,237 @@ impl<TCtx> TestCaller<TCtx> {
         headers: &[(&str, &str)],
     ) -> Result<(O, Vec<Invalidation>), TestError<E>> {
         let key = self.registered_key(call.procedure)?;
-        self.start_call(ctx, ProcedureKind::Mutation, key, &call.input, headers)?
-            .finish()
+        let frame = self
+            .start_unary(
+                ctx,
+                ProcedureKind::Mutation,
+                key,
+                &call.input,
+                headers,
+                None,
+            )
+            .await?
+            .finish_frame()
+            .await;
+        Ok((decode(&frame)?, frame.invalidations))
+    }
+
+    /// Execute a registered query and inspect its [`QueryFreshness`] metadata and optional ETag
+    /// match (`unchanged: true`).
+    pub async fn query_fresh<T: ProcedureTarget<QueryKind, M>, M>(
+        &self,
+        ctx: TCtx,
+        target: T,
+        input: T::Input,
+        expected_etag: Option<&str>,
+    ) -> Result<QueryFreshResult<T::Output>, TestError<T::Error>>
+    where
+        T::Input: Serialize,
+        T::Output: DeserializeOwned,
+        T::Error: DeserializeOwned,
+    {
+        let call = target.into_ref().at(input);
+        let key = self.registered_key(call.procedure)?;
+        self.query_by_key_fresh(ctx, key, &call.input, expected_etag, &[])
             .await
+    }
+
+    /// Execute a query by key and inspect its freshness metadata / conditional ETag match.
+    pub async fn query_by_key_fresh<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+        &self,
+        ctx: TCtx,
+        key: &str,
+        input: &I,
+        expected_etag: Option<&str>,
+        headers: &[(&str, &str)],
+    ) -> Result<QueryFreshResult<O>, TestError<E>> {
+        let input_json = catch_unwind(AssertUnwindSafe(|| serde_json::to_string(input)))
+            .map_err(|_| TestError::BadInput("test input serializer panicked".into()))?
+            .map_err(|err| TestError::BadInput(err.to_string()))?;
+        let frame = self
+            .start_unary_json(
+                ctx,
+                ProcedureKind::Query,
+                key,
+                &input_json,
+                headers,
+                expected_etag.map(str::to_owned),
+            )
+            .await?
+            .finish_frame()
+            .await;
+        if frame.outcome != Outcome::Ok {
+            let _: O = decode(&frame)?;
+        }
+        if frame.unchanged {
+            Ok(QueryFreshResult::Unchanged { fresh: frame.fresh })
+        } else {
+            Ok(QueryFreshResult::Data {
+                data: decode(&frame)?,
+                fresh: frame.fresh,
+            })
+        }
+    }
+
+    /// Execute a registered mutation and inspect its explicit invalidation hints and committed
+    /// [`ChangeEvent`].
+    pub async fn mutation_fresh<T: ProcedureTarget<MutationKind, M>, M>(
+        &self,
+        ctx: TCtx,
+        target: T,
+        input: T::Input,
+    ) -> Result<MutationFreshResult<T::Output>, TestError<T::Error>>
+    where
+        T::Input: Serialize,
+        T::Output: DeserializeOwned,
+        T::Error: DeserializeOwned,
+    {
+        let call = target.into_ref().at(input);
+        let key = self.registered_key(call.procedure)?;
+        self.mutation_by_key_fresh(ctx, key, &call.input, &[]).await
+    }
+
+    /// Execute a mutation by key and inspect its explicit invalidation hints and committed
+    /// [`ChangeEvent`].
+    pub async fn mutation_by_key_fresh<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+        &self,
+        ctx: TCtx,
+        key: &str,
+        input: &I,
+        headers: &[(&str, &str)],
+    ) -> Result<MutationFreshResult<O>, TestError<E>> {
+        let frame = self
+            .start_unary(ctx, ProcedureKind::Mutation, key, input, headers, None)
+            .await?
+            .finish_frame()
+            .await;
+        let data: O = decode(&frame)?;
+        Ok(MutationFreshResult {
+            data,
+            invalidations: frame.invalidations,
+            change: frame.change,
+        })
+    }
+
+    /// Verify in tests that a mutation's freshness tags, evictions, or explicit invalidation hints
+    /// cover any output change observed on a deterministic query.
+    ///
+    /// Runs `query`, then `mutation`, then `query` again with `ctx.clone()`. Returns an
+    /// [`InvalidationReport`] where [`InvalidationReport::is_missed`] is `true` if the query's
+    /// serialized output ETag changed without matching any emitted tag, eviction, or hint.
+    pub async fn verify_invalidation<QI, QO, QE, MI, MO, ME>(
+        &self,
+        ctx: TCtx,
+        query: Call<QueryKind, QI, QO, QE>,
+        mutation: Call<MutationKind, MI, MO, ME>,
+    ) -> Result<InvalidationReport, TestError<serde_json::Value>>
+    where
+        TCtx: Clone,
+        QI: Serialize,
+        QO: DeserializeOwned,
+        QE: DeserializeOwned,
+        MI: Serialize,
+        MO: DeserializeOwned,
+        ME: DeserializeOwned,
+    {
+        let q_key = query
+            .procedure
+            .key(self.procedures.state())
+            .ok_or_else(|| TestError::NotFound(query.procedure.name.to_owned()))?
+            .to_owned();
+        let m_key = mutation
+            .procedure
+            .key(self.procedures.state())
+            .ok_or_else(|| TestError::NotFound(mutation.procedure.name.to_owned()))?
+            .to_owned();
+        let q_input_json = serde_json::to_string(&query.input)
+            .map_err(|err| TestError::BadInput(err.to_string()))?;
+        let q_input_val: serde_json::Value = serde_json::from_str(&q_input_json)
+            .map_err(|err| TestError::BadInput(err.to_string()))?;
+        let q_path: Vec<String> = self
+            .procedures
+            .get(q_key.as_str())
+            .map(|p| p.canonical_path().to_vec())
+            .unwrap_or_default();
+
+        let before = self
+            .start_unary_json::<serde_json::Value>(
+                ctx.clone(),
+                ProcedureKind::Query,
+                &q_key,
+                &q_input_json,
+                &[],
+                None,
+            )
+            .await?
+            .finish_frame()
+            .await;
+        let _: serde_json::Value = decode(&before)?;
+        let prev_etag = before
+            .fresh
+            .as_ref()
+            .map(|f| f.etag.clone())
+            .unwrap_or_else(|| rspc_procedure::freshness::compute_etag(before.json.as_bytes()));
+        let query_tags = before
+            .fresh
+            .as_ref()
+            .map(|f| f.tags.clone())
+            .unwrap_or_default();
+
+        let mut_res = self
+            .mutation_by_key_fresh::<MI, serde_json::Value, serde_json::Value>(
+                ctx.clone(),
+                &m_key,
+                &mutation.input,
+                &[],
+            )
+            .await?;
+
+        let after = self
+            .start_unary_json::<serde_json::Value>(
+                ctx,
+                ProcedureKind::Query,
+                &q_key,
+                &q_input_json,
+                &[],
+                None,
+            )
+            .await?
+            .finish_frame()
+            .await;
+        let _: serde_json::Value = decode(&after)?;
+        let new_etag = after
+            .fresh
+            .as_ref()
+            .map(|f| f.etag.clone())
+            .unwrap_or_else(|| rspc_procedure::freshness::compute_etag(after.json.as_bytes()));
+
+        let mutation_tags = mut_res
+            .change
+            .as_ref()
+            .map(|c| c.tags.clone())
+            .unwrap_or_default();
+        let mutation_evicts = mut_res
+            .change
+            .as_ref()
+            .map(|c| c.evict.clone())
+            .unwrap_or_default();
+        let tag_matched =
+            tags_hit(&query_tags, &mutation_tags) || tags_hit(&query_tags, &mutation_evicts);
+        let hint_matched = mut_res
+            .invalidations
+            .iter()
+            .any(|h| h.path == q_path && h.input.as_ref().is_none_or(|v| *v == q_input_val));
+
+        Ok(InvalidationReport {
+            changed: prev_etag != new_etag,
+            invalidated: tag_matched || hint_matched,
+            prev_etag,
+            new_etag,
+            query_tags,
+            mutation_tags,
+            mutation_evicts,
+        })
     }
 
     fn registered_key<K, I, O, E>(
@@ -382,10 +689,98 @@ impl<TCtx> TestCaller<TCtx> {
         input: &I,
         headers: &[(&str, &str)],
     ) -> Result<O, TestError<E>> {
-        self.start_call(ctx, expected_kind, key, input, headers)?
-            .finish()
+        let frame = self
+            .start_unary(ctx, expected_kind, key, input, headers, None)
+            .await?
+            .finish_frame()
+            .await;
+        decode(&frame)
+    }
+
+    async fn start_unary<TInput: Serialize, TError: DeserializeOwned>(
+        &self,
+        ctx: TCtx,
+        expected_kind: ProcedureKind,
+        key: &str,
+        input: &TInput,
+        headers: &[(&str, &str)],
+        expected_etag: Option<String>,
+    ) -> Result<Started, TestError<TError>> {
+        let input_json = catch_unwind(AssertUnwindSafe(|| serde_json::to_string(input)))
+            .map_err(|_| TestError::BadInput("test input serializer panicked".into()))?
+            .map_err(|err| TestError::BadInput(err.to_string()))?;
+        self.start_unary_json(ctx, expected_kind, key, &input_json, headers, expected_etag)
             .await
-            .map(|(data, _)| data)
+    }
+
+    async fn start_unary_json<TError: DeserializeOwned>(
+        &self,
+        ctx: TCtx,
+        expected_kind: ProcedureKind,
+        key: &str,
+        input_json: &str,
+        headers: &[(&str, &str)],
+        expected_etag: Option<String>,
+    ) -> Result<Started, TestError<TError>> {
+        let procedure = self
+            .procedures
+            .get(key)
+            .ok_or_else(|| TestError::NotFound(key.to_string()))?;
+        if procedure.kind() != expected_kind {
+            return Err(TestError::WrongKind {
+                key: key.to_string(),
+                expected: expected_kind,
+                actual: procedure.kind(),
+            });
+        }
+
+        let parsed_ctx = procedure
+            .parse_context_header(&SliceHeaderLookup(headers))
+            .map_err(map_context_header_failure)?;
+
+        let policy = procedure.policy();
+        let permit = rspc_protocol::admit(expected_kind, policy, None)
+            .map_err(|_| TestError::Unavailable)?;
+
+        // Pre-read causal revision watermark captured BEFORE executing the procedure.
+        let pre_scope = if procedure.freshness().enabled {
+            catch_unwind(AssertUnwindSafe(|| procedure.extract_scope(&ctx)))
+                .map_err(|_| TestError::Internal("freshness scope extractor panicked".into()))?
+        } else {
+            None
+        };
+        let pre_rev = if expected_kind == ProcedureKind::Query
+            && procedure.freshness().enabled
+            && !procedure.freshness().unversioned
+        {
+            match (&procedure.freshness().runtime, &pre_scope) {
+                (Some(rt), Some(scope)) => match &rt.changelog {
+                    Some(cl) => Some(
+                        cl.head(scope)
+                            .await
+                            .map_err(|err| TestError::Internal(err.to_string()))?,
+                    ),
+                    None => None,
+                },
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        let mut de = serde_json::Deserializer::from_str(input_json);
+        let mut stream = procedure.exec_with_deserializer_and_context(ctx, &mut de, parsed_ctx);
+        if procedure.freshness().enabled {
+            stream.set_freshness_context(pre_scope, pre_rev);
+        }
+        let limit = policy
+            .response_limit
+            .unwrap_or(Some(rspc_protocol::DEFAULT_RESPONSE_LIMIT));
+        Ok(Started {
+            call: ProtocolCall::new_with_etag(stream, expected_kind, limit, expected_etag),
+            timeout: policy.timeout.flatten(),
+            _permit: permit,
+        })
     }
 
     fn start_call<TInput: Serialize, TError: DeserializeOwned>(
@@ -443,14 +838,10 @@ struct Started {
     _permit: Option<rspc_procedure::ConcurrencyPermit>,
 }
 impl Started {
-    async fn finish<O: DeserializeOwned, E: DeserializeOwned>(
-        self,
-    ) -> Result<(O, Vec<Invalidation>), TestError<E>> {
-        let frame = self
-            .call
+    async fn finish_frame(self) -> Frame {
+        self.call
             .unary(self.timeout.map(futures_timer::Delay::new))
-            .await;
-        Ok((decode(&frame)?, frame.invalidations))
+            .await
     }
 }
 

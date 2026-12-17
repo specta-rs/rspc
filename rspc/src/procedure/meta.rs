@@ -8,6 +8,7 @@ pub struct ProcedureMeta {
     kind: ProcedureKind,
     state: Arc<State>,
     pub(crate) invalidations: Option<rspc_procedure::Invalidations>,
+    pub(crate) deps: Option<rspc_procedure::freshness::Deps>,
 }
 
 impl ProcedureMeta {
@@ -17,6 +18,7 @@ impl ProcedureMeta {
             kind,
             state,
             invalidations: None,
+            deps: None,
         }
     }
 
@@ -30,5 +32,15 @@ impl ProcedureMeta {
 
     pub fn state(&self) -> &Arc<State> {
         &self.state
+    }
+
+    /// Access the request-scoped freshness [`crate::Deps`] collector from middleware or handlers,
+    /// or `None` if freshness is not active on this call.
+    pub fn deps(&self) -> Option<crate::Deps> {
+        self.deps.clone().map(crate::Deps::from_raw)
+    }
+
+    pub(crate) fn deps_or_detached(&self) -> crate::Deps {
+        self.deps().unwrap_or_else(crate::Deps::detached)
     }
 }

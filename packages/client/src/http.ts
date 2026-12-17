@@ -5,21 +5,27 @@ import {
 	RspcFrameworkError,
 	RspcTransportError,
 } from "./error";
+import { connectChangeFeed } from "./freshness";
 import { attemptKey, type TrackedOptions, type WriteAttempt } from "./outcome";
 import {
+	applyHeadersRecord,
 	decodeEnvelope,
 	equalJson,
+	isEventStream,
 	mutationResult,
 	type Offer,
 	type ParsedEnvelope,
+	queryResult,
 	reportCallbackError,
 	type Success,
+	splitBaseUrl,
 	type UnaryEnvelope,
 } from "./protocol";
 import type {
 	CallOptions,
 	FetchLike,
 	FetchRequestInit,
+	FreshQueryOptions,
 	HeadersInput,
 	HeadersRecord,
 	HttpTransportOptions,
@@ -55,16 +61,19 @@ function parseEnvelope(
 	rawText: string,
 	status: number,
 	inStream: false,
+	allowUnchanged?: boolean,
 ): UnaryEnvelope;
 function parseEnvelope(
 	rawText: string,
 	status: number,
 	inStream: true,
+	allowUnchanged?: boolean,
 ): ParsedEnvelope;
 function parseEnvelope(
 	rawText: string,
 	status: number,
 	inStream: boolean,
+	allowUnchanged = false,
 ): ParsedEnvelope {
 	let parsed: unknown;
 	try {
@@ -76,25 +85,7 @@ function parseEnvelope(
 		});
 	}
 
-	return decodeEnvelope(parsed, status, inStream);
-}
-
-function isEventStream(headers: Headers): boolean {
-	const ct = headers.get("content-type");
-	if (!ct) return false;
-	const essence = ct.split(";", 1)[0]?.trim().toLowerCase();
-	return essence === "text/event-stream";
-}
-
-function splitBaseUrl(url: string): { path: string; query: string } {
-	// Strip the fragment first: a "#" may contain "?" but never belongs on the wire.
-	const hashIndex = url.indexOf("#");
-	const withoutFragment = hashIndex === -1 ? url : url.slice(0, hashIndex);
-	const queryIndex = withoutFragment.indexOf("?");
-	const path =
-		queryIndex === -1 ? withoutFragment : withoutFragment.slice(0, queryIndex);
-	const query = queryIndex === -1 ? "" : withoutFragment.slice(queryIndex + 1);
-	return { path: path.replace(/\/+$/, ""), query };
+	return decodeEnvelope(parsed, status, inStream, allowUnchanged);
 }
 
 function serializeInput(input: unknown): string | undefined {
@@ -120,6 +111,11 @@ export function singleFlightEnabled(options: SingleFlightOptions): boolean {
 		if (value !== undefined && (!Number.isSafeInteger(value) || value < 0))
 			throw new RangeError(`${key} must be a non-negative safe integer`);
 	}
+	const maxInf = options.maxInfinitePages;
+	if (maxInf !== undefined && (!Number.isSafeInteger(maxInf) || maxInf < 0))
+		throw new RangeError(
+			"maxInfinitePages must be a non-negative safe integer",
+		);
 	return enabled;
 }
 
@@ -143,25 +139,41 @@ function prepareOffers(
 	let remaining =
 		Math.min(8192, available) - ',"refresh":[]'.length - limit.length;
 	if (!(remaining > 0)) return;
-	refresh.forEach(({ path, input }, slot) => {
+	refresh.forEach(({ path, input, etag, tags, pages, etags }, slot) => {
 		try {
 			const raw = JSON.stringify(input ?? null);
 			if (raw === undefined || raw.length > 8192) return;
 			const value: unknown = JSON.parse(raw);
 			const same = offers.find(
-				(o) => equalJson(o.path, path) && equalJson(o.input, value),
+				(o) =>
+					equalJson(o.path, path) &&
+					equalJson(o.input, value) &&
+					o.pages === pages,
 			);
 			if (same) {
 				same.slots.push(slot);
 				return;
 			}
 			if (offers.length >= count) return;
-			const item = `{"path":${JSON.stringify(path)},"input":${raw}}`;
+			let item = `{"path":${JSON.stringify(path)},"input":${raw}`;
+			if (etag) item += `,"etag":${JSON.stringify(etag)}`;
+			if (tags?.length) item += `,"tags":${JSON.stringify(tags)}`;
+			if (pages !== undefined && pages > 0) item += `,"pages":${pages}`;
+			if (etags?.length) item += `,"etags":${JSON.stringify(etags)}`;
+			item += "}";
 			const bytes = encoder.encode(item).length + (items.length ? 1 : 0);
 			if (bytes > remaining) return;
 			remaining -= bytes;
 			items.push(item);
-			offers.push({ path, input: value, slots: [slot] });
+			offers.push({
+				path,
+				input: value,
+				...(etag ? { etag } : {}),
+				...(tags?.length ? { tags } : {}),
+				...(pages !== undefined ? { pages } : {}),
+				...(etags?.length ? { etags } : {}),
+				slots: [slot],
+			});
 		} catch {
 			// Optional, unserializable inputs cannot fail the write.
 		}
@@ -194,35 +206,6 @@ function buildRequestUrl(
 	if (serialized === undefined) return url;
 	// Keep any query string from the configured base URL; input goes last.
 	return `${url}${base.query ? "&" : "?"}input=${encodeURIComponent(serialized)}`;
-}
-
-function applyHeadersRecord(
-	target: Headers,
-	source: HeadersRecord,
-	overrideExisting: boolean,
-): void {
-	if (Array.isArray(source)) {
-		if (overrideExisting) {
-			for (const [key] of source) {
-				target.delete(key);
-			}
-		}
-		for (const [key, value] of source) {
-			target.append(key, value);
-		}
-	} else if ("forEach" in source && typeof source.forEach === "function") {
-		(
-			source as {
-				forEach(callbackfn: (value: string, key: string) => void): void;
-			}
-		).forEach((value, key) => {
-			target.set(key, value);
-		});
-	} else {
-		for (const [key, value] of Object.entries(source)) {
-			target.set(key, value);
-		}
-	}
 }
 
 class HeaderResolutionError {
@@ -419,9 +402,10 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 		path: string,
 		input: unknown,
 		method: "GET" | "POST",
-		opts?: CallOptions,
+		opts?: CallOptions | FreshQueryOptions,
 		postBody?: string,
 		attempt?: WriteAttempt,
+		allowUnchanged = false,
 	): Promise<Success> {
 		const signal = opts?.signal;
 		// PROTOCOL.md CLIENT-07: already-aborted signal rejects with its abort reason immediately.
@@ -440,6 +424,12 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 				method,
 				signal,
 			);
+			const etag = allowUnchanged
+				? (opts as FreshQueryOptions | undefined)?.etag
+				: undefined;
+			if (etag) {
+				headers.set("X-Rspc-Etag", etag);
+			}
 		} catch (cause) {
 			// PROTOCOL.md CLIENT-07: an abort during header or context resolution rejects with the exact abort value.
 			throwIfAborted(signal);
@@ -507,7 +497,7 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 		}
 		throwIfAborted(signal);
 
-		const envelope = parseEnvelope(text, response.status, false);
+		const envelope = parseEnvelope(text, response.status, false, allowUnchanged);
 		if (envelope instanceof Error) {
 			if (attempt)
 				attempt.phase =
@@ -866,9 +856,30 @@ export function httpTransport(options: HttpTransportOptions): Transport {
 				opts,
 			).then((result) => result.data);
 		},
+		queryFresh(path, input, opts) {
+			return executeUnary(
+				path.join("."),
+				input,
+				opts?.method ?? defaultQueryMethod,
+				opts,
+				undefined,
+				undefined,
+				true,
+			).then(queryResult);
+		},
 		mutation,
 		subscription(path, input, opts) {
 			return executeSubscription(path.join("."), input, opts);
+		},
+		changeFeed(feedOpts) {
+			return connectChangeFeed({
+				url: options.url,
+				fetch: options.fetch,
+				headers: options.headers,
+				credentials: options.credentials,
+				maxSseBufferSize,
+				...feedOpts,
+			});
 		},
 	};
 }

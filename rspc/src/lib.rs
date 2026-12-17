@@ -13,6 +13,7 @@
     html_favicon_url = "https://github.com/specta-rs/rspc/raw/main/.github/logo.png"
 )]
 
+pub mod freshness;
 pub mod middleware;
 
 mod context_header;
@@ -35,6 +36,7 @@ mod types;
 pub use context_header::{ContextHeader, ContextHeaderError, FromContextHeader};
 pub use error::{internal, Error, Failure, Fault, Internal};
 pub use extension::Extension;
+pub use freshness::{__private, Deps, Freshness, Tag};
 pub use handler::{mutation, query, subscription, ProcedureTarget, Route};
 pub use invalidation::{InvalidationError, Invalidator};
 #[allow(unused)]

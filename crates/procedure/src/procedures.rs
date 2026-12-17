@@ -6,13 +6,27 @@ pub struct Procedures<TCtx> {
     // TODO: Probally `Arc` around map and share that with `State`?
     procedures: HashMap<Cow<'static, str>, Procedure<TCtx>>,
     state: Arc<State>,
+    freshness: Option<crate::freshness::FreshnessRuntime>,
 }
 
 impl<TCtx> Procedures<TCtx> {
     // TODO: Work out this API. I'm concerned how `rspc_devtools` and `rspc_tracing` fit into this.
     // TODO: Also accept `Into` maybe?
     pub fn new(procedures: HashMap<Cow<'static, str>, Procedure<TCtx>>, state: Arc<State>) -> Self {
-        Self { procedures, state }
+        Self {
+            procedures,
+            state,
+            freshness: None,
+        }
+    }
+
+    pub fn with_freshness(mut self, freshness: Option<crate::freshness::FreshnessRuntime>) -> Self {
+        self.freshness = freshness;
+        self
+    }
+
+    pub fn freshness(&self) -> Option<&crate::freshness::FreshnessRuntime> {
+        self.freshness.as_ref()
     }
 
     /// Add a transport or tooling procedure without replacing a typed registration.
@@ -36,6 +50,7 @@ impl<TCtx> Clone for Procedures<TCtx> {
         Self {
             procedures: self.procedures.clone(),
             state: self.state.clone(),
+            freshness: self.freshness.clone(),
         }
     }
 }

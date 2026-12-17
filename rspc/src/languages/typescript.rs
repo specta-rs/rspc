@@ -459,6 +459,7 @@ struct RuntimeMetadata<'a> {
     queries: Vec<Vec<&'a str>>,
     mutations: Vec<Vec<&'a str>>,
     non_invalidating: Vec<Vec<&'a str>>,
+    freshness_queries: Vec<serde_json::Value>,
 }
 
 impl<'a> RuntimeMetadata<'a> {
@@ -487,8 +488,27 @@ impl<'a> RuntimeMetadata<'a> {
                 ProcedureKind::Query if ty.single_flight => metadata.queries.push(path.to_vec()),
                 _ => {}
             }
+            if ty.kind == ProcedureKind::Query
+                && (!ty.freshness_reads.is_empty() || ty.paginated || ty.max_age_ms.is_some())
+            {
+                let mut entry = json!({
+                    "path": path,
+                    "reads": ty.freshness_reads,
+                });
+                if ty.paginated {
+                    entry["paginated"] = json!(true);
+                }
+                if let Some(ms) = ty.max_age_ms {
+                    entry["maxAgeMs"] = json!(ms);
+                }
+                metadata.freshness_queries.push(entry);
+            }
         });
         metadata
+    }
+
+    fn has_freshness(&self) -> bool {
+        !self.freshness_queries.is_empty()
     }
 
     fn render(&self, out: &mut String, manifest: Option<&serde_json::Value>, procedures: &str) {
@@ -507,7 +527,9 @@ impl<'a> RuntimeMetadata<'a> {
             }
             *out += "} as const;";
         }
-        if self.headers.is_empty() && self.queries.is_empty() && self.mutations.is_empty() {
+        let has_sfm = !self.queries.is_empty() || !self.mutations.is_empty();
+        let has_freshness = self.has_freshness();
+        if self.headers.is_empty() && !has_sfm && !has_freshness {
             return;
         }
         *out += "\n\nexport const rpc = {\n";
@@ -516,23 +538,28 @@ impl<'a> RuntimeMetadata<'a> {
                 "\tcontextHeaders,\n\tprocedureContext: {},\n",
                 json!(self.context)
             );
-            if self.queries.is_empty() && self.mutations.is_empty() {
-                *out += "} as const;";
-                return;
-            }
         }
-        *out += &format!(
-            "\tsingleFlight: {{ queries: {}, mutations: {}",
-            json!(self.queries),
-            json!(self.mutations)
-        );
-        if !self.non_invalidating.is_empty() {
+        if has_sfm {
             *out += &format!(
-                ", nonInvalidatingMutations: {}",
-                json!(self.non_invalidating)
+                "\tsingleFlight: {{ queries: {}, mutations: {}",
+                json!(self.queries),
+                json!(self.mutations)
+            );
+            if !self.non_invalidating.is_empty() {
+                *out += &format!(
+                    ", nonInvalidatingMutations: {}",
+                    json!(self.non_invalidating)
+                );
+            }
+            *out += " },\n";
+        }
+        if has_freshness {
+            *out += &format!(
+                "\tfreshness: {{ queries: {} }},\n",
+                json!(self.freshness_queries),
             );
         }
-        *out += " },\n} as const;";
+        *out += "} as const;";
     }
 }
 
