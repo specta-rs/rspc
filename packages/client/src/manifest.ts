@@ -1,7 +1,9 @@
 import type {
+	FreshnessMetadata,
 	ProcedureContext,
 	ProcedureKind,
 	Procedures,
+	QueryFreshnessDescriptor,
 	SingleFlight,
 } from "./types";
 
@@ -22,7 +24,13 @@ export type OperationDescriptor = {
 		readonly required: boolean;
 	}[];
 } & (
-	| { readonly kind: "query"; readonly singleFlight?: boolean }
+	| {
+			readonly kind: "query";
+			readonly singleFlight?: boolean;
+			readonly reads?: readonly string[];
+			readonly paginated?: boolean;
+			readonly maxAgeMs?: number;
+	  }
 	| {
 			readonly kind: "mutation";
 			readonly singleFlight?: boolean;
@@ -45,6 +53,7 @@ export function compileManifest(manifest: OperationManifest<Procedures>) {
 	const queries: (readonly string[])[] = [];
 	const mutations: (readonly string[])[] = [];
 	const nonInvalidatingMutations: (readonly string[])[] = [];
+	const freshnessQueries: QueryFreshnessDescriptor[] = [];
 	for (const op of manifest.operations) {
 		const key = JSON.stringify(op.path);
 		if (operations.has(key))
@@ -59,7 +68,17 @@ export function compileManifest(manifest: OperationManifest<Procedures>) {
 				}),
 			]);
 		}
-		if (op.kind === "query" && op.singleFlight) queries.push(op.path);
+		if (op.kind === "query") {
+			if (op.singleFlight) queries.push(op.path);
+			if (op.reads?.length || op.paginated || op.maxAgeMs !== undefined) {
+				freshnessQueries.push({
+					path: op.path,
+					reads: op.reads ?? [],
+					...(op.paginated ? { paginated: true } : {}),
+					...(op.maxAgeMs !== undefined ? { maxAgeMs: op.maxAgeMs } : {}),
+				});
+			}
+		}
 		if (op.kind === "mutation") {
 			if (op.invalidates === false) nonInvalidatingMutations.push(op.path);
 			else if (op.singleFlight) mutations.push(op.path);
@@ -73,6 +92,10 @@ export function compileManifest(manifest: OperationManifest<Procedures>) {
 		return op;
 	}
 
+	const freshness: FreshnessMetadata | undefined = freshnessQueries.length
+		? { queries: freshnessQueries }
+		: undefined;
+
 	return {
 		operation,
 		contextHeaders,
@@ -82,5 +105,6 @@ export function compileManifest(manifest: OperationManifest<Procedures>) {
 			mutations,
 			nonInvalidatingMutations,
 		} satisfies SingleFlight,
+		freshness,
 	};
 }

@@ -29,11 +29,16 @@ use futures_util::{stream::FuturesUnordered, FutureExt, StreamExt};
 use http_body_util::BodyExt;
 use rspc_http::{
     apply_context_headers, apply_sse_headers, context_header_error_response, evaluate_head,
-    format_panic, frame_response, internal_error_response, lookup_procedure,
-    lookup_procedure_with_key, normalize_prefix, unavailable_response, HeadDecision,
-    HeaderMapLookup, SseFramer,
+    extract_validator_etag, format_panic, frame_response, internal_error_response,
+    lookup_procedure, lookup_procedure_with_key, matching_candidates_with_freshness,
+    normalize_prefix, unavailable_response, HeadDecision, HeaderMapLookup, InfinitePageRefresh,
+    SseFramer, JSON_PRIVATE_CACHE_CONTROL,
 };
 use rspc_procedure::{
+    freshness::{
+        compute_etag, normalize_and_collapse_tags, ChangeEvent, QueryFreshness, Revision,
+        DEFAULT_MAX_TAGS,
+    },
     CallEvent, CallObserver, CallOutcome, ConcurrencyLimiter, ContextHeaderFailure,
     ParsedContextHeaders, Procedure, ProcedureKind, ProcedureStream, Procedures,
 };
@@ -46,6 +51,9 @@ pub use rspc_http::{
     DEFAULT_BODY_LIMIT, DEFAULT_KEEP_ALIVE, DEFAULT_MAX_CONCURRENT_MUTATIONS,
     DEFAULT_RESPONSE_LIMIT, DEFAULT_SUBSCRIPTION_SETUP_TIMEOUT,
 };
+
+/// Default maximum number of cursor-chained pages refreshed inline for a paginated infinite query.
+pub const DEFAULT_MAX_INFINITE_SFM_PAGES: usize = 5;
 
 const TRACE_ID_HEADER: HeaderName = HeaderName::from_static("x-rspc-trace-id");
 const MAX_OBSERVED_PAYLOAD_BYTES: usize = 4096;
@@ -88,6 +96,10 @@ impl ShutdownHandle {
     /// Returns `true` once shutdown has been initiated.
     pub fn is_shutting_down(&self) -> bool {
         self.state.shutting_down.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<bool> {
+        self.state.subscribe()
     }
 
     /// Returns the number of currently running supervised mutations.
@@ -347,6 +359,7 @@ pub struct SingleFlight {
     max_concurrent_reads: usize,
     timeout: Duration,
     response_limit: usize,
+    max_infinite_pages: usize,
 }
 
 impl Default for SingleFlight {
@@ -357,6 +370,7 @@ impl Default for SingleFlight {
             max_concurrent_reads: 64,
             timeout: Duration::from_millis(100),
             response_limit: rspc_http::DEFAULT_REFRESH_OUTPUT_LIMIT,
+            max_infinite_pages: DEFAULT_MAX_INFINITE_SFM_PAGES,
         }
     }
 }
@@ -409,6 +423,13 @@ impl SingleFlight {
     /// The mutation response limit still applies. Zero disables inline reads.
     pub fn response_limit(mut self, bytes: usize) -> Self {
         self.response_limit = bytes;
+        self
+    }
+
+    /// Maximum cursor-chained pages refreshed inline for a paginated infinite query (default 5).
+    /// Zero disables inline infinite-query refresh.
+    pub fn max_infinite_pages(mut self, pages: usize) -> Self {
+        self.max_infinite_pages = pages;
         self
     }
 }
@@ -810,6 +831,10 @@ where
         }
     };
 
+    let expected_etag = (procedure.kind() == ProcedureKind::Query)
+        .then(|| extract_validator_etag(&parts.headers))
+        .flatten();
+
     let trace_id = config.alloc_trace_id();
     let recorder = config.observer.as_ref().and_then(|observer| {
         let (key, _) =
@@ -853,10 +878,12 @@ where
         },
         recorder,
         None,
+        expected_etag,
     )
     .await;
     let response = match response {
-        CallResponse::Json(mut response, hints) => {
+        CallResponse::Json(mut response, meta) => {
+            let has_refresh_trigger = !meta.invalidations.is_empty() || meta.change.is_some();
             if response.headers().contains_key(header::SET_COOKIE) {
                 // Reads would run with the previous session or workspace.
                 response.headers_mut().insert(
@@ -866,14 +893,21 @@ where
                 if !candidates.is_empty() {
                     refresh_diagnostic(trace_id, None, "set-cookie");
                 }
-            } else if let Some(source) = snapshot.filter(|_| !hints.is_empty()) {
-                let matches = rspc_http::matching_candidates(&candidates, &hints);
+            } else if let Some(source) =
+                snapshot.as_ref().filter(|_| refresh && has_refresh_trigger)
+            {
+                let matches = matching_candidates_with_freshness(
+                    &candidates,
+                    &meta.invalidations,
+                    meta.change.as_ref(),
+                    &config.procedures,
+                );
                 let reads = refresh_queries(
                     &config,
                     procedure,
                     matches,
                     limits,
-                    &source,
+                    source,
                     trace_id,
                     &mut response,
                 );
@@ -883,10 +917,11 @@ where
             } else if response.status().is_success() && !candidates.is_empty() {
                 if !refresh {
                     refresh_diagnostic(trace_id, None, "disabled-budget");
-                } else if hints.is_empty() {
+                } else if !has_refresh_trigger {
                     refresh_diagnostic(trace_id, None, "no-hints");
                 }
             }
+
             apply_context_headers(response.headers_mut(), &method, procedure.context_headers());
             response.map(Body::from)
         }
@@ -899,6 +934,15 @@ where
 // Keep the event schema independent of application data and request metadata.
 fn refresh_diagnostic(trace_id: Option<u64>, index: Option<usize>, reason: &'static str) {
     tracing::debug!(target: "rspc::single_flight", trace_id, index, reason, "single-flight read");
+}
+
+enum RefreshOutcome {
+    Single(CallResponse),
+    Infinite {
+        pages: Vec<InfinitePageRefresh>,
+        fresh: Option<QueryFreshness>,
+    },
+    InfiniteFailed(&'static str),
 }
 
 /// Reuse ordinary call admission and authorization after the write has completed.
@@ -931,39 +975,48 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
         refresh_diagnostic(trace_id, None, "no-match");
         return;
     }
-    let mut matches = candidates
-        .filter_map(|candidate| {
-            let Some((key, target)) = config
-                .procedures
-                .get_key_value(candidate.path.join(".").as_str())
-            else {
-                refresh_diagnostic(trace_id, Some(candidate.index), "unknown-query");
-                return None;
-            };
-            if target.kind() != ProcedureKind::Query || target.policy().single_flight != Some(true)
-            {
-                refresh_diagnostic(trace_id, Some(candidate.index), "query-disabled");
+    let mut remaining_reads = limits.max_reads;
+    let mut matches = candidates.filter_map(|candidate| {
+        let Some((key, target)) = config
+            .procedures
+            .get_key_value(candidate.path.join(".").as_str())
+        else {
+            refresh_diagnostic(trace_id, Some(candidate.index), "unknown-query");
+            return None;
+        };
+        if target.kind() != ProcedureKind::Query || target.policy().single_flight != Some(true) {
+            refresh_diagnostic(trace_id, Some(candidate.index), "query-disabled");
+            return None;
+        }
+        if !target.context_headers().iter().all(|q| {
+            procedure
+                .context_headers()
+                .iter()
+                .any(|m| m.spec.key == q.spec.key)
+        }) {
+            refresh_diagnostic(trace_id, Some(candidate.index), "context-mismatch");
+            return None;
+        }
+        let needed_reads = if let Some(requested_pages) = candidate.pages {
+            if limits.max_infinite_pages == 0 || target.freshness().cursor_stepper.is_none() {
+                refresh_diagnostic(trace_id, Some(candidate.index), "infinite-disabled");
                 return None;
             }
-            if !target.context_headers().iter().all(|q| {
-                procedure
-                    .context_headers()
-                    .iter()
-                    .any(|m| m.spec.key == q.spec.key)
-            }) {
-                refresh_diagnostic(trace_id, Some(candidate.index), "context-mismatch");
+            if requested_pages > limits.max_infinite_pages {
+                refresh_diagnostic(trace_id, Some(candidate.index), "infinite-page-limit");
                 return None;
             }
-            Some((candidate, key, target))
-        })
-        .enumerate()
-        .take_while(|(position, (candidate, _, _))| {
-            if *position < limits.max_reads {
-                return true;
-            }
+            requested_pages
+        } else {
+            1
+        };
+        if needed_reads > remaining_reads {
             refresh_diagnostic(trace_id, Some(candidate.index), "read-limit");
-            false
-        });
+            return None;
+        }
+        remaining_reads -= needed_reads;
+        Some((candidate, key, target))
+    });
     // The supervised write has finished and released both guards. Dropping
     // the HTTP handler now only cancels the optional query futures.
     while budget.remaining() > 0
@@ -971,7 +1024,7 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
         && tokio::time::Instant::now() < deadline
     {
         while reads.len() < limits.concurrency {
-            let Some((_, (candidate, key, target))) = matches.next() else {
+            let Some((candidate, key, target)) = matches.next() else {
                 break;
             };
             let Some(permit) = config.refresh_limiter.try_acquire() else {
@@ -981,32 +1034,177 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
 
             let remaining = budget.remaining();
             let refresh_exhausted = exhausted.clone();
+            let max_infinite_pages = limits.max_infinite_pages;
+            let make_recorder = |input: &str, ex: Option<Arc<AtomicBool>>| {
+                config.observer.as_ref().map(|observer| CallRecorder {
+                    observer: Arc::clone(observer),
+                    trace_id: config.alloc_trace_id().unwrap_or(0),
+                    parent_trace_id: trace_id,
+                    key: key.clone(),
+                    kind: ProcedureKind::Query,
+                    started_at: Instant::now(),
+                    input_json: Some(truncate_utf8_preview(input)),
+                    items_emitted: 0,
+                    finished: false,
+                    refresh_exhausted: ex,
+                })
+            };
             reads.push(
                 AssertUnwindSafe(async move {
                     let _permit = permit;
-                    let recorder = config.observer.as_ref().map(|observer| CallRecorder {
-                        observer: Arc::clone(observer),
-                        trace_id: config.alloc_trace_id().unwrap_or(0),
-                        parent_trace_id: trace_id,
-                        key: key.clone(),
-                        kind: ProcedureKind::Query,
-                        started_at: Instant::now(),
-                        input_json: Some(truncate_utf8_preview(&candidate.input)),
-                        items_emitted: 0,
-                        finished: false,
-                        refresh_exhausted,
-                    });
+                    if let Some(requested_pages) = candidate.pages {
+                        let Some(stepper) = target.freshness().cursor_stepper.as_ref() else {
+                            return (
+                                candidate.index,
+                                RefreshOutcome::InfiniteFailed("infinite-disabled"),
+                            );
+                        };
+                        let page_cap = requested_pages.min(max_infinite_pages);
+                        let mut current_input = candidate.input.clone();
+                        let mut page_results = Vec::with_capacity(page_cap);
+                        let mut merged_tags: Vec<String> = Vec::new();
+                        let mut composite_fresh: Option<QueryFreshness> = None;
+                        let mut composite_epoch: Option<String> = None;
+                        let mut any_unversioned = false;
+                        let mut etag_seed = String::new();
+
+                        for page_idx in 0..page_cap {
+                            let expected_etag =
+                                candidate.etags.get(page_idx).and_then(|e| e.clone());
+                            let outcome = run_call(
+                                config,
+                                target,
+                                Cow::Borrowed(&current_input),
+                                target.parse_context_header(&HeaderMapLookup(headers)),
+                                || std::future::ready(Ok(root.clone())),
+                                make_recorder(&current_input, refresh_exhausted.clone()),
+                                Some(remaining),
+                                expected_etag,
+                            )
+                            .await;
+                            let CallResponse::Json(read, meta) = outcome else {
+                                return (
+                                    candidate.index,
+                                    RefreshOutcome::InfiniteFailed("response-limit"),
+                                );
+                            };
+                            let Some(data_json) =
+                                meta.data_json.filter(|_| read.status().is_success())
+                            else {
+                                return (
+                                    candidate.index,
+                                    RefreshOutcome::InfiniteFailed("read-failed"),
+                                );
+                            };
+                            let etag = if let Some(fresh) = meta.fresh {
+                                merged_tags.extend(fresh.tags.iter().cloned());
+                                let page_epoch = fresh
+                                    .rev
+                                    .as_deref()
+                                    .and_then(Revision::parse)
+                                    .map(|r| r.epoch);
+                                if fresh.rev.is_none() {
+                                    any_unversioned = true;
+                                }
+                                if let Some(ref mut combined) = composite_fresh {
+                                    if combined.scope != fresh.scope {
+                                        return (
+                                            candidate.index,
+                                            RefreshOutcome::InfiniteFailed("inconsistent-scope"),
+                                        );
+                                    }
+                                    if let (Some(ref exp_ep), Some(ref cur_ep)) =
+                                        (&composite_epoch, &page_epoch)
+                                    {
+                                        if exp_ep != cur_ep {
+                                            return (
+                                                candidate.index,
+                                                RefreshOutcome::InfiniteFailed(
+                                                    "inconsistent-epoch",
+                                                ),
+                                            );
+                                        }
+                                    }
+                                    combined.max_age_ms = combined
+                                        .max_age_ms
+                                        .into_iter()
+                                        .chain(fresh.max_age_ms)
+                                        .min();
+                                } else {
+                                    composite_epoch = page_epoch;
+                                    composite_fresh = Some(fresh.clone());
+                                }
+                                fresh.etag
+                            } else {
+                                any_unversioned = true;
+                                compute_etag(data_json.as_bytes())
+                            };
+                            etag_seed.push_str(&etag);
+                            etag_seed.push(':');
+
+                            page_results.push(if meta.unchanged {
+                                InfinitePageRefresh::Unchanged { etag }
+                            } else {
+                                InfinitePageRefresh::Changed {
+                                    data_json: data_json.clone(),
+                                    etag,
+                                }
+                            });
+
+                            if page_idx + 1 < page_cap {
+                                match stepper(&current_input, &data_json) {
+                                    Ok(Some(next_input)) => current_input = next_input,
+                                    Ok(None) => break,
+                                    Err(err) => {
+                                        tracing::warn!(
+                                            target: "rspc::single_flight",
+                                            trace_id,
+                                            index = candidate.index,
+                                            error = %err,
+                                            "infinite SFM cursor stepper failed"
+                                        );
+                                        return (
+                                            candidate.index,
+                                            RefreshOutcome::InfiniteFailed("cursor-error"),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
+                        if let Some(ref mut fresh) = composite_fresh {
+                            if any_unversioned {
+                                fresh.rev = None;
+                            }
+                            let max_tags = target
+                                .freshness()
+                                .runtime
+                                .as_ref()
+                                .map_or(DEFAULT_MAX_TAGS, |r| r.max_tags);
+                            fresh.tags = normalize_and_collapse_tags(merged_tags, max_tags);
+                            fresh.etag = compute_etag(etag_seed.as_bytes());
+                        }
+                        return (
+                            candidate.index,
+                            RefreshOutcome::Infinite {
+                                pages: page_results,
+                                fresh: composite_fresh,
+                            },
+                        );
+                    }
+
                     let outcome = run_call(
                         config,
                         target,
                         Cow::Borrowed(&candidate.input),
                         target.parse_context_header(&HeaderMapLookup(headers)),
                         || std::future::ready(Ok(root.clone())),
-                        recorder,
+                        make_recorder(&candidate.input, refresh_exhausted),
                         Some(remaining),
+                        candidate.etag.clone(),
                     )
                     .await;
-                    (candidate.index, outcome)
+                    (candidate.index, RefreshOutcome::Single(outcome))
                 })
                 .catch_unwind(),
             );
@@ -1017,8 +1215,10 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
             _ = tokio::time::sleep_until(deadline) => break,
             next = reads.next() => match next {
                 None => return,
-                Some(Ok((index, CallResponse::RefreshSkipped))) => refresh_diagnostic(trace_id, Some(index), "response-limit"),
-                Some(Ok((index, CallResponse::Json(read, _)))) => {
+                Some(Ok((index, RefreshOutcome::Single(CallResponse::RefreshSkipped)))) => {
+                    refresh_diagnostic(trace_id, Some(index), "response-limit")
+                }
+                Some(Ok((index, RefreshOutcome::Single(CallResponse::Json(read, _))))) => {
                     let reason = if budget.append(response, &read, index) {
                         "included"
                     } else if read.status().is_success() {
@@ -1026,6 +1226,17 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
                     } else {
                         "read-failed"
                     };
+                    refresh_diagnostic(trace_id, Some(index), reason);
+                }
+                Some(Ok((index, RefreshOutcome::Infinite { pages, fresh }))) => {
+                    let reason = if budget.append_infinite(response, index, &pages, fresh.as_ref()) {
+                        "included"
+                    } else {
+                        "response-limit"
+                    };
+                    refresh_diagnostic(trace_id, Some(index), reason);
+                }
+                Some(Ok((index, RefreshOutcome::InfiniteFailed(reason)))) => {
                     refresh_diagnostic(trace_id, Some(index), reason);
                 }
                 Some(_) => tracing::warn!(target: "rspc::single_flight", trace_id, reason = "read-failed", "single-flight query failed"),
@@ -1049,10 +1260,19 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
     refresh_diagnostic(trace_id, None, reason);
 }
 
+#[derive(Default)]
+struct UnaryMeta {
+    invalidations: Vec<rspc_procedure::Invalidation>,
+    fresh: Option<QueryFreshness>,
+    change: Option<ChangeEvent>,
+    unchanged: bool,
+    data_json: Option<String>,
+}
+
 /// Keep unary bytes available until the request driver commits the HTTP response.
 /// Subscription setup failures also use JSON, before the SSE stream starts.
 enum CallResponse {
-    Json(Response<Vec<u8>>, Vec<rspc_procedure::Invalidation>),
+    Json(Response<Vec<u8>>, Box<UnaryMeta>),
     Subscription(Response<Body>),
     RefreshSkipped,
 }
@@ -1072,12 +1292,13 @@ fn unavailable(recorder: Option<CallRecorder>) -> CallResponse {
     if let Some(rec) = recorder {
         rec.finish(Some(503), CallOutcome::Unavailable, None, None);
     }
-    CallResponse::Json(unavailable_response(), Vec::new())
+    CallResponse::Json(unavailable_response(), Box::default())
 }
 
 /// Execute one resolved procedure. The caller owns routing and HTTP response headers.
 /// Parse headers with this target's parser. Context construction must start inside
 /// `build_context` so it runs after admission and inside the panic boundary.
+#[allow(clippy::too_many_arguments)]
 async fn run_call<TCtx, TCtxFn, Fut>(
     config: &EndpointConfig<TCtx, TCtxFn>,
     procedure: &Procedure<TCtx>,
@@ -1086,6 +1307,7 @@ async fn run_call<TCtx, TCtxFn, Fut>(
     build_context: impl FnOnce() -> Fut,
     recorder: Option<CallRecorder>,
     refresh_limit: Option<usize>,
+    expected_etag: Option<String>,
 ) -> CallResponse
 where
     Fut: Future<Output = Result<TCtx, ()>>,
@@ -1125,7 +1347,7 @@ where
                 };
                 rec.finish(Some(status.as_u16()), outcome, out_preview, log_err);
             }
-            return CallResponse::Json(resp, Vec::new());
+            return CallResponse::Json(resp, Box::default());
         }
     };
 
@@ -1150,11 +1372,16 @@ where
         None
     };
 
+    let unary_deadline = (kind != ProcedureKind::Subscription)
+        .then(|| effective_timeout.map(|dur| tokio::time::Instant::now() + dur))
+        .flatten();
     let mut pending = None;
     let prepare = async {
-        // ORD-01 step 7 / ORD-03: catch both synchronous and asynchronous factory panics.
-        let ctx = match AssertUnwindSafe(async {
-            let mut ctx = build_context().await?;
+        // ORD-01 step 7 / ORD-03: catch both synchronous and asynchronous factory/freshness panics.
+        let (ctx, pre_scope, pre_rev) = match AssertUnwindSafe(async {
+            let mut ctx = build_context()
+                .await
+                .map_err(|()| Frame::internal("context construction failed"))?;
             if refresh_limit.is_none() {
                 if let Some(install) = &config.response_meta {
                     let (owner, reply) = PendingResponse::new();
@@ -1162,16 +1389,39 @@ where
                     pending = Some(owner);
                 }
             }
-            Ok(ctx)
+            // Pre-read causal revision watermark: capture head BEFORE executing a query resolver
+            // so the stamped revision is guaranteed <= the data snapshot read by the handler.
+            let pre_scope = if procedure.freshness().enabled {
+                procedure.extract_scope(&ctx)
+            } else {
+                None
+            };
+            let pre_rev = if kind == ProcedureKind::Query
+                && procedure.freshness().enabled
+                && !procedure.freshness().unversioned
+            {
+                match (&procedure.freshness().runtime, &pre_scope) {
+                    (Some(rt), Some(scope)) => match &rt.changelog {
+                        Some(cl) => Some(cl.head(scope).await.map_err(|err| {
+                            Frame::internal(format!("freshness changelog head failed: {err}"))
+                        })?),
+                        None => None,
+                    },
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            Ok((ctx, pre_scope, pre_rev))
         })
         .catch_unwind()
         .await
         {
-            Ok(Ok(ctx)) => ctx,
-            Ok(Err(())) => return Err(Frame::internal("context construction failed")),
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(frame)) => return Err(frame),
             Err(payload) => {
                 return Err(Frame::internal(format!(
-                    "context construction panicked: {}",
+                    "context or freshness setup panicked: {}",
                     format_panic(payload.as_ref())
                 )))
             }
@@ -1187,6 +1437,10 @@ where
             )
         };
         drop(raw_json);
+
+        if procedure.freshness().enabled {
+            stream.set_freshness_context(pre_scope, pre_rev);
+        }
 
         if kind == ProcedureKind::Subscription {
             let mut pending = PendingSubscription(None);
@@ -1213,6 +1467,12 @@ where
             biased;
             _ = shutdown.wait_for(|&stopping| stopping) => return unavailable(recorder),
             _ = tokio::time::sleep(config.subscription_setup_timeout) => Err(Frame::timeout()),
+            result = prepare => result,
+        }
+    } else if let Some(deadline) = unary_deadline {
+        tokio::select! {
+            biased;
+            _ = tokio::time::sleep_until(deadline) => Err(Frame::timeout()),
             result = prepare => result,
         }
     } else {
@@ -1250,10 +1510,17 @@ where
 
     let tighter = refresh_limit
         .filter(|&remaining| remaining < effective_response_limit.unwrap_or(usize::MAX));
-    let call = rspc_protocol::Call::new(stream, kind, tighter.or(effective_response_limit))
-        .on_drop_panic(log_drop_panic);
+    let call = rspc_protocol::Call::new_with_etag(
+        stream,
+        kind,
+        tighter.or(effective_response_limit),
+        expected_etag,
+    )
+    .on_drop_panic(log_drop_panic);
     let unary = async move {
-        let frame = call.unary(effective_timeout.map(tokio::time::sleep)).await;
+        let frame = call
+            .unary(unary_deadline.map(tokio::time::sleep_until))
+            .await;
         finish_unary(frame, recorder, tighter.is_some(), pending)
     };
     if let Some(guard) = in_flight_guard {
@@ -1265,7 +1532,7 @@ where
             let _ = tx.send(response);
         });
         rx.await
-            .unwrap_or_else(|_| CallResponse::Json(internal_error_response(), Vec::new()))
+            .unwrap_or_else(|_| CallResponse::Json(internal_error_response(), Box::default()))
     } else {
         let response = unary.await;
         drop(mutation_permit);
@@ -1294,14 +1561,40 @@ fn finish_json(
     pending: Option<PendingResponse>,
 ) -> CallResponse {
     let fields = pending.and_then(|owner| owner.seal(frame.outcome));
-    let hints = std::mem::take(&mut frame.invalidations);
+    let etag_header = (frame.outcome == rspc_protocol::Outcome::Ok)
+        .then(|| frame.fresh.as_ref().map(|f| format!("\"{}\"", f.etag)))
+        .flatten();
+    let scoped_fresh = frame.outcome == rspc_protocol::Outcome::Ok
+        && frame
+            .fresh
+            .as_ref()
+            .and_then(|f| f.scope.as_ref())
+            .is_some();
+    let meta = UnaryMeta {
+        invalidations: std::mem::take(&mut frame.invalidations),
+        fresh: frame.fresh.take(),
+        change: frame.change.take(),
+        unchanged: frame.unchanged,
+        data_json: frame.data_json.take(),
+    };
     let log = frame.log_error.take();
     let mut response = frame_response(frame);
+    if scoped_fresh {
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(JSON_PRIVATE_CACHE_CONTROL),
+        );
+    }
+    if let Some(etag) = etag_header {
+        if let Ok(val) = HeaderValue::from_str(&etag) {
+            response.headers_mut().insert(header::ETAG, val);
+        }
+    }
     if let Some(fields) = fields {
         response.headers_mut().extend(fields);
     }
     record_json_response(recorder, &response, log);
-    CallResponse::Json(response, hints)
+    CallResponse::Json(response, Box::new(meta))
 }
 
 /// Drop the procedure stream, containing any panic from an application `Drop` impl (`ORD-03`).
@@ -1581,6 +1874,7 @@ mod tests {
                 || std::future::ready(Ok((config.ctx_fn)(()))),
                 None,
                 None,
+                None,
             )
             .await;
             let CallResponse::Json(response, _) = response else {
@@ -1629,6 +1923,7 @@ mod tests {
                     }
                     Ok(())
                 },
+                None,
                 None,
                 None,
             );

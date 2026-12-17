@@ -4,6 +4,8 @@ import {
 	type MutationResult,
 	mutationResult,
 	type ProcedureKind,
+	type QueryResult,
+	queryResult,
 	type RspcError,
 	RspcFrameworkError,
 	RspcTransportError,
@@ -19,7 +21,12 @@ type WireResponse = { status: number; envelope: unknown };
 type StreamOptions = SubscriptionOptions<unknown, unknown, unknown>;
 type IpcCall =
 	| {
-			kind: "query" | "mutation";
+			kind: "query";
+			resolve: (value: QueryResult) => void;
+			reject: (reason: unknown) => void;
+	  }
+	| {
+			kind: "mutation";
 			resolve: (value: MutationResult) => void;
 			reject: (reason: unknown) => void;
 	  }
@@ -153,7 +160,13 @@ function dispatch(
 				call.kind === "subscription" && response instanceof RspcTransportError,
 			);
 		}
-		if (call.kind !== "subscription") {
+		if (call.kind === "query") {
+			if (response.type === "done")
+				return fail(new RspcTransportError("unexpected done"));
+			const result = queryResult(response);
+			stop();
+			call.resolve(result);
+		} else if (call.kind === "mutation") {
 			if (response.type === "done")
 				return fail(new RspcTransportError("unexpected done"));
 			const result = mutationResult(response);
@@ -203,10 +216,24 @@ function dispatch(
 	return { unsubscribe: onAbort };
 }
 
-function executeUnary(
+function executeQuery(
 	path: string,
 	input: unknown,
-	kind: "query" | "mutation",
+	opts?: CallOptions,
+): Promise<QueryResult> {
+	const signal = opts?.signal;
+	// CLIENT-07: reject with the caller's abort reason, never an RspcError.
+	if (signal?.aborted) return Promise.reject(abortReason(signal));
+	const unsupported = unsupportedOptions(opts);
+	if (unsupported) return Promise.reject(unsupported);
+	return new Promise((resolve, reject) => {
+		dispatch(path, input, signal, { kind: "query", resolve, reject });
+	});
+}
+
+function executeMutation(
+	path: string,
+	input: unknown,
 	opts?: CallOptions,
 ): Promise<MutationResult> {
 	const signal = opts?.signal;
@@ -215,7 +242,7 @@ function executeUnary(
 	const unsupported = unsupportedOptions(opts);
 	if (unsupported) return Promise.reject(unsupported);
 	return new Promise((resolve, reject) => {
-		dispatch(path, input, signal, { kind, resolve, reject });
+		dispatch(path, input, signal, { kind: "mutation", resolve, reject });
 	});
 }
 
@@ -253,10 +280,19 @@ function executeSubscription(
 export function tauriTransport(): Transport {
 	return {
 		async query(path, input, opts) {
-			return (await executeUnary(path.join("."), input, "query", opts)).data;
+			const res = await executeQuery(path.join("."), input, opts);
+			if (res.unchanged) {
+				throw new RspcTransportError(
+					'rspc unexpected "unchanged" response on non-conditional call',
+				);
+			}
+			return res.data;
+		},
+		queryFresh(path, input, opts) {
+			return executeQuery(path.join("."), input, opts);
 		},
 		mutation(path, input, opts) {
-			return executeUnary(path.join("."), input, "mutation", opts);
+			return executeMutation(path.join("."), input, opts);
 		},
 		subscription(path, input, opts) {
 			return executeSubscription(path.join("."), input, opts);

@@ -204,6 +204,7 @@ const RESERVED_HEADERS: &[&str] = &[
     "expect",
     "host",
     "keep-alive",
+    "last-event-id",
     "origin",
     "referer",
     "rspc-protocol",
@@ -213,6 +214,8 @@ const RESERVED_HEADERS: &[&str] = &[
     "transfer-encoding",
     "upgrade",
     "via",
+    "x-rspc-etag",
+    "x-rspc-trace-id",
 ];
 
 /// Returns `true` if `header` (assumed lowercase) is forbidden for context header because it

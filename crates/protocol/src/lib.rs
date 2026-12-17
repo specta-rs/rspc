@@ -4,10 +4,16 @@
 #![forbid(unsafe_code)]
 
 use rspc_procedure::{
+    freshness::{
+        compute_etag, ChangeEvent, CollectedDeps, FreshnessRuntime, QueryFreshness, Revision,
+        DEFAULT_MAX_TAGS,
+    },
     ConcurrencyLimit, ConcurrencyLimiter, ConcurrencyPermit, DynOutput, Invalidation,
     Invalidations, ProcedureError, ProcedureKind, ProcedurePolicy, ProcedureStream,
+    StreamFreshness,
 };
 use serde::Serialize;
+use serde_json::value::RawValue;
 use std::{
     future::{poll_fn, Future},
     io::Write,
@@ -61,11 +67,29 @@ pub struct Frame {
     pub json: String,
     /// Local copies for optional post-write work. Empty on every failure.
     pub invalidations: Vec<Invalidation>,
+    /// Freshness metadata emitted for a confirmed query success.
+    pub fresh: Option<QueryFreshness>,
+    /// Change metadata emitted for a confirmed mutation success.
+    pub change: Option<ChangeEvent>,
+    /// True when a conditional query matched the client's ETag (`unchanged: true`).
+    pub unchanged: bool,
+    /// Raw serialized `data` JSON for freshness-enabled queries (used for cursor-chained infinite SFM).
+    pub data_json: Option<String>,
+    /// Pending async mutation deps to record into a [`rspc_procedure::ChangeLog`] if present.
+    pub pending_change: Option<Box<PendingChange>>,
     /// Private diagnostic. Never include this in a response.
     pub log_error: Option<String>,
     /// The bounded encoder stopped at its byte limit. A driver may have supplied
     /// a tighter optional budget than the actual procedure limit.
     pub limit_exceeded: bool,
+}
+
+/// Mutation freshness dependencies awaiting async recording into a [`rspc_procedure::freshness::ChangeLog`].
+#[derive(Debug, Clone)]
+pub struct PendingChange {
+    pub runtime: FreshnessRuntime,
+    pub scope: String,
+    pub deps: CollectedDeps,
 }
 
 impl Frame {
@@ -74,9 +98,51 @@ impl Frame {
             outcome,
             json: json.into(),
             invalidations: Vec::new(),
+            fresh: None,
+            change: None,
+            unchanged: false,
+            data_json: None,
+            pending_change: None,
             log_error: None,
             limit_exceeded: false,
         }
+    }
+
+    /// Splice a recorded [`ChangeEvent`] into a confirmed `Ok` mutation frame, enforcing the
+    /// configured serialized response byte limit (`PROTOCOL.md` LIM-02).
+    pub fn attach_change(&mut self, change: ChangeEvent, limit: Option<usize>) {
+        if self.outcome != Outcome::Ok || change.is_empty() {
+            return;
+        }
+        let encoded = match serde_json::to_string(&change) {
+            Ok(encoded) => encoded,
+            Err(err) => {
+                *self = Self::internal(format!("failed to serialize change event: {err}"));
+                return;
+            }
+        };
+        if let Some(max) = limit {
+            let new_len = self
+                .json
+                .len()
+                .saturating_add(r#","change":"#.len())
+                .saturating_add(encoded.len());
+            if new_len > max {
+                let mut frame = Self::internal(format!(
+                    "failed to serialize procedure output: serialized payload exceeded limit of {max} bytes"
+                ));
+                frame.limit_exceeded = true;
+                *self = frame;
+                return;
+            }
+        }
+        if self.json.ends_with('}') {
+            self.json.pop();
+            self.json.push_str(r#","change":"#);
+            self.json.push_str(&encoded);
+            self.json.push('}');
+        }
+        self.change = Some(change);
     }
 
     pub fn internal(reason: impl Into<String>) -> Self {
@@ -86,19 +152,22 @@ impl Frame {
         }
     }
 
-    fn encode(outcome: Outcome, label: &str, value: &impl Serialize, limit: Option<usize>) -> Self {
+    fn encode_json(
+        label: &str,
+        value: &impl Serialize,
+        limit: Option<usize>,
+    ) -> Result<String, Box<Frame>> {
         let limit = limit.unwrap_or(usize::MAX);
         let mut writer = BoundedWriter {
             buf: Vec::with_capacity(limit.min(128)),
             limit,
             exceeded: false,
         };
-        let result = catch_unwind(AssertUnwindSafe(|| {
+        let reason = match catch_unwind(AssertUnwindSafe(|| {
             serde_json::to_writer(&mut writer, value)
-        }));
-        let reason = match result {
+        })) {
             Ok(Ok(())) => match String::from_utf8(writer.buf) {
-                Ok(json) => return Self::new(outcome, json),
+                Ok(json) => return Ok(json),
                 Err(err) => format!("serialized JSON was not UTF-8: {err}"),
             },
             Ok(Err(_)) if writer.exceeded => {
@@ -109,7 +178,14 @@ impl Frame {
         };
         let mut frame = Self::internal(format!("failed to serialize {label}: {reason}"));
         frame.limit_exceeded = writer.exceeded;
-        frame
+        Err(Box::new(frame))
+    }
+
+    fn encode(outcome: Outcome, label: &str, value: &impl Serialize, limit: Option<usize>) -> Self {
+        match Self::encode_json(label, value, limit) {
+            Ok(json) => Self::new(outcome, json),
+            Err(frame) => *frame,
+        }
     }
 
     pub fn timeout() -> Self {
@@ -173,21 +249,176 @@ impl Frame {
         Self::encode(outcome, label, &envelope, limit)
     }
 
-    fn success(out: DynOutput<'_>, invalidations: Vec<Invalidation>, limit: Option<usize>) -> Self {
+    fn encode_data(out: DynOutput<'_>, limit: Option<usize>) -> Result<String, Box<Frame>> {
         let Some(data) = out.as_serialize() else {
-            return Self::internal("procedure yielded non-serializable output");
+            return Err(Box::new(Self::internal(
+                "procedure yielded non-serializable output",
+            )));
         };
-        let envelope = OkEnvelope {
-            kind: "ok",
-            data,
-            invalidations: &invalidations,
-        };
-        let mut frame = Self::encode(Outcome::Ok, "procedure output", &envelope, limit);
-        if frame.outcome == Outcome::Ok {
-            frame.invalidations = invalidations;
-        }
-        frame
+        Self::encode_json("procedure output", &data, limit)
     }
+
+    fn success(
+        out: DynOutput<'_>,
+        invalidations: Vec<Invalidation>,
+        freshness_ctx: Option<UnaryFreshness>,
+        limit: Option<usize>,
+    ) -> Self {
+        let Some(fctx) = freshness_ctx else {
+            let Some(data) = out.as_serialize() else {
+                return Self::internal("procedure yielded non-serializable output");
+            };
+            let envelope = OkEnvelope {
+                kind: "ok",
+                data,
+                invalidations: &invalidations,
+                fresh: None,
+                change: None,
+            };
+            let mut frame = Self::encode(Outcome::Ok, "procedure output", &envelope, limit);
+            if frame.outcome == Outcome::Ok {
+                frame.invalidations = invalidations;
+            }
+            return frame;
+        };
+
+        let data_json = match Self::encode_data(out, limit) {
+            Ok(s) => s,
+            Err(frame) => return *frame,
+        };
+        let max_tags = fctx
+            .stream
+            .runtime
+            .as_ref()
+            .map_or(DEFAULT_MAX_TAGS, |r| r.max_tags);
+        let collected = fctx.stream.deps.finalize(max_tags);
+        let scope = fctx.stream.scope;
+
+        match fctx.kind {
+            ProcedureKind::Query => {
+                let etag = compute_etag(data_json.as_bytes());
+                let unversioned = fctx.stream.unversioned || collected.unversioned;
+                let max_age = fctx
+                    .stream
+                    .max_age
+                    .into_iter()
+                    .chain(collected.max_age)
+                    .min();
+                let fresh = QueryFreshness {
+                    scope,
+                    rev: (!unversioned).then_some(fctx.stream.rev).flatten(),
+                    tags: collected.reads,
+                    etag: etag.clone(),
+                    max_age_ms: max_age.map(|d| d.as_millis().min(u64::MAX as u128) as u64),
+                };
+                if fctx.expected_etag.as_deref() == Some(etag.as_str()) {
+                    let envelope = UnchangedEnvelope {
+                        kind: "ok",
+                        unchanged: true,
+                        fresh: &fresh,
+                    };
+                    let mut frame = Self::encode(Outcome::Ok, "procedure output", &envelope, limit);
+                    if frame.outcome == Outcome::Ok {
+                        frame.fresh = Some(fresh);
+                        frame.unchanged = true;
+                        frame.data_json = Some(data_json);
+                    }
+                    return frame;
+                }
+                let Ok(raw_data) = RawValue::from_string(data_json.clone()) else {
+                    return Self::internal("serialized query output was not valid JSON");
+                };
+                let envelope = OkEnvelope {
+                    kind: "ok",
+                    data: raw_data,
+                    invalidations: &invalidations,
+                    fresh: Some(&fresh),
+                    change: None,
+                };
+                let mut frame = Self::encode(Outcome::Ok, "procedure output", &envelope, limit);
+                if frame.outcome == Outcome::Ok {
+                    frame.fresh = Some(fresh);
+                    frame.data_json = Some(data_json);
+                }
+                frame
+            }
+            ProcedureKind::Mutation => {
+                let has_writes = !collected.writes.is_empty() || !collected.evicts.is_empty();
+                let has_changelog = fctx
+                    .stream
+                    .runtime
+                    .as_ref()
+                    .and_then(|r| r.changelog.as_ref())
+                    .is_some();
+
+                let (inline_change, pending_change) = if has_writes {
+                    if let (true, Some(runtime), Some(scope_str)) =
+                        (has_changelog, fctx.stream.runtime.clone(), scope.clone())
+                    {
+                        (
+                            None,
+                            Some(Box::new(PendingChange {
+                                runtime,
+                                scope: scope_str,
+                                deps: collected,
+                            })),
+                        )
+                    } else {
+                        (
+                            Some(ChangeEvent {
+                                scope,
+                                from: None,
+                                rev: None,
+                                tags: collected.writes,
+                                evict: collected.evicts,
+                            }),
+                            None,
+                        )
+                    }
+                } else {
+                    (None, None)
+                };
+
+                let Ok(raw_data) = RawValue::from_string(data_json) else {
+                    return Self::internal("serialized mutation output was not valid JSON");
+                };
+                let envelope = OkEnvelope {
+                    kind: "ok",
+                    data: raw_data,
+                    invalidations: &invalidations,
+                    fresh: None,
+                    change: inline_change.as_ref(),
+                };
+                let mut frame = Self::encode(Outcome::Ok, "procedure output", &envelope, limit);
+                if frame.outcome == Outcome::Ok {
+                    frame.invalidations = invalidations;
+                    frame.change = inline_change;
+                    frame.pending_change = pending_change;
+                }
+                frame
+            }
+            ProcedureKind::Subscription => {
+                let Ok(raw_data) = RawValue::from_string(data_json) else {
+                    return Self::internal("serialized subscription item was not valid JSON");
+                };
+                let envelope = OkEnvelope {
+                    kind: "ok",
+                    data: raw_data,
+                    invalidations: &[],
+                    fresh: None,
+                    change: None,
+                };
+                Self::encode(Outcome::Ok, "procedure output", &envelope, limit)
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct UnaryFreshness {
+    kind: ProcedureKind,
+    stream: StreamFreshness,
+    expected_etag: Option<String>,
 }
 
 /// One successful unary value is tentative until the producer ends.
@@ -200,8 +431,8 @@ pub struct Encoder {
 
 #[derive(Debug)]
 enum State {
-    Unary(Option<Invalidations>),
-    Confirm(Frame),
+    Unary(Option<Invalidations>, Option<Box<UnaryFreshness>>),
+    Confirm(Box<Frame>),
     Streaming,
     Finished,
 }
@@ -209,7 +440,27 @@ enum State {
 impl Encoder {
     pub fn unary(limit: Option<usize>, hints: Option<Invalidations>) -> Self {
         Self {
-            state: State::Unary(hints),
+            state: State::Unary(hints, None),
+            limit,
+        }
+    }
+
+    pub fn unary_with_freshness(
+        limit: Option<usize>,
+        hints: Option<Invalidations>,
+        kind: ProcedureKind,
+        freshness: Option<StreamFreshness>,
+        expected_etag: Option<String>,
+    ) -> Self {
+        let fctx = freshness.map(|stream| {
+            Box::new(UnaryFreshness {
+                kind,
+                stream,
+                expected_etag,
+            })
+        });
+        Self {
+            state: State::Unary(hints, fctx),
             limit,
         }
     }
@@ -241,27 +492,31 @@ impl Encoder {
         let state = std::mem::replace(&mut self.state, State::Finished);
         Some(match (state, item) {
             (State::Finished, _) => return None,
-            (State::Confirm(frame), None) => frame,
+            (State::Confirm(frame), None) => *frame,
             (State::Confirm(_), Some(_)) => {
                 Frame::internal("query or mutation yielded more than one item")
             }
-            (State::Unary(_), None) => Frame::internal("query or mutation yielded zero items"),
+            (State::Unary(_, _), None) => Frame::internal("query or mutation yielded zero items"),
             (State::Streaming, None) => Frame::new(Outcome::Done, r#"{"type":"done"}"#),
             (State::Streaming, Some(Err(e @ ProcedureError::Deserialize(_)))) => {
                 Frame::internal(format_procedure_error(&e))
             }
             (_, Some(Err(err))) => Frame::error(err, self.limit),
-            (State::Unary(hints), Some(Ok(out))) => {
-                let frame =
-                    Frame::success(out, hints.map(|h| h.take()).unwrap_or_default(), self.limit);
+            (State::Unary(hints, freshness), Some(Ok(out))) => {
+                let frame = Frame::success(
+                    out,
+                    hints.map(|h| h.take()).unwrap_or_default(),
+                    freshness.map(|f| *f),
+                    self.limit,
+                );
                 if frame.outcome == Outcome::Ok {
-                    self.state = State::Confirm(frame);
+                    self.state = State::Confirm(Box::new(frame));
                     return None;
                 }
                 frame
             }
             (State::Streaming, Some(Ok(out))) => {
-                let frame = Frame::success(out, Vec::new(), self.limit);
+                let frame = Frame::success(out, Vec::new(), None, self.limit);
                 if frame.outcome == Outcome::Ok {
                     self.state = State::Streaming;
                 }
@@ -279,11 +534,29 @@ pub struct Call {
 }
 
 impl Call {
-    pub fn new(mut stream: ProcedureStream, kind: ProcedureKind, limit: Option<usize>) -> Self {
+    pub fn new(stream: ProcedureStream, kind: ProcedureKind, limit: Option<usize>) -> Self {
+        Self::new_with_etag(stream, kind, limit, None)
+    }
+
+    pub fn new_with_etag(
+        mut stream: ProcedureStream,
+        kind: ProcedureKind,
+        limit: Option<usize>,
+        expected_etag: Option<String>,
+    ) -> Self {
+        let freshness = stream.take_freshness();
         let encoder = match kind {
             ProcedureKind::Subscription => Encoder::subscription(limit),
-            ProcedureKind::Mutation => Encoder::unary(limit, stream.take_invalidations()),
-            ProcedureKind::Query => Encoder::unary(limit, None),
+            ProcedureKind::Mutation => Encoder::unary_with_freshness(
+                limit,
+                stream.take_invalidations(),
+                kind,
+                freshness,
+                None,
+            ),
+            ProcedureKind::Query => {
+                Encoder::unary_with_freshness(limit, None, kind, freshness, expected_etag)
+            }
         };
         Self {
             stream: Some(stream),
@@ -325,22 +598,79 @@ impl Call {
         }
     }
 
-    /// The driver constructs the timer. A single deadline covers both unary polls.
+    /// The driver constructs the timer. A single deadline covers both unary polls and any
+    /// freshness changelog recording.
     pub async fn unary(mut self, deadline: Option<impl Future<Output = ()>>) -> Frame {
-        let mut result = pin!(self.next_frame());
+        async fn race_deadline<T, D: Future<Output = ()>>(
+            fut: impl Future<Output = T>,
+            mut deadline: std::pin::Pin<&mut Option<D>>,
+        ) -> Option<T> {
+            let mut fut = pin!(fut);
+            poll_fn(|cx| {
+                if let Poll::Ready(val) = fut.as_mut().poll(cx) {
+                    return Poll::Ready(Some(val));
+                }
+                match deadline.as_mut().as_pin_mut() {
+                    Some(timer) => timer.poll(cx).map(|()| None),
+                    None => Poll::Pending,
+                }
+            })
+            .await
+        }
+
         let mut deadline = pin!(deadline);
-        poll_fn(|cx| {
-            if let Poll::Ready(frame) = result.as_mut().poll(cx) {
-                return Poll::Ready(
-                    frame.unwrap_or_else(|| Frame::internal("missing unary result")),
-                );
+        let Some(frame) = race_deadline(self.next_frame(), deadline.as_mut()).await else {
+            return Frame::timeout();
+        };
+        let mut frame = frame.unwrap_or_else(|| Frame::internal("missing unary result"));
+        if let Some(pending) = frame.pending_change.take() {
+            if let Some(changelog) = pending.runtime.changelog {
+                // Pre-check projected LIM-02 response size BEFORE advancing the changelog so a
+                // response-limit failure never advances scope revisions or notifies subscribers.
+                if let Some(max) = self.encoder.limit {
+                    let est_from = changelog
+                        .head_sync_hint(&pending.scope)
+                        .unwrap_or_else(|| "0000000000000000:0".to_owned());
+                    let est_rev = Revision::parse(&est_from)
+                        .map(|r| Revision::format(&r.epoch, r.seq.saturating_add(1)))
+                        .unwrap_or_else(|| est_from.clone());
+                    let est_event = ChangeEvent {
+                        scope: Some(pending.scope.clone()),
+                        from: Some(est_from),
+                        rev: Some(est_rev),
+                        tags: pending.deps.writes.clone(),
+                        evict: pending.deps.evicts.clone(),
+                    };
+                    if let Ok(est_json) = serde_json::to_string(&est_event) {
+                        let projected = frame
+                            .json
+                            .len()
+                            .saturating_add(r#","change":"#.len())
+                            .saturating_add(est_json.len());
+                        if projected > max {
+                            let mut err_frame = Frame::internal(format!(
+                                "failed to serialize procedure output: serialized payload exceeded limit of {max} bytes"
+                            ));
+                            err_frame.limit_exceeded = true;
+                            return err_frame;
+                        }
+                    }
+                }
+                let record =
+                    changelog.record(&pending.scope, pending.deps.writes, pending.deps.evicts);
+                match race_deadline(record, deadline.as_mut()).await {
+                    Some(Ok(Some(event))) => frame.attach_change(event, self.encoder.limit),
+                    Some(Ok(None)) => {}
+                    Some(Err(err)) => {
+                        return Frame::internal(format!(
+                            "freshness changelog record failed: {err}"
+                        ));
+                    }
+                    None => return Frame::timeout(),
+                }
             }
-            match deadline.as_mut().as_pin_mut() {
-                Some(timer) => timer.poll(cx).map(|()| Frame::timeout()),
-                None => Poll::Pending,
-            }
-        })
-        .await
+        }
+        frame
     }
 
     fn close(&mut self) {
@@ -373,6 +703,18 @@ struct OkEnvelope<'a, T: Serialize> {
     data: T,
     #[serde(skip_serializing_if = "<[Invalidation]>::is_empty")]
     invalidations: &'a [Invalidation],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fresh: Option<&'a QueryFreshness>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    change: Option<&'a ChangeEvent>,
+}
+
+#[derive(Serialize)]
+struct UnchangedEnvelope<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    unchanged: bool,
+    fresh: &'a QueryFreshness,
 }
 
 #[derive(Serialize)]

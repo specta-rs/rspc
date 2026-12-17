@@ -14,9 +14,16 @@ import {
 	experimental_streamedQuery,
 	hashKey,
 	type MutationFunctionContext,
+	type QueryClient,
 	type QueryFunctionContext,
 } from "@tanstack/query-core";
-import { executeMutation, markQuery } from "./invalidation";
+import {
+	type AttachChangeFeedOptions,
+	connectRuntimeChangeFeed,
+	executeFreshQuery,
+	executeMutation,
+	markQuery,
+} from "./invalidation";
 import {
 	buildInfiniteQueryKey,
 	buildMutationKey,
@@ -33,10 +40,46 @@ import type {
 	TanstackQueryUtils,
 } from "./types";
 
+export type { AttachChangeFeedOptions } from "./invalidation";
 export * from "./keys";
 export * from "./types";
 
 const DEFAULT_BASE_KEY: readonly unknown[] = ["rspc"];
+const UTILS_BASE_KEY = Symbol.for("@rspc/tanstack-query.baseKey");
+
+function unwrapUtils<P extends Procedures, B = unknown>(
+	utils: TanstackQueryUtils<P, B>,
+	callerName: string,
+) {
+	const raw = utils as unknown as {
+		[UTILS_CLIENT]?: object;
+		[UTILS_BASE_KEY]?: readonly unknown[];
+	};
+	const root = raw[UTILS_CLIENT];
+	if (!root) {
+		throw new TypeError(
+			`${callerName} expects a utils proxy created by createTanstackQueryUtils()`,
+		);
+	}
+	return {
+		runtime: clientRuntime(root),
+		baseKey: raw[UTILS_BASE_KEY] ?? DEFAULT_BASE_KEY,
+	};
+}
+
+/**
+ * Attach a scoped live SSE freshness change feed (conventionally `GET {url}/_changes`) to a
+ * TanStack `QueryClient`, automatically applying cross-tab/cross-client invalidations,
+ * `evict` cache removals, early SSE echo deduplication, and `resync` on server restart/gaps.
+ */
+export function attachChangeFeed<P extends Procedures, B = unknown>(
+	queryClient: QueryClient,
+	utils: TanstackQueryUtils<P, B>,
+	options?: AttachChangeFeedOptions,
+) {
+	const { runtime, baseKey } = unwrapUtils(utils, "attachChangeFeed");
+	return connectRuntimeChangeFeed(queryClient, runtime, baseKey, options);
+}
 
 const METHOD_NAMES = [
 	"pathKey",
@@ -133,14 +176,15 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
 ): TanstackQueryUtils<P, B> {
 	const runtime = clientRuntime(client);
 	const policy = options?.singleFlight;
-	const { maxReads, maxCandidates, timeoutMs } =
+	const { maxReads, maxCandidates, timeoutMs, maxInfinitePages } =
 		typeof policy === "object" ? policy : {};
-	const limits = { maxReads, maxCandidates, timeoutMs };
+	const limits = { maxReads, maxCandidates, timeoutMs, maxInfinitePages };
 	const enabled =
 		policy === true ||
 		maxReads !== undefined ||
 		maxCandidates !== undefined ||
-		timeoutMs !== undefined;
+		timeoutMs !== undefined ||
+		maxInfinitePages !== undefined;
 	const manifest =
 		enabled && singleFlightEnabled(limits) ? runtime.singleFlight : undefined;
 	const includes = (
@@ -151,6 +195,12 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
 			(parts) =>
 				parts.length === path.length &&
 				parts.every((part, i) => part === path[i]),
+		);
+	const freshnessQueryOf = (path: readonly string[]) =>
+		runtime.freshness?.queries.find(
+			(q) =>
+				q.path.length === path.length &&
+				q.path.every((part, i) => part === path[i]),
 		);
 	const baseKey = [...(options?.baseKey ?? DEFAULT_BASE_KEY)];
 
@@ -228,12 +278,23 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
 			return snapshotInput(runtime.encodeInput(path, build(param)));
 		}
 
+		const freshnessMeta = freshnessQueryOf(path);
 		const refresh =
-			kind === "query" &&
+			(kind === "query" ||
+				(kind === "infinite" && freshnessMeta?.paginated === true)) &&
 			singleFlight !== false &&
 			includes(manifest?.queries, path) &&
 			!hasOverrides(call);
-		return { queryKey, request, call, inputFor, rest, refresh };
+		return {
+			queryKey,
+			request,
+			call,
+			inputFor,
+			rest,
+			refresh,
+			initial,
+			freshnessMeta,
+		};
 	}
 
 	function mutationKey(
@@ -261,6 +322,7 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
 				if (typeof key !== "string") {
 					if (key === Symbol.toStringTag) return "rspcTanstackQueryUtils";
 					if (key === UTILS_CLIENT) return runtime.root;
+					if (key === UTILS_BASE_KEY) return baseKey;
 					return undefined;
 				}
 				if (key === "then" || key === "toJSON") {
@@ -345,13 +407,35 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
 						`infiniteQueryOptions at "${path.join(".")}" requires an options object`,
 					);
 				}
-				const { queryKey, request, call, inputFor, rest, refresh } =
-					prepareRead(path, infinite ? "infinite" : "query", opts);
-				const queryFn = async ({ signal, pageParam }: QueryFunctionContext) => {
+				const {
+					queryKey,
+					request,
+					call,
+					inputFor,
+					rest,
+					refresh,
+					initial,
+					freshnessMeta,
+				} = prepareRead(path, infinite ? "infinite" : "query", opts);
+				const queryFn = async ({
+					client: qClient,
+					signal,
+					pageParam,
+				}: QueryFunctionContext) => {
 					try {
-						return await runtime.query(request.path, inputFor(pageParam), {
-							...call,
+						return await executeFreshQuery({
+							client: qClient,
+							runtime,
+							baseKey,
+							path: request.path,
+							queryKey,
+							input: inputFor(pageParam),
+							call,
 							signal,
+							infinite,
+							pageParam,
+							initialPageParam: initial,
+							inputFor: infinite ? inputFor : undefined,
 						});
 					} catch (cause) {
 						adapterError(cause, signal);
@@ -363,8 +447,24 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
 						queryHash: hashKey(queryKey),
 						context: call.context,
 						request,
+						infinite,
+						initialPageParam: initial,
+						inputFor: infinite ? inputFor : undefined,
+						getNextPageParam:
+							typeof rest.getNextPageParam === "function"
+								? (rest.getNextPageParam as (
+										lastPage: unknown,
+										allPages: unknown[],
+										lastPageParam: unknown,
+										allPageParams: unknown[],
+									) => unknown)
+								: undefined,
 					});
-				return { ...rest, queryKey, queryFn };
+				const staleTimeDefault =
+					rest.staleTime === undefined && freshnessMeta?.maxAgeMs !== undefined
+						? { staleTime: freshnessMeta.maxAgeMs }
+						: {};
+				return { ...staleTimeDefault, ...rest, queryKey, queryFn };
 			}
 
 			case "mutationKey":

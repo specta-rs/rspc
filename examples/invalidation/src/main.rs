@@ -1,19 +1,63 @@
 use std::{sync::Arc, time::Duration};
 
-use rspc::{mutation, Invalidator, Router};
-use rspc_axum::{Endpoint, SingleFlight};
+use axum::{
+    http::{HeaderMap, StatusCode},
+    response::IntoResponse,
+    routing::get,
+    Router as AxumRouter,
+};
+use rspc::{
+    freshness::{ChangeLog, InMemoryChangeLog},
+    mutation, query, Deps, Freshness, Router, Tag,
+};
+use rspc_axum::{ChangeCursor, ChangeFeed, Endpoint, SingleFlight};
+use serde::{Deserialize, Serialize};
+use specta::Type;
 use tokio::{net::TcpListener, sync::RwLock};
 
-#[derive(Clone, serde::Serialize, specta::Type)]
+#[derive(Tag)]
+enum TodoTag {
+    #[tag(all)]
+    All,
+    Id(u32),
+    Bucket(bool),
+}
+
+#[derive(Tag)]
+enum AppTag {
+    Todos(TodoTag),
+    Notice,
+}
+
+#[derive(Clone, Serialize, Deserialize, Type)]
 struct Todo {
     id: u32,
     done: bool,
 }
 
-type Todos = Arc<RwLock<Vec<Todo>>>;
+#[derive(Clone, Serialize, Deserialize, Type)]
+struct ListInput {
+    done: bool,
+    cursor: Option<u32>,
+    limit: u32,
+}
 
-async fn get(todos: Todos, id: u32) -> Result<Todo, String> {
-    todos
+#[derive(Clone, Serialize, Deserialize, Type)]
+struct TodoPage {
+    items: Vec<Todo>,
+    next_cursor: Option<u32>,
+}
+
+#[derive(Clone)]
+struct Ctx {
+    tenant: String,
+    todos: Arc<RwLock<Vec<Todo>>>,
+    notice: Arc<RwLock<Option<String>>>,
+}
+
+async fn get_todo(ctx: Ctx, id: u32, deps: Deps) -> Result<Todo, String> {
+    deps.read(AppTag::Todos(TodoTag::Id(id)));
+    ctx.todos
         .read()
         .await
         .iter()
@@ -22,36 +66,108 @@ async fn get(todos: Todos, id: u32) -> Result<Todo, String> {
         .ok_or_else(|| "Unknown todo".into())
 }
 
-async fn list(todos: Todos, done: bool) -> Result<Vec<Todo>, String> {
-    Ok(todos
+async fn list(ctx: Ctx, input: ListInput, deps: Deps) -> Result<TodoPage, String> {
+    deps.read(AppTag::Todos(TodoTag::Bucket(input.done)));
+    let filtered: Vec<Todo> = ctx
+        .todos
         .read()
         .await
         .iter()
-        .filter(|t| t.done == done)
+        .filter(|t| t.done == input.done)
         .cloned()
-        .collect())
+        .collect();
+    let start = input.cursor.unwrap_or(0) as usize;
+    let limit = (input.limit as usize).max(1);
+    let end = (start + limit).min(filtered.len());
+    let items = if start < filtered.len() {
+        filtered[start..end].to_vec()
+    } else {
+        Vec::new()
+    };
+    let next_cursor = (end < filtered.len()).then_some(end as u32);
+    Ok(TodoPage { items, next_cursor })
 }
 
-async fn complete(todos: Todos, id: u32, changes: Invalidator) -> Result<(), String> {
-    let mut todos = todos.write().await;
+async fn count(ctx: Ctx) -> Result<u32, String> {
+    Ok(ctx.todos.read().await.len() as u32)
+}
+
+async fn get_notice(ctx: Ctx) -> Result<String, String> {
+    ctx.notice
+        .read()
+        .await
+        .clone()
+        .ok_or_else(|| "Notice deleted".into())
+}
+
+async fn complete(ctx: Ctx, id: u32, deps: Deps) -> Result<Todo, String> {
+    let mut todos = ctx.todos.write().await;
     let todo = todos
         .iter_mut()
         .find(|t| t.id == id)
         .ok_or("Unknown todo")?;
-    // Only this detail changed, but the todo moved between both lists.
-    changes.invalidate(get, id).map_err(|e| e.to_string())?;
     todo.done = true;
+    deps.write_all([
+        AppTag::Todos(TodoTag::Id(id)),
+        AppTag::Todos(TodoTag::Bucket(false)),
+        AppTag::Todos(TodoTag::Bucket(true)),
+    ]);
+    Ok(todo.clone())
+}
+
+async fn create(ctx: Ctx) -> Result<Todo, String> {
+    let mut todos = ctx.todos.write().await;
+    let next_id = todos.iter().map(|t| t.id).max().unwrap_or(0) + 1;
+    let todo = Todo {
+        id: next_id,
+        done: false,
+    };
+    todos.push(todo.clone());
+    Ok(todo)
+}
+
+async fn delete_notice(ctx: Ctx) -> Result<(), String> {
+    *ctx.notice.write().await = None;
     Ok(())
 }
 
 #[tokio::main]
 async fn main() {
-    let router = Router::new()
+    let changelog = Arc::new(InMemoryChangeLog::new());
+
+    let todos_router = Router::<Ctx>::new()
         .single_flight(true)
-        .query("get", get)
-        .query("list", list)
-        .procedure("complete", mutation(complete).invalidates_all(list));
-    let (procedures, types) = Router::new().nest("todos", router).build().unwrap();
+        .query("get", get_todo)
+        .procedure(
+            "list",
+            query(list).next_page(|input: &ListInput, page: &TodoPage| {
+                page.next_cursor.map(|cursor| ListInput {
+                    cursor: Some(cursor),
+                    ..input.clone()
+                })
+            }),
+        )
+        .procedure("count", query(count).reads([AppTag::Todos(TodoTag::All)]))
+        .procedure("notice", query(get_notice).reads([AppTag::Notice]))
+        .mutation("complete", complete)
+        .procedure(
+            "create",
+            mutation(create).writes([AppTag::Todos(TodoTag::Bucket(false))]),
+        )
+        .procedure(
+            "deleteNotice",
+            mutation(delete_notice).evicts([AppTag::Notice]),
+        );
+
+    let (procedures, types) = Router::<Ctx>::new()
+        .freshness(
+            Freshness::with_changelog(Arc::clone(&changelog) as Arc<dyn ChangeLog>)
+                .scope(|ctx: &Ctx| Some(format!("tenant:{}", ctx.tenant))),
+        )
+        .nest("todos", todos_router)
+        .build()
+        .unwrap();
+
     rspc::Typescript::default()
         .export_to(concat!(env!("CARGO_MANIFEST_DIR"), "/bindings.ts"), &types)
         .unwrap();
@@ -59,14 +175,51 @@ async fn main() {
     let todos = Arc::new(RwLock::new(vec![
         Todo { id: 1, done: false },
         Todo { id: 2, done: false },
+        Todo { id: 3, done: false },
+        Todo { id: 4, done: false },
     ]));
-    let app = Endpoint::new(procedures, move |()| todos.clone())
-        .single_flight(
-            SingleFlight::new()
-                .max_reads(2)
-                .timeout(Duration::from_millis(250)),
-        )
-        .mount("/rspc");
+    let notice = Arc::new(RwLock::new(Some("maintenance-at-midnight".to_owned())));
+
+    let (rpc, shutdown) = Endpoint::new(procedures, move |headers: HeaderMap| {
+        let tenant = headers
+            .get("x-tenant")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("acme")
+            .to_owned();
+        Ctx {
+            tenant,
+            todos: Arc::clone(&todos),
+            notice: Arc::clone(&notice),
+        }
+    })
+    .single_flight(
+        SingleFlight::new()
+            .max_reads(8)
+            .max_infinite_pages(5)
+            .timeout(Duration::from_millis(500)),
+    )
+    .mount_with_shutdown("/rspc");
+
+    // Application owns the `/rspc/_changes` route and decides access/scoping via Axum.
+    let feed =
+        ChangeFeed::new(Arc::clone(&changelog) as Arc<dyn ChangeLog>).with_shutdown(shutdown);
+    let app = AxumRouter::new().merge(rpc).route(
+        "/rspc/_changes",
+        get(move |headers: HeaderMap, cursor: ChangeCursor| {
+            let feed = feed.clone();
+            async move {
+                let Some(tenant) = headers
+                    .get("x-tenant")
+                    .and_then(|v| v.to_str().ok())
+                    .filter(|t| *t == "acme")
+                else {
+                    return StatusCode::FORBIDDEN.into_response();
+                };
+                feed.stream(format!("tenant:{tenant}"), cursor).await
+            }
+        }),
+    );
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     println!("http://{}/rspc", listener.local_addr().unwrap());
     axum::serve(listener, app).await.unwrap();

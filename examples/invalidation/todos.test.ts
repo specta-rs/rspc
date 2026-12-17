@@ -1,110 +1,213 @@
 import { createClient, httpTransport } from "@rspc/client";
-import { createTanstackQueryUtils } from "@rspc/tanstack-query";
 import {
+	attachChangeFeed,
+	createTanstackQueryUtils,
+} from "@rspc/tanstack-query";
+import {
+	InfiniteQueryObserver,
 	MutationObserver,
 	QueryClient,
 	QueryObserver,
 } from "@tanstack/query-core";
 import { expect, it } from "vitest";
 import { setupRustServer } from "../../packages/client/test/rust-server";
-import { rpc, type Procedures } from "./bindings";
+import { type Procedures, rpc } from "./bindings";
 
 let url: string;
 setupRustServer({
 	packageName: "example-invalidation",
 	target: "--bin",
 	binary: "example-invalidation",
-	timeoutMs: 10_000,
+	timeoutMs: 15_000,
 	onReady: (address) => {
 		url = address;
 	},
 });
 
-it("completing a todo refreshes its detail and invalidates both lists", async () => {
-	const requests: string[] = [];
-	const client = createClient<Procedures>({
+async function waitFor(check: () => boolean, timeoutMs = 2_000) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (check()) return;
+		await new Promise((r) => setTimeout(r, 15));
+	}
+	throw new Error("timed out waiting for condition");
+}
+
+it("runs end-to-end freshness: enum tags, 1-RTT infinite SFM, ETag zero-rerender, app-mounted SSE /_changes, and evict", async () => {
+	const requestsA: string[] = [];
+	const clientA = createClient<Procedures>({
 		...rpc,
 		transport: httpTransport({
 			url,
+			headers: { "x-tenant": "acme" },
 			fetch: async (target, init) => {
-				requests.push(`${init?.method} ${target}`);
+				requestsA.push(`${init?.method} ${target}`);
 				return fetch(target, init);
 			},
 		}),
 	});
-	const { todos } = createTanstackQueryUtils(client, {
-		singleFlight: { maxCandidates: 8, maxReads: 1, timeoutMs: 150 },
+	const clientB = createClient<Procedures>({
+		...rpc,
+		transport: httpTransport({
+			url,
+			headers: { "x-tenant": "acme" },
+		}),
 	});
-	// Data stays fresh until the server invalidates it.
-	const cache = new QueryClient({
+
+	const utilsA = createTanstackQueryUtils(clientA, {
+		singleFlight: {
+			maxCandidates: 8,
+			maxReads: 8,
+			maxInfinitePages: 5,
+			timeoutMs: 400,
+		},
+	});
+	const utilsB = createTanstackQueryUtils(clientB, { singleFlight: true });
+
+	const cacheA = new QueryClient({
 		defaultOptions: { queries: { staleTime: Infinity } },
 	});
-	const first = todos.get.queryOptions({ input: 1 });
-	const second = todos.get.queryOptions({ input: 2 });
-	const open = todos.list.queryOptions({ input: false });
-	const done = todos.list.queryOptions({ input: true });
+	const cacheB = new QueryClient({
+		defaultOptions: { queries: { staleTime: Infinity, retry: false } },
+	});
 
-	await cache.fetchQuery(first);
-	await cache.fetchQuery(second);
-	expect(await cache.fetchQuery(open)).toHaveLength(2);
-	expect(await cache.fetchQuery(done)).toEqual([]);
+	// 1. Verify application-owned `/rspc/_changes` route rejects unauthorized tenant with 403.
+	const forbiddenRes = await fetch(`${url}/_changes`, {
+		headers: { "x-tenant": "other" },
+	});
+	expect(forbiddenRes.status).toBe(403);
 
-	// Keep only the first detail active, as if it were on screen.
-	const unsubscribe = new QueryObserver(cache, first).subscribe(() => {});
+	// 2. Attach live SSE /_changes feeds to both Client A and Client B.
+	let readyA = false;
+	let readyB = false;
+	const feedA = attachChangeFeed(cacheA, utilsA, {
+		onEvent: (ev) => {
+			if (ev.type === "ready") readyA = true;
+		},
+	});
+	const feedB = attachChangeFeed(cacheB, utilsB, {
+		onEvent: (ev) => {
+			if (ev.type === "ready") readyB = true;
+		},
+	});
+
 	try {
-		const complete = new MutationObserver(
-			cache,
-			todos.complete.mutationOptions(),
-		);
-		requests.length = 0;
-		await complete.mutate({ input: 1 });
-		expect(requests).toEqual([`POST ${url}/todos.complete`]);
+		await waitFor(() => readyA && readyB);
 
-		// get.at(1) refreshed todo 1 and left todo 2 fresh.
-		expect(cache.getQueryData(first.queryKey)).toEqual({ id: 1, done: true });
-		expect(cache.getQueryState(second.queryKey)?.isInvalidated).toBe(false);
-
-		// list.reference() marked both filters stale. Each refreshes on its next read.
-		expect(cache.getQueryState(open.queryKey)?.isInvalidated).toBe(true);
-		expect(cache.getQueryState(done.queryKey)?.isInvalidated).toBe(true);
-		expect(await cache.fetchQuery(open)).toEqual([{ id: 2, done: false }]);
-		expect(await cache.fetchQuery(done)).toEqual([{ id: 1, done: true }]);
-	} finally {
-		unsubscribe();
-	}
-
-	// Only the open filter is mounted. A family hint covers it and the
-	// inactive completed list, while the detail receives an exact hint.
-	const stop = new QueryObserver(cache, open).subscribe(() => {});
-	try {
-		requests.length = 0;
-		await new MutationObserver(cache, todos.complete.mutationOptions()).mutate({
-			input: 2,
+		// Populate Client A: detail #3, 2-page open infinite list ([1,2], [3,4]), total count (4), and notice.
+		const todo3Opts = utilsA.todos.get.queryOptions({ input: 3 });
+		const todo2Opts = utilsA.todos.get.queryOptions({ input: 2 });
+		const countOpts = utilsA.todos.count.queryOptions();
+		const noticeOpts = utilsA.todos.notice.queryOptions();
+		const openListOpts = utilsA.todos.list.infiniteQueryOptions({
+			input: (cursor: number | null) => ({ done: false, cursor, limit: 2 }),
+			initialPageParam: null as number | null,
+			getNextPageParam: (page) => page.next_cursor,
 		});
-		expect(requests).toEqual([`POST ${url}/todos.complete`]);
-		expect(cache.getQueryData(open.queryKey)).toEqual([]);
-		expect(cache.getQueryState(done.queryKey)?.isInvalidated).toBe(true);
-		expect(cache.getQueryState(second.queryKey)?.isInvalidated).toBe(true);
-	} finally {
-		stop();
-		cache.clear();
-	}
 
-	// Explicit refreshes also respect both limits. Repeating complete is idempotent.
-	const refresh = [
-		client.todos.get.at(1), // Unrelated to completing todo 2.
-		client.todos.get.at(2),
-		client.todos.list.at(false),
-		client.todos.list.at(true),
-	] as const;
-	for (const maxReads of [1, 8]) {
-		const result = await client.todos.complete.execute(2, { refresh, maxReads });
-		expect(result.refreshed).toStrictEqual([
-			undefined,
-			{ id: 2, done: true },
-			maxReads === 1 ? undefined : [],
-			undefined,
+		await cacheA.fetchQuery(todo3Opts);
+		await cacheA.fetchQuery(todo2Opts);
+		const initialCount = await cacheA.fetchQuery(countOpts);
+		expect(initialCount).toBe(4);
+		expect(await cacheA.fetchQuery(noticeOpts)).toBe("maintenance-at-midnight");
+
+		const infObsA = new InfiniteQueryObserver(cacheA, openListOpts);
+		const stopInfA = infObsA.subscribe(() => {});
+		await infObsA.refetch();
+		await infObsA.fetchNextPage();
+		const beforePages = cacheA.getQueryData(openListOpts.queryKey)!;
+		expect(beforePages.pages.map((p) => p.items.map((t) => t.id))).toEqual([
+			[1, 2],
+			[3, 4],
 		]);
-		expect(result.invalidations).toHaveLength(2);
+		const page0Ref = beforePages.pages[0];
+
+		// Populate Client B with todo #3 and notice so we verify live SSE convergence!
+		const todo3OptsB = utilsB.todos.get.queryOptions({ input: 3 });
+		const noticeOptsB = utilsB.todos.notice.queryOptions();
+		const stopTodo3B = new QueryObserver(cacheB, todo3OptsB).subscribe(() => {});
+		const noticeObsB = new QueryObserver(cacheB, noticeOptsB);
+		const stopNoticeB = noticeObsB.subscribe(() => {});
+		await cacheB.fetchQuery(todo3OptsB);
+		await cacheB.fetchQuery(noticeOptsB);
+		expect(noticeObsB.getCurrentResult().data).toBe("maintenance-at-midnight");
+
+		// Keep Client A's detail #3, count, and open infinite list active.
+		const stopTodo3A = new QueryObserver(cacheA, todo3Opts).subscribe(() => {});
+		let countRenders = 0;
+		const stopCountA = new QueryObserver(cacheA, countOpts).subscribe(() => {
+			countRenders++;
+		});
+		countRenders = 0;
+
+		try {
+			// 3. Complete todo #3 from Client A -> SINGLE POST RTT updates:
+			//    - todo #3 detail (changed)
+			//    - 2-page open infinite list (page 0 unchanged ref preserved, page 1 updated to [4]!)
+			//    - total count (unchanged: true -> zero extra network bytes, zero re-render!)
+			//    - todo #2 stays completely fresh (not invalidated!)
+			//    - early SSE echo on Client A is deduplicated (0 extra GETs!)
+			requestsA.length = 0;
+			await new MutationObserver(
+				cacheA,
+				utilsA.todos.complete.mutationOptions(),
+			).mutate({ input: 3 });
+
+			expect(requestsA).toEqual([`POST ${url}/todos.complete`]);
+			expect(cacheA.getQueryData(todo3Opts.queryKey)).toEqual({
+				id: 3,
+				done: true,
+			});
+			expect(cacheA.getQueryState(todo2Opts.queryKey)?.isInvalidated).toBe(
+				false,
+			);
+			const afterPages = cacheA.getQueryData(openListOpts.queryKey)!;
+			expect(afterPages.pages.map((p) => p.items.map((t) => t.id))).toEqual([
+				[1, 2],
+				[4],
+			]);
+			// Page 0 was unchanged on the server -> exact same JS object reference preserved!
+			expect(afterPages.pages[0]).toBe(page0Ref);
+			// Total count stayed 4 -> server returned `unchanged: true` -> 0 re-renders!
+			expect(countRenders).toBe(0);
+
+			// 4. Client B converges automatically via live SSE `/_changes`!
+			await waitFor(
+				() => cacheB.getQueryData(todo3OptsB.queryKey)?.done === true,
+			);
+			// Client A must NOT have fired any duplicate GET from its own SSE echo!
+			await new Promise((r) => setTimeout(r, 50));
+			expect(requestsA).toEqual([`POST ${url}/todos.complete`]);
+
+			// 5. Create todo #5 from Client B -> Client A's count & open list update via SSE!
+			await new MutationObserver(
+				cacheB,
+				utilsB.todos.create.mutationOptions(),
+			).mutate();
+			await waitFor(() => cacheA.getQueryData(countOpts.queryKey) === 5);
+
+			// 6. Delete notice from Client A -> `evict` removes unobserved query on A, and resets
+			//    + transitions mounted QueryObserver on B cleanly to domain error (no stale notice!).
+			await new MutationObserver(
+				cacheA,
+				utilsA.todos.deleteNotice.mutationOptions(),
+			).mutate();
+			expect(
+				cacheA.getQueryCache().find({ queryKey: noticeOpts.queryKey }),
+			).toBeUndefined();
+			await waitFor(() => noticeObsB.getCurrentResult().status === "error");
+			expect(noticeObsB.getCurrentResult().data).toBeUndefined();
+		} finally {
+			stopTodo3A();
+			stopCountA();
+			stopTodo3B();
+			stopNoticeB();
+			stopInfA();
+		}
+	} finally {
+		feedA.unsubscribe();
+		feedB.unsubscribe();
+		cacheA.clear();
+		cacheB.clear();
 	}
 });

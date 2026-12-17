@@ -1087,3 +1087,121 @@ fn sfm_02_matching_preserves_exact_input_shapes() {
     assert_eq!(matches(Some(json!({"done":false,"limit":null}))), [0]);
     assert_eq!(matches(None), [0, 1]);
 }
+
+#[test]
+fn freshness_unary_collector_order_and_exact_sfm_tag_classification() {
+    use rspc_http::{classify_candidate, CandidateAction};
+    use rspc_procedure::{
+        freshness::{ChangeEvent, Deps, QueryFreshness},
+        Invalidations, ProcedureKind, ProcedurePolicy, StreamFreshness,
+    };
+
+    // UnaryCollector: `with_freshness` and `with_invalidations` produce identical envelopes & headers
+    // regardless of call order, and ETag + Cache-Control headers are preserved!
+    let make_collector = |fresh_first: bool| {
+        let queue = Invalidations::default();
+        queue.push(rspc_procedure::Invalidation {
+            path: vec!["todos".into(), "list".into()],
+            input: None,
+        });
+        let fresh = StreamFreshness {
+            deps: Deps::default(),
+            runtime: None,
+            scope: Some("tenant:acme".into()),
+            rev: Some("ep1:4".into()),
+            unversioned: false,
+            max_age: Some(std::time::Duration::from_secs(15)),
+        };
+        let mut c = UnaryCollector::new();
+        c = if fresh_first {
+            c.with_freshness(ProcedureKind::Query, Some(fresh), None)
+                .with_invalidations(Some(queue))
+        } else {
+            c.with_invalidations(Some(queue)).with_freshness(
+                ProcedureKind::Query,
+                Some(fresh),
+                None,
+            )
+        };
+        let mut data = json!({ "ok": true });
+        assert!(matches!(
+            c.on_next(Some(Ok(DynOutput::new_serialize(&mut data)))),
+            UnaryStep::PollEnd
+        ));
+        let UnaryStep::Respond {
+            response, fresh, ..
+        } = c.on_next(None)
+        else {
+            panic!("expected Respond");
+        };
+        (response, fresh)
+    };
+
+    let (resp_a, fresh_a) = make_collector(true);
+    let (resp_b, fresh_b) = make_collector(false);
+    assert_eq!(resp_a.body(), resp_b.body());
+    let fresh_meta: QueryFreshness = *fresh_a.expect("fresh metadata should be returned");
+    assert_eq!(fresh_meta, *fresh_b.expect("fresh metadata should match"));
+    assert_eq!(
+        resp_a.headers()[header::ETAG].to_str().unwrap(),
+        format!("\"{}\"", fresh_meta.etag)
+    );
+    assert_eq!(
+        resp_a.headers()[header::CACHE_CONTROL],
+        JSON_PRIVATE_CACHE_CONTROL
+    );
+
+    // SFM classify_candidate: an untagged query (no candidate tags and no static reads) MUST NOT
+    // match an unrelated tagged mutation change.
+    let mut procedures = sample_procedures();
+    procedures.insert(
+        "write".into(),
+        Procedure::new(ProcedureKind::Mutation, |_, _| noop_stream()).with_policy(
+            ProcedurePolicy {
+                single_flight: Some(true),
+                ..Default::default()
+            },
+        ),
+    );
+    let parts = req_parts(
+        Method::POST,
+        "/rpc/write",
+        &[("content-type", "application/json")],
+    );
+    let HeadDecision::ReadBody { mut body, .. } =
+        evaluate_head("/rpc", &parts, &procedures, DEFAULT_BODY_LIMIT)
+    else {
+        panic!("expected body");
+    };
+    body.push(
+        br#"{"input":null,"refresh":[{"path":["users","get"],"input":null},{"path":["users","get"],"input":1,"tags":["AppTag/Other"]}]}"#,
+    )
+    .unwrap();
+    let post = body.finish().unwrap();
+    let untagged = &post.candidates[0];
+    let other_tagged = &post.candidates[1];
+    let change = ChangeEvent {
+        scope: Some("tenant:acme".into()),
+        from: Some("ep1:0".into()),
+        rev: Some("ep1:1".into()),
+        tags: vec!["AppTag/Todos".into()],
+        evict: vec![],
+    };
+    assert_eq!(
+        classify_candidate(untagged, &[], Some(&change), &procedures),
+        CandidateAction::Ignore
+    );
+    assert_eq!(
+        classify_candidate(other_tagged, &[], Some(&change), &procedures),
+        CandidateAction::Ignore
+    );
+    // Wildcard `"*"` mutation tag matches tagged candidates.
+    let wildcard_change = ChangeEvent {
+        tags: vec!["*".into()],
+        ..change.clone()
+    };
+    assert_eq!(
+        classify_candidate(other_tagged, &[], Some(&wildcard_change), &procedures),
+        CandidateAction::Refresh
+    );
+}

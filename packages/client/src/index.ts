@@ -27,9 +27,13 @@ import { reportCallbackError } from "./protocol";
 import { subscriptionIterator } from "./stream";
 import type {
 	CallOptions,
+	ChangeFeedOptions,
 	ContextBindings,
 	ContextField,
+	FreshnessMetadata,
+	FreshQueryOptions,
 	HasProcedureContext,
+	InfiniteRefreshPage,
 	IterateOptions,
 	inferProcedureContext,
 	inferProcedureMiddlewareError,
@@ -39,6 +43,8 @@ import type {
 	ProcedureContext,
 	ProcedureKind,
 	Procedures,
+	QueryResult,
+	RefreshedEntry,
 	RefreshRequest,
 	RouterContextKeys,
 	SingleFlight,
@@ -59,12 +65,14 @@ export {
 export * from "./context";
 export * from "./download";
 export * from "./error";
+export * from "./freshness";
 export * from "./http";
 export type { OperationDescriptor, OperationManifest } from "./manifest";
 export type { WriteFailure, WriteOutcome } from "./outcome";
 export {
 	decodeEnvelope,
 	mutationResult,
+	queryResult,
 	reportCallbackError,
 } from "./protocol";
 export * from "./types";
@@ -238,6 +246,7 @@ export type ClientOptions<
 				procedureContext?: never;
 				contextHeaders?: never;
 				singleFlight?: never;
+				freshness?: never;
 		  }
 		| ({
 				manifest?: never;
@@ -245,6 +254,8 @@ export type ClientOptions<
 				transport: Transport;
 				/** Generated server eligibility metadata. Automatic refreshes require adapter opt-in. */
 				singleFlight?: SingleFlight;
+				/** Generated static freshness contract (`rpc.freshness`). */
+				freshness?: FreshnessMetadata;
 		  } & ([RouterContextKeys<P>] extends [never]
 				? {
 						contextHeaders?: Readonly<Record<string, string>> | undefined;
@@ -341,6 +352,11 @@ export interface ClientRuntime {
 	/** Reads take encoded input so a cache adapter can reuse the value it hashed. */
 	encodeInput(path: readonly string[], input: unknown): unknown;
 	query: Transport["query"];
+	queryFresh(
+		path: readonly string[],
+		input: unknown,
+		opts?: FreshQueryOptions,
+	): Promise<QueryResult>;
 	subscription: Transport["subscription"];
 	iterate(
 		path: readonly string[],
@@ -349,7 +365,11 @@ export interface ClientRuntime {
 	): SubscriptionIterator<unknown>;
 	/** The mutation input is an application value. Refresh offers are already encoded. */
 	mutation: Transport["mutation"];
+	changeFeed?: (
+		opts?: Omit<ChangeFeedOptions, "url"> & { url?: string | undefined },
+	) => Unsubscribable;
 	singleFlight: SingleFlight | undefined;
+	freshness: FreshnessMetadata | undefined;
 	writes: WeakMap<object, { generation: number; active: number }>;
 }
 export function clientRuntime(client: object): ClientRuntime {
@@ -370,7 +390,7 @@ export function createClient<
 	const forward = <T extends CallOptions>(opts?: T) =>
 		contextHeaders !== undefined ? { ...opts, contextHeaders } : opts;
 	const compiled = options.manifest && compileManifest(options.manifest);
-	const { contextHeaders, singleFlight, procedureContext } =
+	const { contextHeaders, singleFlight, procedureContext, freshness } =
 		compiled ?? options;
 	const writes: ClientRuntime["writes"] = new WeakMap();
 	const root = view(contextResolver(procedureContext, contextHeaders));
@@ -402,6 +422,29 @@ export function createClient<
 						)
 					: result;
 			},
+			queryFresh(path, input, opts) {
+				compiled?.operation(path, "query");
+				const codec = codecAt(codecs, path);
+				const raw = transport.queryFresh
+					? transport.queryFresh(path, input, forward(opts))
+					: transport
+							.query(path, input, forward(opts))
+							.then((data): QueryResult => ({ data }));
+				return codec
+					? raw.then(
+							(res): QueryResult =>
+								res.unchanged
+									? res
+									: {
+											data: decode(codec.output, res.data),
+											...(res.fresh ? { fresh: res.fresh } : {}),
+										},
+							(error) => {
+								throw decodeError(codec, error);
+							},
+						)
+					: raw;
+			},
 			iterate: (path, input, opts) =>
 				subscriptionIterator(state, path, input, opts),
 			subscription(path, input, opts) {
@@ -431,15 +474,27 @@ export function createClient<
 					.catch((error) => {
 						throw decodeError(codec, error);
 					});
-				const refreshed = [];
-				for (const { index, data } of result.refreshed) {
-					const target = refresh?.[index];
+				const refreshed: RefreshedEntry[] = [];
+				for (const entry of result.refreshed) {
+					const target = refresh?.[entry.index];
 					if (!target) continue;
 					try {
-						refreshed.push({
-							index,
-							data: decode(codecAt(codecs, target.path)?.output, data),
-						});
+						const outCodec = codecAt(codecs, target.path)?.output;
+						if (entry.pages) {
+							const pages: InfiniteRefreshPage[] = entry.pages.map((page) =>
+								page.unchanged
+									? page
+									: { ...page, data: decode(outCodec, page.data) },
+							);
+							refreshed.push({ ...entry, pages });
+						} else if (entry.unchanged) {
+							refreshed.push(entry);
+						} else {
+							refreshed.push({
+								...entry,
+								data: decode(outCodec, entry.data),
+							});
+						}
 					} catch (error) {
 						// Drop just this slot. Its invalidation still drives a normal refetch.
 						reportCallbackError(error);
@@ -451,7 +506,11 @@ export function createClient<
 					refreshed,
 				};
 			},
+			...(transport.changeFeed
+				? { changeFeed: transport.changeFeed.bind(transport) }
+				: {}),
 			singleFlight,
+			freshness,
 			writes,
 		};
 

@@ -20,6 +20,7 @@ mod context_header;
 mod dyn_input;
 mod dyn_output;
 mod error;
+pub mod freshness;
 mod invalidation;
 mod kind;
 mod logger;
@@ -41,8 +42,9 @@ pub use invalidation::{Invalidation, Invalidations};
 pub use kind::ProcedureKind;
 pub use logger::{CallEvent, CallObserver, CallOutcome};
 pub use procedure::{
-    ConcurrencyLimit, ConcurrencyLimiter, ConcurrencyPermit, Procedure, ProcedurePolicy,
+    ConcurrencyLimit, ConcurrencyLimiter, ConcurrencyPermit, Procedure, ProcedureFreshness,
+    ProcedurePolicy,
 };
 pub use procedures::Procedures;
 pub use state::State;
-pub use stream::{ProcedureStream, ProcedureStreamMap};
+pub use stream::{ProcedureStream, ProcedureStreamMap, StreamFreshness};

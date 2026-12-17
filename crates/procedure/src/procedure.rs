@@ -144,11 +144,52 @@ impl ProcedurePolicy {
 type ProcedureHandler<TCtx> =
     Arc<dyn Fn(TCtx, DynInput, ParsedContextHeaders) -> ProcedureStream + Send + Sync>;
 
+/// Freshness metadata stored on a built [`Procedure`].
+pub struct ProcedureFreshness<TCtx> {
+    pub runtime: Option<crate::freshness::FreshnessRuntime>,
+    pub scope_extractor: Option<crate::freshness::ScopeExtractor<TCtx>>,
+    pub static_reads: Arc<[String]>,
+    pub cursor_stepper: Option<crate::freshness::CursorStepper>,
+    pub max_age: Option<Duration>,
+    pub unversioned: bool,
+    pub enabled: bool,
+}
+
+impl<TCtx> Default for ProcedureFreshness<TCtx> {
+    fn default() -> Self {
+        Self {
+            runtime: None,
+            scope_extractor: None,
+            static_reads: Arc::from([]),
+            cursor_stepper: None,
+            max_age: None,
+            unversioned: false,
+            enabled: false,
+        }
+    }
+}
+
+impl<TCtx> Clone for ProcedureFreshness<TCtx> {
+    fn clone(&self) -> Self {
+        Self {
+            runtime: self.runtime.clone(),
+            scope_extractor: self.scope_extractor.clone(),
+            static_reads: Arc::clone(&self.static_reads),
+            cursor_stepper: self.cursor_stepper.clone(),
+            max_age: self.max_age,
+            unversioned: self.unversioned,
+            enabled: self.enabled,
+        }
+    }
+}
+
 /// A single type-erased operation that the server can execute.
 pub struct Procedure<TCtx> {
     kind: ProcedureKind,
     policy: ProcedurePolicy,
     context_headers: Arc<[RegisteredContextHeader]>,
+    canonical_path: Arc<[String]>,
+    freshness: ProcedureFreshness<TCtx>,
     handler: ProcedureHandler<TCtx>,
 
     #[cfg(debug_assertions)]
@@ -175,6 +216,8 @@ impl<TCtx> Procedure<TCtx> {
             kind,
             policy: ProcedurePolicy::default(),
             context_headers: Arc::from(context_headers),
+            canonical_path: Arc::from([]),
+            freshness: ProcedureFreshness::default(),
             handler: Arc::new(handler),
             #[cfg(debug_assertions)]
             handler_name: type_name::<F>(),
@@ -183,6 +226,33 @@ impl<TCtx> Procedure<TCtx> {
 
     pub fn kind(&self) -> ProcedureKind {
         self.kind
+    }
+
+    /// Attach the canonical segmented path (e.g. `["todos", "list"]`) for freshness and SFM matching.
+    pub fn with_canonical_path(mut self, path: Vec<String>) -> Self {
+        self.canonical_path = Arc::from(path);
+        self
+    }
+
+    /// Canonical segmented path of this procedure.
+    pub fn canonical_path(&self) -> &[String] {
+        &self.canonical_path
+    }
+
+    /// Attach freshness configuration & metadata to this procedure.
+    pub fn with_freshness(mut self, freshness: ProcedureFreshness<TCtx>) -> Self {
+        self.freshness = freshness;
+        self
+    }
+
+    /// Freshness configuration & metadata for this procedure.
+    pub fn freshness(&self) -> &ProcedureFreshness<TCtx> {
+        &self.freshness
+    }
+
+    /// Extract the freshness scope for `ctx` if configured.
+    pub fn extract_scope(&self, ctx: &TCtx) -> Option<String> {
+        self.freshness.scope_extractor.as_ref().and_then(|f| f(ctx))
     }
 
     /// Declared context header extractors required or accepted by this procedure in chain order.
@@ -304,6 +374,8 @@ impl<TCtx> Clone for Procedure<TCtx> {
             kind: self.kind,
             policy: self.policy.clone(),
             context_headers: Arc::clone(&self.context_headers),
+            canonical_path: Arc::clone(&self.canonical_path),
+            freshness: self.freshness.clone(),
             handler: self.handler.clone(),
             #[cfg(debug_assertions)]
             handler_name: self.handler_name,

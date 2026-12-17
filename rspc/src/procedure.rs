@@ -7,8 +7,8 @@ mod resolver_input;
 mod resolver_output;
 
 pub use builder::ProcedureBuilder;
-pub(crate) use erased::BindHandler;
 pub use erased::ErasedProcedure;
+pub(crate) use erased::{BindHandler, BoundFreshness, ErasedFreshness};
 pub use meta::ProcedureMeta;
 pub use resolver_input::ResolverInput;
 pub use resolver_output::{Many, ResolverOutput, Single};
@@ -19,7 +19,9 @@ use futures_util::{FutureExt, TryFutureExt, TryStreamExt};
 
 use specta::{datatype::DataType, Type};
 
-use rspc_procedure::{ConcurrencyLimit, ConcurrencyLimiter, ContextHeaderSpec, ProcedurePolicy};
+use rspc_procedure::{
+    ConcurrencyLimit, ConcurrencyLimiter, ContextHeaderSpec, ProcedurePolicy, StreamFreshness,
+};
 
 use crate::{
     middleware::{CallHandler, DownstreamError, LayerOutput},
@@ -52,6 +54,9 @@ pub(crate) struct ProcedureType {
     pub(crate) single_flight: bool,
     pub(crate) invalidates: bool,
     pub(crate) invalidates_all: Vec<Vec<String>>,
+    pub(crate) freshness_reads: Vec<String>,
+    pub(crate) paginated: bool,
+    pub(crate) max_age_ms: Option<u64>,
     pub(crate) kind: ProcedureKind,
     pub(crate) input: DataType,
     pub(crate) output: DataType,
@@ -98,6 +103,7 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                 setup: layers.setup,
                 location,
                 policy: ProcedurePolicy::default(),
+                freshness: ErasedFreshness::default(),
                 context_headers: layers.headers,
                 middleware_errors: layers.errors,
                 signature: |types| {
@@ -107,7 +113,7 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                         TError::Public::definition(types),
                     )
                 },
-                bind: Box::new(move |meta, invalidates| {
+                bind: Box::new(move |meta, invalidates, bound_freshness| {
                     Arc::new(move |ctx, input, parsed_context_headers| {
                         let input = match TInput::from_input(input) {
                             Ok(input) => input,
@@ -122,6 +128,42 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                             hints
                         });
                         call_meta.invalidations = changes.clone();
+                        let stream_freshness = bound_freshness.as_ref().and_then(|bf| {
+                            if kind == ProcedureKind::Subscription {
+                                return None;
+                            }
+                            let deps = rspc_procedure::freshness::Deps::new();
+                            if kind == ProcedureKind::Query {
+                                for tag in &bf.static_reads {
+                                    rspc_procedure::freshness::__private::push_static_read(
+                                        &deps,
+                                        tag.clone(),
+                                    );
+                                }
+                            } else if kind == ProcedureKind::Mutation {
+                                for tag in &bf.static_writes {
+                                    rspc_procedure::freshness::__private::push_static_write(
+                                        &deps,
+                                        tag.clone(),
+                                    );
+                                }
+                                for tag in &bf.static_evicts {
+                                    rspc_procedure::freshness::__private::push_static_evict(
+                                        &deps,
+                                        tag.clone(),
+                                    );
+                                }
+                            }
+                            call_meta.deps = Some(deps.clone());
+                            Some(StreamFreshness {
+                                deps,
+                                runtime: bf.runtime.clone(),
+                                scope: None,
+                                rev: None,
+                                unversioned: bf.unversioned,
+                                max_age: bf.max_age,
+                            })
+                        });
                         let setup = ctx
                             .call(&handler, input, call_meta, parsed_context_headers)
                             .map_ok(|output| output.into_stream::<TError>())
@@ -136,6 +178,7 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                             )
                         }
                         .with_invalidations(changes)
+                        .with_freshness(stream_freshness)
                     })
                 }),
             }),
@@ -211,7 +254,88 @@ impl<C, I, O, E, K> From<Procedure<C, I, O, E, K>> for ErasedProcedure<C> {
     }
 }
 
+macro_rules! impl_query_freshness_methods {
+    ($($field:ident).+, $input:ty, $output:ty) => {
+        /// Declare static freshness read tags for this query (enum [`crate::Tag`]s only).
+        pub fn reads<T: crate::Tag>(mut self, tags: impl IntoIterator<Item = T>) -> Self {
+            self.$($field).+
+                .static_reads
+                .extend(tags.into_iter().map(|t| t.canonical_key()));
+            self
+        }
+
+        /// Declare a maximum age for time-dependent queries (e.g. `WHERE due_at < NOW()`).
+        pub fn max_age(mut self, duration: Duration) -> Self {
+            self.$($field).+.max_age = Some(match self.$($field).+.max_age {
+                Some(prev) => prev.min(duration),
+                None => duration,
+            });
+            self
+        }
+
+        /// Mark this query as unversioned (e.g. read from a lagging replica) so `rev` is omitted.
+        pub fn unversioned(mut self) -> Self {
+            self.$($field).+.unversioned = true;
+            self
+        }
+
+        /// Enable 1-RTT server-side cursor-chained infinite SFM for this paginated query.
+        ///
+        /// Given `(&current_input, &page_output)`, return `Some(next_input)` to fetch the next
+        /// page or `None` when pagination has reached the end.
+        pub fn next_page(
+            mut self,
+            step: impl Fn(&$input, &$output) -> Option<$input> + Send + Sync + 'static,
+        ) -> Self
+        where
+            $input: serde::Serialize + serde::de::DeserializeOwned + 'static,
+            $output: serde::de::DeserializeOwned + 'static,
+        {
+            self.$($field).+.cursor_stepper = Some(std::sync::Arc::new(move |input_json, output_json| {
+                let input: $input = serde_json::from_str(input_json).map_err(|e| e.to_string())?;
+                let output: $output =
+                    serde_json::from_str(output_json).map_err(|e| e.to_string())?;
+                match step(&input, &output) {
+                    Some(next) => serde_json::to_string(&next)
+                        .map(Some)
+                        .map_err(|e| e.to_string()),
+                    None => Ok(None),
+                }
+            }));
+            self
+        }
+    };
+}
+
+macro_rules! impl_mutation_freshness_methods {
+    ($($field:ident).+) => {
+        /// Declare static freshness write tags released when this mutation succeeds (enum [`crate::Tag`]s only).
+        pub fn writes<T: crate::Tag>(mut self, tags: impl IntoIterator<Item = T>) -> Self {
+            self.$($field).+
+                .static_writes
+                .extend(tags.into_iter().map(|t| t.canonical_key()));
+            self
+        }
+
+        /// Declare static cache eviction tags (e.g. deleting a resource) released on success.
+        pub fn evicts<T: crate::Tag>(mut self, tags: impl IntoIterator<Item = T>) -> Self {
+            self.$($field).+
+                .static_evicts
+                .extend(tags.into_iter().map(|t| t.canonical_key()));
+            self
+        }
+    };
+}
+
+pub(crate) use {impl_mutation_freshness_methods, impl_query_freshness_methods};
+
+impl<C: 'static, I, O, E> crate::Query<C, I, O, E> {
+    impl_query_freshness_methods!(erased.freshness, I, O);
+}
+
 impl<C: 'static, I, O, E> crate::Mutation<C, I, O, E> {
+    impl_mutation_freshness_methods!(erased.freshness);
+
     /// Invalidate every input of a named query on success. Chain for more targets.
     /// The router resolves and validates the target after nesting and merging.
     /// Use [`crate::Invalidator`] for conditional or exact-input hints.

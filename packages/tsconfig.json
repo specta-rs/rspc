@@ -3,6 +3,7 @@
 		"moduleResolution": "bundler",
 		"lib": ["ESNext", "DOM"],
 		"strict": true,
+		"noFallthroughCasesInSwitch": true,
 		"target": "ESNext",
 		"skipLibCheck": true,
 		"declaration": true,

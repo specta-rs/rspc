@@ -1,0 +1,1494 @@
+import {
+	type ContextHeaderValue,
+	contextHeader,
+	httpTransport,
+	type QueryResult,
+	type RspcError,
+	RspcTransportError,
+} from "@rspc/client";
+import {
+	dehydrate,
+	hydrate,
+	InfiniteQueryObserver,
+	MutationObserver,
+	QueryObserver,
+} from "@tanstack/query-core";
+import { describe, expect, it } from "vitest";
+import {
+	changeEv,
+	freshOk,
+	freshUnchanged,
+	mockTransport,
+	mutOk,
+	setupFreshness,
+	tick,
+} from "./freshness.test-helpers";
+import {
+	attachChangeFeed,
+	type createTanstackQueryUtils,
+} from "./index";
+
+type TestProcedures = {
+	todos: {
+		get: {
+			kind: "query";
+			input: number;
+			output: { id: number; done: boolean };
+			error: string;
+		};
+		list: {
+			kind: "query";
+			input: { cursor: number | null };
+			output: { items: number[]; nextCursor: number | null };
+			error: string;
+		};
+		count: {
+			kind: "query";
+			input: null;
+			output: { total: number };
+			error: string;
+		};
+		secret: { kind: "query"; input: null; output: string; error: string };
+		complete: { kind: "mutation"; input: number; output: null; error: string };
+		revoke: { kind: "mutation"; input: null; output: null; error: string };
+	};
+};
+
+const listOptsFor = (
+	utils: ReturnType<typeof createTanstackQueryUtils<TestProcedures>>,
+	extra?: { maxPages?: number },
+) =>
+	utils.todos.list.infiniteQueryOptions({
+		input: (cursor: number | null) => ({ cursor }),
+		initialPageParam: null as number | null,
+		getNextPageParam: (last) => last.nextCursor,
+		...extra,
+	});
+
+describe("@rspc/tanstack-query freshness engine", () => {
+	it("preserves exact JS object ref on unchanged: true and drops/restores ETag on manual optimistic setQueryData", async () => {
+		const seenEtags: (string | undefined)[] = [];
+		let serverValue = { total: 5 };
+		let serverEtag = "etag-v1";
+		const { transport } = mockTransport({
+			async queryFresh(_p, _i, opts) {
+				seenEtags.push(opts?.etag);
+				return opts?.etag === serverEtag
+					? freshUnchanged("e1:1", ["Todo"], serverEtag)
+					: freshOk({ ...serverValue }, "e1:1", ["Todo"], serverEtag);
+			},
+		});
+		const { utils, qc } = setupFreshness<TestProcedures>(transport, {
+			client: {
+				freshness: {
+					queries: [{ path: ["todos", "count"], reads: ["Todo"] }],
+				},
+			},
+			queries: { staleTime: 0 },
+		});
+		const opts = utils.todos.count.queryOptions();
+
+		const initial = await qc.fetchQuery(opts);
+		expect(initial).toEqual({ total: 5 });
+		expect(await qc.fetchQuery(opts)).toBe(initial);
+		expect(seenEtags).toEqual([undefined, "etag-v1"]);
+
+		qc.setQueryData(opts.queryKey, { total: 6 });
+		const afterOpt = await qc.fetchQuery(opts);
+		expect(seenEtags).toEqual([undefined, "etag-v1", undefined]);
+		expect(afterOpt).toEqual({ total: 5 });
+
+		qc.setQueryData(opts.queryKey, { total: 99 });
+		const rolledBack = qc.setQueryData(opts.queryKey, afterOpt);
+		expect(await qc.fetchQuery(opts)).toBe(rolledBack);
+		expect(seenEtags).toEqual([undefined, "etag-v1", undefined, "etag-v1"]);
+
+		serverValue = { total: 7 };
+		serverEtag = "etag-v2";
+		expect(await qc.fetchQuery(opts)).toEqual({ total: 7 });
+	});
+
+	it("rejects causally stale responses BEFORE inserting into cache while accepting disjoint writes", async () => {
+		let resolveSlow!: (v: QueryResult) => void;
+		let queryCalls = 0;
+		const { transport } = mockTransport({
+			async queryFresh(path) {
+				queryCalls++;
+				if (path.join(".") === "todos.get" && queryCalls === 1) {
+					return new Promise<QueryResult>((r) => {
+						resolveSlow = r;
+					});
+				}
+				return freshOk({ id: 1, done: true }, "e1:2", ["Todo/Id/1"], "fresh-2");
+			},
+			async mutation() {
+				return mutOk(changeEv("e1:1", "e1:2", ["Todo/Id/1"]));
+			},
+		});
+		const { utils, qc } = setupFreshness<TestProcedures>(transport, {
+			client: {
+				freshness: {
+					queries: [{ path: ["todos", "get"], reads: ["Todo"] }],
+				},
+			},
+		});
+		const seen: unknown[] = [];
+		const qOpts = utils.todos.get.queryOptions({ input: 1 });
+		const stop = new QueryObserver(qc, qOpts).subscribe((res) => {
+			if (res.data !== undefined) seen.push(res.data);
+		});
+
+		const slow = qc.fetchQuery(qOpts);
+		await Promise.resolve();
+		await new MutationObserver(
+			qc,
+			utils.todos.complete.mutationOptions(),
+		).mutate({ input: 1 });
+		resolveSlow(
+			freshOk({ id: 1, done: false }, "e1:1", ["Todo/Id/1"], "stale-1"),
+		);
+
+		expect(await slow).toEqual({ id: 1, done: true });
+		expect(seen.every((v) => (v as { done: boolean }).done === true)).toBe(
+			true,
+		);
+		expect(qc.getQueryData(qOpts.queryKey)).toEqual({ id: 1, done: true });
+		stop();
+	});
+
+	it("refreshes paginated infinite queries in 1 RTT preserving unchanged page refs and handles evict + SSE echo dedup", async () => {
+		let secretFetches = 0;
+		let listFetches = 0;
+		const { transport, emit } = mockTransport({
+			async queryFresh(path, input) {
+				if (path.join(".") === "todos.secret") {
+					secretFetches++;
+					return freshOk("top-secret", "e1:0", ["Secret"], "sec-1");
+				}
+				listFetches++;
+				return ((input as { cursor: number | null }).cursor ?? 0) === 0
+					? freshOk({ items: [1, 2], nextCursor: 2 }, "e1:0", ["Todo"], "p0")
+					: freshOk(
+							{ items: [3, 4], nextCursor: null },
+							"e1:0",
+							["Todo"],
+							"p1",
+						);
+			},
+			async mutation(path, _input, opts) {
+				if (path.join(".") === "todos.revoke") {
+					return mutOk(changeEv("e1:1", "e1:2", [], ["Secret"]));
+				}
+				expect(opts?.refresh?.[0]?.pages).toBe(2);
+				expect(opts?.refresh?.[0]?.etags).toEqual(["p0", "p1"]);
+				return mutOk(changeEv("e1:0", "e1:1", ["Todo"]), [
+					{
+						index: 0,
+						pages: [
+							{ unchanged: true, etag: "p0" },
+							{ data: { items: [30, 4], nextCursor: null }, etag: "p1-v2" },
+						],
+						fresh: {
+							scope: "s1",
+							rev: "e1:1",
+							tags: ["Todo"],
+							etag: "combo-1",
+						},
+					},
+				]);
+			},
+		});
+		const { utils, qc } = setupFreshness<TestProcedures>(transport, {
+			client: {
+				singleFlight: {
+					queries: [["todos", "list"]],
+					mutations: [
+						["todos", "complete"],
+						["todos", "revoke"],
+					],
+				},
+				freshness: {
+					queries: [
+						{ path: ["todos", "list"], reads: ["Todo"], paginated: true },
+						{ path: ["todos", "secret"], reads: ["Secret"] },
+					],
+				},
+			},
+			utils: { singleFlight: true },
+		});
+		const feed = attachChangeFeed(qc, utils);
+		emit({ type: "ready", scope: "s1", rev: "e1:0" });
+
+		const infOpts = listOptsFor(utils);
+		const infObs = new InfiniteQueryObserver(qc, infOpts);
+		const stopInf = infObs.subscribe(() => {});
+		await infObs.refetch();
+		await infObs.fetchNextPage();
+		const page0Ref = qc.getQueryData(infOpts.queryKey)!.pages[0];
+
+		const secOpts = utils.todos.secret.queryOptions();
+		await qc.fetchQuery(secOpts);
+
+		listFetches = 0;
+		await new MutationObserver(
+			qc,
+			utils.todos.complete.mutationOptions(),
+		).mutate({ input: 3 });
+		const afterInf = qc.getQueryData(infOpts.queryKey)!;
+		expect(listFetches).toBe(0);
+		expect(afterInf.pages[0]).toBe(page0Ref);
+		expect(afterInf.pages[1]).toEqual({ items: [30, 4], nextCursor: null });
+		expect(afterInf.pageParams).toEqual([null, 2]);
+
+		emit({ type: "change", event: changeEv("e1:0", "e1:1", ["Todo"]) });
+		await tick(15);
+		expect(listFetches).toBe(0);
+
+		await new MutationObserver(
+			qc,
+			utils.todos.revoke.mutationOptions(),
+		).mutate();
+		expect(
+			qc.getQueryCache().find({ queryKey: secOpts.queryKey }),
+		).toBeUndefined();
+		expect(secretFetches).toBe(1);
+		stopInf();
+		feed.unsubscribe();
+	});
+
+	it("does NOT swallow SSE evictions after an unrelated query observes a newer rev, clears mounted QueryObserver immediately, and revives on re-grant", async () => {
+		let revoked = false;
+		let secretRev = "e1:0";
+		const { transport, emit } = mockTransport({
+			async queryFresh(path) {
+				if (path.join(".") === "todos.secret") {
+					if (revoked)
+						throw new RspcTransportError("Forbidden", { status: 403 });
+					return freshOk("revoked-secret", secretRev, ["Secret"], "sec-0");
+				}
+				return freshOk({ total: 10 }, "e1:1", ["Todo"], "cnt-1");
+			},
+		});
+		const { utils, qc } = setupFreshness<TestProcedures>(transport, {
+			queries: { retry: false },
+		});
+		const feed = attachChangeFeed(qc, utils);
+		emit({ type: "ready", scope: "s1", rev: "e1:0" });
+
+		const secOpts = utils.todos.secret.queryOptions();
+		const secObs = new QueryObserver(qc, secOpts);
+		const stop = secObs.subscribe(() => {});
+		await qc.fetchQuery(secOpts);
+		await qc.fetchQuery(utils.todos.count.queryOptions());
+
+		revoked = true;
+		emit({ type: "change", event: changeEv("e1:0", "e1:1", [], ["Secret"]) });
+		expect(secObs.getCurrentResult().data).toBeUndefined();
+		await tick();
+		expect(secObs.getCurrentResult().status).toBe("error");
+		expect(secObs.getCurrentResult().data).toBeUndefined();
+
+		revoked = false;
+		secretRev = "e1:2";
+		emit({ type: "change", event: changeEv("e1:1", "e1:2", ["Secret"]) });
+		await tick();
+		expect(secObs.getCurrentResult().status).toBe("success");
+		expect(secObs.getCurrentResult().data).toBe("revoked-secret");
+		stop();
+		feed.unsubscribe();
+	});
+
+	it("throws retryable RspcTransportError instead of caching stale data after 3 consecutive stale responses", async () => {
+		let attempts = 0;
+		const { transport } = mockTransport({
+			async queryFresh() {
+				attempts++;
+				return freshOk(
+					{ id: 1, done: false },
+					"e1:0",
+					["Todo/Id/1"],
+					"stale-0",
+				);
+			},
+			async mutation() {
+				return mutOk(changeEv("e1:0", "e1:1", ["Todo/Id/1"]));
+			},
+		});
+		const { utils, qc } = setupFreshness<TestProcedures>(transport, {
+			queries: { retry: false },
+		});
+		await new MutationObserver(
+			qc,
+			utils.todos.complete.mutationOptions(),
+		).mutate({ input: 1 });
+
+		const qOpts = utils.todos.get.queryOptions({ input: 1 });
+		await expect(qc.fetchQuery(qOpts)).rejects.toBeInstanceOf(
+			RspcTransportError,
+		);
+		expect(attempts).toBe(3);
+		expect(qc.getQueryData(qOpts.queryKey)).toBeUndefined();
+	});
+
+	it("does NOT poison page 0 ETag when a multi-page infinite refetch fails on page 1", async () => {
+		let phase: "initial" | "fail-p1" | "recover" = "initial";
+		const seenEtags: { cursor: number | null; etag?: string }[] = [];
+		const { transport } = mockTransport({
+			async queryFresh(_p, input, opts) {
+				const cursor = (input as { cursor: number | null }).cursor;
+				seenEtags.push({ cursor, etag: opts?.etag });
+				if (phase === "initial") {
+					return cursor === null
+						? freshOk(
+								{ items: [1, 2], nextCursor: 2 },
+								"e1:0",
+								["Todo"],
+								"p0-v1",
+							)
+						: freshOk(
+								{ items: [3, 4], nextCursor: null },
+								"e1:0",
+								["Todo"],
+								"p1-v1",
+							);
+				}
+				if (phase === "fail-p1") {
+					if (cursor === null)
+						return freshOk(
+							{ items: [10, 20], nextCursor: 2 },
+							"e1:1",
+							["Todo"],
+							"p0-v2",
+						);
+					throw new RspcTransportError("page 1 transient network failure");
+				}
+				if (cursor === null) {
+					return opts?.etag === "p0-v2"
+						? freshUnchanged("e1:1", ["Todo"], "p0-v2")
+						: freshOk(
+								{ items: [10, 20], nextCursor: 2 },
+								"e1:1",
+								["Todo"],
+								"p0-v2",
+							);
+				}
+				return freshOk(
+					{ items: [30, 40], nextCursor: null },
+					"e1:1",
+					["Todo"],
+					"p1-v2",
+				);
+			},
+		});
+		const { utils, qc } = setupFreshness<TestProcedures>(transport, {
+			queries: { retry: false },
+		});
+		const infOpts = listOptsFor(utils);
+		const infObs = new InfiniteQueryObserver(qc, infOpts);
+		const stop = infObs.subscribe(() => {});
+		await infObs.refetch();
+		await infObs.fetchNextPage();
+
+		phase = "fail-p1";
+		await infObs.refetch();
+		expect(qc.getQueryData(infOpts.queryKey)?.pages[0]).toEqual({
+			items: [1, 2],
+			nextCursor: 2,
+		});
+
+		seenEtags.length = 0;
+		phase = "recover";
+		await infObs.refetch();
+		expect(seenEtags[0]).toEqual({ cursor: null, etag: "p0-v1" });
+		expect(qc.getQueryData(infOpts.queryKey)?.pages).toEqual([
+			{ items: [10, 20], nextCursor: 2 },
+			{ items: [30, 40], nextCursor: null },
+		]);
+		stop();
+	});
+
+	it("preserves maxPages shifted infinite window [p1, p2] ETags and SFM start input/pageParams", async () => {
+		let seenOffer: unknown;
+		const { transport } = mockTransport({
+			async queryFresh(_p, input) {
+				const cursor = (input as { cursor: number | null }).cursor;
+				if (cursor === null)
+					return freshOk(
+						{ items: [1, 2], nextCursor: 2 },
+						"e1:0",
+						["Todo"],
+						"etag-0",
+					);
+				if (cursor === 2)
+					return freshOk(
+						{ items: [3, 4], nextCursor: 4 },
+						"e1:0",
+						["Todo"],
+						"etag-2",
+					);
+				return freshOk(
+					{ items: [5, 6], nextCursor: null },
+					"e1:0",
+					["Todo"],
+					"etag-4",
+				);
+			},
+			async mutation(_p, _i, opts) {
+				seenOffer = opts?.refresh?.[0];
+				return mutOk(changeEv("e1:0", "e1:1", ["Todo"]), [
+					{
+						index: 0,
+						pages: [
+							{ unchanged: true, etag: "etag-2" },
+							{ data: { items: [50, 6], nextCursor: null }, etag: "etag-4-v2" },
+						],
+						fresh: { scope: "s1", rev: "e1:1", tags: ["Todo"], etag: "combo" },
+					},
+				]);
+			},
+		});
+		const { utils, qc } = setupFreshness<TestProcedures>(transport, {
+			client: {
+				singleFlight: {
+					queries: [["todos", "list"]],
+					mutations: [["todos", "complete"]],
+				},
+				freshness: {
+					queries: [
+						{ path: ["todos", "list"], reads: ["Todo"], paginated: true },
+					],
+				},
+			},
+			utils: { singleFlight: true },
+		});
+		const infOpts = listOptsFor(utils, { maxPages: 2 });
+		const infObs = new InfiniteQueryObserver(qc, infOpts);
+		const stop = infObs.subscribe(() => {});
+		await infObs.refetch();
+		await infObs.fetchNextPage();
+		await infObs.fetchNextPage();
+		const page1Ref = qc.getQueryData(infOpts.queryKey)!.pages[0];
+
+		await new MutationObserver(
+			qc,
+			utils.todos.complete.mutationOptions(),
+		).mutate({ input: 5 });
+		expect(seenOffer).toEqual({
+			path: ["todos", "list"],
+			input: { cursor: 2 },
+			pages: 2,
+			etags: ["etag-2", "etag-4"],
+			tags: ["Todo"],
+		});
+		const updated = qc.getQueryData(infOpts.queryKey)!;
+		expect(updated.pageParams).toEqual([2, 4]);
+		expect(updated.pages[0]).toBe(page1Ref);
+		expect(updated.pages[1]).toEqual({ items: [50, 6], nextCursor: null });
+		stop();
+	});
+
+	it("adopts new server epoch on restart in 1 fetch and resyncs sibling queries in scope", async () => {
+		let epoch = "e1";
+		let todoFetches = 0;
+		let countFetches = 0;
+		const { transport } = mockTransport({
+			async queryFresh(path) {
+				if (path.join(".") === "todos.get") {
+					todoFetches++;
+					return freshOk(
+						{ id: 1, done: epoch === "e2" },
+						`${epoch}:0`,
+						["Todo/Id/1"],
+						`t-${epoch}`,
+					);
+				}
+				countFetches++;
+				return freshOk(
+					{ total: epoch === "e2" ? 9 : 1 },
+					`${epoch}:0`,
+					["Todo"],
+					`c-${epoch}`,
+				);
+			},
+		});
+		const { utils, qc } = setupFreshness<TestProcedures>(transport);
+		const todoOpts = utils.todos.get.queryOptions({ input: 1 });
+		const countOpts = utils.todos.count.queryOptions();
+		const stop = new QueryObserver(qc, countOpts).subscribe(() => {});
+		await qc.fetchQuery(todoOpts);
+		await qc.fetchQuery(countOpts);
+
+		epoch = "e2";
+		todoFetches = countFetches = 0;
+		expect(await qc.fetchQuery({ ...todoOpts, staleTime: 0 })).toEqual({
+			id: 1,
+			done: true,
+		});
+		expect(todoFetches).toBe(1);
+		await tick();
+		expect(countFetches).toBe(1);
+		expect(qc.getQueryData(countOpts.queryKey)).toEqual({ total: 9 });
+		stop();
+	});
+
+	it("triggers resync when late attachChangeFeed receives ready ahead of loaded queries", async () => {
+		let count = 1;
+		const { transport, emit } = mockTransport({
+			async queryFresh() {
+				return freshOk(
+					{ total: count },
+					count === 1 ? "e1:0" : "e1:2",
+					["Todo"],
+					`c-${count}`,
+				);
+			},
+		});
+		const { utils, qc } = setupFreshness<TestProcedures>(transport);
+		const countOpts = utils.todos.count.queryOptions();
+		const stop = new QueryObserver(qc, countOpts).subscribe(() => {});
+		await qc.fetchQuery(countOpts);
+
+		count = 3;
+		const feed = attachChangeFeed(qc, utils);
+		emit({ type: "ready", scope: "s1", rev: "e1:2" });
+		await tick();
+		expect(qc.getQueryData(countOpts.queryKey)).toEqual({ total: 3 });
+		stop();
+		feed.unsubscribe();
+	});
+
+	it("drains interleaved remote SSE change e1:1 before local mutation e1:2 without triggering a false scope resync", async () => {
+		let resolveMut!: () => void;
+		let secretFetches = 0;
+		let todo1Fetches = 0;
+		let todo2Fetches = 0;
+		const { transport, emit } = mockTransport({
+			async queryFresh(path, input) {
+				if (path.join(".") === "todos.secret") {
+					secretFetches++;
+					return freshOk("untouched", "e1:0", ["Secret"], "sec");
+				}
+				const id = input as number;
+				if (id === 1) todo1Fetches++;
+				else todo2Fetches++;
+				return freshOk(
+					{ id, done: true },
+					"e1:2",
+					[`Todo/Id/${id}`],
+					`t-${id}-${todo1Fetches + todo2Fetches}`,
+				);
+			},
+			async mutation() {
+				await new Promise<void>((r) => {
+					resolveMut = r;
+				});
+				return mutOk(changeEv("e1:1", "e1:2", ["Todo/Id/2"]));
+			},
+		});
+		const { utils, qc } = setupFreshness<TestProcedures>(transport);
+		const feed = attachChangeFeed(qc, utils);
+		emit({ type: "ready", scope: "s1", rev: "e1:0" });
+
+		const t1 = utils.todos.get.queryOptions({ input: 1 });
+		const t2 = utils.todos.get.queryOptions({ input: 2 });
+		const sec = utils.todos.secret.queryOptions();
+		const stops = [
+			new QueryObserver(qc, t1).subscribe(() => {}),
+			new QueryObserver(qc, t2).subscribe(() => {}),
+			new QueryObserver(qc, sec).subscribe(() => {}),
+		];
+		await Promise.all([
+			qc.fetchQuery(t1),
+			qc.fetchQuery(t2),
+			qc.fetchQuery(sec),
+		]);
+		secretFetches = todo1Fetches = todo2Fetches = 0;
+
+		const mut = new MutationObserver(
+			qc,
+			utils.todos.complete.mutationOptions(),
+		).mutate({ input: 2 });
+		await Promise.resolve();
+		emit({ type: "change", event: changeEv("e1:0", "e1:1", ["Todo/Id/1"]) });
+		emit({ type: "change", event: changeEv("e1:1", "e1:2", ["Todo/Id/2"]) });
+		resolveMut();
+		await mut;
+		await tick();
+
+		expect(todo1Fetches).toBe(1);
+		expect(todo2Fetches).toBe(1);
+		expect(secretFetches).toBe(0);
+		for (const s of stops) s();
+		feed.unsubscribe();
+	});
+
+	it("does NOT falsely restore ETag when optimistic rollback sets a distinct Map value", async () => {
+		const seenEtags: (string | undefined)[] = [];
+		const { transport } = mockTransport({
+			async queryFresh(_p, _i, opts) {
+				seenEtags.push(opts?.etag);
+				return freshOk(new Map([["a", 1]]), "e1:0", ["Todo"], "map-etag");
+			},
+		});
+		const { utils, qc } = setupFreshness<TestProcedures>(transport, {
+			queries: { staleTime: 0 },
+		});
+		const opts = utils.todos.count.queryOptions();
+		await qc.fetchQuery(opts);
+		qc.setQueryData(opts.queryKey, new Map([["a", 2]]) as never);
+		qc.setQueryData(opts.queryKey, new Map([["a", 3]]) as never);
+		await qc.fetchQuery(opts);
+		expect(seenEtags).toEqual([undefined, undefined]);
+	});
+
+	it("does NOT swallow an earlier SSE eviction jumped over by a later local mutation", async () => {
+		let revoked = false;
+		const { transport, emit } = mockTransport({
+			async queryFresh(path) {
+				if (path.join(".") === "todos.secret") {
+					if (revoked)
+						throw new RspcTransportError("Forbidden", { status: 403 });
+					return freshOk("secret-v1", "e1:0", ["Secret"], "sec-0");
+				}
+				return freshOk({ total: 1 }, "e1:0", ["Todo"], "c-0");
+			},
+			async mutation() {
+				return mutOk(changeEv("e1:1", "e1:2", ["Todo/Id/1"]));
+			},
+		});
+		const { utils, qc } = setupFreshness<TestProcedures>(transport, {
+			queries: { retry: false },
+		});
+		const feed = attachChangeFeed(qc, utils);
+		emit({ type: "ready", scope: "s1", rev: "e1:0" });
+
+		const secOpts = utils.todos.secret.queryOptions();
+		const secObs = new QueryObserver(qc, secOpts);
+		const stop = secObs.subscribe(() => {});
+		await qc.fetchQuery(secOpts);
+
+		revoked = true;
+		await new MutationObserver(
+			qc,
+			utils.todos.complete.mutationOptions(),
+		).mutate({ input: 1 });
+		await tick(15);
+		emit({ type: "change", event: changeEv("e1:0", "e1:1", [], ["Secret"]) });
+		expect(secObs.getCurrentResult().data).toBeUndefined();
+		await tick();
+		expect(secObs.getCurrentResult().status).toBe("error");
+		expect(secObs.getCurrentResult().data).toBeUndefined();
+		stop();
+		feed.unsubscribe();
+	});
+
+	it("applies scoped invalidations and evictions across queries with extra context headers like locale", async () => {
+		type CtxProcs = {
+			todos: {
+				secret: {
+					kind: "query";
+					input: null;
+					output: string;
+					error: string;
+					context: {
+						auth: ContextHeaderValue<"auth">;
+						locale: ContextHeaderValue<"locale">;
+					};
+				};
+				revoke: {
+					kind: "mutation";
+					input: null;
+					output: null;
+					error: string;
+					context: { auth: ContextHeaderValue<"auth"> };
+				};
+			};
+		};
+		const { transport } = mockTransport({
+			async queryFresh() {
+				return freshOk(
+					"localized-secret",
+					"e1:0",
+					["Secret"],
+					"loc-1",
+					"tenant:acme",
+				);
+			},
+			async mutation() {
+				return mutOk(changeEv("e1:0", "e1:1", [], ["Secret"], "tenant:acme"));
+			},
+		});
+		const { utils, qc } = setupFreshness<CtxProcs>(transport, {
+			client: { contextHeaders: { auth: "x-auth", locale: "x-locale" } },
+		});
+		const auth = contextHeader("auth", { id: "u1", value: () => "tok-1" });
+		const locale = contextHeader("locale", { id: "fr", value: () => "fr-FR" });
+		const secOpts = utils.todos.secret.queryOptions({
+			context: { auth, locale },
+		});
+		await qc.fetchQuery(secOpts);
+		await new MutationObserver(qc, utils.todos.revoke.mutationOptions()).mutate(
+			{ context: { auth } },
+		);
+		expect(
+			qc.getQueryCache().find({ queryKey: secOpts.queryKey }),
+		).toBeUndefined();
+	});
+
+	it("preserves page 0 staged ETag and tags across TanStack automatic retries on page 1", async () => {
+		let phase: "v1" | "v2-flaky" | "v1-again" = "v1";
+		let page1FailedOnce = false;
+		const seenEtags: { cursor: number | null; etag?: string }[] = [];
+		const { transport } = mockTransport({
+			async queryFresh(_p, input, opts) {
+				const cursor = (input as { cursor: number | null }).cursor;
+				seenEtags.push({ cursor, etag: opts?.etag });
+				if (phase === "v1") {
+					return cursor === null
+						? freshOk({ items: [1], nextCursor: 1 }, "e1:0", ["TagA"], "etag-A")
+						: freshOk(
+								{ items: [2], nextCursor: null },
+								"e1:0",
+								["TagA"],
+								"etag-p1",
+							);
+				}
+				if (phase === "v2-flaky") {
+					if (cursor === null)
+						return freshOk(
+							{ items: [10], nextCursor: 1 },
+							"e1:1",
+							["TagB"],
+							"etag-B",
+						);
+					if (!page1FailedOnce) {
+						page1FailedOnce = true;
+						throw new RspcTransportError("transient page 1 failure");
+					}
+					return freshOk(
+						{ items: [20], nextCursor: null },
+						"e1:1",
+						["TagB"],
+						"etag-p1-v2",
+					);
+				}
+				if (cursor === null) {
+					return opts?.etag === "etag-A"
+						? freshUnchanged("e1:2", ["TagA"], "etag-A")
+						: freshOk(
+								{ items: [1], nextCursor: 1 },
+								"e1:2",
+								["TagA"],
+								"etag-A",
+							);
+				}
+				return freshOk(
+					{ items: [2], nextCursor: null },
+					"e1:2",
+					["TagA"],
+					"etag-p1",
+				);
+			},
+		});
+		const { utils, qc } = setupFreshness<TestProcedures>(transport, {
+			queries: { retry: 1, retryDelay: 5 },
+		});
+		const infOpts = listOptsFor(utils);
+		const infObs = new InfiniteQueryObserver(qc, infOpts);
+		const stop = infObs.subscribe(() => {});
+		await infObs.refetch();
+		await infObs.fetchNextPage();
+
+		phase = "v2-flaky";
+		await infObs.refetch();
+		expect(qc.getQueryData(infOpts.queryKey)?.pages[0]).toEqual({
+			items: [10],
+			nextCursor: 1,
+		});
+
+		seenEtags.length = 0;
+		phase = "v1-again";
+		await infObs.refetch();
+		expect(seenEtags[0]).toEqual({ cursor: null, etag: "etag-B" });
+		expect(qc.getQueryData(infOpts.queryKey)?.pages[0]).toEqual({
+			items: [1],
+			nextCursor: 1,
+		});
+		stop();
+	});
+
+	it("uses oldest cached query rev on late feed attach so writes between query A and query B are not missed", async () => {
+		let receivedAfter: string | undefined;
+		let todoDone = false;
+		let todoFetches = 0;
+		let countFetches = 0;
+		const { transport, emit } = mockTransport({
+			async queryFresh(path) {
+				if (path.join(".") === "todos.get") {
+					todoFetches++;
+					return freshOk(
+						{ id: 1, done: todoDone },
+						todoDone ? "e1:1" : "e1:0",
+						["Todo/Id/1"],
+						`t-${todoDone}`,
+					);
+				}
+				countFetches++;
+				return freshOk({ total: 5 }, "e1:1", ["Todo"], "cnt-1");
+			},
+			changeFeed(opts) {
+				receivedAfter =
+					typeof opts?.after === "function" ? opts.after() : opts?.after;
+				return { unsubscribe() {} };
+			},
+		});
+		const { utils, qc } = setupFreshness<TestProcedures>(transport);
+		const todoOpts = utils.todos.get.queryOptions({ input: 1 });
+		const countOpts = utils.todos.count.queryOptions();
+		const stopA = new QueryObserver(qc, todoOpts).subscribe(() => {});
+		const stopB = new QueryObserver(qc, countOpts).subscribe(() => {});
+
+		await qc.fetchQuery(todoOpts);
+		todoDone = true;
+		await qc.fetchQuery(countOpts);
+
+		const feed = attachChangeFeed(qc, utils);
+		expect(receivedAfter).toBe("e1:0");
+		emit({ type: "ready", scope: "s1", rev: "e1:1" });
+		await tick();
+		expect(todoFetches).toBe(2);
+		expect(qc.getQueryData(todoOpts.queryKey)).toEqual({ id: 1, done: true });
+		expect(countFetches).toBe(1);
+		stopA();
+		stopB();
+		feed.unsubscribe();
+	});
+
+	it("conservatively evicts SSR-hydrated queries whose dynamic-only tags are not yet in WeakMap metadata", async () => {
+		const { transport, emit } = mockTransport({
+			async queryFresh() {
+				return freshOk("ssr-secret", "e1:0", ["DynamicSecret/42"], "ssr-1");
+			},
+		});
+		const ssr = setupFreshness<TestProcedures>(transport);
+		await ssr.qc.fetchQuery(ssr.utils.todos.secret.queryOptions());
+		const dehydrated = dehydrate(ssr.qc);
+
+		const browser = setupFreshness<TestProcedures>(transport);
+		hydrate(browser.qc, dehydrated);
+		const key = browser.utils.todos.secret.queryOptions().queryKey;
+		expect(browser.qc.getQueryData(key)).toBe("ssr-secret");
+
+		const feed = attachChangeFeed(browser.qc, browser.utils);
+		emit({ type: "ready", scope: "s1", rev: "e1:0" });
+		emit({
+			type: "change",
+			event: changeEv("e1:0", "e1:1", [], ["DynamicSecret/42"]),
+		});
+		await tick(15);
+		expect(browser.qc.getQueryCache().find({ queryKey: key })).toBeUndefined();
+		feed.unsubscribe();
+	});
+
+	it("blocks committing revoked page 0 when an eviction arrives mid-fetch during a multi-page infinite query, and supports custom queryKeyHashFn", async () => {
+		let resolvePage1!: (res: QueryResult) => void;
+		const { transport, emit } = mockTransport({
+			async queryFresh(_p, input) {
+				if ((input as { cursor: number | null }).cursor === null) {
+					return freshOk(
+						{ items: [1], nextCursor: 1 },
+						"e1:0",
+						["ProtectedPage"],
+						"p0",
+					);
+				}
+				return new Promise<QueryResult>((r) => {
+					resolvePage1 = r;
+				});
+			},
+		});
+		const { utils, qc } = setupFreshness<TestProcedures>(transport, {
+			queries: {
+				retry: false,
+				queryKeyHashFn: (key) => `custom:${JSON.stringify(key)}`,
+			},
+		});
+		const feed = attachChangeFeed(qc, utils);
+		emit({ type: "ready", scope: "s1", rev: "e1:0" });
+
+		const infOpts = listOptsFor(utils);
+		const fetchRejected = expect(
+			qc.fetchInfiniteQuery({ ...infOpts, pages: 2 }),
+		).rejects.toThrow();
+		await tick(15);
+
+		emit({
+			type: "change",
+			event: changeEv("e1:0", "e1:1", [], ["ProtectedPage"]),
+		});
+		await tick(15);
+		resolvePage1(
+			freshOk({ items: [2], nextCursor: null }, "e1:1", ["Public"], "p1"),
+		);
+
+		await fetchRejected;
+		expect(qc.getQueryData(infOpts.queryKey)).toBeUndefined();
+		feed.unsubscribe();
+	});
+
+	it("ignores delayed retired-epoch ready and resync frames without resurrecting old epochs or exhausting retries", async () => {
+		let phase: "e1" | "e2:0" | "e2:1" = "e1";
+		let fetches = 0;
+		const { transport, emit } = mockTransport({
+			async queryFresh() {
+				fetches++;
+				if (phase === "e1") {
+					return freshOk({ total: 1 }, "e1:0", ["Todo"], "et-e1");
+				}
+				if (phase === "e2:0") {
+					return freshOk({ total: 2 }, "e2:0", ["Todo"], "et-e2-0");
+				}
+				return freshOk({ total: 3 }, "e2:1", ["Todo"], "et-e2-1");
+			},
+		});
+		const { utils, qc } = setupFreshness<TestProcedures>(transport, {
+			queries: { staleTime: 0 },
+		});
+		const opts = utils.todos.count.queryOptions();
+
+		// 1. Cache on e1:0, open feed (control frame delayed), then query advances scope to e2:0.
+		expect(await qc.fetchQuery(opts)).toEqual({ total: 1 });
+		const feed = attachChangeFeed(qc, utils);
+		phase = "e2:0";
+		expect(await qc.fetchQuery(opts)).toEqual({ total: 2 });
+
+		// 2. Delayed retired-epoch ready AND resync frames from e1 MUST be ignored (no epoch resurrection!).
+		emit({ type: "ready", scope: "s1", rev: "e1:0" });
+		emit({ type: "resync", scope: "s1", rev: "e1:0" });
+		await tick(15);
+
+		// 3. Subsequent e2:1 fetch succeeds on first attempt (would have exhausted 3 retries if e1 resurrected).
+		fetches = 0;
+		phase = "e2:1";
+		expect(await qc.fetchQuery(opts)).toEqual({ total: 3 });
+		expect(fetches).toBe(1);
+		feed.unsubscribe();
+
+		// 4. Cold-start handshake race: feed opens when scope is undefined, query gets e2:0 first,
+		//    then delayed initial handshake `ready("s1", "e1:0")` arrives -> ignored by handshakeStartEpochGen!
+		let coldPhase: "e2:0" | "e2:1" = "e2:0";
+		let coldFetches = 0;
+		const coldMock = mockTransport({
+			async queryFresh() {
+				coldFetches++;
+				return coldPhase === "e2:0"
+					? freshOk({ total: 10 }, "e2:0", ["Todo"], "c-0")
+					: freshOk({ total: 11 }, "e2:1", ["Todo"], "c-1");
+			},
+		});
+		const cold = setupFreshness<TestProcedures>(coldMock.transport, {
+			queries: { staleTime: 0 },
+		});
+		const coldOpts = cold.utils.todos.count.queryOptions();
+		const coldFeed = attachChangeFeed(cold.qc, cold.utils);
+		expect(await cold.qc.fetchQuery(coldOpts)).toEqual({ total: 10 });
+		coldMock.emit({ type: "ready", scope: "s1", rev: "e1:0" });
+		await tick(15);
+		coldFetches = 0;
+		coldPhase = "e2:1";
+		expect(await cold.qc.fetchQuery(coldOpts)).toEqual({ total: 11 });
+		expect(coldFetches).toBe(1);
+		coldFeed.unsubscribe();
+	});
+
+	it("does NOT clear cached data on 401 or 403 query errors (auth policy stays in userland)", async () => {
+		let nextStatus: number | undefined;
+		const { transport } = mockTransport({
+			async queryFresh(path) {
+				if (nextStatus !== undefined) {
+					throw new RspcTransportError(`HTTP ${nextStatus}`, {
+						status: nextStatus,
+					});
+				}
+				if (path.join(".") === "todos.secret") {
+					return freshOk("cached-secret", "e1:0", ["Secret"], "sec-0");
+				}
+				// Plain non-freshness query (no `fresh` field at all).
+				return { data: { total: 42 } };
+			},
+		});
+		const { utils, qc } = setupFreshness<TestProcedures>(transport, {
+			queries: { retry: false, staleTime: 0 },
+		});
+
+		const secretOpts = utils.todos.secret.queryOptions();
+		const countOpts = utils.todos.count.queryOptions();
+		expect(await qc.fetchQuery(secretOpts)).toBe("cached-secret");
+		expect(await qc.fetchQuery(countOpts)).toEqual({ total: 42 });
+
+		// Both 401 and 403 errors leave cached data untouched for freshness AND non-freshness queries.
+		nextStatus = 403;
+		await expect(qc.fetchQuery(secretOpts)).rejects.toBeInstanceOf(
+			RspcTransportError,
+		);
+		expect(qc.getQueryData(secretOpts.queryKey)).toBe("cached-secret");
+
+		nextStatus = 401;
+		await expect(qc.fetchQuery(countOpts)).rejects.toBeInstanceOf(
+			RspcTransportError,
+		);
+		expect(qc.getQueryData(countOpts.queryKey)).toEqual({ total: 42 });
+	});
+
+	it("recomputes gap-aware ?after= dynamically on reconnect and delivers HTTP errors to onError", async () => {
+		const encoder = new TextEncoder();
+		const feedRequests: { url: string; lastEventId: string | null }[] = [];
+		let feedAttempt = 0;
+		const seenErrors: RspcError<unknown, unknown>[] = [];
+
+		const transport = httpTransport({
+			url: "http://example.test/rpc",
+			fetch: async (url, init) => {
+				if (url.includes("/_changes")) {
+					feedAttempt++;
+					feedRequests.push({
+						url,
+						lastEventId: init?.headers?.get("last-event-id") ?? null,
+					});
+					if (feedAttempt === 1) {
+						// Deliver ready(e1:0) then close cleanly so reconnect fires after local gap mutation.
+						const stream = new ReadableStream({
+							start(controller) {
+								controller.enqueue(
+									encoder.encode(
+										'event: ready\nid: e1:0\ndata: {"scope":"s1","rev":"e1:0"}\n\n',
+									),
+								);
+								controller.close();
+							},
+						});
+						return new Response(stream, {
+							status: 200,
+							headers: { "content-type": "text/event-stream" },
+						});
+					}
+					return new Response("forbidden", {
+						status: 403,
+						headers: { "content-type": "text/plain" },
+					});
+				}
+				if (url.includes("todos.secret")) {
+					return new Response(
+						JSON.stringify({
+							type: "ok",
+							data: "classified",
+							fresh: {
+								scope: "s1",
+								rev: "e1:0",
+								tags: ["Secret"],
+								etag: "sec-0",
+							},
+						}),
+						{ status: 200, headers: { "content-type": "application/json" } },
+					);
+				}
+				// Local mutation jumps from e1:1 -> e1:2, opening gap (0, 1]!
+				return new Response(
+					JSON.stringify({
+						type: "ok",
+						data: null,
+						change: {
+							scope: "s1",
+							from: "e1:1",
+							rev: "e1:2",
+							tags: ["Todo"],
+							evict: [],
+						},
+					}),
+					{ status: 200, headers: { "content-type": "application/json" } },
+				);
+			},
+		});
+
+		const { utils, qc } = setupFreshness<TestProcedures>(transport);
+		const secretOpts = utils.todos.secret.queryOptions();
+		const stopSecret = new QueryObserver(qc, secretOpts).subscribe(() => {});
+		await qc.fetchQuery(secretOpts);
+		expect(qc.getQueryData(secretOpts.queryKey)).toBe("classified");
+
+		const feed = attachChangeFeed(qc, utils, {
+			reconnect: (_attempt, err) =>
+				err instanceof RspcTransportError && err.status === 403 ? false : 25,
+			onError: (err) => seenErrors.push(err),
+		});
+
+		// Wait for attempt 1 ready(e1:0), then run a local mutation that creates gap (0, 1] before reconnect!
+		await tick(10);
+		const mut = new MutationObserver(
+			qc,
+			utils.todos.complete.mutationOptions(),
+		);
+		await mut.mutate({ input: 1 });
+
+		// Wait for reconnect attempt 2 -> MUST request gap-aware after=e1:0 (not e1:2!), then receive 403 via onError
+		// without automatically wiping cached queries (userland decides what to do on 403).
+		await tick(60);
+		expect(feedRequests.length).toBe(2);
+		expect(feedRequests[0]?.url).toContain("after=e1%3A0");
+		expect(feedRequests[1]?.url).toContain("after=e1%3A0");
+		expect(feedRequests[1]?.lastEventId).toBe("e1:0");
+		expect(seenErrors.length).toBe(1);
+		expect(seenErrors[0]?.status).toBe(403);
+		expect(qc.getQueryData(secretOpts.queryKey)).toBe("classified");
+		stopSecret();
+		feed.unsubscribe();
+	});
+});
+
+describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", () => {
+	it("resyncs active SSR-hydrated query on ready when server mutated before browser attach", async () => {
+		let version = 0;
+		let serverFetches = 0;
+		const { transport, emit } = mockTransport({
+			async queryFresh() {
+				serverFetches++;
+				return freshOk(
+					{ total: version },
+					`e1:${version}`,
+					["DynamicCount/1"],
+					`et-${version}`,
+				);
+			},
+		});
+
+		const ssr = setupFreshness<TestProcedures>(transport);
+		await ssr.qc.fetchQuery(ssr.utils.todos.count.queryOptions());
+		const dehydrated = dehydrate(ssr.qc);
+		ssr.qc.clear();
+
+		// Mutate server before browser hydrates and attaches `/_changes`.
+		version = 2;
+		serverFetches = 0;
+		const browser = setupFreshness<TestProcedures>(transport);
+		hydrate(browser.qc, dehydrated);
+		const opts = browser.utils.todos.count.queryOptions();
+		const stop = new QueryObserver(browser.qc, opts).subscribe(() => {});
+		expect(browser.qc.getQueryData(opts.queryKey)).toEqual({ total: 0 });
+
+		const feed = attachChangeFeed(browser.qc, browser.utils);
+		emit({ type: "ready", scope: "s1", rev: "e1:2" });
+		await tick(25);
+		expect(serverFetches).toBe(1);
+		expect(browser.qc.getQueryData(opts.queryKey)).toEqual({ total: 2 });
+		stop();
+		feed.unsubscribe();
+	});
+
+	it("converges unchanged SSR-hydrated query on ready and subsequently uses X-Rspc-Etag unchanged fast path", async () => {
+		const seenEtags: (string | undefined)[] = [];
+		const { transport, emit } = mockTransport({
+			async queryFresh(_p, _i, opts) {
+				seenEtags.push(opts?.etag);
+				return opts?.etag === "et-0"
+					? freshUnchanged("e1:0", ["DynamicCount/1"], "et-0")
+					: freshOk({ total: 7 }, "e1:0", ["DynamicCount/1"], "et-0");
+			},
+		});
+
+		const ssr = setupFreshness<TestProcedures>(transport);
+		await ssr.qc.fetchQuery(ssr.utils.todos.count.queryOptions());
+		const dehydrated = dehydrate(ssr.qc);
+		ssr.qc.clear();
+		seenEtags.length = 0;
+
+		const browser = setupFreshness<TestProcedures>(transport);
+		hydrate(browser.qc, dehydrated);
+		const opts = browser.utils.todos.count.queryOptions();
+		const stop = new QueryObserver(browser.qc, opts).subscribe(() => {});
+
+		const feed = attachChangeFeed(browser.qc, browser.utils);
+		emit({ type: "ready", scope: "s1", rev: "e1:0" });
+		await tick(25);
+		// Conservative resync ran once without an ETag (freshness metadata wasn't hydrated), establishing et-0.
+		expect(seenEtags).toEqual([undefined]);
+		const refAfterSync = browser.qc.getQueryData(opts.queryKey);
+		expect(refAfterSync).toEqual({ total: 7 });
+
+		// Subsequent refetch sends restored et-0 and preserves exact object reference!
+		const refAfterUnchanged = await browser.qc.fetchQuery({
+			...opts,
+			staleTime: 0,
+		});
+		expect(seenEtags).toEqual([undefined, "et-0"]);
+		expect(refAfterUnchanged).toBe(refAfterSync);
+		stop();
+		feed.unsubscribe();
+	});
+
+	it("removes inactive SSR-hydrated queries immediately on ready so stale unmounted SSR data never persists", async () => {
+		let fetches = 0;
+		const { transport, emit } = mockTransport({
+			async queryFresh() {
+				fetches++;
+				return freshOk({ total: 1 }, "e1:0", ["Todo"], "et-0");
+			},
+		});
+		const ssr = setupFreshness<TestProcedures>(transport);
+		await ssr.qc.fetchQuery(ssr.utils.todos.count.queryOptions());
+		const dehydrated = dehydrate(ssr.qc);
+		ssr.qc.clear();
+		fetches = 0;
+
+		const browser = setupFreshness<TestProcedures>(transport);
+		hydrate(browser.qc, dehydrated);
+		const key = browser.utils.todos.count.queryOptions().queryKey;
+		expect(browser.qc.getQueryData(key)).toEqual({ total: 1 });
+
+		// No mounted observer on `count` -> `ready` drops the inactive hydrated entry without fetching!
+		const feed = attachChangeFeed(browser.qc, browser.utils);
+		emit({ type: "ready", scope: "s1", rev: "e1:0" });
+		await tick(20);
+		expect(browser.qc.getQueryCache().find({ queryKey: key })).toBeUndefined();
+		expect(fetches).toBe(0);
+		feed.unsubscribe();
+	});
+
+	it("conservatively invalidates & evicts SSR-hydrated active queries when a change arrives BEFORE ready", async () => {
+		let deleted = false;
+		let count = 1;
+		const { transport, emit } = mockTransport({
+			async queryFresh(path) {
+				if (path.join(".") === "todos.secret") {
+					if (deleted) throw new RspcTransportError("gone", { status: 410 });
+					return freshOk("ssr-notice", "e1:0", ["DynamicNotice/9"], "n-0");
+				}
+				return freshOk({ total: count }, "e1:1", ["DynamicCount/9"], `c-${count}`);
+			},
+		});
+
+		const ssr = setupFreshness<TestProcedures>(transport);
+		await ssr.qc.fetchQuery(ssr.utils.todos.count.queryOptions());
+		await ssr.qc.fetchQuery(ssr.utils.todos.secret.queryOptions());
+		const dehydrated = dehydrate(ssr.qc);
+		ssr.qc.clear();
+
+		const browser = setupFreshness<TestProcedures>(transport, {
+			queries: { retry: false },
+		});
+		hydrate(browser.qc, dehydrated);
+		const countOpts = browser.utils.todos.count.queryOptions();
+		const noticeOpts = browser.utils.todos.secret.queryOptions();
+		const countObs = new QueryObserver(browser.qc, countOpts);
+		const noticeObs = new QueryObserver(browser.qc, noticeOpts);
+		const stopCount = countObs.subscribe(() => {});
+		const stopNotice = noticeObs.subscribe(() => {});
+
+		const feed = attachChangeFeed(browser.qc, browser.utils);
+		// Deliver a change BEFORE ready! Hydrated queries have unknown dynamic tags, so both are conservatively updated/evicted.
+		count = 2;
+		deleted = true;
+		emit({
+			type: "change",
+			event: changeEv("e1:0", "e1:1", ["DynamicCount/9"], ["DynamicNotice/9"]),
+		});
+		// Mounted notice observer clears hydrated data immediately on eviction!
+		expect(noticeObs.getCurrentResult().data).toBeUndefined();
+		await tick(25);
+		expect(noticeObs.getCurrentResult().status).toBe("error");
+		expect(noticeObs.getCurrentResult().data).toBeUndefined();
+		expect(browser.qc.getQueryData(countOpts.queryKey)).toEqual({ total: 2 });
+
+		stopCount();
+		stopNotice();
+		feed.unsubscribe();
+	});
+
+	it("resyncs SSR-hydrated 2-page infinite query on ready and restores per-page ETags for subsequent SFM", async () => {
+		let page1Items = [3, 4];
+		let seenOffer: unknown;
+		const { transport, emit } = mockTransport({
+			async queryFresh(_p, input) {
+				const cursor = (input as { cursor: number | null }).cursor;
+				return cursor === null
+					? freshOk({ items: [1, 2], nextCursor: 2 }, "e1:1", ["Todo"], "p0-v1")
+					: freshOk(
+							{ items: [...page1Items], nextCursor: null },
+							"e1:1",
+							["Todo"],
+							`p1-${page1Items.join(",")}`,
+						);
+			},
+			async mutation(_p, _i, opts) {
+				seenOffer = opts?.refresh?.[0];
+				page1Items = [30, 4];
+				return mutOk(changeEv("e1:1", "e1:2", ["Todo"]), [
+					{
+						index: 0,
+						pages: [
+							{ unchanged: true, etag: "p0-v1" },
+							{
+								data: { items: [30, 4], nextCursor: null },
+								etag: "p1-30,4",
+							},
+						],
+						fresh: { scope: "s1", rev: "e1:2", tags: ["Todo"], etag: "combo" },
+					},
+				]);
+			},
+		});
+
+		const ssr = setupFreshness<TestProcedures>(transport, {
+			client: {
+				singleFlight: {
+					queries: [["todos", "list"]],
+					mutations: [["todos", "complete"]],
+				},
+				freshness: {
+					queries: [
+						{ path: ["todos", "list"], reads: ["Todo"], paginated: true },
+					],
+				},
+			},
+			utils: { singleFlight: true },
+		});
+		const ssrInfOpts = listOptsFor(ssr.utils);
+		const ssrInfObs = new InfiniteQueryObserver(ssr.qc, ssrInfOpts);
+		const stopSsr = ssrInfObs.subscribe(() => {});
+		await ssrInfObs.refetch();
+		await ssrInfObs.fetchNextPage();
+		stopSsr();
+		const dehydrated = dehydrate(ssr.qc);
+		ssr.qc.clear();
+
+		// Server mutates page 1 before browser hydrates!
+		page1Items = [3, 4, 5];
+		const browser = setupFreshness<TestProcedures>(transport, {
+			client: {
+				singleFlight: {
+					queries: [["todos", "list"]],
+					mutations: [["todos", "complete"]],
+				},
+				freshness: {
+					queries: [
+						{ path: ["todos", "list"], reads: ["Todo"], paginated: true },
+					],
+				},
+			},
+			utils: { singleFlight: true },
+		});
+		hydrate(browser.qc, dehydrated);
+		const infOpts = listOptsFor(browser.utils);
+		const infObs = new InfiniteQueryObserver(browser.qc, infOpts);
+		const stop = infObs.subscribe(() => {});
+		expect(browser.qc.getQueryData(infOpts.queryKey)?.pages[1]?.items).toEqual([
+			3, 4,
+		]);
+
+		const feed = attachChangeFeed(browser.qc, browser.utils);
+		emit({ type: "ready", scope: "s1", rev: "e1:1" });
+		await tick(30);
+		expect(browser.qc.getQueryData(infOpts.queryKey)?.pages[1]?.items).toEqual([
+			3, 4, 5,
+		]);
+		const page0Ref = browser.qc.getQueryData(infOpts.queryKey)!.pages[0];
+
+		// Subsequent mutation uses restored per-page ETags for 1-RTT infinite SFM!
+		await new MutationObserver(
+			browser.qc,
+			browser.utils.todos.complete.mutationOptions(),
+		).mutate({ input: 3 });
+		expect(seenOffer).toMatchObject({
+			path: ["todos", "list"],
+			pages: 2,
+			etags: ["p0-v1", "p1-3,4,5"],
+		});
+		expect(browser.qc.getQueryData(infOpts.queryKey)!.pages[0]).toBe(page0Ref);
+		expect(browser.qc.getQueryData(infOpts.queryKey)!.pages[1]?.items).toEqual([
+			30, 4,
+		]);
+		stop();
+		feed.unsubscribe();
+	});
+
+	it("handles local mutation before attachChangeFeed on SSR-hydrated queries", async () => {
+		let total = 10;
+		const { transport } = mockTransport({
+			async queryFresh() {
+				return freshOk({ total }, `e1:${total - 10}`, ["DynamicCount"], `c-${total}`);
+			},
+			async mutation() {
+				total = 11;
+				return mutOk(changeEv("e1:0", "e1:1", ["DynamicCount"]));
+			},
+		});
+
+		const ssr = setupFreshness<TestProcedures>(transport);
+		await ssr.qc.fetchQuery(ssr.utils.todos.count.queryOptions());
+		const dehydrated = dehydrate(ssr.qc);
+		ssr.qc.clear();
+
+		const browser = setupFreshness<TestProcedures>(transport);
+		hydrate(browser.qc, dehydrated);
+		const opts = browser.utils.todos.count.queryOptions();
+		const stop = new QueryObserver(browser.qc, opts).subscribe(() => {});
+		expect(browser.qc.getQueryData(opts.queryKey)).toEqual({ total: 10 });
+
+		// Local mutation fires BEFORE any change feed is attached -> conservatively invalidates hydrated query!
+		await new MutationObserver(
+			browser.qc,
+			browser.utils.todos.complete.mutationOptions(),
+		).mutate({ input: 1 });
+		await tick(25);
+		expect(browser.qc.getQueryData(opts.queryKey)).toEqual({ total: 11 });
+		stop();
+	});
+
+	it("cancels in-flight refetch on SSR-hydrated query when eviction arrives mid-flight", async () => {
+		let resolveRefetch!: (res: QueryResult) => void;
+		let phase: "ssr" | "slow" | "gone" = "ssr";
+		const { transport, emit } = mockTransport({
+			async queryFresh() {
+				if (phase === "ssr") {
+					return freshOk("ssr-val", "e1:0", ["DynamicItem"], "v0");
+				}
+				if (phase === "slow") {
+					phase = "gone";
+					return new Promise<QueryResult>((r) => {
+						resolveRefetch = r;
+					});
+				}
+				throw new RspcTransportError("gone", { status: 410 });
+			},
+		});
+
+		const ssr = setupFreshness<TestProcedures>(transport);
+		await ssr.qc.fetchQuery(ssr.utils.todos.secret.queryOptions());
+		const dehydrated = dehydrate(ssr.qc);
+		ssr.qc.clear();
+
+		const browser = setupFreshness<TestProcedures>(transport, {
+			queries: { retry: false },
+		});
+		hydrate(browser.qc, dehydrated);
+		const opts = browser.utils.todos.secret.queryOptions();
+		const obs = new QueryObserver(browser.qc, opts);
+		const stop = obs.subscribe(() => {});
+
+		phase = "slow";
+		const feed = attachChangeFeed(browser.qc, browser.utils);
+		// `ready` triggers conservative resync refetch (which is held in-flight).
+		emit({ type: "ready", scope: "s1", rev: "e1:0" });
+		await tick(10);
+		// Eviction arrives while that refetch is still in flight!
+		emit({
+			type: "change",
+			event: changeEv("e1:0", "e1:1", [], ["DynamicItem"]),
+		});
+		resolveRefetch(freshOk("stale-pre-evict", "e1:0", ["DynamicItem"], "v0"));
+		await tick(25);
+		expect(obs.getCurrentResult().status).toBe("error");
+		expect(obs.getCurrentResult().data).toBeUndefined();
+		stop();
+		feed.unsubscribe();
+	});
+});

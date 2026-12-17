@@ -9,6 +9,9 @@ pub const SSE_CONTENT_TYPE: &str = "text/event-stream";
 /// `Cache-Control` header for SSE subscription responses (`SSE-01`).
 pub const SSE_CACHE_CONTROL: &str = "no-cache, no-transform";
 
+/// `Cache-Control` header for private SSE streams such as scoped change feeds (`FRESH-08`).
+pub const SSE_PRIVATE_CACHE_CONTROL: &str = "private, no-store, no-transform";
+
 /// `X-Accel-Buffering` header for SSE subscription responses (`SSE-01`).
 pub const SSE_X_ACCEL_BUFFERING: &str = "no";
 
@@ -21,6 +24,18 @@ pub fn apply_sse_headers(headers: &mut HeaderMap) {
     headers.insert(
         header::CACHE_CONTROL,
         HeaderValue::from_static(SSE_CACHE_CONTROL),
+    );
+    headers.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static(SSE_X_ACCEL_BUFFERING),
+    );
+}
+
+/// Apply private non-cacheable anti-buffering headers to authorized SSE streams (`FRESH-08`).
+pub fn apply_private_sse_headers(headers: &mut HeaderMap) {
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(SSE_PRIVATE_CACHE_CONTROL),
     );
     headers.insert(
         HeaderName::from_static("x-accel-buffering"),

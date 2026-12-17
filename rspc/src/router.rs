@@ -10,14 +10,16 @@ use std::{
 use specta::Types as SpectaTypes;
 
 use rspc_procedure::{
-    is_reserved_header_name, is_valid_context_key, is_valid_header_name, ProcedurePolicy,
-    Procedures, RegisteredContextHeader,
+    freshness::{normalize_and_collapse_tags, FreshnessRuntime, DEFAULT_MAX_TAGS},
+    is_reserved_header_name, is_valid_context_key, is_valid_header_name, ProcedureFreshness,
+    ProcedurePolicy, Procedures, RegisteredContextHeader,
 };
 
 use crate::{
+    freshness::Freshness,
     handler::Shape,
     middleware::RouterLayer,
-    procedure::{BindHandler, ErasedProcedure, ProcedureType, SetupHook},
+    procedure::{BindHandler, BoundFreshness, ErasedProcedure, ProcedureType, SetupHook},
     reference::Targets,
     types::TypesOrType,
     Invalidation, ProcedureKind, ProcedureMeta, State, Types,
@@ -37,6 +39,7 @@ pub struct Router<TCtx = (), I = TCtx, const CLOSED: bool = false> {
     procedures: BTreeMap<Vec<Cow<'static, str>>, ErasedProcedure<TCtx>>,
     errors: Vec<RouterBuildError>,
     policy: ProcedurePolicy,
+    freshness: Option<(Freshness<TCtx>, Location<'static>)>,
 }
 
 /// A group closed by [Router::with]. Mount it on a parent to add siblings.
@@ -50,6 +53,7 @@ impl<TCtx> Default for Router<TCtx> {
             procedures: Default::default(),
             errors: vec![],
             policy: ProcedurePolicy::default(),
+            freshness: None,
         }
     }
 }
@@ -97,6 +101,7 @@ impl<TCtx, I> Router<TCtx, I> {
             setup: self.setup,
             errors: self.errors,
             policy: self.policy,
+            freshness: self.freshness,
             procedures: self.procedures,
         }
     }
@@ -219,6 +224,18 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
         self
     }
 
+    /// Enable end-to-end cache freshness (stateless ETags + tags, optional scoped `ChangeLog`,
+    /// SSE `/_changes` replay, and optional dev-mode invalidation checking) on this router.
+    ///
+    /// Must be configured on the root router (before [`Self::build`] / [`Self::compile`]).
+    /// Calling `.freshness(...)` on a child router that is later mounted via [`Self::nest`],
+    /// [`Self::merge`], or wrapped via [`Self::with`] produces [`RouterBuildError::NestedFreshness`].
+    #[track_caller]
+    pub fn freshness(mut self, freshness: Freshness<TCtx>) -> Self {
+        self.freshness = Some((freshness, *Location::caller()));
+        self
+    }
+
     /// Configure a concurrency cap shared across mutations inheriting from this router
     /// (`PROTOCOL.md` LIM-03).
     ///
@@ -257,6 +274,12 @@ impl<TCtx, I> Router<TCtx, I> {
     ) -> Self {
         let prefix = prefix.into();
         other.bake_policy();
+        if let Some((_, location)) = other.freshness.take() {
+            self.errors.push(RouterBuildError::NestedFreshness {
+                path: vec![prefix.clone()],
+                location,
+            });
+        }
         let nested_errors = other
             .errors
             .into_iter()
@@ -278,6 +301,12 @@ impl<TCtx, I> Router<TCtx, I> {
     #[track_caller]
     pub fn merge<N, const CLOSED: bool>(mut self, mut other: Router<I, N, CLOSED>) -> Self {
         other.bake_policy();
+        if let Some((_, location)) = other.freshness.take() {
+            self.errors.push(RouterBuildError::NestedFreshness {
+                path: Vec::new(),
+                location,
+            });
+        }
 
         for (k, original) in other.procedures.iter() {
             if let Some(new) = self.procedures.get(k) {
@@ -328,16 +357,23 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
     ///     .with(|| Layer::<()>::map(|ctx, _| async move { Ok(ctx) }))
     ///     .procedure("late", Procedure::builder::<String>().query(|_: (), _: ()| async { Ok(1) }));
     /// ```
-    pub fn with<L, M>(self, layer: L) -> LayeredRouter<L::Context>
+    pub fn with<L, M>(mut self, layer: L) -> LayeredRouter<L::Context>
     where
         L: Shape<M> + RouterLayer<M, Next = TCtx>,
     {
+        if let Some((_, location)) = self.freshness.take() {
+            self.errors.push(RouterBuildError::NestedFreshness {
+                path: Vec::new(),
+                location,
+            });
+        }
         let layer = layer.into_wrapper();
         Router {
             wrap: Box::new(|p| p),
             setup: self.setup,
             errors: self.errors,
             policy: self.policy,
+            freshness: None,
             procedures: self
                 .procedures
                 .into_iter()
@@ -427,14 +463,31 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
         }
 
         self.bake_policy();
+        let (freshness_runtime, scope_extractor) = match self.freshness.take() {
+            Some((f, _)) => {
+                let (rt, scope) = f.into_parts();
+                (Some(rt), scope)
+            }
+            None => (None, None),
+        };
+        let encode_static_tags = |raw: &[String], rt: Option<&FreshnessRuntime>| -> Vec<String> {
+            let max_tags = rt.map_or(DEFAULT_MAX_TAGS, |r| r.max_tags);
+            normalize_and_collapse_tags(raw.to_vec(), max_tags)
+        };
+
         let mut types = SpectaTypes::default();
         let mut procedure_types = BTreeMap::new();
         let mut procedures = Vec::with_capacity(self.procedures.len());
         for (mut key, p) in self.procedures {
             let full_key = get_flattened_name(&key);
+            let canonical_path: Vec<String> = key.iter().map(ToString::to_string).collect();
+            let freshness_enabled = p.kind != ProcedureKind::Subscription
+                && (freshness_runtime.is_some() || p.freshness.is_configured());
+            let effective_invalidates = p.invalidates || p.freshness.has_writes();
             let mut policy = p.policy;
             if !(p.kind == ProcedureKind::Query
-                || (p.kind == ProcedureKind::Mutation && p.invalidates))
+                || (p.kind == ProcedureKind::Mutation
+                    && (effective_invalidates || freshness_runtime.is_some())))
             {
                 policy.single_flight = None;
             }
@@ -444,14 +497,25 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
                 .filter_map(|f| f(&mut types))
                 .collect();
             let (input, output, error) = (p.signature)(&mut types);
+            let wire_reads =
+                encode_static_tags(&p.freshness.static_reads, freshness_runtime.as_ref());
+            let paginated = p.freshness.cursor_stepper.is_some();
+            let max_age_ms = p
+                .freshness
+                .max_age
+                .map(|d| d.as_millis().min(u64::MAX as u128) as u64);
+
             let ty = ProcedureType {
                 single_flight: policy.single_flight == Some(true),
-                invalidates: p.invalidates,
+                invalidates: effective_invalidates,
                 invalidates_all: p
                     .families
                     .iter()
                     .map(|(id, _, _)| targets[id].path.clone())
                     .collect(),
+                freshness_reads: wire_reads.clone(),
+                paginated,
+                max_age_ms,
                 kind: p.kind,
                 location: p.location,
                 input,
@@ -474,8 +538,29 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
             }
             current.insert(name, TypesOrType::Type(ty));
 
+            let bound_freshness = freshness_enabled.then(|| BoundFreshness {
+                runtime: freshness_runtime.clone(),
+                static_reads: p.freshness.static_reads,
+                static_writes: p.freshness.static_writes,
+                static_evicts: p.freshness.static_evicts,
+                max_age: p.freshness.max_age,
+                unversioned: p.freshness.unversioned,
+            });
+            let proc_freshness = ProcedureFreshness {
+                runtime: freshness_enabled
+                    .then(|| freshness_runtime.clone())
+                    .flatten(),
+                scope_extractor: freshness_enabled.then(|| scope_extractor.clone()).flatten(),
+                static_reads: Arc::from(wire_reads),
+                cursor_stepper: p.freshness.cursor_stepper,
+                max_age: p.freshness.max_age,
+                unversioned: p.freshness.unversioned,
+                enabled: freshness_enabled,
+            };
+
             procedures.push(PlannedProcedure {
                 key: full_key,
+                canonical_path,
                 kind: p.kind,
                 policy,
                 setup: p.setup,
@@ -489,6 +574,8 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
                         })
                         .collect()
                 }),
+                bound_freshness,
+                proc_freshness,
                 bind: p.bind,
             });
         }
@@ -500,6 +587,7 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
             },
             targets,
             setup: self.setup,
+            freshness_runtime,
             procedures,
         })
     }
@@ -511,17 +599,21 @@ pub struct RouterPlan<TCtx = ()> {
     types: Types,
     targets: Targets,
     setup: Vec<RouterSetup>,
+    freshness_runtime: Option<FreshnessRuntime>,
     // Keep the original BTreeMap's path order for procedure setup.
     procedures: Vec<PlannedProcedure<TCtx>>,
 }
 
 struct PlannedProcedure<TCtx> {
     key: Cow<'static, str>,
+    canonical_path: Vec<String>,
     kind: ProcedureKind,
     policy: ProcedurePolicy,
     setup: Vec<SetupHook>,
     context_headers: Vec<RegisteredContextHeader>,
     invalidations: Option<Vec<Invalidation>>,
+    bound_freshness: Option<BoundFreshness>,
+    proc_freshness: ProcedureFreshness<TCtx>,
     bind: BindHandler<TCtx>,
 }
 
@@ -581,7 +673,7 @@ impl<TCtx> RouterPlan<TCtx> {
             .into_iter()
             .map(|p| {
                 let meta = ProcedureMeta::new(p.key.clone(), p.kind, state.clone());
-                let handler = (p.bind)(meta, p.invalidations);
+                let handler = (p.bind)(meta, p.invalidations, p.bound_freshness);
                 let procedure = rspc_procedure::Procedure::new_with_context_headers(
                     p.kind,
                     p.context_headers,
@@ -589,12 +681,18 @@ impl<TCtx> RouterPlan<TCtx> {
                         handler(crate::middleware::Root::Direct(ctx), input, parsed)
                     },
                 )
+                .with_canonical_path(p.canonical_path)
+                .with_freshness(p.proc_freshness)
                 .with_policy(p.policy);
                 (p.key, procedure)
             })
             .collect();
 
-        (Procedures::new(procedures, state), self.types)
+        let mut built = Procedures::new(procedures, state);
+        if let Some(runtime) = self.freshness_runtime {
+            built = built.with_freshness(Some(runtime));
+        }
+        (built, self.types)
     }
 }
 
@@ -769,6 +867,11 @@ pub enum RouterBuildError {
         reason: String,
         location: Location<'static>,
     },
+    /// [`Router::freshness`] was configured on a child or wrapped router rather than the root router.
+    NestedFreshness {
+        path: Vec<Cow<'static, str>>,
+        location: Location<'static>,
+    },
 }
 
 impl RouterBuildError {
@@ -779,7 +882,8 @@ impl RouterBuildError {
             | Self::DuplicateFactory { path, .. }
             | Self::DuplicateProcedureKey { path, .. }
             | Self::InvalidProcedureKey { path, .. }
-            | Self::InvalidContextHeader { path, .. } => path,
+            | Self::InvalidContextHeader { path, .. }
+            | Self::NestedFreshness { path, .. } => path,
         };
         path.insert(0, prefix);
         self
@@ -830,6 +934,10 @@ impl fmt::Debug for RouterBuildError {
             } => writeln!(
                 f,
                 "Invalid context header at path {path:?}: {reason}. Location: {location}"
+            ),
+            Self::NestedFreshness { path, location } => writeln!(
+                f,
+                "Router::freshness at {location} (path {path:?}) must be configured on the root router rather than a nested, merged, or .with()-wrapped child router"
             ),
         }
     }
