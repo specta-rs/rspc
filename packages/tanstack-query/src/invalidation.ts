@@ -62,6 +62,7 @@ export { isSameCacheValue };
 type Providers = CallOptions["context"];
 
 const DEFAULT_MAX_INFINITE_SFM_PAGES = 5;
+const REMOTE: ChangeOrigin = { kind: "remote" };
 const MAX_DEFERRED_EVENTS_PER_SCOPE = 128;
 
 interface DeferredFeedItem {
@@ -78,8 +79,31 @@ export function markQuery(fn: object, owner: Owner) {
 }
 const ownerOf = (fn: unknown) => (typeof fn === "function" ? owners.get(fn) : undefined);
 
-const findExactQuery = (client: QueryClient, queryKey: readonly unknown[], defaultHash: string) =>
-  client.getQueryCache().get(defaultHash) ?? client.getQueryCache().find({ queryKey, exact: true });
+// Identify the cached query executing `queryKey`. A custom `queryKeyHashFn` can cache
+// siblings under the same key object; if multiple siblings fetch concurrently, treat both
+// as uncertified (no ETag, wildcard tags) rather than cross-contaminating validators.
+function resolveExecutingQuery(
+  client: QueryClient,
+  store: FreshnessStore,
+  queryKey: readonly unknown[],
+): Query | undefined {
+  let match: Query | undefined;
+  let ambiguous: Query[] | undefined;
+  for (const q of client.getQueryCache().getAll()) {
+    if (q.queryKey !== queryKey || q.state.fetchStatus !== "fetching") continue;
+    if (!match) {
+      match = q;
+    } else {
+      ambiguous ??= [match];
+      ambiguous.push(q);
+    }
+  }
+  if (ambiguous) {
+    for (const q of ambiguous) store.markUncertified(q);
+    return undefined;
+  }
+  return match;
+}
 
 class FreshnessStore {
   readonly machines = new Map<string, ScopeMachineState>();
@@ -87,6 +111,8 @@ class FreshnessStore {
   readonly scopeByIdentity = new Map<string, string>();
   /** Unified per-Query WeakMap (committed + staged) — zero string-hash drift or leaks. */
   readonly entries = new WeakMap<Query, QueryEntry>();
+  readonly ambiguous = new WeakSet<Query>();
+  readonly fetched = new WeakSet<Query>();
   readonly rspcManualWrites = new WeakSet<Query>();
   readonly maxAgeTimers = new WeakMap<Query, ReturnType<typeof setTimeout>>();
   epochGeneration = 0;
@@ -127,6 +153,8 @@ class FreshnessStore {
       if (event.type === "removed") {
         this.clearMaxAgeTimer(query);
         this.entries.delete(query);
+        this.ambiguous.delete(query);
+        this.fetched.delete(query);
         return;
       }
       if (event.type !== "updated") return;
@@ -149,11 +177,14 @@ class FreshnessStore {
           return;
         case "fetch": {
           // TanStack only dispatches `"fetch"` on a new fetch attempt (never on retries).
+          this.fetched.delete(query);
           const entry = this.entries.get(query);
           if (entry) entry.staged = undefined;
           return;
         }
         case "success": {
+          const ranQueryFn = this.fetched.has(query);
+          this.fetched.delete(query);
           const entry = this.entries.get(query);
           if (!event.action.manual) {
             if (entry?.staged) {
@@ -161,16 +192,29 @@ class FreshnessStore {
               entry.staged = undefined;
               const committed = this.commitStagedMeta(query, entry.committed, staged);
               if (committed) {
+                const fullReplace =
+                  !staged.infinite ||
+                  (staged.pages?.length ?? 0) >=
+                    ((query.state.data as InfiniteData<unknown> | undefined)?.pages?.length ?? 0);
+                if (fullReplace) this.ambiguous.delete(query);
                 entry.committed = committed;
                 this.scheduleMaxAge(query, committed.maxAgeMs);
                 return;
               }
             }
-            if (entry?.committed.kind === "fresh") {
-              entry.committed = {
-                ...entry.committed,
-                lastKnownData: query.state.data,
-              };
+            if (entry) {
+              if (
+                entry.committed.kind === "fresh" &&
+                !ranQueryFn &&
+                (query.state.fetchMeta as { fetchMore?: unknown } | null)?.fetchMore &&
+                (query.state.data as InfiniteData<unknown> | undefined)?.pages ===
+                  (entry.committed.lastKnownData as InfiniteData<unknown> | undefined)?.pages
+              ) {
+                entry.committed = { ...entry.committed, lastKnownData: query.state.data };
+                return;
+              }
+              this.clearMaxAgeTimer(query);
+              entry.committed = { kind: "hydrated" };
             }
             return;
           }
@@ -314,12 +358,20 @@ class FreshnessStore {
   }
 
   setFreshCommitted(query: Query, committed: FreshCommitted) {
+    this.ambiguous.delete(query);
     this.entries.set(query, { committed, staged: undefined });
     this.scheduleMaxAge(query, committed.maxAgeMs);
   }
 
+  markUncertified(query: Query) {
+    this.ambiguous.add(query);
+    this.clearMaxAgeTimer(query);
+    this.entries.set(query, { committed: { kind: "hydrated" } });
+  }
+
   markEvicted(query: Query, keepObserved: boolean) {
     this.clearMaxAgeTimer(query);
+    this.ambiguous.delete(query);
     const prev = this.entries.get(query);
     if (!keepObserved) {
       this.entries.delete(query);
@@ -640,12 +692,11 @@ export async function executeFreshQuery(params: ExecuteFreshQueryParams): Promis
   const { client, runtime, baseKey, path, queryKey, input, call, signal, infinite, pageParam } =
     params;
   const store = getFreshnessStore(client, runtime);
-  const defaultHash = hashKey(queryKey);
   const staticReads = queryStaticReads(runtime, path);
   const pageParamHash = infinite ? hashKey([pageParam]) : "";
 
   for (let attempt = 0; attempt < 3; attempt++) {
-    const query = findExactQuery(client, queryKey, defaultHash);
+    const query = resolveExecutingQuery(client, store, queryKey);
     const committed = query ? store.getCommitted(query) : ({ kind: "hydrated" } as const);
     const existingValue = infinite
       ? findExistingInfinitePageValue(
@@ -681,7 +732,7 @@ export async function executeFreshQuery(params: ExecuteFreshQueryParams): Promis
           if (attempt < 2) continue;
           throw new RspcTransportError("rspc query returned causally stale data after retries");
         case "accept-new-epoch": {
-          const cur = findExactQuery(client, queryKey, defaultHash);
+          const cur = resolveExecutingQuery(client, store, queryKey);
           void runScopeEffects(
             client,
             store,
@@ -699,7 +750,8 @@ export async function executeFreshQuery(params: ExecuteFreshQueryParams): Promis
       }
     }
 
-    const activeQuery = findExactQuery(client, queryKey, defaultHash);
+    const activeQuery = resolveExecutingQuery(client, store, queryKey);
+    if (activeQuery) store.fetched.add(activeQuery);
     if (infinite && activeQuery) {
       const staged = store.getStaged(activeQuery);
       if (
@@ -758,7 +810,7 @@ function resolveQueryDeps(
   const committed = store.getCommitted(query);
   const staged = store.getStaged(query);
   const staticTags = queryStaticReads(runtime, path);
-  let tags = mergeTags(committedTags(committed), staticTags);
+  let tags = store.ambiguous.has(query) ? ["*"] : mergeTags(committedTags(committed), staticTags);
   let stagedScope: string | undefined;
   let hasStaged = false;
   if (staged) {
@@ -940,6 +992,7 @@ function applyRefreshedSlot(
   providers: Providers,
   matches: (query: Query) => boolean,
   mutationChange: ChangeEvent | undefined,
+  dispatchEpochGen: number,
 ): boolean {
   const { query, state, owner } = entry;
   if (
@@ -962,12 +1015,15 @@ function applyRefreshedSlot(
     }
   }
   const effectiveTags = mergeTags(slot.fresh?.tags, queryStaticReads(runtime, owner.request.path));
-  if (
-    slot.fresh?.scope &&
-    slot.fresh.rev &&
-    store.isResponseStale(slot.fresh.scope, slot.fresh.rev, effectiveTags)
-  ) {
-    return false;
+  if (slot.fresh?.scope && slot.fresh.rev) {
+    const slotRev = parseRevision(slot.fresh.rev);
+    const phaseEpoch = store.getScopeMachine(slot.fresh.scope)?.phase?.epoch;
+    if (
+      (phaseEpoch !== undefined && slotRev && phaseEpoch !== slotRev.epoch) ||
+      store.isResponseStale(slot.fresh.scope, slot.fresh.rev, effectiveTags, dispatchEpochGen)
+    ) {
+      return false;
+    }
   }
 
   const prevScope = committedScope(store.getCommitted(query));
@@ -981,7 +1037,7 @@ function applyRefreshedSlot(
     }
     if (slot.fresh) {
       if (slot.fresh.scope && slot.fresh.rev) {
-        store.evaluateQuery(slot.fresh.scope, slot.fresh.rev, effectiveTags, store.epochGeneration);
+        store.evaluateQuery(slot.fresh.scope, slot.fresh.rev, effectiveTags, dispatchEpochGen);
       }
       store.setFreshCommitted(query, {
         kind: "fresh",
@@ -1138,10 +1194,11 @@ export async function executeMutation(
 ) {
   const providers = call?.context && { ...call.context };
   const ids = extractContextIds(providers);
-  const localOrigin: ChangeOrigin = { kind: "local", ids };
   const writes = runtime.writes.get(client) ?? { generation: 0, active: 0 };
   runtime.writes.set(client, writes);
   const store = getFreshnessStore(client, runtime);
+  const dispatchEpochGen = store.epochGeneration;
+  const localOrigin: ChangeOrigin = { kind: "local", ids, epochGen: dispatchEpochGen };
   const tracked = mode !== "nonInvalidating";
   const offer = typeof mode === "object" && writes.active === 0;
   if (tracked) {
@@ -1201,6 +1258,8 @@ export async function executeMutation(
       await runScopeEffects(client, store, runtime, baseKey, effects, {
         hintMatch: invalidations.length ? hintPredicate(baseKey, ids, invalidations) : undefined,
         beforeInvalidate: (matches, applied) => {
+          // A pass that must resync the scope lost events; no inline slot can be trusted fresh.
+          if (effects.some((e) => e.kind === "resync-all")) return;
           for (const slot of refreshed) {
             const entry = entries[slot.index];
             if (!entry || writes.generation !== generation) continue;
@@ -1216,6 +1275,7 @@ export async function executeMutation(
                   providers,
                   matches,
                   change,
+                  dispatchEpochGen,
                 )
               ) {
                 applied.add(entry.query);
@@ -1239,11 +1299,11 @@ export async function executeMutation(
         store.deferred.clear();
         for (const [scopeKey, value] of pending) {
           if (!Array.isArray(value)) {
-            if (scopeKey) {
-              void runScopeEffects(client, store, value.runtime, value.baseKey, [
-                { kind: "resync-all", scope: scopeKey },
-              ]).catch(report);
-            }
+            void runScopeEffects(client, store, value.runtime, value.baseKey, [
+              scopeKey
+                ? { kind: "resync-all", scope: scopeKey }
+                : { kind: "invalidate-tags", scope: undefined, tags: ["*"], origin: REMOTE },
+            ]).catch(report);
           } else {
             for (const item of value) {
               void applyChangeFeedEvent(client, item.runtime, item.baseKey, item.event).catch(

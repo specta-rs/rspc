@@ -883,6 +883,16 @@ where
         CallResponse::Json(mut response, meta) => {
             let has_refresh_trigger = response.status().is_success()
                 && (!meta.invalidations.is_empty() || meta.change.is_some());
+            // A changelog-backed scope whose receipt has no certified revision has no watermark
+            // to hold inline reads to. Skip them; the client reconciles through normal reads.
+            let degraded_receipt = procedure
+                .freshness()
+                .runtime
+                .as_ref()
+                .is_some_and(|rt| rt.changelog.is_some())
+                && meta.change.as_ref().is_some_and(|c| {
+                    c.scope.is_some() && c.rev.as_deref().and_then(Revision::parse).is_none()
+                });
             if response.headers().contains_key(header::SET_COOKIE) {
                 // Reads would run with the previous session or workspace.
                 response.headers_mut().insert(
@@ -891,6 +901,10 @@ where
                 );
                 if !candidates.is_empty() {
                     refresh_diagnostic(trace_id, None, "set-cookie");
+                }
+            } else if degraded_receipt {
+                if !candidates.is_empty() {
+                    refresh_diagnostic(trace_id, None, "degraded-receipt");
                 }
             } else if let Some(source) =
                 snapshot.as_ref().filter(|_| refresh && has_refresh_trigger)

@@ -143,7 +143,12 @@ export const EMPTY_SCOPE_MACHINE: ScopeMachineState = {
 
 /** Remote SSE events never carry local mutation `ids` (compile-time isolation). */
 export type ChangeOrigin =
-  | { readonly kind: "local"; readonly ids?: Ids | undefined }
+  | {
+      readonly kind: "local";
+      readonly ids?: Ids | undefined;
+      /** `epochGeneration` when the mutation was dispatched; orders its receipt against the scope. */
+      readonly epochGen?: number | undefined;
+    }
   | { readonly kind: "remote" };
 
 /**
@@ -828,14 +833,17 @@ export function reduceScope(
         evict: change.evict,
       };
       const entryMin = entry.fromSeq ?? Math.max(0, rev.seq - 1);
-      const originGen = connSyncedEpochGen(conn, event.connId);
-      const adm = admitEpoch(phase, epochGen, rev.epoch, originGen, true);
+      // A local receipt is ordered by its dispatch generation, like a query response: one from an
+      // epoch the scope left after dispatch must not move the scope back.
+      const local = origin.kind === "local";
+      const originGen = local ? origin.epochGen : connSyncedEpochGen(conn, event.connId);
+      const adm = admitEpoch(phase, epochGen, rev.epoch, originGen, !local);
       switch (adm.kind) {
         case "reject":
           return {
             nextMachine: machine,
             nextEpochGen: epochGen,
-            effects: [{ kind: "duplicate" }],
+            effects: local ? emit(false) : [{ kind: "duplicate" }],
             decision: undefined,
           };
         case "advance":

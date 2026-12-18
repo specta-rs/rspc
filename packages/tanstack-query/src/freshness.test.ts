@@ -2,6 +2,7 @@ import {
   type ContextHeaderValue,
   contextHeader,
   createClient,
+  type FreshQueryOptions,
   httpTransport,
   type QueryResult,
   RspcDomainError,
@@ -20,9 +21,10 @@ import {
   QueryClient,
   QueryObserver,
 } from "@tanstack/query-core";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { attachChangeFeed, freshness } from "./freshness";
+import { EMPTY_SCOPE_MACHINE, reduceScope } from "./freshness-machine";
 import {
   changeEv,
   freshOk,
@@ -1548,6 +1550,311 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
     } finally {
       for (const stop of stops) stop();
       qc.clear();
+    }
+  });
+
+  it("prevents retired-epoch local receipts from rolling back scope, reconciles unscoped deferred overflow, and isolates custom queryKeyHashFn validators", async () => {
+    // 1. Reducer: late local receipt dispatched before ready(e2:1) never rolls scope back to e1.
+    const c = reduceScope(EMPTY_SCOPE_MACHINE, 0, {
+      kind: "feed-connect",
+      connId: 1,
+      attempt: 0,
+      after: undefined,
+      handshakeStartEpochGen: 0,
+    });
+    const r = reduceScope(c.nextMachine, c.nextEpochGen, {
+      kind: "ready",
+      connId: 1,
+      scope: "s1",
+      rev: "e2:1",
+      cachedMinSeq: undefined,
+      hasHydratedQueries: false,
+    });
+    const late = reduceScope(r.nextMachine, r.nextEpochGen, {
+      kind: "change",
+      connId: undefined,
+      scope: "s1",
+      change: changeEv("e1:41", "e1:42", ["Todo"], ["Secret"]),
+      origin: { kind: "local", epochGen: 0 },
+      cachedMinSeq: undefined,
+      hasHydratedQueries: false,
+    });
+    expect(late.nextMachine.phase?.epoch).toBe("e2");
+    expect(late.effects.map((e) => e.kind)).toEqual(["evict", "invalidate-tags"]);
+
+    // 2. Unscoped deferred overflow (130 events during local write) reconciles via wildcard.
+    const gate = Promise.withResolvers<void>();
+    let fetches = 0;
+    const { transport: ovTransport, emit } = mockTransport({
+      async queryFresh() {
+        fetches++;
+        return { data: { total: fetches }, fresh: { tags: ["Todo"], etag: `c-${fetches}` } };
+      },
+      async mutation() {
+        await gate.promise;
+        return mutOk();
+      },
+    });
+    const { utils: ovUtils, qc: ovQc } = setupFreshness<TestProcedures>(ovTransport, {
+      client: { freshness: { queries: [{ path: ["todos", "count"], reads: ["Todo"] }] } },
+    });
+    const feed = attachChangeFeed(ovQc, ovUtils);
+    const countOpts = ovUtils.todos.count.queryOptions();
+    const stop = new QueryObserver(ovQc, countOpts).subscribe(() => {});
+    try {
+      await ovQc.fetchQuery(countOpts);
+      const pendingWrite = new MutationObserver(
+        ovQc,
+        ovUtils.todos.complete.mutationOptions(),
+      ).mutate({ input: 1 });
+      await tick(5);
+      for (let i = 0; i < 130; i++) emit({ type: "change", event: { tags: ["Todo"], evict: [] } });
+      gate.resolve();
+      await pendingWrite;
+      await tick(25);
+      expect(fetches).toBe(2);
+    } finally {
+      stop();
+      feed.unsubscribe();
+      ovQc.clear();
+    }
+
+    // 3. Custom queryKeyHashFn: distinct, sequential-shared, and concurrent-shared keys isolate validators and never retain stale ETags/tags.
+    for (const shared of [false, true]) {
+      const sent: (string | undefined)[] = [];
+      let rev = 1;
+      let holdNext = false;
+      const gates: Array<PromiseWithResolvers<void>> = [];
+      let evictOnNext = false;
+      const { transport, emit: emitCustom } = mockTransport({
+        async queryFresh(_path, _input, o?: FreshQueryOptions) {
+          sent.push(o?.etag);
+          if (holdNext) {
+            const g = Promise.withResolvers<void>();
+            gates.push(g);
+            await g.promise;
+          }
+          if (o?.etag) return freshUnchanged(`e1:${rev}`, ["Todo/Id/42"], o.etag);
+          const n = sent.length;
+          return freshOk(
+            { id: 42, done: n > 2 },
+            `e1:${rev}`,
+            evictOnNext ? ["Secret/42"] : ["Todo/Id/42"],
+            `etag-${n}`,
+          );
+        },
+      });
+      const { utils } = setupFreshness<TestProcedures>(transport, {
+        client: { freshness: { queries: [{ path: ["todos", "get"], reads: ["Todo"] }] } },
+      });
+      const customQc = new QueryClient({ defaultOptions: { queries: { staleTime: 0 } } });
+      const customFeed = attachChangeFeed(customQc, utils);
+      try {
+        const base = utils.todos.get.queryOptions({ input: 42 });
+        const sibling = shared ? base : utils.todos.get.queryOptions({ input: 42 });
+        const a = { ...base, queryKeyHashFn: (k: readonly unknown[]) => `t7|${JSON.stringify(k)}` };
+        const b = {
+          ...sibling,
+          queryKeyHashFn: (k: readonly unknown[]) => `t8|${JSON.stringify(k)}`,
+        };
+        const first = await customQc.fetchQuery(a);
+        const second = await customQc.fetchQuery(b);
+        const again = await customQc.fetchQuery(a);
+        expect(sent).toEqual([undefined, undefined, "etag-1"]);
+        expect(second).not.toBe(first);
+        expect(again).toBe(first);
+
+        if (shared) {
+          // Concurrent refetch of shared-key siblings must drop old ETag and widen tags for eviction.
+          holdNext = true;
+          evictOnNext = true;
+          rev = 2;
+          const pA = customQc.fetchQuery(a);
+          const pB = customQc.fetchQuery(b);
+          await vi.waitFor(() => expect(gates.length).toBe(2));
+          for (const g of gates) g.resolve();
+          await Promise.all([pA, pB]);
+          holdNext = false;
+
+          // Remove sibling B and refetch A: A must NOT send stale `etag-1`.
+          customQc
+            .getQueryCache()
+            .remove(customQc.getQueryCache().get(b.queryKeyHashFn(b.queryKey))!);
+          sent.length = 0;
+          const afterRemove = await customQc.fetchQuery(a);
+          expect(sent).toEqual([undefined]);
+          expect(afterRemove).not.toBe(first);
+
+          // Concurrent shared-key fetch again, followed by eviction on dynamic tag `Secret/42`.
+          holdNext = true;
+          gates.length = 0;
+          const pA2 = customQc.fetchQuery(a);
+          const pB2 = customQc.fetchQuery(b);
+          await vi.waitFor(() => expect(gates.length).toBe(2));
+          for (const g of gates) g.resolve();
+          await Promise.all([pA2, pB2]);
+          holdNext = false;
+
+          emitCustom({ type: "ready", scope: "s1", rev: "e1:2" });
+          await tick(5);
+          emitCustom({
+            type: "change",
+            event: changeEv("e1:2", "e1:3", [], ["Secret/42"]),
+          });
+          await tick(10);
+          expect(customQc.getQueryCache().get(a.queryKeyHashFn(a.queryKey))).toBeUndefined();
+
+          // Partial fetchNextPage() on an ambiguous shared-key infinite query must keep wildcard eviction coverage for page 0.
+          let holdInf = true;
+          const infGates: Array<PromiseWithResolvers<void>> = [];
+          const { transport: infTransport, emit: emitInf } = mockTransport({
+            async queryFresh(_p, input) {
+              const cursor = (input as { cursor: number | null }).cursor;
+              if (holdInf) {
+                const g = Promise.withResolvers<void>();
+                infGates.push(g);
+                await g.promise;
+              }
+              return freshOk(
+                {
+                  items: [cursor ? 2 : 1],
+                  nextCursor: cursor ? null : 2,
+                },
+                "e1:1",
+                cursor ? ["Todo/Page2"] : ["Secret/42"],
+                cursor ? "et-p2" : "et-p1",
+              );
+            },
+          });
+          const { utils: infUtils } = setupFreshness<TestProcedures>(infTransport, {
+            client: { freshness: { queries: [{ path: ["todos", "list"], reads: ["Todo"] }] } },
+          });
+          const infQc = new QueryClient({ defaultOptions: { queries: { staleTime: 0 } } });
+          const infFeed = attachChangeFeed(infQc, infUtils);
+          try {
+            const baseInf = infUtils.todos.list.infiniteQueryOptions({
+              input: (cursor) => ({ cursor }),
+              initialPageParam: null as number | null,
+              getNextPageParam: (last) => last.nextCursor,
+            });
+            const infA = {
+              ...baseInf,
+              queryKeyHashFn: (k: readonly unknown[]) => `ia|${JSON.stringify(k)}`,
+            };
+            const infB = {
+              ...baseInf,
+              queryKeyHashFn: (k: readonly unknown[]) => `ib|${JSON.stringify(k)}`,
+            };
+            const p0A = infQc.fetchInfiniteQuery(infA);
+            const p0B = infQc.fetchInfiniteQuery(infB);
+            await vi.waitFor(() => expect(infGates.length).toBe(2));
+            for (const g of infGates) g.resolve();
+            await Promise.all([p0A, p0B]);
+            holdInf = false;
+
+            const infObs = new InfiniteQueryObserver(infQc, infA);
+            const stopInf = infObs.subscribe(() => {});
+            await infObs.fetchNextPage();
+            emitInf({ type: "ready", scope: "s1", rev: "e1:1" });
+            await tick(5);
+            emitInf({ type: "change", event: changeEv("e1:1", "e1:2", [], ["Secret/42"]) });
+            await tick(10);
+            expect(infObs.getCurrentResult().data).toBeUndefined();
+            stopInf();
+          } finally {
+            infFeed.unsubscribe();
+            infQc.clear();
+          }
+        }
+      } finally {
+        customFeed.unsubscribe();
+        customQc.clear();
+      }
+    }
+
+    // 4. Stale retired-epoch inline SFM slot cannot overwrite an unversioned-fresh query or roll scope back from e2 to e1.
+    const mutGate = Promise.withResolvers<void>();
+    let getCalls = 0;
+    const { transport: sfTransport, emit: emitSf } = mockTransport({
+      async queryFresh() {
+        getCalls++;
+        return getCalls === 1
+          ? { data: { id: 1, done: false }, fresh: { tags: ["Todo"], etag: "old" } }
+          : freshOk({ id: 1, done: true }, "e2:2", ["Todo"], "et-e2");
+      },
+      async mutation() {
+        await mutGate.promise;
+        return mutOk(changeEv("e1:41", "e1:42", ["Todo"]), [
+          {
+            index: 0,
+            data: { id: 1, done: false },
+            fresh: { scope: "s1", rev: "e1:42", tags: ["Todo"], etag: "et-e1" },
+          },
+        ]);
+      },
+    });
+    const sf = setupFreshness<TestProcedures>(sfTransport, {
+      client: {
+        singleFlight: { queries: [["todos", "get"]], mutations: [["todos", "complete"]] },
+        freshness: { queries: [{ path: ["todos", "get"], reads: ["Todo"] }] },
+      },
+      utils: { singleFlight: true },
+    });
+    const sfFeed = attachChangeFeed(sf.qc, sf.utils);
+    const sfOpts = sf.utils.todos.get.queryOptions({ input: 1 });
+    const stopSf = new QueryObserver(sf.qc, sfOpts).subscribe(() => {});
+    try {
+      await sf.qc.fetchQuery(sfOpts);
+      const pendingMut = new MutationObserver(
+        sf.qc,
+        sf.utils.todos.complete.mutationOptions(),
+      ).mutate({ input: 1 });
+      await tick(5);
+      emitSf({ type: "ready", scope: "s1", rev: "e2:1" });
+      await tick(5);
+      expect(getCalls).toBe(1);
+      mutGate.resolve();
+      await pendingMut;
+      expect(sf.qc.getQueryData(sfOpts.queryKey)).toEqual({ id: 1, done: true });
+      expect(getCalls).toBe(2);
+    } finally {
+      stopSf();
+      sfFeed.unsubscribe();
+      sf.qc.clear();
+    }
+
+    // 5. No-op fetchNextPage() when hasNextPage === false must preserve dynamic tags for eviction (even with structuralSharing: false).
+    for (const structuralSharing of [true, false]) {
+      const { transport: noopTransport, emit: emitNoop } = mockTransport({
+        async queryFresh() {
+          return freshOk({ items: [1], nextCursor: null }, "e1:1", ["Secret/42"], "et-noop");
+        },
+      });
+      const noop = setupFreshness<TestProcedures>(noopTransport, {
+        client: { freshness: { queries: [{ path: ["todos", "list"], reads: ["Todo"] }] } },
+      });
+      const noopFeed = attachChangeFeed(noop.qc, noop.utils);
+      const noopOpts = noop.utils.todos.list.infiniteQueryOptions({
+        input: (cursor) => ({ cursor }),
+        initialPageParam: null as number | null,
+        getNextPageParam: (last) => last.nextCursor,
+        structuralSharing,
+      });
+      const noopObs = new InfiniteQueryObserver(noop.qc, noopOpts);
+      const stopNoop = noopObs.subscribe(() => {});
+      try {
+        await noop.qc.fetchInfiniteQuery(noopOpts);
+        emitNoop({ type: "ready", scope: "s1", rev: "e1:1" });
+        await tick(5);
+        await noopObs.fetchNextPage();
+        emitNoop({ type: "change", event: changeEv("e1:1", "e1:2", [], ["Secret/42"]) });
+        await tick(10);
+        expect(noopObs.getCurrentResult().data).toBeUndefined();
+      } finally {
+        stopNoop();
+        noopFeed.unsubscribe();
+        noop.qc.clear();
+      }
     }
   });
 });
