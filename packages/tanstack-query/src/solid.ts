@@ -1,6 +1,5 @@
 import {
   type ChangeFeedEvent,
-  type ClientRuntime,
   extractContextIds,
   type Procedure,
   type Procedures,
@@ -13,12 +12,8 @@ import {
   type ChangeFeedHandle,
   type ChangeFeedSnapshot,
   type ChangeFeedState,
-  DEFAULT_BASE_KEY,
-  type FreshnessEngine,
   IDLE_CHANGE_FEED_SNAPSHOT,
-  UTILS_BASE_KEY,
-  UTILS_ENGINE,
-  UTILS_RUNTIME,
+  readFeedUtils,
 } from "./engine";
 import {
   IDLE_STATE,
@@ -52,64 +47,26 @@ export interface CreateChangeFeedOptions {
   onError?: ((error: RspcError<unknown, unknown>) => void) | undefined;
 }
 
-interface UtilsInternals {
-  [UTILS_CLIENT]?: object;
-  [UTILS_RUNTIME]?: ClientRuntime;
-  [UTILS_BASE_KEY]?: readonly unknown[];
-  [UTILS_ENGINE]?: FreshnessEngine;
-}
-
-/**
- * Subscribe to the scoped live SSE freshness change feed (`GET {url}/_changes`) for the
- * lifetime of the owning Solid 2 reactive scope.
- *
- * ```tsx
- * const feed = createChangeFeed(() => api(), () => ({ queryClient, enabled: signedIn() }));
- * <p>{feed.status}</p>
- * ```
- *
- * The returned fields are reactive getters — do not destructure them.
- */
+/** Subscribe to the scoped live SSE freshness change feed for the owning Solid 2 scope. */
 export function createChangeFeed<P extends Procedures, B = unknown>(
   utils: TanstackQueryUtils<P, B> | (() => TanstackQueryUtils<P, B>),
   options: () => CreateChangeFeedOptions,
 ): ChangeFeedState {
-  // Utils are callable proxies too. Only an accessor lacks the client symbol.
-  const resolvedUtils = createMemo(
-    () =>
-      (typeof utils === "function" && !(utils as unknown as UtilsInternals)[UTILS_CLIENT]
+  const resolved = createMemo(() => {
+    const u =
+      typeof utils === "function" && !(utils as unknown as Record<symbol, unknown>)[UTILS_CLIENT]
         ? utils()
-        : utils) as unknown as UtilsInternals,
-  );
+        : utils;
+    return readFeedUtils(u, "createChangeFeed", UTILS_CLIENT);
+  });
   const resolvedOpts = createMemo(() => options());
   const resolvedQc = createMemo(() => resolvedOpts().queryClient);
-  const resolvedRoot = createMemo(() => {
-    const u = resolvedUtils();
-    const runtime = u[UTILS_RUNTIME];
-    if (!runtime) {
-      throw new TypeError(
-        "createChangeFeed expects a utils proxy created by createTanstackQueryUtils()",
-      );
-    }
-    if (!u[UTILS_ENGINE]) {
-      throw new TypeError(
-        'createChangeFeed requires a freshness engine. Pass `freshness: freshness()` from "@rspc/tanstack-query/freshness" to createTanstackQueryUtils().',
-      );
-    }
-    return u[UTILS_CLIENT] ?? runtime.root;
-  });
+  const resolvedRoot = createMemo(() => resolved().root);
   const resolvedKey = createMemo(() => {
-    const u = resolvedUtils();
-    const o = resolvedOpts();
-    const runtime = u[UTILS_RUNTIME];
-    if (!runtime || !u[UTILS_ENGINE]) {
-      // Force validation error from resolvedRoot()
-      resolvedRoot();
-      return null;
-    }
-    if (o.enabled === false) return null;
-    const baseKey = u[UTILS_BASE_KEY] ?? DEFAULT_BASE_KEY;
-    return hashKey([baseKey, extractContextIds(runtime.boundContext()) ?? null]);
+    const { runtime, baseKey } = resolved();
+    return resolvedOpts().enabled === false
+      ? null
+      : hashKey([baseKey, extractContextIds(runtime.boundContext()) ?? null]);
   });
 
   // Validate synchronously at setup time so missing freshness engines fail immediately.
@@ -126,10 +83,7 @@ export function createChangeFeed<P extends Procedures, B = unknown>(
         setSnapshot(IDLE_CHANGE_FEED_SNAPSHOT);
         return;
       }
-      const u = untrack(resolvedUtils);
-      const runtime = u[UTILS_RUNTIME]!;
-      const engine = u[UTILS_ENGINE]!;
-      const baseKey = u[UTILS_BASE_KEY] ?? DEFAULT_BASE_KEY;
+      const { runtime, engine, baseKey } = untrack(resolved);
       const handle = engine.acquireChangeFeed(
         queryClient,
         runtime,
@@ -139,13 +93,11 @@ export function createChangeFeed<P extends Procedures, B = unknown>(
           onError: (err) => untrack(resolvedOpts).onError?.(err),
         },
         true,
-        () => untrack(resolvedUtils)[UTILS_RUNTIME] ?? runtime,
+        () => untrack(resolved).runtime,
       );
       activeHandle = handle;
       setSnapshot(handle.getSnapshot());
-      const stop = handle.subscribe(() => {
-        setSnapshot(handle.getSnapshot());
-      });
+      const stop = handle.subscribe(() => setSnapshot(handle.getSnapshot()));
       return () => {
         stop();
         if (activeHandle === handle) activeHandle = undefined;
@@ -153,10 +105,6 @@ export function createChangeFeed<P extends Procedures, B = unknown>(
       };
     },
   );
-
-  const reconnect = () => {
-    activeHandle?.reconnect();
-  };
 
   return {
     get status() {
@@ -174,7 +122,7 @@ export function createChangeFeed<P extends Procedures, B = unknown>(
     get resyncCount() {
       return snapshot().resyncCount;
     },
-    reconnect,
+    reconnect: () => activeHandle?.reconnect(),
   };
 }
 

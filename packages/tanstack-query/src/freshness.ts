@@ -41,49 +41,23 @@ export interface FreshnessOptions {
   singleFlight?: boolean | SingleFlightOptions | undefined;
 }
 
-/**
- * Create the causal freshness & single-flight cache engine for `createTanstackQueryUtils()`.
- *
- * ```ts
- * import { createTanstackQueryUtils } from "@rspc/tanstack-query";
- * import { freshness } from "@rspc/tanstack-query/freshness";
- *
- * const engine = freshness({ singleFlight: { maxReads: 8 } });
- * const api = createTanstackQueryUtils(client, { freshness: engine });
- * ```
- */
+/** Create the causal freshness & single-flight cache engine for `createTanstackQueryUtils()`. */
 export function freshness(options?: FreshnessOptions): FreshnessEngine {
   const sf = options?.singleFlight;
-  if (typeof sf === "object" && sf !== null) {
-    singleFlightEnabled(sf);
-  }
-  const key = hashKey(["freshness", sf ?? false]);
+  if (typeof sf === "object" && sf !== null) singleFlightEnabled(sf);
   return Object.freeze({
     [ENGINE_BRAND]: true as const,
-    key,
+    key: hashKey(["freshness", sf ?? false]),
     singleFlight: sf,
     executeQuery: executeFreshQuery,
     markQuery,
-    executeMutation: ({
-      runtime,
-      client,
-      baseKey,
-      mode,
-      path,
-      input,
-      call,
-    }: ExecuteMutationParams) => executeMutation(runtime, client, baseKey, mode, path, input, call),
+    executeMutation: (p: ExecuteMutationParams) =>
+      executeMutation(p.runtime, p.client, p.baseKey, p.mode, p.path, p.input, p.call),
     acquireChangeFeed: acquireSharedChangeFeed,
   });
 }
 
-/**
- * Attach a scoped live SSE freshness change feed (`GET {url}/_changes`) to a TanStack
- * `QueryClient`, sharing one ref-counted connection per `(queryClient, client root, baseKey, context IDs)`
- * and automatically forwarding bound `withContext` credentials.
- *
- * Returns a `ChangeFeedHandle` (`unsubscribe()`, `getSnapshot()`, `subscribe()`, `reconnect()`).
- */
+/** Attach a scoped live SSE freshness change feed (`GET {url}/_changes`) to a TanStack `QueryClient`. */
 export function attachChangeFeed<P extends Procedures, B = unknown>(
   queryClient: QueryClient,
   utils: TanstackQueryUtils<P, B>,
@@ -93,12 +67,15 @@ export function attachChangeFeed<P extends Procedures, B = unknown>(
     [UTILS_RUNTIME]?: ClientRuntime;
     [UTILS_BASE_KEY]?: readonly unknown[];
   };
-  const runtime = raw[UTILS_RUNTIME];
-  if (!runtime) {
+  if (!raw[UTILS_RUNTIME]) {
     throw new TypeError(
       "attachChangeFeed expects a utils proxy created by createTanstackQueryUtils()",
     );
   }
-  const baseKey = raw[UTILS_BASE_KEY] ?? DEFAULT_BASE_KEY;
-  return acquireSharedChangeFeed(queryClient, runtime, baseKey, options);
+  return acquireSharedChangeFeed(
+    queryClient,
+    raw[UTILS_RUNTIME],
+    raw[UTILS_BASE_KEY] ?? DEFAULT_BASE_KEY,
+    options,
+  );
 }

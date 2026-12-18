@@ -188,37 +188,30 @@ function normalizeInfinite(
   raw: BuilderOptions,
   requirePager: boolean,
 ): NormalizedInfinite | undefined {
-  // Manual mode: `input` is a function mapping pageParam -> input.
+  const customNext =
+    typeof raw.getNextPageParam === "function"
+      ? (raw.getNextPageParam as NormalizedInfinite["getNextPageParam"])
+      : undefined;
+  const customPrev =
+    typeof raw.getPreviousPageParam === "function"
+      ? (raw.getPreviousPageParam as NormalizedInfinite["getPreviousPageParam"])
+      : undefined;
+
   if (typeof raw.input === "function") {
-    const fn = raw.input as (param: unknown) => unknown;
-    const getNext =
-      typeof raw.getNextPageParam === "function"
-        ? (raw.getNextPageParam as NormalizedInfinite["getNextPageParam"])
-        : undefined;
-    const getPrev =
-      typeof raw.getPreviousPageParam === "function"
-        ? (raw.getPreviousPageParam as NormalizedInfinite["getPreviousPageParam"])
-        : undefined;
     return {
-      build: fn,
+      build: raw.input as (param: unknown) => unknown,
       initialPageParam: raw.initialPageParam,
-      getNextPageParam: getNext,
-      getPreviousPageParam: getPrev,
-      // When the server declared a cursor descriptor, a manual input builder might diverge
-      // from the server stepper; disable automatic infinite SFM safely.
+      getNextPageParam: customNext,
+      getPreviousPageParam: customPrev,
       serverStepCompatible: cursor === undefined,
     };
   }
-
-  // Declarative cursor mode: derive input injection and continuation from the Rust cursor descriptor.
   if (!cursor) {
     if (!requirePager) return undefined;
     throw new TypeError(
       `infiniteQueryOptions at "${path.join(".")}" requires either a declarative cursor on the Rust query (.cursor(...) / .paginated(...)) or a manual \`input: (pageParam) => ...\` function.`,
     );
   }
-
-  const codec = raw.cursor;
   const hasExplicitInitial = "initialPageParam" in raw && raw.initialPageParam !== undefined;
   if (!hasExplicitInitial && cursor.initial === "required") {
     if (!requirePager) return undefined;
@@ -226,46 +219,26 @@ function normalizeInfinite(
       `infiniteQueryOptions at "${path.join(".")}" requires an explicit initialPageParam because "${cursor.field}" is required and non-nullable.`,
     );
   }
-  const initialPageParam = hasExplicitInitial ? raw.initialPageParam : null;
-  const rawFilters = raw.input;
+
+  const codec = raw.cursor;
   const filters =
-    rawFilters !== null && rawFilters !== undefined && typeof rawFilters === "object"
-      ? { ...(rawFilters as Record<string, unknown>) }
-      : {};
-
-  const build = (param: unknown): unknown => {
-    if (param === null && cursor.initial === "omit") {
-      return { ...filters };
-    }
-    const appCursor = param !== null && param !== undefined && codec ? codec.decode(param) : param;
-    return { ...filters, [cursor.field]: appCursor };
+    raw.input && typeof raw.input === "object" ? { ...(raw.input as Record<string, unknown>) } : {};
+  const extract = (segs: readonly string[]) => (page: unknown) => {
+    const val = readCursorPath(page, segs);
+    return val === null || val === undefined ? undefined : codec ? codec.encode(val) : val;
   };
-
-  const defaultNext = (lastPage: unknown): unknown => {
-    const val = readCursorPath(lastPage, cursor.next);
-    if (val === null || val === undefined) return undefined;
-    return codec ? codec.encode(val) : val;
-  };
-  const defaultPrev = cursor.previous
-    ? (firstPage: unknown): unknown => {
-        const val = readCursorPath(firstPage, cursor.previous!);
-        if (val === null || val === undefined) return undefined;
-        return codec ? codec.encode(val) : val;
-      }
-    : undefined;
-
-  const customNext = typeof raw.getNextPageParam === "function";
-  const customPrev = typeof raw.getPreviousPageParam === "function";
-
   return {
-    build,
-    initialPageParam,
-    getNextPageParam: customNext
-      ? (raw.getNextPageParam as NormalizedInfinite["getNextPageParam"])
-      : defaultNext,
-    getPreviousPageParam: customPrev
-      ? (raw.getPreviousPageParam as NormalizedInfinite["getPreviousPageParam"])
-      : defaultPrev,
+    build: (param: unknown) =>
+      param === null && cursor.initial === "omit"
+        ? { ...filters }
+        : {
+            ...filters,
+            [cursor.field]:
+              param !== null && param !== undefined && codec ? codec.decode(param) : param,
+          },
+    initialPageParam: hasExplicitInitial ? raw.initialPageParam : null,
+    getNextPageParam: customNext ?? extract(cursor.next),
+    getPreviousPageParam: customPrev ?? (cursor.previous ? extract(cursor.previous) : undefined),
     serverStepCompatible: !customNext && !customPrev,
   };
 }

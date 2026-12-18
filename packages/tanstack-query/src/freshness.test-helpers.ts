@@ -2,7 +2,10 @@ import {
   type ChangeEvent,
   type ChangeFeedEvent,
   type ClientOptions,
+  type ContextHeaderValue,
   createClient,
+  type FetchLike,
+  httpTransport,
   type MutationResult,
   type Procedures,
   type QueryResult,
@@ -10,6 +13,7 @@ import {
   type SingleFlightOptions,
   type Transport,
 } from "@rspc/client";
+import { changeFeed } from "@rspc/client/sse";
 import { type DefaultOptions, type QueryCache, QueryClient } from "@tanstack/query-core";
 
 import { freshness } from "./freshness";
@@ -194,4 +198,83 @@ export function assertScopeInvariants(
     }
     prevGapTo = g.to;
   }
+}
+
+export type LiveFeedTestProcedures = {
+  count: {
+    kind: "query";
+    input: null;
+    output: number;
+    error: string;
+    context: { auth: ContextHeaderValue<"auth"> };
+  };
+};
+
+export interface MockFeedStream {
+  url: string;
+  auth: string | null;
+  send: (chunk: string) => void;
+  close: () => void;
+  aborted: boolean;
+}
+
+export function createLiveFeedHarness() {
+  const enc = new TextEncoder();
+  const streams: MockFeedStream[] = [];
+  let nextStatus = 200;
+  const fetchMock: FetchLike = async (url, init) => {
+    if (url.includes("/_changes")) {
+      if (nextStatus !== 200) return new Response("denied", { status: nextStatus });
+      let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+      const rec: MockFeedStream = {
+        url,
+        auth: init?.headers?.get("authorization") ?? null,
+        send: (chunk) => ctrl.enqueue(enc.encode(chunk)),
+        close: () => {
+          try {
+            ctrl.close();
+          } catch {}
+        },
+        aborted: false,
+      };
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          ctrl = c;
+          init?.signal?.addEventListener("abort", () => {
+            rec.aborted = true;
+            try {
+              c.close();
+            } catch {}
+          });
+        },
+      });
+      streams.push(rec);
+      return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    return new Response(
+      JSON.stringify({
+        type: "ok",
+        data: 1,
+        fresh: { scope: "s1", rev: "e1:0", tags: ["Count"], etag: "c-0" },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+  const client = createClient<LiveFeedTestProcedures>({
+    contextHeaders: { auth: "authorization" },
+    procedureContext: [[["count"], [["auth", true]]]],
+    features: { freshness: true },
+    transport: httpTransport({
+      url: "http://test/rpc",
+      fetch: fetchMock,
+      changeFeed: changeFeed({ reconnect: () => 5 }),
+    }),
+  });
+  return {
+    client,
+    streams,
+    setNextStatus: (s: number) => {
+      nextStatus = s;
+    },
+  };
 }

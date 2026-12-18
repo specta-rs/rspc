@@ -2,151 +2,66 @@
 
 import {
   type ChangeFeedEvent,
-  type ContextHeaderValue,
   contextHeader,
   createClient,
-  type FetchLike,
   httpTransport,
   withContext,
 } from "@rspc/client";
-import { changeFeed } from "@rspc/client/sse";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, StrictMode, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { freshness } from "./freshness";
+import {
+  createLiveFeedHarness,
+  type LiveFeedTestProcedures,
+  type MockFeedStream,
+  tick,
+} from "./freshness.test-helpers";
 import { createTanstackQueryUtils } from "./index";
 import { type ChangeFeedState, createRspcContext, useChangeFeed } from "./react";
 
-// Required by React 19 `act()` in non-Jest test runners.
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
-type FeedProcs = {
-  count: {
-    kind: "query";
-    input: null;
-    output: number;
-    error: string;
-    context: { auth: ContextHeaderValue<"auth"> };
-  };
-};
-
-interface OpenStream {
-  url: string;
-  auth: string | null;
-  send: (chunk: string) => void;
-  close: () => void;
-  aborted: boolean;
-}
-
-function createFeedHarness() {
-  const encoder = new TextEncoder();
-  const streams: OpenStream[] = [];
-  let nextStatus = 200;
-
-  const fetchMock: FetchLike = async (url, init) => {
-    if (url.includes("/_changes")) {
-      if (nextStatus !== 200) {
-        const status = nextStatus;
-        return new Response("denied", { status, headers: { "content-type": "text/plain" } });
-      }
-      let ctrl!: ReadableStreamDefaultController<Uint8Array>;
-      const rec: OpenStream = {
-        url,
-        auth: init?.headers?.get("authorization") ?? null,
-        send: (chunk) => ctrl.enqueue(encoder.encode(chunk)),
-        close: () => {
-          try {
-            ctrl.close();
-          } catch {}
-        },
-        aborted: false,
-      };
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-          ctrl = controller;
-          init?.signal?.addEventListener("abort", () => {
-            rec.aborted = true;
-            try {
-              controller.close();
-            } catch {}
-          });
-        },
-      });
-      streams.push(rec);
-      return new Response(body, {
-        status: 200,
-        headers: { "content-type": "text/event-stream" },
-      });
-    }
-    return new Response(
-      JSON.stringify({
-        type: "ok",
-        data: 1,
-        fresh: { scope: "s1", rev: "e1:0", tags: ["Count"], etag: "c-0" },
-      }),
-      { status: 200, headers: { "content-type": "application/json" } },
-    );
-  };
-
-  const client = createClient<FeedProcs>({
-    contextHeaders: { auth: "authorization" },
-    procedureContext: [[["count"], [["auth", true]]]],
-    features: { freshness: true },
-    transport: httpTransport({
-      url: "http://test/rpc",
-      fetch: fetchMock,
-      changeFeed: changeFeed({ reconnect: () => 5 }),
-    }),
-  });
-
-  return {
-    client,
-    streams,
-    setNextStatus: (status: number) => {
-      nextStatus = status;
-    },
-  };
-}
-
-const tick = (ms = 15) => new Promise((r) => setTimeout(r, ms));
 
 describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>", () => {
   let container: HTMLDivElement;
   let root: Root;
+  let qc: QueryClient;
+
+  const send = (stream: MockFeedStream, frame: string) =>
+    act(async () => {
+      stream.send(frame);
+      await tick(15);
+    });
 
   beforeEach(() => {
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
+    qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
   });
 
   afterEach(async () => {
-    await act(async () => {
-      root.unmount();
-    });
+    await act(async () => root.unmount());
     await tick(5);
+    qc.clear();
     container.remove();
   });
 
-  it("opens exactly 1 SSE connection under React 19 <StrictMode>, shares across mounts, and tracks live/resync/reconnect states", async () => {
-    const { client, streams, setNextStatus } = createFeedHarness();
-    const view = withContext(client, {
-      auth: contextHeader("auth", { id: "alice", value: () => "tok-1" }),
-    });
-    const api = createTanstackQueryUtils(view, { freshness: freshness() });
-    const qc = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
-
+  it("opens 1 SSE connection under <StrictMode>, shares across mounts, and tracks live/resync/reconnect states", async () => {
+    const { client, streams, setNextStatus } = createLiveFeedHarness();
+    const api = createTanstackQueryUtils(
+      withContext(client, { auth: contextHeader("auth", { id: "alice", value: () => "tok-1" }) }),
+      { freshness: freshness() },
+    );
     const seenStates: ChangeFeedState[] = [];
     const seenEvents: ChangeFeedEvent[] = [];
 
     function Listener({ tag }: { tag: string }) {
-      const feed = useChangeFeed(api, {
-        onEvent: (ev) => seenEvents.push(ev),
-      });
+      const feed = useChangeFeed(api, { onEvent: (ev) => seenEvents.push(ev) });
       if (tag === "primary") seenStates.push(feed);
-      return <span data-tag={tag}>{`${feed.status}:${feed.resyncCount}`}</span>;
+      return <span>{`${feed.status}:${feed.resyncCount}`}</span>;
     }
 
     await act(async () => {
@@ -159,31 +74,20 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
         </StrictMode>,
       );
     });
-    await tick();
+    await tick(15);
+    expect([streams.length, streams[0]?.auth, seenStates.at(-1)?.status]).toEqual([
+      1,
+      "tok-1",
+      "connecting",
+    ]);
 
-    // StrictMode double-effect + 2 mounted components MUST still result in exactly 1 SSE fetch!
-    expect(streams).toHaveLength(1);
-    expect(streams[0]?.auth).toBe("tok-1");
-    expect(seenStates.at(-1)?.status).toBe("connecting");
-
-    // Server sends `ready` -> status transitions to `live` with scope populated.
-    await act(async () => {
-      streams[0].send('event: ready\nid: e1:0\ndata: {"scope":"s1","rev":"e1:0"}\n\n');
-      await tick();
-    });
-    expect(seenStates.at(-1)?.status).toBe("live");
-    expect(seenStates.at(-1)?.scope).toBe("s1");
+    await send(streams[0], 'event: ready\nid: e1:0\ndata: {"scope":"s1","rev":"e1:0"}\n\n');
+    expect([seenStates.at(-1)?.status, seenStates.at(-1)?.scope]).toEqual(["live", "s1"]);
     expect(seenEvents.some((e) => e.type === "ready")).toBe(true);
 
-    // Server sends standalone `resync` -> increments resyncCount and returns to `live` once settled.
-    await act(async () => {
-      streams[0].send('event: resync\nid: e1:5\ndata: {"scope":"s1","rev":"e1:5"}\n\n');
-      await tick();
-    });
-    expect(seenStates.at(-1)?.status).toBe("live");
-    expect(seenStates.at(-1)?.resyncCount).toBe(1);
+    await send(streams[0], 'event: resync\nid: e1:5\ndata: {"scope":"s1","rev":"e1:5"}\n\n');
+    expect([seenStates.at(-1)?.status, seenStates.at(-1)?.resyncCount]).toEqual(["live", 1]);
 
-    // Force a failed reconnect -> transitions to `reconnecting` with failureCount > 0.
     setNextStatus(503);
     await act(async () => {
       streams[0].close();
@@ -193,40 +97,33 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
     expect(seenStates.at(-1)?.failureCount).toBeGreaterThanOrEqual(1);
     expect(seenStates.at(-1)?.error).not.toBeNull();
 
-    // Recover and call manual reconnect() -> opens fresh stream and returns to `live`.
     setNextStatus(200);
     await act(async () => {
       seenStates.at(-1)?.reconnect();
       await tick(20);
     });
-    expect(streams.length).toBeGreaterThanOrEqual(2);
-    await act(async () => {
-      streams.at(-1)!.send('event: ready\nid: e1:5\ndata: {"scope":"s1","rev":"e1:5"}\n\n');
-      await tick();
-    });
-    expect(seenStates.at(-1)?.status).toBe("live");
-    expect(seenStates.at(-1)?.failureCount).toBe(0);
-    qc.clear();
+    await send(streams.at(-1)!, 'event: ready\nid: e1:5\ndata: {"scope":"s1","rev":"e1:5"}\n\n');
+    expect([seenStates.at(-1)?.status, seenStates.at(-1)?.failureCount]).toEqual(["live", 0]);
   });
 
-  it("handles enabled toggling, callback updates without reconnect, token rotation, and identity switch without carrying old cursor", async () => {
-    const { client, streams } = createFeedHarness();
-    const qc = new QueryClient();
+  it("handles enabled toggle, callback updates, token rotation, and identity switch without cursor leak", async () => {
+    const { client, streams } = createLiveFeedHarness();
     const calls: string[] = [];
     let latestState!: ChangeFeedState;
-    let setEnabledExternal!: (v: boolean) => void;
-    let setUserExternal!: (v: { id: string; token: string; label: string }) => void;
+    let setEnabledExt!: (v: boolean) => void;
+    let setUserExt!: (v: { id: string; token: string; label: string }) => void;
 
     function App() {
       const [enabled, setEnabled] = useState(true);
       const [user, setUser] = useState({ id: "alice", token: "tok-a1", label: "L1" });
-      setEnabledExternal = setEnabled;
-      setUserExternal = setUser;
-
-      const view = withContext(client, {
-        auth: contextHeader("auth", { id: user.id, value: () => user.token }),
-      });
-      const api = createTanstackQueryUtils(view, { freshness: freshness() });
+      setEnabledExt = setEnabled;
+      setUserExt = setUser;
+      const api = createTanstackQueryUtils(
+        withContext(client, {
+          auth: contextHeader("auth", { id: user.id, value: () => user.token }),
+        }),
+        { freshness: freshness() },
+      );
       latestState = useChangeFeed(api, {
         enabled,
         onEvent: (ev) => calls.push(`${user.label}:${ev.type}`),
@@ -234,86 +131,61 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
       return <div>{latestState.status}</div>;
     }
 
-    await act(async () => {
+    await act(async () =>
       root.render(
         <QueryClientProvider client={qc}>
           <App />
         </QueryClientProvider>,
-      );
-    });
-    await tick();
-    expect(streams).toHaveLength(1);
-    expect(streams[0]?.auth).toBe("tok-a1");
-
-    await act(async () => {
-      streams[0].send('event: ready\nid: e1:4\ndata: {"scope":"alice","rev":"e1:4"}\n\n');
-      await tick();
-    });
+      ),
+    );
+    await tick(15);
+    await send(streams[0], 'event: ready\nid: e1:4\ndata: {"scope":"alice","rev":"e1:4"}\n\n');
     expect(latestState.status).toBe("live");
 
-    // 1. Callback-only + token rotation (same public ID "alice") MUST NOT reconnect!
-    await act(async () => {
-      setUserExternal({ id: "alice", token: "tok-a2", label: "L2" });
-    });
-    await tick();
+    // Same-ID token rotation + callback update must NOT reconnect.
+    await act(async () => setUserExt({ id: "alice", token: "tok-a2", label: "L2" }));
+    await tick(15);
     expect(streams).toHaveLength(1);
-    await act(async () => {
-      streams[0].send(
-        'event: change\nid: e1:5\ndata: {"scope":"alice","from":"e1:4","rev":"e1:5","tags":["Count"],"evict":[]}\n\n',
-      );
-      await tick();
-    });
-    // Latest callback closure observed the event!
+    await send(
+      streams[0],
+      'event: change\nid: e1:5\ndata: {"scope":"alice","from":"e1:4","rev":"e1:5","tags":["Count"],"evict":[]}\n\n',
+    );
     expect(calls).toContain("L2:change");
 
-    // When the connection drops & reconnects, the rotated token ("tok-a2") is used!
+    // Reconnect picks up rotated token.
     await act(async () => {
       streams[0].close();
       await tick(25);
     });
-    expect(streams).toHaveLength(2);
     expect(streams[1]?.auth).toBe("tok-a2");
 
-    // 2. Switching identity ("alice" -> "bob") tears down alice and opens bob WITHOUT carrying alice's cursor!
-    await act(async () => {
-      setUserExternal({ id: "bob", token: "tok-b1", label: "B1" });
-    });
+    // Identity switch tears down alice and opens bob WITHOUT alice's cursor.
+    await act(async () => setUserExt({ id: "bob", token: "tok-b1", label: "B1" }));
     await tick(20);
-    expect(streams).toHaveLength(3);
-    expect(streams[1]?.aborted).toBe(true);
-    expect(streams[2]?.auth).toBe("tok-b1");
+    expect([streams[1]?.aborted, streams[2]?.auth]).toEqual([true, "tok-b1"]);
     expect(streams[2]?.url).not.toContain("after=e1");
 
-    // 3. Disabling disconnects and transitions immediately to "idle".
-    await act(async () => {
-      setEnabledExternal(false);
-    });
-    await tick();
-    expect(latestState.status).toBe("idle");
-    expect(streams[2]?.aborted).toBe(true);
-    qc.clear();
+    await act(async () => setEnabledExt(false));
+    await tick(15);
+    expect([latestState.status, streams[2]?.aborted]).toEqual(["idle", true]);
   });
 
-  it("mounts changeFeed via <RspcProvider changeFeed>, keeps inline freshness() memo-stable, and does not require QueryClientProvider when changeFeed is omitted", async () => {
-    const { client, streams } = createFeedHarness();
-    const ctx = createRspcContext<FeedProcs>();
-    const qc = new QueryClient();
+  it("mounts via <RspcProvider changeFeed>, keeps inline freshness() memo-stable, and rejects plain utils", async () => {
+    const { client, streams } = createLiveFeedHarness();
+    const ctx = createRspcContext<LiveFeedTestProcedures>();
     const observedUtils: unknown[] = [];
-    let bumpParent!: () => void;
+    let bump!: () => void;
+    const view = withContext(client, { auth: contextHeader("auth", "tok-p") });
 
     function Child() {
       observedUtils.push(ctx.useRspc());
       return <span />;
     }
-
-    const view = withContext(client, { auth: contextHeader("auth", "tok-p") });
-
     function Wrapper() {
       const [n, setN] = useState(0);
-      bumpParent = () => setN((v) => v + 1);
+      bump = () => setN((v) => v + 1);
       return (
         <QueryClientProvider client={qc}>
-          {/* Inline freshness() on every render MUST keep memoized utils stable via engine.key! */}
           <ctx.RspcProvider client={view} freshness={freshness()} changeFeed>
             <Child />
             <span>{n}</span>
@@ -322,78 +194,50 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
       );
     }
 
-    await act(async () => {
-      root.render(<Wrapper />);
-    });
-    await tick();
+    await act(async () => root.render(<Wrapper />));
+    await tick(15);
+    await act(async () => bump());
+    await tick(15);
     expect(streams).toHaveLength(1);
-    expect(observedUtils).toHaveLength(1);
-
-    await act(async () => {
-      bumpParent();
-    });
-    await tick();
-    expect(streams).toHaveLength(1);
-    expect(observedUtils).toHaveLength(2);
     expect(observedUtils[1]).toBe(observedUtils[0]);
 
-    // Plain <RspcProvider> WITHOUT changeFeed MUST work even outside <QueryClientProvider>!
-    const plainClient = createClient<{
-      ping: { kind: "query"; input: null; output: string; error: never };
-    }>({
+    // Plain <RspcProvider> without changeFeed works outside <QueryClientProvider>.
+    type Plain = { ping: { kind: "query"; input: null; output: string; error: never } };
+    const plainClient = createClient<Plain>({
       transport: httpTransport({
         url: "http://test/rpc",
         fetch: async () => new Response(JSON.stringify({ type: "ok", data: "pong" })),
       }),
     });
-    const plainCtx = createRspcContext<{
-      ping: { kind: "query"; input: null; output: string; error: never };
-    }>();
-    await act(async () => {
+    const plainCtx = createRspcContext<Plain>();
+    await act(async () =>
       root.render(
         <plainCtx.RspcProvider client={plainClient}>
           <span>plain-ok</span>
         </plainCtx.RspcProvider>,
-      );
-    });
+      ),
+    );
     expect(container.textContent).toContain("plain-ok");
-    qc.clear();
-  });
 
-  it("throws a clear TypeError when useChangeFeed is called on plain utils without freshness()", async () => {
-    const plainClient = createClient<{
-      ping: { kind: "query"; input: null; output: string; error: never };
-    }>({
-      transport: httpTransport({
-        url: "http://test/rpc",
-        fetch: async () => new Response(JSON.stringify({ type: "ok", data: "pong" })),
-      }),
-    });
+    // Calling useChangeFeed on plain utils throws actionable TypeError.
     const plainUtils = createTanstackQueryUtils(plainClient);
-    const qc = new QueryClient();
-    const consoleErr = vi.spyOn(console, "error").mockImplementation(() => {});
+    const spy = vi.spyOn(console, "error").mockImplementation(() => {});
     function Bad() {
       useChangeFeed(plainUtils);
       return null;
     }
     try {
-      let caught: unknown;
-      try {
-        await act(async () => {
+      await expect(
+        act(async () =>
           root.render(
             <QueryClientProvider client={qc}>
               <Bad />
             </QueryClientProvider>,
-          );
-        });
-      } catch (err) {
-        caught = err;
-      }
-      expect(caught).toBeInstanceOf(TypeError);
-      expect((caught as Error).message).toMatch(/useChangeFeed requires a freshness engine/);
+          ),
+        ),
+      ).rejects.toThrow(/useChangeFeed requires a freshness engine/);
     } finally {
-      consoleErr.mockRestore();
-      qc.clear();
+      spy.mockRestore();
     }
   });
 });

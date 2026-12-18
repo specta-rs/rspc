@@ -2,7 +2,6 @@ import {
   type CallOptions,
   type ChangeEvent,
   type ChangeFeedEvent,
-  type ChangeFeedOptions,
   type ClientRuntime,
   extractContextIds,
   type FeedTransportState,
@@ -1331,19 +1330,20 @@ class SharedChangeFeed {
   }
 
   private setSnapshot(next: Partial<ChangeFeedSnapshot>) {
+    const prev = this.snapshot;
     const updated: ChangeFeedSnapshot = Object.freeze({
-      status: next.status ?? this.snapshot.status,
-      scope: "scope" in next ? next.scope : this.snapshot.scope,
-      error: "error" in next ? (next.error ?? null) : this.snapshot.error,
-      failureCount: next.failureCount ?? this.snapshot.failureCount,
-      resyncCount: next.resyncCount ?? this.snapshot.resyncCount,
+      status: next.status ?? prev.status,
+      scope: "scope" in next ? next.scope : prev.scope,
+      error: "error" in next ? (next.error ?? null) : prev.error,
+      failureCount: next.failureCount ?? prev.failureCount,
+      resyncCount: next.resyncCount ?? prev.resyncCount,
     });
     if (
-      updated.status === this.snapshot.status &&
-      updated.scope === this.snapshot.scope &&
-      updated.error === this.snapshot.error &&
-      updated.failureCount === this.snapshot.failureCount &&
-      updated.resyncCount === this.snapshot.resyncCount
+      updated.status === prev.status &&
+      updated.scope === prev.scope &&
+      updated.error === prev.error &&
+      updated.failureCount === prev.failureCount &&
+      updated.resyncCount === prev.resyncCount
     ) {
       return;
     }
@@ -1360,9 +1360,7 @@ class SharedChangeFeed {
   private closeActiveSub() {
     const store = getFreshnessStore(this.client, this.runtime);
     const prevTarget = this.boundScope ?? this.tentativeScope;
-    if (prevTarget && this.activeConnId) {
-      store.markFeedDisconnect(prevTarget, this.activeConnId);
-    }
+    if (prevTarget && this.activeConnId) store.markFeedDisconnect(prevTarget, this.activeConnId);
     const sub = this.activeSub;
     this.activeSub = undefined;
     this.activeConnId = 0;
@@ -1387,49 +1385,41 @@ class SharedChangeFeed {
     }
     const gen = ++this.connectionGen;
     const store = getFreshnessStore(this.client, this.runtime);
-    let activeConnId = ++store.feedGeneration;
-    this.activeConnId = activeConnId;
+    let activeConnId = 0;
     let boundScope: string | undefined;
-    let tentativeScope: string | undefined = store.tentativeScopeFor(this.identityKey);
-    this.tentativeScope = tentativeScope;
+    let tentativeScope: string | undefined;
     let attachStartEpochGen = store.epochGeneration;
-    let lastRequestedAfter: string | undefined = tentativeScope
-      ? store.reconnectAfterRev(tentativeScope)
-      : undefined;
-    if (tentativeScope) {
-      store.markFeedConnect(
-        tentativeScope,
-        activeConnId,
-        0,
-        lastRequestedAfter,
-        attachStartEpochGen,
-      );
-    } else {
-      store.epochGeneration++;
-    }
+    let lastRequestedAfter: string | undefined;
 
-    let connectAttempt = 0;
-    const resolveAfter = () => {
-      const attempt = connectAttempt++;
-      if (attempt === 0) {
-        return lastRequestedAfter;
-      }
+    const recordConnect = (attempt: number) => {
       activeConnId = ++store.feedGeneration;
       this.activeConnId = activeConnId;
       attachStartEpochGen = store.epochGeneration;
       const targetScope = boundScope ?? tentativeScope ?? store.tentativeScopeFor(this.identityKey);
       if (!boundScope) {
         tentativeScope = targetScope;
-        this.tentativeScope = tentativeScope;
+        this.tentativeScope = targetScope;
       }
-      const next = targetScope ? store.reconnectAfterRev(targetScope) : undefined;
-      lastRequestedAfter = next;
+      lastRequestedAfter = targetScope ? store.reconnectAfterRev(targetScope) : undefined;
       if (targetScope) {
-        store.markFeedConnect(targetScope, activeConnId, attempt, next, attachStartEpochGen);
+        store.markFeedConnect(
+          targetScope,
+          activeConnId,
+          attempt,
+          lastRequestedAfter,
+          attachStartEpochGen,
+        );
       } else {
         store.epochGeneration++;
       }
-      return next;
+      return lastRequestedAfter;
+    };
+
+    recordConnect(0);
+    let connectAttempt = 0;
+    const resolveAfter = () => {
+      const attempt = connectAttempt++;
+      return attempt === 0 ? lastRequestedAfter : recordConnect(attempt);
     };
 
     const onEvent = (ev: ChangeFeedEvent) => {
@@ -1438,24 +1428,18 @@ class SharedChangeFeed {
       if (!boundScope && eventScope) {
         if (tentativeScope && tentativeScope !== eventScope) {
           store.markFeedDisconnect(tentativeScope, activeConnId);
+        }
+        if (tentativeScope !== eventScope) {
           store.markFeedConnect(
             eventScope,
             activeConnId,
             Math.max(0, connectAttempt - 1),
-            undefined,
-            attachStartEpochGen,
-          );
-        } else if (!tentativeScope) {
-          store.markFeedConnect(
-            eventScope,
-            activeConnId,
-            Math.max(0, connectAttempt - 1),
-            lastRequestedAfter,
+            tentativeScope ? undefined : lastRequestedAfter,
             attachStartEpochGen,
           );
         }
         boundScope = eventScope;
-        this.boundScope = boundScope;
+        this.boundScope = eventScope;
         store.scopeByIdentity.set(this.identityKey, eventScope);
         tentativeScope = undefined;
         this.tentativeScope = undefined;
@@ -1490,52 +1474,30 @@ class SharedChangeFeed {
         }
       })();
 
-      for (const lease of Array.from(this.leases)) {
-        if (!lease.onEvent) continue;
-        try {
-          lease.onEvent(ev);
-        } catch (err) {
-          report(err);
-        }
-      }
+      this.notifyLeases((lease) => lease.onEvent?.(ev));
     };
 
     const onError = (err: RspcError<unknown, unknown>) => {
       if (this.disposed || gen !== this.connectionGen) return;
       this.setSnapshot({ error: err });
-      for (const lease of Array.from(this.leases)) {
-        if (!lease.onError) continue;
-        try {
-          lease.onError(err);
-        } catch (cbErr) {
-          report(cbErr);
-        }
-      }
+      this.notifyLeases((lease) => lease.onError?.(err));
     };
 
     const onState = (state: FeedTransportState) => {
       if (this.disposed || gen !== this.connectionGen) return;
-      switch (state.type) {
-        case "connecting":
-          if (state.attempt === 0 && this.snapshot.status === "idle") {
-            this.setSnapshot({ status: "connecting" });
-          }
-          break;
-        case "retrying":
-          this.setSnapshot({
-            status: "reconnecting",
-            failureCount: this.snapshot.failureCount + 1,
-            ...(isRspcError(state.error) ? { error: state.error } : {}),
-          });
-          break;
-        case "closed":
-          this.setSnapshot({
-            status: "error",
-            failureCount: this.snapshot.failureCount + (state.error ? 1 : 0),
-            ...(isRspcError(state.error) ? { error: state.error } : {}),
-          });
-          break;
+      if (state.type === "connecting") {
+        if (state.attempt === 0 && this.snapshot.status === "idle") {
+          this.setSnapshot({ status: "connecting" });
+        }
+        return;
       }
+      const errField = isRspcError(state.error) ? { error: state.error } : {};
+      this.setSnapshot({
+        status: state.type === "retrying" ? "reconnecting" : "error",
+        failureCount:
+          this.snapshot.failureCount + (state.type === "retrying" || state.error ? 1 : 0),
+        ...errField,
+      });
     };
 
     const resolveLatestContext = () => {
@@ -1551,15 +1513,24 @@ class SharedChangeFeed {
       return Object.keys(bound).length > 0 || extra ? { ...bound, ...extra } : undefined;
     };
 
-    const feedOpts: Omit<ChangeFeedOptions, "url"> & { url?: string | undefined } = {
+    this.activeSub = this.runtime.changeFeed({
       ...this.options,
       context: resolveLatestContext,
       after: resolveAfter,
       onEvent,
       onError,
       onState,
-    };
-    this.activeSub = this.runtime.changeFeed(feedOpts);
+    });
+  }
+
+  private notifyLeases(fn: (lease: FeedLeaseRecord) => void) {
+    for (const lease of Array.from(this.leases)) {
+      try {
+        fn(lease);
+      } catch (err) {
+        report(err);
+      }
+    }
   }
 
   private dispose() {
@@ -1679,13 +1650,4 @@ export async function applyChangeFeedEvent(
   if (effects.length) {
     await runScopeEffects(client, store, runtime, baseKey, effects);
   }
-}
-
-export function connectRuntimeChangeFeed(
-  client: QueryClient,
-  runtime: ClientRuntime,
-  baseKey: readonly unknown[],
-  options?: AttachChangeFeedOptions,
-): ChangeFeedHandle {
-  return acquireSharedChangeFeed(client, runtime, baseKey, options);
 }

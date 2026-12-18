@@ -63,12 +63,36 @@ export const IDLE_CHANGE_FEED_SNAPSHOT: ChangeFeedSnapshot = Object.freeze({
   resyncCount: 0,
 });
 
-const NOOP = () => {};
+export interface UtilsFeedInternals {
+  readonly root: object;
+  readonly runtime: ClientRuntime;
+  readonly baseKey: readonly unknown[];
+  readonly engine: FreshnessEngine;
+}
 
-export const IDLE_CHANGE_FEED_STATE: ChangeFeedState = Object.freeze({
-  ...IDLE_CHANGE_FEED_SNAPSHOT,
-  reconnect: NOOP,
-});
+export function readFeedUtils(
+  utils: unknown,
+  caller: string,
+  clientSym: symbol,
+): UtilsFeedInternals {
+  const raw = utils as Record<symbol, unknown>;
+  const runtime = raw[UTILS_RUNTIME] as ClientRuntime | undefined;
+  if (!runtime) {
+    throw new TypeError(`${caller} expects a utils proxy created by createTanstackQueryUtils()`);
+  }
+  const engine = raw[UTILS_ENGINE] as FreshnessEngine | undefined;
+  if (!engine) {
+    throw new TypeError(
+      `${caller} requires a freshness engine. Pass \`freshness: freshness()\` from "@rspc/tanstack-query/freshness" to createTanstackQueryUtils().`,
+    );
+  }
+  return {
+    root: (raw[clientSym] as object | undefined) ?? runtime.root,
+    runtime,
+    baseKey: (raw[UTILS_BASE_KEY] as readonly unknown[] | undefined) ?? DEFAULT_BASE_KEY,
+    engine,
+  };
+}
 
 export interface AttachChangeFeedOptions extends Omit<
   ChangeFeedOptions,

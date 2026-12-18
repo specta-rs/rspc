@@ -1,16 +1,7 @@
 #!/usr/bin/env node
-/**
- * Measures real consumer bundle sizes (esbuild minified + gzip level 9) across
- * @rspc/client, @rspc/tanstack-query, and @rspc/tauri entry tiers, enforces
- * gzip byte budgets from `scripts/bundle-budgets.json`, and asserts tree-shaking
- * module exclusions via esbuild metafiles.
- *
- * Usage:
- *   node scripts/bundle-size.mjs          # verify budgets + module exclusions
- *   node scripts/bundle-size.mjs --write  # also update bundle-sizes.json
- */
+/** Verifies consumer bundle gzip budgets and tree-shaking exclusions via esbuild metafiles. */
 
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
@@ -18,10 +9,6 @@ import { gzipSync } from "node:zlib";
 import { build } from "esbuild";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const BUDGETS_PATH = resolve(ROOT, "scripts/bundle-budgets.json");
-const SNAPSHOT_PATH = resolve(ROOT, "bundle-sizes.json");
-const WRITE = process.argv.includes("--write");
-
 const EXTERNAL = [
   "@tanstack/query-core",
   "@tanstack/react-query",
@@ -31,7 +18,6 @@ const EXTERNAL = [
   "react/jsx-runtime",
   "solid-js",
 ];
-
 const NO_SSE = ["eventsource-parser", "packages/client/dist/sse.js"];
 const NO_FRESHNESS = [
   ...NO_SSE,
@@ -40,56 +26,64 @@ const NO_FRESHNESS = [
   "invalidation",
 ];
 
+const ALIAS = {
+  "@rspc/client/sse": resolve(ROOT, "packages/client/dist/sse.js"),
+  "@rspc/client": resolve(ROOT, "packages/client/dist/index.js"),
+  "@rspc/tanstack-query/freshness": resolve(ROOT, "packages/tanstack-query/dist/freshness.js"),
+  "@rspc/tanstack-query/react": resolve(ROOT, "packages/tanstack-query/dist/react.js"),
+  "@rspc/tanstack-query/solid": resolve(ROOT, "packages/tanstack-query/dist/solid.js"),
+  "@rspc/tanstack-query": resolve(ROOT, "packages/tanstack-query/dist/index.js"),
+  "@rspc/tauri": resolve(ROOT, "packages/tauri/dist/index.js"),
+};
+
+const C = `import { createClient, httpTransport } from "@rspc/client";`;
+const U = `export const c = createClient({ transport: httpTransport({ url: "/rpc" }) });`;
 const SCENARIOS = [
-  {
-    name: "client/unary",
-    code: `import { createClient, httpTransport } from "@rspc/client"; export const c = createClient({ transport: httpTransport({ url: "/rpc" }) });`,
-    forbid: NO_SSE,
-  },
+  { name: "client/unary", code: `${C} ${U}`, forbid: NO_SSE },
   {
     name: "client/subscriptions",
-    code: `import { createClient, httpTransport } from "@rspc/client"; import { subscriptions } from "@rspc/client/sse"; export const c = createClient({ transport: httpTransport({ url: "/rpc", subscriptions: subscriptions() }) });`,
+    code: `${C} import { subscriptions } from "@rspc/client/sse"; export const c = createClient({ transport: httpTransport({ url: "/rpc", subscriptions: subscriptions() }) });`,
     forbid: [],
   },
   {
     name: "client/change-feed",
-    code: `import { createClient, httpTransport } from "@rspc/client"; import { changeFeed } from "@rspc/client/sse"; export const c = createClient({ transport: httpTransport({ url: "/rpc", changeFeed: changeFeed() }) });`,
+    code: `${C} import { changeFeed } from "@rspc/client/sse"; export const c = createClient({ transport: httpTransport({ url: "/rpc", changeFeed: changeFeed() }) });`,
     forbid: [],
   },
   {
     name: "client/full",
-    code: `import { createClient, httpTransport } from "@rspc/client"; import { changeFeed, subscriptions } from "@rspc/client/sse"; export const c = createClient({ transport: httpTransport({ url: "/rpc", subscriptions: subscriptions(), changeFeed: changeFeed() }) });`,
+    code: `${C} import { changeFeed, subscriptions } from "@rspc/client/sse"; export const c = createClient({ transport: httpTransport({ url: "/rpc", subscriptions: subscriptions(), changeFeed: changeFeed() }) });`,
     forbid: [],
   },
   {
     name: "tq/plain-only",
     code: `export { createTanstackQueryUtils } from "@rspc/tanstack-query";`,
-    extraExternal: ["@rspc/client"],
     forbid: NO_FRESHNESS,
+    ext: ["@rspc/client"],
   },
   {
     name: "tq/plain",
-    code: `import { createClient, httpTransport } from "@rspc/client"; import { createTanstackQueryUtils } from "@rspc/tanstack-query"; export const api = createTanstackQueryUtils(createClient({ transport: httpTransport({ url: "/rpc" }) }));`,
+    code: `${C} import { createTanstackQueryUtils } from "@rspc/tanstack-query"; export const api = createTanstackQueryUtils(createClient({ transport: httpTransport({ url: "/rpc" }) }));`,
     forbid: NO_FRESHNESS,
   },
   {
     name: "tq/plain+react",
-    code: `import { createClient, httpTransport } from "@rspc/client"; import { createRspcContext } from "@rspc/tanstack-query/react"; export const ctx = createRspcContext(); export const c = createClient({ transport: httpTransport({ url: "/rpc" }) });`,
+    code: `${C} import { createRspcContext } from "@rspc/tanstack-query/react"; export const ctx = createRspcContext(); ${U}`,
     forbid: NO_FRESHNESS,
   },
   {
     name: "tq/plain+solid",
-    code: `import { createClient, httpTransport } from "@rspc/client"; import { createTanstackQueryUtils } from "@rspc/tanstack-query"; import { createSubscription } from "@rspc/tanstack-query/solid"; export const api = createTanstackQueryUtils(createClient({ transport: httpTransport({ url: "/rpc" }) })); export { createSubscription };`,
+    code: `${C} import { createTanstackQueryUtils } from "@rspc/tanstack-query"; import { createSubscription } from "@rspc/tanstack-query/solid"; export const api = createTanstackQueryUtils(createClient({ transport: httpTransport({ url: "/rpc" }) })); export { createSubscription };`,
     forbid: NO_FRESHNESS,
   },
   {
     name: "tq/freshness+react",
-    code: `import { createClient, httpTransport } from "@rspc/client"; import { changeFeed } from "@rspc/client/sse"; import { freshness } from "@rspc/tanstack-query/freshness"; import { createRspcContext, useChangeFeed } from "@rspc/tanstack-query/react"; export const ctx = createRspcContext(); export const eng = freshness({ singleFlight: true }); export const c = createClient({ transport: httpTransport({ url: "/rpc", changeFeed: changeFeed() }) }); export { useChangeFeed };`,
+    code: `${C} import { changeFeed } from "@rspc/client/sse"; import { freshness } from "@rspc/tanstack-query/freshness"; import { createRspcContext, useChangeFeed } from "@rspc/tanstack-query/react"; export const ctx = createRspcContext(); export const eng = freshness({ singleFlight: true }); export const c = createClient({ transport: httpTransport({ url: "/rpc", changeFeed: changeFeed() }) }); export { useChangeFeed };`,
     forbid: [],
   },
   {
     name: "tq/freshness+solid",
-    code: `import { createClient, httpTransport } from "@rspc/client"; import { changeFeed } from "@rspc/client/sse"; import { createTanstackQueryUtils } from "@rspc/tanstack-query"; import { freshness } from "@rspc/tanstack-query/freshness"; import { createChangeFeed } from "@rspc/tanstack-query/solid"; export const api = createTanstackQueryUtils(createClient({ transport: httpTransport({ url: "/rpc", changeFeed: changeFeed() }) }), { freshness: freshness({ singleFlight: true }) }); export { createChangeFeed };`,
+    code: `${C} import { changeFeed } from "@rspc/client/sse"; import { createTanstackQueryUtils } from "@rspc/tanstack-query"; import { freshness } from "@rspc/tanstack-query/freshness"; import { createChangeFeed } from "@rspc/tanstack-query/solid"; export const api = createTanstackQueryUtils(createClient({ transport: httpTransport({ url: "/rpc", changeFeed: changeFeed() }) }), { freshness: freshness({ singleFlight: true }) }); export { createChangeFeed };`,
     forbid: [],
   },
   {
@@ -99,53 +93,36 @@ const SCENARIOS = [
   },
 ];
 
-function assertDistIsolation() {
-  const errors = [];
-  const clientDist = resolve(ROOT, "packages/client/dist");
-  for (const file of readdirSync(clientDist)) {
-    if (!file.endsWith(".js") || file === "sse.js") continue;
-    const src = readFileSync(resolve(clientDist, file), "utf8");
-    if (src.includes("eventsource-parser") || src.includes("createParser")) {
-      errors.push(`packages/client/dist/${file} unexpectedly contains SSE parser code`);
-    }
-  }
-
-  const tqDist = resolve(ROOT, "packages/tanstack-query/dist");
-  let freshnessChunks = 0;
-  for (const file of readdirSync(tqDist)) {
+const failures = [];
+const checkDist = (pkg, allowed, re, label, expectCount) => {
+  let found = 0;
+  for (const file of readdirSync(resolve(ROOT, `packages/${pkg}/dist`))) {
     if (!file.endsWith(".js")) continue;
-    const src = readFileSync(resolve(tqDist, file), "utf8");
-    const hasMachine = src.includes("transitionScope") || src.includes("acquireSharedChangeFeed");
-    if (file === "freshness.js") {
-      if (hasMachine) freshnessChunks++;
-    } else if (hasMachine) {
-      errors.push(
-        `packages/tanstack-query/dist/${file} unexpectedly contains freshness machine code`,
-      );
-    }
+    const hit = re.test(readFileSync(resolve(ROOT, `packages/${pkg}/dist`, file), "utf8"));
+    if (file === allowed) found += hit ? 1 : 0;
+    else if (hit) failures.push(`packages/${pkg}/dist/${file} contains ${label}`);
   }
-  if (freshnessChunks !== 1) {
-    errors.push(
-      `Expected freshness engine in exactly 1 chunk (dist/freshness.js), found ${freshnessChunks}`,
-    );
+  if (expectCount !== undefined && found !== expectCount) {
+    failures.push(`Expected ${label} in ${expectCount} chunk, found ${found}`);
   }
-  return errors;
-}
+};
+checkDist("client", "sse.js", /eventsource-parser|createParser/, "SSE parser code");
+checkDist(
+  "tanstack-query",
+  "freshness.js",
+  /transitionScope|acquireSharedChangeFeed/,
+  "freshness machine code",
+  1,
+);
 
-const budgets = JSON.parse(readFileSync(BUDGETS_PATH, "utf8"));
-const failures = assertDistIsolation();
-const results = {};
+const budgets = JSON.parse(readFileSync(resolve(ROOT, "scripts/bundle-budgets.json"), "utf8"));
+console.log(
+  "\nScenario               Raw (B)   Gzip (B)  Budget (B)  Headroom   Status\n" + "-".repeat(72),
+);
 
-console.log("\nScenario               Raw (B)   Gzip (B)  Budget (B)  Headroom   Status");
-console.log("------------------------------------------------------------------------");
-
-for (const scenario of SCENARIOS) {
+for (const { name, code, forbid, ext = [] } of SCENARIOS) {
   const out = await build({
-    stdin: {
-      contents: scenario.code,
-      resolveDir: ROOT,
-      loader: "ts",
-    },
+    stdin: { contents: code, resolveDir: ROOT, loader: "ts" },
     bundle: true,
     write: false,
     minify: true,
@@ -154,57 +131,26 @@ for (const scenario of SCENARIOS) {
     target: "es2022",
     platform: "browser",
     metafile: true,
-    external: [...EXTERNAL, ...(scenario.extraExternal ?? [])],
-    alias: {
-      "@rspc/client/sse": resolve(ROOT, "packages/client/dist/sse.js"),
-      "@rspc/client": resolve(ROOT, "packages/client/dist/index.js"),
-      "@rspc/tanstack-query/freshness": resolve(ROOT, "packages/tanstack-query/dist/freshness.js"),
-      "@rspc/tanstack-query/react": resolve(ROOT, "packages/tanstack-query/dist/react.js"),
-      "@rspc/tanstack-query/solid": resolve(ROOT, "packages/tanstack-query/dist/solid.js"),
-      "@rspc/tanstack-query": resolve(ROOT, "packages/tanstack-query/dist/index.js"),
-      "@rspc/tauri": resolve(ROOT, "packages/tauri/dist/index.js"),
-    },
+    external: [...EXTERNAL, ...ext],
+    alias: ALIAS,
   });
-
-  const bytes = out.outputFiles[0].contents;
-  const rawBytes = bytes.byteLength;
-  const gzipBytes = gzipSync(bytes, { level: 9 }).byteLength;
+  const raw = out.outputFiles[0].contents.byteLength;
+  const gzip = gzipSync(out.outputFiles[0].contents, { level: 9 }).byteLength;
   const inputs = Object.keys(out.metafile.inputs);
-
-  for (const forbidden of scenario.forbid) {
-    const leaked = inputs.filter((p) => p.includes(forbidden));
-    if (leaked.length > 0) {
-      failures.push(
-        `${scenario.name}: forbidden module "${forbidden}" pulled in via ${leaked.join(", ")}`,
-      );
-    }
+  for (const mod of forbid) {
+    const leaked = inputs.filter((p) => p.includes(mod));
+    if (leaked.length) failures.push(`${name}: forbidden module "${mod}" via ${leaked.join(", ")}`);
   }
-
-  const budget = budgets[scenario.name];
-  if (!budget || typeof budget.maxGzipBytes !== "number") {
-    failures.push(`${scenario.name}: missing budget entry in scripts/bundle-budgets.json`);
-  }
-  const maxGzip = budget?.maxGzipBytes ?? 0;
-  const ok = maxGzip > 0 && gzipBytes <= maxGzip;
-  if (!ok) {
-    failures.push(`${scenario.name}: gzip ${gzipBytes} B exceeds budget ${maxGzip} B`);
-  }
-  const headroom = maxGzip - gzipBytes;
+  const max = budgets[name]?.maxGzipBytes ?? 0;
+  const ok = max > 0 && gzip <= max;
+  if (!ok) failures.push(`${name}: gzip ${gzip} B exceeds budget ${max} B`);
   console.log(
-    `${scenario.name.padEnd(22)} ${String(rawBytes).padStart(7)}   ${String(gzipBytes).padStart(8)}  ${String(maxGzip).padStart(10)}  ${`${headroom >= 0 ? "+" : ""}${headroom} B`.padStart(9)}  ${ok ? "OK" : "FAIL"}`,
+    `${name.padEnd(22)} ${String(raw).padStart(7)}   ${String(gzip).padStart(8)}  ${String(max).padStart(10)}  ${`${max - gzip >= 0 ? "+" : ""}${max - gzip} B`.padStart(9)}  ${ok ? "OK" : "FAIL"}`,
   );
-
-  results[scenario.name] = { rawBytes, gzipBytes, maxGzipBytes: maxGzip };
 }
 
-if (WRITE) {
-  writeFileSync(SNAPSHOT_PATH, `${JSON.stringify(results, null, 2)}\n`, "utf8");
-  console.log(`\nWrote ${SNAPSHOT_PATH}`);
-}
-
-if (failures.length > 0) {
-  console.error("\nBundle size / isolation check FAILED:");
-  for (const f of failures) console.error(`  - ${f}`);
+if (failures.length) {
+  console.error("\nBundle check FAILED:\n" + failures.map((f) => `  - ${f}`).join("\n"));
   process.exit(1);
 }
 console.log("\nAll bundle budgets and module-exclusion invariants passed.");

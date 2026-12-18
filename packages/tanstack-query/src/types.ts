@@ -344,19 +344,19 @@ type AutoJsonArgs<P extends Procedure, B, Data> =
     ? [opts?: AutoJsonInfiniteOpts<P, B, Data>]
     : [opts: AutoJsonInfiniteOpts<P, B, Data>];
 
-type AutoJsonKeyOpts<P extends Procedure, B> = CursorFilterInput<P> &
+type AutoKeyBase<P extends Procedure, B, Page> = CursorFilterInput<P> &
   ContextField<P, B> &
-  CursorInitialParamField<P, CursorDecodedVal<P> | null> & {
-    pagerKey?: string | undefined;
-    cursor?: never;
-  };
+  CursorInitialParamField<P, Page> & { pagerKey?: string | undefined };
 
-type AutoCodecKeyOpts<P extends Procedure, B, Wire extends JsonValue> = CursorFilterInput<P> &
-  ContextField<P, B> &
-  CursorInitialParamField<P, Wire | null> & {
-    pagerKey?: string | undefined;
-    cursor: WireCodec<CursorDecodedVal<P>, Wire>;
-  };
+type AutoJsonKeyOpts<P extends Procedure, B> = AutoKeyBase<P, B, CursorDecodedVal<P> | null> & {
+  cursor?: never;
+};
+
+type AutoCodecKeyOpts<P extends Procedure, B, Wire extends JsonValue> = AutoKeyBase<
+  P,
+  B,
+  Wire | null
+> & { cursor: WireCodec<CursorDecodedVal<P>, Wire> };
 
 type AutoJsonKeyArgs<P extends Procedure, B> =
   CanOmitAutoArgs<P, B> extends true
@@ -436,86 +436,64 @@ type AutoInfiniteFilterOpts<P extends Procedure, B> = {
 } & Partial<ContextField<P, B>> &
   OmitKeyof<QueryFilters, "queryKey">;
 
+type AutoCodecMethods<P extends Procedure, B> = {
+  infiniteQueryKey<Wire extends JsonValue>(
+    opts: AutoCodecKeyOpts<P, B, Wire>,
+  ): InfiniteKey<P, AutoPageParam<P, Wire | null>>;
+  infiniteQueryOptions<
+    Wire extends JsonValue,
+    Data = InfiniteData<P["output"], AutoPageParam<P, Wire | null>>,
+  >(
+    opts: Defined<
+      AutoCodecInfiniteOpts<P, B, Wire, Data>,
+      InfiniteData<P["output"], AutoPageParam<P, Wire | null>>
+    >,
+  ): Defined<
+    PageResult<P, AutoPageParam<P, Wire | null>, Data>,
+    InfiniteData<P["output"], AutoPageParam<P, Wire | null>>
+  >;
+  infiniteQueryOptions<
+    Wire extends JsonValue,
+    Data = InfiniteData<P["output"], AutoPageParam<P, Wire | null>>,
+  >(
+    opts: AutoCodecInfiniteOpts<P, B, Wire, Data>,
+  ): PageResult<P, AutoPageParam<P, Wire | null>, Data>;
+  infiniteQueryOptions<
+    Wire extends JsonValue,
+    Data = InfiniteData<P["output"], AutoPageParam<P, Wire | null>>,
+  >(
+    opts: AutoCodecInfiniteOpts<P, B, Wire, Data> | SkipToken,
+  ): PageResult<P, AutoPageParam<P, Wire | null>, Data, SkipToken>;
+};
+
 type DeclarativeInfiniteMethods<P extends Procedure, B> =
   HasCursor<P> extends true
-    ? IsJsonCursor<P> extends true
-      ? {
-          /** Partial filter matching infinite queries for this procedure (cursor field omitted). */
-          infiniteQueryFilter(opts?: AutoInfiniteFilterOpts<P, B>): QueryFilters;
-          /** Exact key matching declarative `infiniteQueryOptions()`. */
-          infiniteQueryKey(...args: AutoJsonKeyArgs<P, B>): InfiniteKey<P, AutoJsonPage<P>>;
-          /** Exact key with a custom cursor codec. */
-          infiniteQueryKey<Wire extends JsonValue>(
-            opts: AutoCodecKeyOpts<P, B, Wire>,
-          ): InfiniteKey<P, AutoPageParam<P, Wire | null>>;
-          /** Declarative infinite query options (cursor, `initialPageParam`, and `getNextPageParam` inferred). */
-          infiniteQueryOptions<Data = InfiniteData<P["output"], AutoJsonPage<P>>>(
-            opts: Defined<
-              AutoJsonInfiniteOpts<P, B, Data>,
-              InfiniteData<P["output"], AutoJsonPage<P>>
-            >,
-          ): Defined<
-            PageResult<P, AutoJsonPage<P>, Data>,
-            InfiniteData<P["output"], AutoJsonPage<P>>
-          >;
-          infiniteQueryOptions<Data = InfiniteData<P["output"], AutoJsonPage<P>>>(
-            ...args: AutoJsonArgs<P, B, Data>
-          ): PageResult<P, AutoJsonPage<P>, Data>;
-          infiniteQueryOptions<Data = InfiniteData<P["output"], AutoJsonPage<P>>>(
-            opts: AutoJsonInfiniteOpts<P, B, Data> | SkipToken,
-          ): PageResult<P, AutoJsonPage<P>, Data, SkipToken>;
-          infiniteQueryOptions<
-            Wire extends JsonValue,
-            Data = InfiniteData<P["output"], AutoPageParam<P, Wire | null>>,
-          >(
-            opts: Defined<
-              AutoCodecInfiniteOpts<P, B, Wire, Data>,
-              InfiniteData<P["output"], AutoPageParam<P, Wire | null>>
-            >,
-          ): Defined<
-            PageResult<P, AutoPageParam<P, Wire | null>, Data>,
-            InfiniteData<P["output"], AutoPageParam<P, Wire | null>>
-          >;
-          infiniteQueryOptions<
-            Wire extends JsonValue,
-            Data = InfiniteData<P["output"], AutoPageParam<P, Wire | null>>,
-          >(
-            opts: AutoCodecInfiniteOpts<P, B, Wire, Data>,
-          ): PageResult<P, AutoPageParam<P, Wire | null>, Data>;
-        }
-      : {
-          /** Partial filter matching infinite queries for this procedure (cursor field omitted). */
-          infiniteQueryFilter(opts?: AutoInfiniteFilterOpts<P, B>): QueryFilters;
-          /** Exact key with a required cursor codec for non-JSON cursors (e.g. `bigint` via `u64`). */
-          infiniteQueryKey<Wire extends JsonValue>(
-            opts: AutoCodecKeyOpts<P, B, Wire>,
-          ): InfiniteKey<P, AutoPageParam<P, Wire | null>>;
-          /** Declarative infinite query options with a required cursor codec (e.g. `u64`). */
-          infiniteQueryOptions<
-            Wire extends JsonValue,
-            Data = InfiniteData<P["output"], AutoPageParam<P, Wire | null>>,
-          >(
-            opts: Defined<
-              AutoCodecInfiniteOpts<P, B, Wire, Data>,
-              InfiniteData<P["output"], AutoPageParam<P, Wire | null>>
-            >,
-          ): Defined<
-            PageResult<P, AutoPageParam<P, Wire | null>, Data>,
-            InfiniteData<P["output"], AutoPageParam<P, Wire | null>>
-          >;
-          infiniteQueryOptions<
-            Wire extends JsonValue,
-            Data = InfiniteData<P["output"], AutoPageParam<P, Wire | null>>,
-          >(
-            opts: AutoCodecInfiniteOpts<P, B, Wire, Data>,
-          ): PageResult<P, AutoPageParam<P, Wire | null>, Data>;
-          infiniteQueryOptions<
-            Wire extends JsonValue,
-            Data = InfiniteData<P["output"], AutoPageParam<P, Wire | null>>,
-          >(
-            opts: AutoCodecInfiniteOpts<P, B, Wire, Data> | SkipToken,
-          ): PageResult<P, AutoPageParam<P, Wire | null>, Data, SkipToken>;
-        }
+    ? {
+        /** Partial filter matching infinite queries for this procedure (cursor field omitted). */
+        infiniteQueryFilter(opts?: AutoInfiniteFilterOpts<P, B>): QueryFilters;
+      } & AutoCodecMethods<P, B> &
+        (IsJsonCursor<P> extends true
+          ? {
+              /** Exact key matching declarative `infiniteQueryOptions()`. */
+              infiniteQueryKey(...args: AutoJsonKeyArgs<P, B>): InfiniteKey<P, AutoJsonPage<P>>;
+              /** Declarative infinite query options (cursor, `initialPageParam`, and `getNextPageParam` inferred). */
+              infiniteQueryOptions<Data = InfiniteData<P["output"], AutoJsonPage<P>>>(
+                opts: Defined<
+                  AutoJsonInfiniteOpts<P, B, Data>,
+                  InfiniteData<P["output"], AutoJsonPage<P>>
+                >,
+              ): Defined<
+                PageResult<P, AutoJsonPage<P>, Data>,
+                InfiniteData<P["output"], AutoJsonPage<P>>
+              >;
+              infiniteQueryOptions<Data = InfiniteData<P["output"], AutoJsonPage<P>>>(
+                ...args: AutoJsonArgs<P, B, Data>
+              ): PageResult<P, AutoJsonPage<P>, Data>;
+              infiniteQueryOptions<Data = InfiniteData<P["output"], AutoJsonPage<P>>>(
+                opts: AutoJsonInfiniteOpts<P, B, Data> | SkipToken,
+              ): PageResult<P, AutoJsonPage<P>, Data, SkipToken>;
+            }
+          : unknown)
     : unknown;
 
 interface QueryUtils<P extends Procedure, B = unknown>

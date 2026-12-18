@@ -8,8 +8,7 @@ use sha2::{Digest, Sha256};
 use specta::{
     FormatError, Types as SpectaTypes,
     datatype::{
-        Attributes, DataType, Field, Fields, NamedReference, NamedReferenceType, Primitive,
-        Reference,
+        Attributes, DataType, Field, Fields, NamedReference, NamedReferenceType, Reference,
     },
 };
 
@@ -51,25 +50,14 @@ impl OperationManifest {
     }
 
     /// Deterministic, doc-free, name-free canonical JSON representation of the wire contract.
-    ///
-    /// Useful for debugging why [`Self::contract_hash`] changed across builds.
     pub fn canonical_contract(&self) -> String {
-        let ops = self.canonical_operations();
-        let rows: Vec<Value> = ops
+        let rows: Vec<Value> = self
+            .canonical_operations()
             .into_iter()
-            .map(|(path, digest, canonical)| {
-                Value::Array(vec![
-                    Value::Array(path.into_iter().map(Value::String).collect()),
-                    Value::String(digest),
-                    canonical,
-                ])
-            })
+            .map(|(path, digest, canonical)| json!([path, digest, canonical]))
             .collect();
-        serde_json::to_string_pretty(&Value::Array(vec![
-            Value::String("rspc-contract-v1".into()),
-            Value::Array(rows),
-        ]))
-        .expect("canonical contract is always serializable JSON")
+        serde_json::to_string_pretty(&json!(["rspc-contract-v1", rows]))
+            .expect("canonical contract is always serializable JSON")
     }
 
     /// Structural SHA-256 Merkle digest (`"v1-<24 lowercase hex>"`) of the directional wire contract.
@@ -90,22 +78,13 @@ impl OperationManifest {
     pub fn runtime(&self) -> Value {
         let mut operations = Vec::new();
         visit_procedures(&self.0.procedures, &mut Vec::new(), &mut |path, op| {
-            let kind = match op.kind {
-                ProcedureKind::Query => "query",
-                ProcedureKind::Mutation => "mutation",
-                ProcedureKind::Subscription => "subscription",
-            };
-            let mut descriptor = json!({ "path": path, "kind": kind });
+            let mut descriptor = json!({ "path": path, "kind": kind_str(op.kind) });
             if !op.context_headers.is_empty() {
                 descriptor["context"] = op
                     .context_headers
                     .iter()
                     .map(|spec| {
-                        json!({
-                            "key": spec.key,
-                            "header": spec.header,
-                            "required": spec.required,
-                        })
+                        json!({ "key": spec.key, "header": spec.header, "required": spec.required })
                     })
                     .collect();
             }
@@ -137,14 +116,20 @@ impl OperationManifest {
         let mut runtime = json!({
             "schemaVersion": Self::SCHEMA_VERSION,
             "contractHash": self.contract_hash(),
-            "features": {
-                "freshness": self.0.freshness_enabled,
-            },
+            "features": { "freshness": self.0.freshness_enabled },
+            "operations": operations,
         });
-        runtime["operations"] = Value::Array(operations);
         // serde_json's preserve_order feature can be enabled by other workspace crates.
         runtime.sort_all_objects();
         runtime
+    }
+}
+
+const fn kind_str(kind: ProcedureKind) -> &'static str {
+    match kind {
+        ProcedureKind::Query => "query",
+        ProcedureKind::Mutation => "mutation",
+        ProcedureKind::Subscription => "subscription",
     }
 }
 
@@ -194,71 +179,56 @@ pub(crate) fn canonical_datatype_value(dt: &DataType, types: &SpectaTypes) -> Va
 
 fn canonical_operation(path: &[String], op: &ProcedureType, types: &SpectaTypes) -> Value {
     let mut ctx = TypeCanonicalizer::new(types);
-    let empty_generics = HashMap::new();
-
-    let kind = match op.kind {
-        ProcedureKind::Query => "query",
-        ProcedureKind::Mutation => "mutation",
-        ProcedureKind::Subscription => "subscription",
-    };
-
-    let input = ctx.visit(&op.input, &empty_generics);
-    let output = ctx.visit(&op.output, &empty_generics);
-    let error = ctx.visit(&op.error, &empty_generics);
+    let empty = HashMap::new();
+    let (input, output, error) = (
+        ctx.visit(&op.input, &empty),
+        ctx.visit(&op.output, &empty),
+        ctx.visit(&op.error, &empty),
+    );
 
     // Canonicalize middleware errors as a sorted, deduplicated set.
-    let mut mw_pairs: Vec<(String, Value)> = op
+    let mw: BTreeMap<String, Value> = op
         .middleware_errors
         .iter()
         .map(|dt| {
-            let val = ctx.visit(dt, &empty_generics);
-            let key = serde_json::to_string(&val).expect("canonical value is valid JSON");
-            (key, val)
+            let v = ctx.visit(dt, &empty);
+            (serde_json::to_string(&v).expect("valid JSON"), v)
         })
         .collect();
-    mw_pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    mw_pairs.dedup_by(|a, b| a.0 == b.0);
-    let middleware_errors = Value::Array(mw_pairs.into_iter().map(|(_, v)| v).collect());
+    let middleware_errors: Vec<Value> = mw.into_values().collect();
 
-    let mut context_entries: Vec<(String, bool)> = op
+    let ctx_map: BTreeMap<&str, bool> = op
         .context_headers
         .iter()
-        .map(|spec| (spec.key.to_owned(), spec.required))
+        .map(|s| (s.key, s.required))
         .collect();
-    context_entries.sort_by(|a, b| a.0.cmp(&b.0));
-    let context = Value::Array(
-        context_entries
-            .into_iter()
-            .map(|(k, req)| Value::Array(vec![Value::String(k), Value::Bool(req)]))
-            .collect(),
-    );
+    let context: Vec<Value> = ctx_map
+        .into_iter()
+        .map(|(k, req)| json!([k, req]))
+        .collect();
 
-    let cursor = match &op.cursor {
-        Some(c) => Value::Array(vec![
-            Value::String("cursor".into()),
-            Value::String(c.field.clone()),
-            Value::Array(c.next.iter().cloned().map(Value::String).collect()),
-            match &c.previous {
-                Some(prev) => Value::Array(prev.iter().cloned().map(Value::String).collect()),
-                None => Value::Null,
-            },
-            Value::String(c.initial.as_str().to_owned()),
-            Value::Bool(c.next_optional),
-        ]),
-        None => Value::Null,
-    };
+    let cursor = op.cursor.as_ref().map(|c| {
+        json!([
+            "cursor",
+            c.field,
+            c.next,
+            c.previous,
+            c.initial.as_str(),
+            c.next_optional
+        ])
+    });
 
-    Value::Array(vec![
-        Value::String("op".into()),
-        Value::Array(path.iter().cloned().map(Value::String).collect()),
-        Value::String(kind.into()),
+    json!([
+        "op",
+        path,
+        kind_str(op.kind),
         input,
         output,
         error,
         middleware_errors,
         context,
         cursor,
-        Value::Array(ctx.defs),
+        ctx.defs,
     ])
 }
 
@@ -279,106 +249,76 @@ impl<'a> TypeCanonicalizer<'a> {
 
     fn visit(&mut self, dt: &DataType, generics: &HashMap<String, usize>) -> Value {
         match dt {
-            DataType::Primitive(p) => Value::Array(vec![
-                Value::String("prim".into()),
-                Value::String(primitive_name(p).into()),
-            ]),
-            DataType::Nullable(inner) => Value::Array(vec![
-                Value::String("null".into()),
-                self.visit(inner, generics),
-            ]),
-            DataType::List(list) => Value::Array(vec![
-                Value::String("list".into()),
+            DataType::Primitive(p) => json!(["prim", format!("{p:?}")]),
+            DataType::Nullable(inner) => json!(["null", self.visit(inner, generics)]),
+            DataType::List(list) => json!([
+                "list",
                 self.visit(&list.ty, generics),
-                list.length
-                    .map(|len| Value::Number((len as u64).into()))
-                    .unwrap_or(Value::Null),
-                Value::Bool(list.unique),
+                list.length.map(|n| n as u64),
+                list.unique
             ]),
-            DataType::Map(map) => Value::Array(vec![
-                Value::String("map".into()),
-                self.visit(map.key_ty(), generics),
-                self.visit(map.value_ty(), generics),
+            DataType::Map(m) => json!([
+                "map",
+                self.visit(m.key_ty(), generics),
+                self.visit(m.value_ty(), generics)
             ]),
-            DataType::Tuple(tuple) => Value::Array(vec![
-                Value::String("tuple".into()),
-                Value::Array(
-                    tuple
-                        .elements
-                        .iter()
-                        .map(|el| self.visit(el, generics))
-                        .collect(),
-                ),
+            DataType::Tuple(t) => json!([
+                "tuple",
+                t.elements
+                    .iter()
+                    .map(|e| self.visit(e, generics))
+                    .collect::<Vec<_>>()
             ]),
-            DataType::Intersection(parts) => Value::Array(vec![
-                Value::String("intersection".into()),
-                Value::Array(parts.iter().map(|p| self.visit(p, generics)).collect()),
+            DataType::Intersection(parts) => json!([
+                "intersection",
+                parts
+                    .iter()
+                    .map(|p| self.visit(p, generics))
+                    .collect::<Vec<_>>()
             ]),
-            DataType::Struct(s) => Value::Array(vec![
-                Value::String("struct".into()),
+            DataType::Struct(s) => json!([
+                "struct",
                 canonical_attributes(&s.attributes),
-                self.visit_fields(&s.fields, generics),
+                self.visit_fields(&s.fields, generics)
             ]),
             DataType::Enum(e) => {
                 // Preserve variant declaration order (significant for untagged enums).
-                let variants = e
+                let variants: Vec<Value> = e
                     .variants
                     .iter()
-                    .map(|(name, variant)| {
-                        Value::Array(vec![
-                            Value::String(name.as_ref().to_owned()),
-                            Value::Bool(variant.skip),
-                            canonical_attributes(&variant.attributes),
-                            self.visit_fields(&variant.fields, generics),
+                    .map(|(name, v)| {
+                        json!([
+                            name.as_ref(),
+                            v.skip,
+                            canonical_attributes(&v.attributes),
+                            self.visit_fields(&v.fields, generics)
                         ])
                     })
                     .collect();
-                Value::Array(vec![
-                    Value::String("enum".into()),
-                    canonical_attributes(&e.attributes),
-                    Value::Array(variants),
-                ])
+                json!(["enum", canonical_attributes(&e.attributes), variants])
             }
-            DataType::Generic(g) => {
-                let name = g.name().as_ref();
-                match generics.get(name) {
-                    Some(&idx) => Value::Array(vec![
-                        Value::String("generic".into()),
-                        Value::Number((idx as u64).into()),
-                    ]),
-                    None => Value::Array(vec![
-                        Value::String("generic-unbound".into()),
-                        Value::String(name.to_owned()),
-                    ]),
-                }
-            }
+            DataType::Generic(g) => match generics.get(g.name().as_ref()) {
+                Some(&idx) => json!(["generic", idx as u64]),
+                None => json!(["generic-unbound", g.name().as_ref()]),
+            },
             DataType::Reference(Reference::Opaque(opaque)) => {
                 let mut hasher = Sha256Hasher(Sha256::new());
                 opaque.hash(&mut hasher);
-                let digest = hex_encode(&hasher.0.finalize());
-                Value::Array(vec![
-                    Value::String("opaque".into()),
-                    Value::String(opaque.type_name().to_owned()),
-                    Value::String(digest),
+                json!([
+                    "opaque",
+                    opaque.type_name(),
+                    hex_encode(&hasher.0.finalize())
                 ])
             }
             DataType::Reference(Reference::Named(r)) => match &r.inner {
                 NamedReferenceType::Inline { dt: inner, .. } => self.visit(inner, generics),
                 NamedReferenceType::Reference { generics: args, .. } => {
-                    let (def_idx, ordered_args) = self.visit_named(r, args, generics);
-                    Value::Array(vec![
-                        Value::String("ref".into()),
-                        Value::Number((def_idx as u64).into()),
-                        Value::Array(ordered_args),
-                    ])
+                    let (idx, ordered) = self.visit_named(r, args, generics);
+                    json!(["ref", idx as u64, ordered])
                 }
                 NamedReferenceType::Recursive(cycle) => {
-                    let (def_idx, ordered_args) = self.visit_named(r, cycle.generics(), generics);
-                    Value::Array(vec![
-                        Value::String("rec".into()),
-                        Value::Number((def_idx as u64).into()),
-                        Value::Array(ordered_args),
-                    ])
+                    let (idx, ordered) = self.visit_named(r, cycle.generics(), generics);
+                    json!(["rec", idx as u64, ordered])
                 }
             },
         }
@@ -392,9 +332,9 @@ impl<'a> TypeCanonicalizer<'a> {
     ) -> (usize, Vec<Value>) {
         let key = r.with_generics(Vec::new());
         let ndt = self.types.get(&key);
-
-        let ordered_args = if let Some(ndt) = ndt {
-            ndt.generics
+        let ordered_args = match ndt {
+            Some(ndt) => ndt
+                .generics
                 .iter()
                 .map(|gdef| {
                     args.iter()
@@ -407,11 +347,11 @@ impl<'a> TypeCanonicalizer<'a> {
                         })
                         .unwrap_or(Value::Null)
                 })
-                .collect()
-        } else {
-            args.iter()
+                .collect(),
+            None => args
+                .iter()
                 .map(|(_, ty)| self.visit(ty, caller_generics))
-                .collect()
+                .collect(),
         };
 
         if let Some(&existing) = self.seen.get(&key) {
@@ -422,98 +362,81 @@ impl<'a> TypeCanonicalizer<'a> {
         self.defs.push(Value::Null);
         self.seen.insert(key, def_idx);
 
-        let def_value = if let Some(ndt) = ndt {
-            let mut inner_generics = HashMap::with_capacity(ndt.generics.len());
-            for (idx, gdef) in ndt.generics.iter().enumerate() {
-                inner_generics.insert(gdef.name.as_ref().to_owned(), idx);
+        self.defs[def_idx] = match ndt {
+            Some(ndt) => {
+                let inner_generics: HashMap<String, usize> = ndt
+                    .generics
+                    .iter()
+                    .enumerate()
+                    .map(|(i, g)| (g.name.as_ref().to_owned(), i))
+                    .collect();
+                let body = ndt
+                    .ty
+                    .as_ref()
+                    .map(|ty| self.visit(ty, &inner_generics))
+                    .unwrap_or(Value::Null);
+                serde_json::json!([ndt.generics.len() as u64, body])
             }
-            let body = ndt
-                .ty
-                .as_ref()
-                .map(|ty| self.visit(ty, &inner_generics))
-                .unwrap_or(Value::Null);
-            Value::Array(vec![
-                Value::Number((ndt.generics.len() as u64).into()),
-                body,
-            ])
-        } else {
-            Value::Null
+            None => Value::Null,
         };
-        self.defs[def_idx] = def_value;
         (def_idx, ordered_args)
     }
 
     fn visit_fields(&mut self, fields: &Fields, generics: &HashMap<String, usize>) -> Value {
         match fields {
-            Fields::Unit => Value::Array(vec![Value::String("unit".into())]),
-            Fields::Unnamed(u) => Value::Array(vec![
-                Value::String("unnamed".into()),
-                Value::Array(
-                    u.fields
-                        .iter()
-                        .map(|f| self.visit_field(f, generics))
-                        .collect(),
-                ),
+            Fields::Unit => json!(["unit"]),
+            Fields::Unnamed(u) => json!([
+                "unnamed",
+                u.fields
+                    .iter()
+                    .map(|f| self.visit_field(f, generics))
+                    .collect::<Vec<_>>()
             ]),
             Fields::Named(n) => {
-                // Sort named struct fields by wire name so field declaration order does not bust caches.
-                let mut sorted: BTreeMap<&str, &Field> = BTreeMap::new();
-                for (name, field) in &n.fields {
-                    sorted.insert(name.as_ref(), field);
-                }
-                Value::Array(vec![
-                    Value::String("named".into()),
-                    Value::Array(
-                        sorted
-                            .into_iter()
-                            .map(|(name, field)| {
-                                Value::Array(vec![
-                                    Value::String(name.to_owned()),
-                                    self.visit_field(field, generics),
-                                ])
-                            })
-                            .collect(),
-                    ),
-                ])
+                // Sort named fields by wire name so declaration order never busts hashes.
+                let sorted: BTreeMap<&str, &Field> =
+                    n.fields.iter().map(|(k, f)| (k.as_ref(), f)).collect();
+                let entries: Vec<Value> = sorted
+                    .into_iter()
+                    .map(|(name, f)| json!([name, self.visit_field(f, generics)]))
+                    .collect();
+                json!(["named", entries])
             }
         }
     }
 
     fn visit_field(&mut self, field: &Field, generics: &HashMap<String, usize>) -> Value {
-        let ty = match &field.ty {
-            Some(dt) => self.visit(dt, generics),
-            None => Value::String("skipped".into()),
-        };
-        Value::Array(vec![
-            Value::Bool(field.optional),
-            canonical_attributes(&field.attributes),
-            ty,
-        ])
+        let ty = field
+            .ty
+            .as_ref()
+            .map(|dt| self.visit(dt, generics))
+            .unwrap_or_else(|| json!("skipped"));
+        json!([field.optional, canonical_attributes(&field.attributes), ty])
     }
 }
 
 fn canonical_attributes(attrs: &Attributes) -> Value {
-    if attrs.is_empty() {
-        return Value::Array(Vec::new());
+    let rspc_keys: Vec<String> = attrs
+        .iter()
+        .filter(|(k, _)| k.starts_with("rspc:"))
+        .map(|(k, _)| k.to_owned())
+        .collect();
+    if rspc_keys.is_empty() {
+        return if attrs.is_empty() {
+            json!([])
+        } else {
+            json!(format!("{attrs:?}"))
+        };
     }
-    // Clone and strip any temporary internal `rspc:` markers before deterministic Debug formatting.
-    let has_internal = attrs.iter().any(|(k, _)| k.starts_with("rspc:"));
-    if has_internal {
-        let mut cleaned = attrs.clone();
-        let keys: Vec<String> = attrs
-            .iter()
-            .filter(|(k, _)| k.starts_with("rspc:"))
-            .map(|(k, _)| k.to_owned())
-            .collect();
-        for key in keys {
-            cleaned.remove(&key);
-        }
-        if cleaned.is_empty() {
-            return Value::Array(Vec::new());
-        }
-        return Value::String(format!("{cleaned:?}"));
+    let mut cleaned = attrs.clone();
+    for key in rspc_keys {
+        cleaned.remove(&key);
     }
-    Value::String(format!("{attrs:?}"))
+    if cleaned.is_empty() {
+        json!([])
+    } else {
+        json!(format!("{cleaned:?}"))
+    }
 }
 
 struct Sha256Hasher(Sha256);
@@ -522,32 +445,7 @@ impl Hasher for Sha256Hasher {
     fn write(&mut self, bytes: &[u8]) {
         self.0.update(bytes);
     }
-
     fn finish(&self) -> u64 {
         0
-    }
-}
-
-fn primitive_name(p: &Primitive) -> &'static str {
-    match p {
-        Primitive::i8 => "i8",
-        Primitive::i16 => "i16",
-        Primitive::i32 => "i32",
-        Primitive::i64 => "i64",
-        Primitive::i128 => "i128",
-        Primitive::isize => "isize",
-        Primitive::u8 => "u8",
-        Primitive::u16 => "u16",
-        Primitive::u32 => "u32",
-        Primitive::u64 => "u64",
-        Primitive::u128 => "u128",
-        Primitive::usize => "usize",
-        Primitive::f16 => "f16",
-        Primitive::f32 => "f32",
-        Primitive::f64 => "f64",
-        Primitive::f128 => "f128",
-        Primitive::bool => "bool",
-        Primitive::char => "char",
-        Primitive::str => "str",
     }
 }

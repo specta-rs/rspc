@@ -7,12 +7,13 @@ import {
   httpTransport,
   withContext,
 } from "@rspc/client";
-import { changeFeed, subscriptions } from "@rspc/client/sse";
+import { subscriptions } from "@rspc/client/sse";
 import { QueryClient, skipToken } from "@tanstack/query-core";
 import { createRoot, createSignal } from "solid-js";
 import { describe, expect, it } from "vitest";
 
 import { freshness } from "./freshness";
+import { createLiveFeedHarness } from "./freshness.test-helpers";
 import { createTanstackQueryUtils } from "./index";
 import { createChangeFeed, createSubscription } from "./solid";
 
@@ -251,80 +252,8 @@ it("tracks a bound procedure accessor by root and ID, reading the latest provide
 });
 
 describe("createChangeFeed", () => {
-  type FeedProcedures = {
-    count: {
-      kind: "query";
-      input: null;
-      output: number;
-      error: string;
-      context: { auth: ContextHeaderValue<"auth"> };
-    };
-  };
-
-  function setupFeed() {
-    const encoder = new TextEncoder();
-    const streams: {
-      url: string;
-      auth: string | null;
-      send: (chunk: string) => void;
-      close: () => void;
-      aborted: boolean;
-    }[] = [];
-    const fetch: FetchLike = async (url, init) => {
-      if (url.includes("/_changes")) {
-        let ctrl!: ReadableStreamDefaultController<Uint8Array>;
-        const rec = {
-          url,
-          auth: init?.headers?.get("authorization") ?? null,
-          send: (chunk: string) => ctrl.enqueue(encoder.encode(chunk)),
-          close: () => {
-            try {
-              ctrl.close();
-            } catch {}
-          },
-          aborted: false,
-        };
-        const body = new ReadableStream<Uint8Array>({
-          start(controller) {
-            ctrl = controller;
-            init?.signal?.addEventListener("abort", () => {
-              rec.aborted = true;
-              try {
-                controller.close();
-              } catch {}
-            });
-          },
-        });
-        streams.push(rec);
-        return new Response(body, {
-          status: 200,
-          headers: { "content-type": "text/event-stream" },
-        });
-      }
-      return new Response(
-        JSON.stringify({
-          type: "ok",
-          data: 1,
-          fresh: { scope: "s1", rev: "e1:0", tags: ["Count"], etag: "e0" },
-        }),
-        { status: 200, headers: { "content-type": "application/json" } },
-      );
-    };
-    const root = createClient<FeedProcedures>({
-      contextHeaders: { auth: "authorization" },
-      procedureContext: [[["count"], [["auth", true]]]],
-      features: { freshness: true },
-      transport: httpTransport({
-        url: "http://test/rpc",
-        fetch,
-        changeFeed: changeFeed({ reconnect: () => 5 }),
-      }),
-    });
-    return { root, streams };
-  }
-
   it("tracks reactive status, shares connections, handles token rotation, identity switch, enabled toggle, and disposal", async () => {
-    const { root, streams } = setupFeed();
+    const { client: root, streams } = createLiveFeedHarness();
     const queryClient = new QueryClient();
     const makeUtils = (id: string, token: string) =>
       createTanstackQueryUtils(
@@ -349,7 +278,6 @@ describe("createChangeFeed", () => {
           };
         },
       );
-      // Second subscriber on the same reactive identity shares 1 connection!
       createChangeFeed(
         () => api().utils,
         () => ({ queryClient, enabled: enabled() }),
@@ -359,18 +287,15 @@ describe("createChangeFeed", () => {
 
     try {
       await waitFor(() => streams.length === 1);
-      expect(feed.status).toBe("connecting");
-      expect(streams[0]?.auth).toBe("tok-1");
+      expect([feed.status, streams[0]?.auth]).toEqual(["connecting", "tok-1"]);
 
       streams[0].send('event: ready\nid: e1:0\ndata: {"scope":"alice","rev":"e1:0"}\n\n');
       await waitFor(() => feed.status === "live");
       expect(feed.scope).toBe("alice");
 
-      // Standalone resync increments resyncCount and returns to live.
       streams[0].send('event: resync\nid: e1:2\ndata: {"scope":"alice","rev":"e1:2"}\n\n');
       await waitFor(() => feed.resyncCount === 1 && feed.status === "live");
 
-      // Callback update + same-ID token rotation must NOT reconnect!
       setLabel("L2");
       setApi({ utils: makeUtils("alice", "tok-2") });
       await new Promise((r) => setTimeout(r, 15));
@@ -380,19 +305,16 @@ describe("createChangeFeed", () => {
       );
       await waitFor(() => events.includes("L2:change"));
 
-      // Reconnecting uses the rotated token ("tok-2").
       feed.reconnect();
       await waitFor(() => streams.length === 2);
       expect(streams[1]?.auth).toBe("tok-2");
 
-      // Switching identity opens a fresh feed for "bob" without alice's cursor.
       setApi({ utils: makeUtils("bob", "tok-b") });
       await waitFor(() => streams.length === 3);
       expect(streams[1]?.aborted).toBe(true);
       expect(streams[2]?.auth).toBe("tok-b");
       expect(streams[2]?.url).not.toContain("after=e1");
 
-      // Disabling disconnects cleanly to idle.
       setEnabled(false);
       await waitFor(() => feed.status === "idle");
       expect(streams[2]?.aborted).toBe(true);

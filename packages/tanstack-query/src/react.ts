@@ -1,7 +1,6 @@
 import {
   type ChangeFeedEvent,
   type Client,
-  type ClientRuntime,
   extractContextIds,
   type Procedure,
   type Procedures,
@@ -28,12 +27,8 @@ import {
   type ChangeFeedHandle,
   type ChangeFeedSnapshot,
   type ChangeFeedState,
-  DEFAULT_BASE_KEY,
-  type FreshnessEngine,
   IDLE_CHANGE_FEED_SNAPSHOT,
-  UTILS_BASE_KEY,
-  UTILS_ENGINE,
-  UTILS_RUNTIME,
+  readFeedUtils,
 } from "./engine";
 import { createTanstackQueryUtils } from "./index";
 import {
@@ -98,54 +93,12 @@ interface InternalRspcContextValue<P extends Procedures, B = unknown> {
   utils: TanstackQueryUtils<P, B>;
 }
 
-function getIdleSnapshot(): ChangeFeedSnapshot {
-  return IDLE_CHANGE_FEED_SNAPSHOT;
-}
-
-function subscribeIdle(): () => void {
-  return () => {};
-}
-
-interface UtilsInternals {
-  [UTILS_CLIENT]?: object;
-  [UTILS_RUNTIME]?: ClientRuntime;
-  [UTILS_BASE_KEY]?: readonly unknown[];
-  [UTILS_ENGINE]?: FreshnessEngine;
-}
-
-function readUtilsInternals<P extends Procedures, B>(
-  utils: TanstackQueryUtils<P, B>,
-  callerName: string,
-) {
-  const raw = utils as unknown as UtilsInternals;
-  const runtime = raw[UTILS_RUNTIME];
-  if (!runtime) {
-    throw new TypeError(
-      `${callerName} expects a utils proxy created by createTanstackQueryUtils()`,
-    );
-  }
-  const engine = raw[UTILS_ENGINE];
-  if (!engine) {
-    throw new TypeError(
-      `${callerName} requires a freshness engine. Pass \`freshness: freshness()\` from "@rspc/tanstack-query/freshness" to createTanstackQueryUtils().`,
-    );
-  }
-  return {
-    root: raw[UTILS_CLIENT] ?? runtime.root,
-    runtime,
-    baseKey: raw[UTILS_BASE_KEY] ?? DEFAULT_BASE_KEY,
-    engine,
-  };
-}
+const getIdleSnapshot = () => IDLE_CHANGE_FEED_SNAPSHOT;
+const subscribeIdle = () => () => {};
 
 /**
  * Subscribe to the scoped live SSE freshness change feed (`GET {url}/_changes`) for the
  * lifetime of a React component.
- *
- * - Shares one ref-counted connection per `(queryClient, client root, baseKey, public context IDs)`.
- * - StrictMode-safe (deferred close prevents spurious fetches or epoch bumps).
- * - SSR-safe (`status: "idle"` with zero timers or listeners on the server).
- * - Reattaches cleanly when `utils` context IDs or `enabled` change; callback updates never reconnect.
  */
 export function useChangeFeed<P extends Procedures, B = unknown>(
   utils: TanstackQueryUtils<P, B>,
@@ -153,7 +106,7 @@ export function useChangeFeed<P extends Procedures, B = unknown>(
 ): ChangeFeedState {
   const queryClient = useQueryClient(options?.queryClient);
   const enabled = options?.enabled ?? true;
-  const { root, runtime, baseKey, engine } = readUtilsInternals(utils, "useChangeFeed");
+  const { root, runtime, baseKey, engine } = readFeedUtils(utils, "useChangeFeed", UTILS_CLIENT);
   const contextIds = extractContextIds(runtime.boundContext());
   const identity = enabled ? hashKey([baseKey, contextIds ?? null]) : null;
 
