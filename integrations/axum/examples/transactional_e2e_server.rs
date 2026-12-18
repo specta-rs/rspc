@@ -147,7 +147,7 @@ impl ChangeLog for TxDemoChangeLog {
         let st = Self::ensure(&mut map, scope);
         let lagged = self
             .lag_head_reads
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
             .is_ok();
         let seq = if lagged && st.seq > 0 {
             st.seq - 1
