@@ -860,3 +860,120 @@ describe("formal exhaustive BFS model checker for freshness-machine", () => {
     expect(transitionManualWrite(evicted, { count: 1 })).toBe(evicted);
   });
 });
+
+describe("formal exhaustive BFS model checker for scoped-mutation reconnect settlement", () => {
+  type Write = "queued" | "paused" | "posting" | "awaiting-read" | "settled";
+  type Read = "idle" | "fetching" | "retry-wait" | "paused";
+  type Rule = "await-forever" | "release-on-pause";
+  type Settle = {
+    online: boolean;
+    w: readonly [Write, Write];
+    uncertain: boolean;
+    read: Read;
+    gate: readonly number[] | null;
+    faults: number;
+    flips: number;
+  };
+  const running = (s: Settle) => s.w.findIndex((x) => x !== "settled");
+  const setW = (s: Settle, i: number, to: Write): Settle => ({
+    ...s,
+    w: i === 0 ? [to, s.w[1]] : [s.w[0], to],
+  });
+  const reconcile = (s: Settle, i: number, lost: boolean, rule: Rule): Settle =>
+    (lost && rule === "await-forever") || !s.online || s.read === "paused"
+      ? setW(s, i, "settled")
+      : { ...setW(s, i, "awaiting-read"), uncertain: lost, read: "fetching" };
+  const release = (s: Settle, on: "failed" | "pause", rule: Rule): Settle => {
+    const i = running(s);
+    return rule === "release-on-pause" &&
+      i !== -1 &&
+      s.w[i] === "awaiting-read" &&
+      (on === "pause" || s.uncertain)
+      ? setW(s, i, "settled")
+      : s;
+  };
+  const flip = (s: Settle): Settle => {
+    if (s.online) return { ...s, online: false, flips: s.flips - 1 };
+    const i = running(s);
+    const gate = [0, 1].filter((k) => s.w[k] === "paused" || (s.w[k] === "queued" && k !== i));
+    const next: Settle = { ...s, online: true, flips: Math.max(0, s.flips - 1), gate };
+    return i !== -1 && s.w[i] === "paused" ? setW(next, i, "posting") : next;
+  };
+  function successors(s: Settle, rule: Rule): [string, Settle][] {
+    const out: [string, Settle][] = [];
+    const i = running(s);
+    const fault = (label: string, next: Settle) => {
+      if (!s.online) out.push([label, next]);
+      else if (s.faults > 0) out.push([label, { ...next, faults: s.faults - 1 }]);
+    };
+    if (i !== -1 && s.w[i] === "queued")
+      out.push(["start", setW(s, i, s.online ? "posting" : "paused")]);
+    if (i !== -1 && s.w[i] === "posting") {
+      out.push(["ack", reconcile(s, i, false, rule)]);
+      fault("lost-ack", reconcile(s, i, true, rule));
+    }
+    if (s.read === "fetching") {
+      const done: Settle = { ...s, read: "idle" };
+      out.push([
+        "read-ok",
+        i !== -1 && s.w[i] === "awaiting-read" ? setW(done, i, "settled") : done,
+      ]);
+      fault("read-failed", release({ ...s, read: "retry-wait" }, "failed", rule));
+    }
+    if (s.read === "retry-wait") {
+      out.push(
+        s.online
+          ? ["retry", { ...s, read: "fetching" }]
+          : ["read-paused", release({ ...s, read: "paused" }, "pause", rule)],
+      );
+    }
+    if (s.online && s.gate?.every((g) => s.w[g] === "settled")) {
+      out.push([
+        "queryCache.onOnline",
+        { ...s, gate: null, read: s.read === "paused" ? "fetching" : s.read },
+      ]);
+    }
+    if (s.flips > 0) out.push([s.online ? "go-offline" : "go-online", flip(s)]);
+    return out;
+  }
+  function settles(s: Settle, rule: Rule) {
+    let cur: Settle = { ...(s.online ? s : flip(s)), faults: 0, flips: 0 };
+    for (let step = 0; step < 64; step++) {
+      if (cur.w.every((x) => x === "settled")) return true;
+      const next = successors(cur, rule)[0];
+      if (!next) return false;
+      cur = next[1];
+    }
+    return false;
+  }
+  const explore = (rule: Rule) =>
+    runExhaustiveBfs<Settle>({
+      initialStates: [
+        {
+          online: true,
+          w: ["queued", "queued"],
+          uncertain: false,
+          read: "idle",
+          gate: null,
+          faults: 2,
+          flips: 3,
+        },
+      ],
+      fingerprint: JSON.stringify,
+      checkInvariant: (s, trace) => {
+        if (!settles(s, rule))
+          throw new Error(`[${rule}] writes never settle after reconnect:\n  ${trace()}`);
+      },
+      expand: (s, enqueue) => {
+        for (const [label, next] of successors(s, rule)) enqueue(next, label);
+      },
+      maxStates: 50_000,
+    });
+
+  it("reproduces the reconnect deadlock without release-on-pause and proves release-on-pause deadlock-free", () => {
+    expect(() => explore("await-forever")).toThrow(/writes never settle after reconnect/);
+    const proved = explore("release-on-pause");
+    expect(proved.states).toBeGreaterThan(100);
+    expect(proved.transitionsChecked).toBeGreaterThan(200);
+  });
+});

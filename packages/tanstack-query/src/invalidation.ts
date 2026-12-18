@@ -6,7 +6,6 @@ import {
   extractContextIds,
   type FeedTransportState,
   isRspcError,
-  type MutationResult,
   parseRevision,
   type QueryFreshness,
   type RefreshedEntry,
@@ -24,6 +23,7 @@ import {
   type ChangeFeedSnapshot,
   hintPredicate,
   invalidateMatchedQueries,
+  namespaceQueryPredicate,
   type QueryOwner,
   report,
 } from "./engine";
@@ -1164,28 +1164,34 @@ export async function executeMutation(
       : [];
     const opts =
       offer && entries.length ? { ...call, ...mode, refresh: entries.map((e) => e.request) } : call;
-    let result: MutationResult;
-    try {
-      result = await runtime.mutation(path, input, opts);
-    } catch (err) {
-      if (isRspcError(err) && err.change) {
-        if (!tracked) writes.generation++;
-        try {
+    const attempt = await runtime.tryMutation(path, input, opts);
+    if (!attempt.ok) {
+      const { error, change, unanswered } = attempt;
+      try {
+        if (change) {
+          if (!tracked) writes.generation++;
           const effects = collectMutationChangeEffects(
             store,
             runtime,
             baseKey,
-            err.change,
+            change,
             localOrigin,
           );
           await runScopeEffects(client, store, runtime, baseKey, effects);
-        } catch (reconcileErr) {
-          report(reconcileErr);
+        } else if (tracked && unanswered) {
+          await invalidateMatchedQueries(
+            client,
+            namespaceQueryPredicate(baseKey, ids),
+            new Set(),
+            true,
+          );
         }
+      } catch (reconcileErr) {
+        report(reconcileErr);
       }
-      throw err;
+      throw error;
     }
-    const { data, invalidations, refreshed, change } = result;
+    const { data, invalidations, refreshed, change } = attempt.value;
     if (!invalidations.length && !change) return data;
     if (!tracked) writes.generation++;
     try {

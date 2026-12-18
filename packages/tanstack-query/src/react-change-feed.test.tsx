@@ -7,7 +7,13 @@ import {
   httpTransport,
   withContext,
 } from "@rspc/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  QueryClient,
+  QueryClientProvider,
+  useMutation,
+  useMutationState,
+  useQuery,
+} from "@tanstack/react-query";
 import { act, StrictMode, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -19,7 +25,7 @@ import {
   type MockFeedStream,
   tick,
 } from "./freshness.test-helpers";
-import { createTanstackQueryUtils } from "./index";
+import { createTanstackQueryUtils, pending } from "./index";
 import { type ChangeFeedState, createRspcContext, useChangeFeed } from "./react";
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -239,5 +245,130 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it("renders optimistic state via useMutationState(pending()) under <StrictMode> with zero rollback flash across lost-ack and scoped edits", async () => {
+    type P = {
+      doc: { kind: "query"; input: null; output: string; error: never };
+      flaky: { kind: "query"; input: null; output: string; error: never };
+      rename: { kind: "mutation"; input: { title: string }; output: string; error: never };
+    };
+    let serverTitle = "A";
+    let dropNextWrite = false;
+    let failFlaky = false;
+    let slowDocGet: PromiseWithResolvers<Response> | undefined;
+    let slowWrite: PromiseWithResolvers<void> | undefined;
+    const json = (body: unknown) =>
+      new Response(JSON.stringify(body), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+
+    const client = createClient<P>({
+      transport: httpTransport({
+        url: "http://test/rpc",
+        async fetch(url, init) {
+          if (url.includes("/doc")) {
+            if (slowDocGet) {
+              const g = slowDocGet;
+              slowDocGet = undefined;
+              return g.promise;
+            }
+            return json({ type: "ok", data: serverTitle });
+          }
+          if (url.includes("/flaky")) {
+            if (failFlaky) throw new TypeError("flaky failed");
+            return json({ type: "ok", data: "ok" });
+          }
+          const { input } = JSON.parse(String(init?.body)) as { input: { title: string } };
+          if (slowWrite) {
+            const g = slowWrite;
+            slowWrite = undefined;
+            await g.promise;
+          }
+          serverTitle = input.title;
+          if (dropNextWrite) {
+            dropNextWrite = false;
+            throw new TypeError("lost ack after commit");
+          }
+          return json({
+            type: "ok",
+            data: serverTitle,
+            invalidations: [{ path: ["doc"] }, { path: ["flaky"] }],
+          });
+        },
+      }),
+    });
+    const api = createTanstackQueryUtils(client);
+    const seen: string[] = [];
+    let sendRename!: (title: string) => void;
+
+    function Editor() {
+      const doc = useQuery(api.doc.queryOptions({ retry: false }));
+      useQuery(api.flaky.queryOptions({ retry: false }));
+      const rename = useMutation({
+        ...api.rename.mutationOptions(),
+        scope: { id: "doc" },
+      });
+      const intents = useMutationState(pending({ rename: api.rename }));
+      sendRename = (title) => rename.mutate({ input: { title } });
+      // Absorbing presenter: last pending intent wins over server snapshot.
+      const displayed = intents.reduce((cur, i) => i.input.title, doc.data ?? "");
+      if (displayed && seen.at(-1) !== displayed) seen.push(displayed);
+      return <span data-testid="title">{displayed}</span>;
+    }
+
+    await act(async () => {
+      root.render(
+        <StrictMode>
+          <QueryClientProvider client={qc}>
+            <Editor />
+          </QueryClientProvider>
+        </StrictMode>,
+      );
+    });
+    await act(async () => {
+      await tick(25);
+    });
+    expect(container.textContent).toBe("A");
+
+    // 1. Lost-ack write + mixed fast-failing sibling read: slow healthy doc read keeps optimistic "B"
+    //    visible with zero rollback flash to "A"!
+    dropNextWrite = true;
+    failFlaky = true;
+    const docGate = Promise.withResolvers<Response>();
+    slowDocGet = docGate;
+    await act(async () => {
+      sendRename("B");
+      await tick(30);
+    });
+    expect(container.textContent).toBe("B");
+    await act(async () => {
+      docGate.resolve(json({ type: "ok", data: "B" }));
+      await tick(25);
+    });
+    expect(container.textContent).toBe("B");
+    expect(seen).toEqual(["A", "B"]);
+    expect(qc.getQueryData(api.doc.queryKey())).toBe("B");
+
+    // 2. Concurrent scoped edits apply in seq order without flashing back to "B" or "C".
+    failFlaky = false;
+    const writeGate = Promise.withResolvers<void>();
+    slowWrite = writeGate;
+    await act(async () => {
+      sendRename("C");
+      await tick(10);
+    });
+    expect(container.textContent).toBe("C");
+    await act(async () => {
+      sendRename("D");
+      writeGate.resolve();
+      await tick(40);
+    });
+    expect(container.textContent).toBe("D");
+    expect(seen).toEqual(["A", "B", "C", "D"]);
+    expect(serverTitle).toBe("D");
+    expect(qc.getQueryData(api.doc.queryKey())).toBe("D");
+    expect(qc.getMutationCache().findAll({ status: "pending" })).toHaveLength(0);
   });
 });

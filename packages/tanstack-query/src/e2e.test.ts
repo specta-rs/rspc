@@ -1,3 +1,5 @@
+import { createConnection, createServer } from "node:net";
+
 import {
   contextHeader,
   createClient,
@@ -7,6 +9,7 @@ import {
   RspcError,
   RspcFrameworkError,
   RspcMiddlewareError,
+  RspcTransportError,
 } from "@rspc/client";
 import { changeFeed, subscriptions } from "@rspc/client/sse";
 import { MutationObserver, QueryClient, QueryObserver } from "@tanstack/query-core";
@@ -529,4 +532,70 @@ describe("E2E: Transactional ChangeLog, post-commit errors, LIM-02, SFM watermar
       cacheB.clear();
     }
   }, 25_000);
+
+  it("heals live cache via recovery GET when a TCP proxy drops a committed mutation response", async () => {
+    const upstream = new URL(txServer.url);
+    let dropNextPost = false;
+    const proxy = createServer((clientSocket) => {
+      const upSocket = createConnection({
+        host: upstream.hostname,
+        port: Number(upstream.port),
+      });
+      let reqBuf = "";
+      let isDroppedPost = false;
+      clientSocket.on("data", (chunk) => {
+        if (!isDroppedPost && dropNextPost) {
+          reqBuf += chunk.toString("latin1");
+          if (reqBuf.startsWith("POST ")) {
+            isDroppedPost = true;
+            dropNextPost = false;
+          }
+        }
+        upSocket.write(chunk);
+      });
+      upSocket.on("data", (chunk) => {
+        if (isDroppedPost) {
+          // Wait until Axum begins answering (after committing), then destroy the TCP socket.
+          clientSocket.destroy();
+          upSocket.destroy();
+          return;
+        }
+        clientSocket.write(chunk);
+      });
+      clientSocket.on("error", () => upSocket.destroy());
+      upSocket.on("error", () => clientSocket.destroy());
+      clientSocket.on("end", () => upSocket.end());
+      upSocket.on("end", () => clientSocket.end());
+    });
+    await new Promise<void>((resolve) => proxy.listen(0, "127.0.0.1", resolve));
+    const addr = proxy.address();
+    const port = typeof addr === "object" && addr ? addr.port : 0;
+    const proxyUrl = `http://127.0.0.1:${port}${upstream.pathname}`;
+
+    const client = createClient<TxE2eProcedures>({
+      freshness: { queries: [{ path: ["items", "get"], reads: ["AppTag/Items"] }] },
+      transport: httpTransport({
+        url: proxyUrl,
+        headers: { "x-tenant": "acme" },
+      }),
+    });
+    const utils = createTanstackQueryUtils(client, { freshness: freshness() });
+    const cache = new QueryClient({
+      defaultOptions: { queries: { staleTime: Infinity, retry: false } },
+    });
+    const opts = utils.items.get.queryOptions({ input: 1 });
+    const stop = new QueryObserver(cache, opts).subscribe(() => {});
+    try {
+      const before = await cache.fetchQuery(opts);
+      dropNextPost = true;
+      await expect(
+        new MutationObserver(cache, utils.items.txUpdate.mutationOptions()).mutate({ input: 1 }),
+      ).rejects.toBeInstanceOf(RspcTransportError);
+      expect(cache.getQueryData(opts.queryKey)?.v).toBe(before.v + 1);
+    } finally {
+      stop();
+      cache.clear();
+      await new Promise<void>((resolve) => proxy.close(() => resolve()));
+    }
+  }, 15_000);
 });

@@ -1,12 +1,15 @@
 import {
   type ContextHeaderValue,
   contextHeader,
+  createClient,
   httpTransport,
   type QueryResult,
   RspcDomainError,
   type RspcError,
   RspcFrameworkError,
   RspcTransportError,
+  u64,
+  withContext,
 } from "@rspc/client";
 import { changeFeed } from "@rspc/client/sse";
 import {
@@ -14,11 +17,12 @@ import {
   hydrate,
   InfiniteQueryObserver,
   MutationObserver,
+  QueryClient,
   QueryObserver,
 } from "@tanstack/query-core";
 import { describe, expect, it } from "vitest";
 
-import { attachChangeFeed } from "./freshness";
+import { attachChangeFeed, freshness } from "./freshness";
 import {
   changeEv,
   freshOk,
@@ -28,7 +32,7 @@ import {
   setupFreshness,
   tick,
 } from "./freshness.test-helpers";
-import type { createTanstackQueryUtils } from "./index";
+import { createTanstackQueryUtils } from "./index";
 
 type TestProcedures = {
   todos: {
@@ -1433,5 +1437,117 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
     expect(fetches).toBe(3);
     expect(qc.getQueryData(qOpts.queryKey)).toEqual({ total: 3 });
     stop();
+  });
+
+  it("recovers context-compatibly on lost ack in freshness mode and preserves committed evictions across output-codec errors", async () => {
+    type AuthProc<K> = {
+      kind: K;
+      input: null;
+      output: string;
+      error: { code: "Bad" };
+      context: { auth: ContextHeaderValue<"auth"> };
+    };
+    type P = {
+      secret: AuthProc<"query">;
+      update: AuthProc<"mutation">;
+      noop: AuthProc<"mutation">;
+    };
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), {
+        status,
+        headers: { "Content-Type": "application/json" },
+      });
+    let aliceSecret = "v1";
+    let mutMode: "drop" | "422" | "codec-evict" = "drop";
+    const getLog: string[] = [];
+    const codecs = { update: { output: u64 } };
+    const root = createClient<P, typeof codecs>({
+      codecs,
+      contextHeaders: { auth: "authorization" },
+      procedureContext: ["secret", "update", "noop"].map((k) => [[k], [["auth", true]]]),
+      features: { freshness: true },
+      singleFlight: {
+        queries: [["secret"]],
+        mutations: [["update"]],
+        nonInvalidatingMutations: [["noop"]],
+      },
+      freshness: { queries: [{ path: ["secret"], reads: ["Secret"] }] },
+      transport: httpTransport({
+        url: "http://test/rpc",
+        async fetch(url, init) {
+          const who = new Headers(init?.headers).get("authorization") ?? "";
+          if (url.includes("/secret")) {
+            getLog.push(who);
+            return who === "alice" && aliceSecret === "revoked"
+              ? json({ type: "error", error: { code: "Bad" } }, 422)
+              : json({
+                  type: "ok",
+                  data: who === "alice" ? aliceSecret : "bob-v1",
+                  fresh: {
+                    scope: who,
+                    rev: "e1:1",
+                    tags: ["Secret"],
+                    etag: `${who}-${aliceSecret}`,
+                  },
+                });
+          }
+          if (mutMode === "drop") {
+            aliceSecret = "v2";
+            throw new TypeError("dropped after commit");
+          }
+          if (mutMode === "422") return json({ type: "error", error: { code: "Bad" } }, 422);
+          aliceSecret = "revoked";
+          return json({
+            type: "ok",
+            data: "bad-u64",
+            change: { scope: "alice", from: "e1:1", rev: "e1:2", tags: [], evict: ["Secret"] },
+          });
+        },
+      }),
+    });
+    const mkApi = (id: string) =>
+      createTanstackQueryUtils(withContext(root, { auth: contextHeader("auth", id) }), {
+        freshness: freshness({ singleFlight: true }),
+      });
+    const [aliceApi, bobApi] = [mkApi("alice"), mkApi("bob")];
+    const qc = new QueryClient({
+      defaultOptions: { queries: { staleTime: Infinity, retry: false } },
+    });
+    const [aOpts, bOpts] = [aliceApi.secret.queryOptions(), bobApi.secret.queryOptions()];
+    const aObs = new QueryObserver(qc, aOpts);
+    const stops = [aObs.subscribe(() => {}), new QueryObserver(qc, bOpts).subscribe(() => {})];
+    try {
+      await Promise.all([qc.fetchQuery(aOpts), qc.fetchQuery(bOpts)]);
+      const runUpdate = () => new MutationObserver(qc, aliceApi.update.mutationOptions()).mutate();
+
+      getLog.length = 0;
+      mutMode = "drop";
+      await expect(runUpdate()).rejects.toBeInstanceOf(RspcTransportError);
+      expect([getLog, qc.getQueryData(aOpts.queryKey), qc.getQueryData(bOpts.queryKey)]).toEqual([
+        ["alice"],
+        "v2",
+        "bob-v1",
+      ]);
+
+      getLog.length = 0;
+      mutMode = "422";
+      await expect(runUpdate()).rejects.toBeInstanceOf(RspcDomainError);
+      mutMode = "drop";
+      await expect(
+        new MutationObserver(qc, aliceApi.noop.mutationOptions()).mutate(),
+      ).rejects.toBeInstanceOf(RspcTransportError);
+      expect(getLog).toEqual([]);
+
+      mutMode = "codec-evict";
+      await expect(runUpdate()).rejects.toBeInstanceOf(RspcTransportError);
+      expect([
+        qc.getQueryData(aOpts.queryKey),
+        aObs.getCurrentResult().data,
+        qc.getQueryData(bOpts.queryKey),
+      ]).toEqual([undefined, undefined, "bob-v1"]);
+    } finally {
+      for (const stop of stops) stop();
+      qc.clear();
+    }
   });
 });

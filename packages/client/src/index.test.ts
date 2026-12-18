@@ -2342,3 +2342,153 @@ describe("procedure codecs", () => {
     expect(values).toEqual([2n]);
   });
 });
+
+describe("tryMutation, output-codec change preservation, and admission rejection", () => {
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+  it("classifies unanswered transport/5xx failures separately from answered domain/middleware/provider errors", async () => {
+    type P = {
+      write: {
+        kind: "mutation";
+        input: { name: string };
+        output: { ok: boolean };
+        error: { code: "Invalid" };
+        middlewareError: { code: "Unauthorized" };
+        context: { auth: ContextHeaderValue<"auth"> };
+      };
+    };
+    type Mode = "drop" | "500" | "504" | "422" | "401" | "503" | "503-change";
+    let mode: Mode = "drop";
+    const providerBoom = new Error("token expired");
+    const headerBoom = new Error("headers failed");
+    let failContext = false;
+    let failHeaders = false;
+    const change = { scope: "s1", from: "e1:0", rev: "e1:1", tags: ["T"], evict: [] };
+    const responses: Record<Exclude<Mode, "drop">, () => Response> = {
+      "500": () => json({ type: "failure", code: "Internal", message: "boom" }, 500),
+      "504": () => json({ type: "failure", code: "Timeout", message: "slow" }, 504),
+      "422": () => json({ type: "error", error: { code: "Invalid" } }, 422),
+      "401": () => json({ type: "middleware_error", error: { code: "Unauthorized" } }, 401),
+      "503": () => json({ type: "failure", code: "Unavailable", message: "busy" }, 503),
+      "503-change": () =>
+        json({ type: "failure", code: "Unavailable", message: "busy", change }, 503),
+    };
+    const root = createClient<P>({
+      contextHeaders: { auth: "authorization" },
+      procedureContext: [[["write"], [["auth", true]]]],
+      transport: httpTransport({
+        url: "http://test/rpc",
+        headers: () => {
+          if (failHeaders) throw headerBoom;
+          return {};
+        },
+        async fetch() {
+          if (mode === "drop") throw new TypeError("socket closed");
+          return responses[mode]();
+        },
+      }),
+    });
+    const view = withContext(root, {
+      auth: contextHeader("auth", {
+        id: "alice",
+        value: () => {
+          if (failContext) throw providerBoom;
+          return "Bearer alice";
+        },
+      }),
+    });
+    const rt = clientRuntime(view);
+    const runTry = () =>
+      rt.tryMutation(["write"], { name: "a" }, { context: rt.resolveContext(["write"]) });
+
+    for (const [m, unanswered, rev] of [
+      ["drop", true, undefined],
+      ["500", true, undefined],
+      ["504", true, undefined],
+      ["422", false, undefined],
+      ["401", false, undefined],
+      ["503", false, undefined],
+      ["503-change", true, "e1:1"],
+    ] as const) {
+      mode = m;
+      const res = await runTry();
+      expect(res.ok).toBe(false);
+      if (!res.ok) expect([res.unanswered, res.change?.rev]).toEqual([unanswered, rev]);
+    }
+
+    // 503 without change is admission-rejected; 503 with committed change is unknown.
+    mode = "503";
+    expect((await view.write.outcome({ name: "a" })).write).toBe("rejected");
+    mode = "503-change";
+    expect((await view.write.outcome({ name: "a" })).write).toBe("unknown");
+
+    // Context provider throw (CTX-07) vs transport headers() throw.
+    failContext = true;
+    expect(await runTry()).toMatchObject({ ok: false, unanswered: false, error: providerBoom });
+    expect(await view.write.outcome({ name: "a" })).toEqual({
+      write: "rejected",
+      failure: { kind: "provider", cause: providerBoom },
+    });
+    failContext = false;
+
+    failHeaders = true;
+    const hdr = await runTry();
+    expect(hdr.ok).toBe(false);
+    if (!hdr.ok) {
+      expect([
+        hdr.unanswered,
+        hdr.error instanceof RspcTransportError,
+        (hdr.error as RspcTransportError).cause,
+      ]).toEqual([false, true, headerBoom]);
+    }
+    expect(await view.write.outcome({ name: "a" })).toEqual({
+      write: "rejected",
+      failure: { kind: "provider", cause: headerBoom },
+    });
+  });
+
+  it("preserves committed change/evict on RspcTransportError when an output codec throws, and keeps answered 422/401 non-unanswered when error codecs throw", async () => {
+    type P = {
+      revoke: {
+        kind: "mutation";
+        input: null;
+        output: string;
+        error: string;
+        middlewareError: string;
+      };
+    };
+    const codecs = {
+      revoke: { output: u64, error: u64, middlewareError: u64 },
+    } satisfies ProcedureCodecs<P>;
+    const change = { scope: "s1", from: "e1:0", rev: "e1:1", tags: [], evict: ["Secret"] };
+    let reply = () => json({ type: "ok", data: "not-a-u64", change });
+    const client = createClient<P, typeof codecs>({
+      codecs,
+      transport: httpTransport({ url: "http://test/rpc", fetch: async () => reply() }),
+    });
+    const res = await clientRuntime(client).tryMutation(["revoke"], null);
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect([
+        res.error instanceof RspcTransportError,
+        (res.error as RspcTransportError).change,
+        res.change,
+      ]).toEqual([true, change, change]);
+    }
+    for (const [body, status] of [
+      [{ type: "error", error: "bad-u64" }, 422],
+      [{ type: "middleware_error", error: "bad-u64" }, 401],
+    ] as const) {
+      reply = () => json(body, status);
+      const errRes = await clientRuntime(client).tryMutation(["revoke"], null);
+      expect(errRes.ok).toBe(false);
+      if (!errRes.ok) {
+        expect([errRes.error instanceof RspcTransportError, errRes.unanswered]).toEqual([
+          true,
+          false,
+        ]);
+      }
+    }
+  });
+});

@@ -8,12 +8,14 @@ import {
   type ProcedureCodecs,
   subscribe,
 } from "./codec";
+import { isRspcError } from "./error";
 import { compileManifest, type OperationDescriptor, type OperationManifest } from "./manifest";
 import { attemptKey, type TrackedOptions, WriteAttempt, type WriteOutcome } from "./outcome";
 import { reportCallbackError } from "./protocol";
 import { subscriptionIterator } from "./stream";
 import type {
   CallOptions,
+  ChangeEvent,
   ChangeFeedOptions,
   ContextBindings,
   ContextField,
@@ -333,6 +335,14 @@ export interface ClientRuntime {
   ): SubscriptionIterator<unknown>;
   /** The mutation input is an application value. Refresh offers are already encoded. */
   mutation: Transport["mutation"];
+  tryMutation(
+    path: readonly string[],
+    input: unknown,
+    opts?: MutationCallOptions,
+  ): Promise<
+    | { ok: true; value: MutationResult }
+    | { ok: false; error: unknown; change: ChangeEvent | undefined; unanswered: boolean }
+  >;
   changeFeed?: (
     opts?: Omit<ChangeFeedOptions, "url"> & { url?: string | undefined },
   ) => Unsubscribable;
@@ -431,6 +441,26 @@ export function createClient<
         compiled?.operation(path, "subscription");
         return subscribe(transport, path, input, forward(opts), codecAt(codecs, path));
       },
+      async tryMutation(path, input, opts) {
+        // oxlint-disable-next-line typescript/unbound-method -- compares transport identity
+        const attempt = new WriteAttempt(transport.mutation, "adapter");
+        const tracked: TrackedOptions = { ...opts, [attemptKey]: attempt };
+        try {
+          if (opts?.signal?.aborted) throw opts.signal.reason;
+          return { ok: true, value: await state.mutation(path, input, tracked) };
+        } catch (error) {
+          const unknown = attempt.failed(error, opts?.signal).write === "unknown";
+          const response = unknown && isRspcError(error) ? error : undefined;
+          const answered =
+            attempt.answered || response?.kind === "domain" || response?.kind === "middleware";
+          return {
+            ok: false,
+            error,
+            change: response?.change,
+            unanswered: unknown && !answered,
+          };
+        }
+      },
       async mutation(path, input, opts) {
         compiled?.operation(path, "mutation");
         const wire = codecs && !opts?.signal?.aborted ? state.encodeInput(path, input) : input;
@@ -440,6 +470,13 @@ export function createClient<
         const codec = codecAt(codecs, path);
         const refresh = opts?.refresh;
         const result = await transport.mutation(path, wire, forward(opts)).catch((error) => {
+          if (
+            attempt &&
+            isRspcError(error) &&
+            (error.kind === "domain" || error.kind === "middleware")
+          ) {
+            attempt.answered = true;
+          }
           throw decodeError(codec, error);
         });
         const refreshed: RefreshedEntry[] = [];
@@ -468,7 +505,7 @@ export function createClient<
         }
         return {
           ...result,
-          data: decode(codec?.output, result.data),
+          data: decode(codec?.output, result.data, result.change),
           refreshed,
         };
       },

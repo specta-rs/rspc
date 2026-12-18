@@ -15,6 +15,7 @@ import {
 import {
   experimental_streamedQuery,
   hashKey,
+  type Mutation,
   type MutationFunctionContext,
   type QueryFunctionContext,
 } from "@tanstack/query-core";
@@ -105,14 +106,15 @@ function adapterError(cause: unknown, signal?: AbortSignal): never {
 // TanStack may replace a paused mutation's function when its observer changes.
 // Only the issuing client can resume it. A serialized key loses that ownership.
 const mutationMarker = (key: readonly unknown[]) => key.at(-1) as object;
-const mutationOwners = new WeakMap<
-  object,
-  {
-    runtime: ClientRuntime;
-    operation: string;
-    headers: RspcCallOptions["headers"];
-  }
->();
+type MutationOwner = {
+  runtime: ClientRuntime;
+  operation: string;
+  keyHash: string;
+  headers: RspcCallOptions["headers"];
+};
+const mutationOwners = new WeakMap<object, MutationOwner>();
+const sameOwner = (a?: MutationOwner, b?: MutationOwner) =>
+  !!a && !!b && a.runtime === b.runtime && a.operation === b.operation && a.headers === b.headers;
 
 // Use the same JSON value for the key, transport and refresh request. Reading
 // a reactive object or invoking toJSON again at fetch time can change it.
@@ -413,6 +415,7 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
       runtime,
       headers,
       operation: hashKey([baseKey, path]),
+      keyHash: hashKey(key),
     });
     return key;
   }
@@ -587,51 +590,47 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
             : includesPath(runtime.singleFlight?.nonInvalidatingMutations, path)
               ? "nonInvalidating"
               : "invalidate";
-        return {
-          ...rest,
-          mutationKey: mutationKey(path, headers),
-          mutationFn: async (variables?: CallFields, mutation?: MutationFunctionContext) => {
-            const owner =
-              mutation?.mutationKey && mutationOwners.get(mutationMarker(mutation.mutationKey));
-            if (
-              mutation &&
-              (owner?.runtime !== runtime ||
-                owner.operation !== hashKey([baseKey, path]) ||
-                owner.headers !== headers)
-            ) {
-              throw new RspcTransportError(
-                "Cannot resume a mutation without its original rspc client, operation and headers",
-              );
-            }
-            try {
-              const input = variables?.input;
-              const context = runtime.resolveContext(path, variables?.context);
-              const call = context || rspcOpts ? { ...rspcOpts, context } : undefined;
-              if (!mutation) return (await runtime.mutation(path, input, call)).data;
-              if (engine) {
-                return await engine.executeMutation({
-                  runtime,
-                  client: mutation.client,
-                  baseKey,
-                  mode,
-                  path,
-                  input,
-                  call,
-                });
-              }
-              return await executePlainMutation(
+        const key = mutationKey(path, headers);
+        const issued = mutationOwners.get(mutationMarker(key));
+        const mutationFn = async (variables?: CallFields, mutation?: MutationFunctionContext) => {
+          const owner =
+            mutation?.mutationKey && mutationOwners.get(mutationMarker(mutation.mutationKey));
+          if (mutation && !sameOwner(owner, issued)) {
+            throw new RspcTransportError(
+              "Cannot resume a mutation without its original rspc client, operation and headers",
+            );
+          }
+          try {
+            const input = variables?.input;
+            const context = runtime.resolveContext(path, variables?.context);
+            const call = { ...rspcOpts, context };
+            if (!mutation) return (await runtime.mutation(path, input, call)).data;
+            if (engine) {
+              return await engine.executeMutation({
                 runtime,
-                mutation.client,
+                client: mutation.client,
                 baseKey,
+                mode,
                 path,
                 input,
                 call,
-              );
-            } catch (cause) {
-              adapterError(cause);
+              });
             }
-          },
+            return await executePlainMutation(
+              runtime,
+              mutation.client,
+              baseKey,
+              path,
+              input,
+              call,
+              mode !== "nonInvalidating",
+            );
+          } catch (cause) {
+            adapterError(cause);
+          }
         };
+        if (issued) mutationOwners.set(mutationFn, issued);
+        return { ...rest, mutationKey: key, mutationFn };
       }
 
       case "streamedQueryOptions": {
@@ -669,4 +668,59 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
   }
 
   return createProxy([]) as TanstackQueryUtils<P, B>;
+}
+
+type MutationFamily = Record<
+  string,
+  { mutationKey(): readonly unknown[]; readonly "~types": { input: unknown } }
+>;
+type PendingInput<P extends MutationFamily[string]> = P["~types"]["input"];
+
+/** Discriminated pending mutation intent returned by `useMutationState(pending(family))`. */
+export type Pending<T extends MutationFamily> = {
+  [K in keyof T & string]: {
+    readonly kind: K;
+    readonly input: PendingInput<T[K]> | (null extends PendingInput<T[K]> ? undefined : never);
+    readonly seq: number;
+    readonly paused: boolean;
+  };
+}[keyof T & string];
+
+const mutationVars = (m: Mutation) => m.state.variables as CallFields | undefined;
+
+/**
+ * Typed options for TanStack Query's `useMutationState` selecting pending inputs of the given
+ * rspc mutation procedures. Intents match by value of `(baseKey, path, contextIds)` across
+ * recreated client views while validating rspc-issued option ownership. Writes with per-call
+ * `context` overrides are absent from the key and skipped.
+ */
+export function pending<const T extends MutationFamily>(family: T) {
+  const ops = new Map(Object.entries(family).map(([kind, p]) => [hashKey(p.mutationKey()), kind]));
+  if (ops.size !== Object.keys(family).length) {
+    throw new TypeError("pending() expects each mutation procedure once");
+  }
+
+  function kindOf(m: Mutation) {
+    const { mutationKey, mutationFn } = m.options;
+    if (!mutationKey || !mutationFn || mutationVars(m)?.context !== undefined) return;
+    const owner = mutationOwners.get(mutationMarker(mutationKey));
+    if (!sameOwner(owner, mutationOwners.get(mutationFn))) return;
+    try {
+      const keyHash = hashKey(mutationKey);
+      if (keyHash === owner!.keyHash) return ops.get(keyHash);
+    } catch {
+      return;
+    }
+  }
+
+  return {
+    filters: { status: "pending" as const, predicate: (m: Mutation) => kindOf(m) !== undefined },
+    select: (m: Mutation) =>
+      ({
+        kind: kindOf(m),
+        input: mutationVars(m)?.input,
+        seq: m.mutationId,
+        paused: m.state.isPaused,
+      }) as Pending<T>,
+  };
 }
