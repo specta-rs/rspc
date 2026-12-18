@@ -3,7 +3,9 @@ import {
   contextHeader,
   httpTransport,
   type QueryResult,
+  RspcDomainError,
   type RspcError,
+  RspcFrameworkError,
   RspcTransportError,
 } from "@rspc/client";
 import {
@@ -1326,5 +1328,107 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
     expect(obs.getCurrentResult().data).toBeUndefined();
     stop();
     feed.unsubscribe();
+  });
+
+  it("reconciles cache from err.change when a committed mutation fails with domain or framework error", async () => {
+    let total = 1;
+    let rev = "e1:0";
+    let failKind: "domain" | "framework" = "domain";
+    const { transport } = mockTransport({
+      async queryFresh() {
+        return freshOk({ total }, rev, ["Todo"], `cnt-${total}`);
+      },
+      async mutation() {
+        total++;
+        const from = rev;
+        rev = `e1:${total - 1}`;
+        const committed = changeEv(from, rev, ["Todo"]);
+        if (failKind === "domain") {
+          throw new RspcDomainError("post-commit error", 422, committed);
+        }
+        throw new RspcFrameworkError("Internal", "response limit exceeded", 500, committed);
+      },
+    });
+    const { utils, qc } = setupFreshness<TestProcedures>(transport, {
+      client: {
+        freshness: {
+          queries: [{ path: ["todos", "count"], reads: ["Todo"] }],
+        },
+      },
+    });
+    const qOpts = utils.todos.count.queryOptions();
+    const obs = new QueryObserver(qc, qOpts);
+    const stop = obs.subscribe(() => {});
+    await qc.fetchQuery(qOpts);
+    expect(qc.getQueryData(qOpts.queryKey)).toEqual({ total: 1 });
+
+    await expect(
+      new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate({ input: 1 }),
+    ).rejects.toBeInstanceOf(RspcDomainError);
+    await tick(20);
+    expect(qc.getQueryData(qOpts.queryKey)).toEqual({ total: 2 });
+
+    failKind = "framework";
+    await expect(
+      new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate({ input: 2 }),
+    ).rejects.toBeInstanceOf(RspcFrameworkError);
+    await tick(20);
+    expect(qc.getQueryData(qOpts.queryKey)).toEqual({ total: 3 });
+    stop();
+  });
+
+  it("rejects stale or unversioned SFM refresh slots on versioned mutations and falls back to refetch", async () => {
+    let fetches = 0;
+    let total = 1;
+    let slotMode: "stale" | "unversioned" = "stale";
+    const { transport } = mockTransport({
+      async queryFresh() {
+        fetches++;
+        return freshOk({ total }, `e1:${total - 1}`, ["Todo"], `cnt-${total}`);
+      },
+      async mutation() {
+        total++;
+        const nextRev = `e1:${total - 1}`;
+        const prevRev = `e1:${total - 2}`;
+        return mutOk(changeEv(prevRev, nextRev, ["Todo"]), [
+          {
+            index: 0,
+            data: { total: 999 },
+            fresh:
+              slotMode === "stale"
+                ? { scope: "s1", rev: prevRev, tags: ["Todo"], etag: "stale-slot" }
+                : { scope: "s1", tags: ["Todo"], etag: "unversioned-slot" },
+          },
+        ]);
+      },
+    });
+    const { utils, qc } = setupFreshness<TestProcedures>(transport, {
+      client: {
+        singleFlight: {
+          queries: [["todos", "count"]],
+          mutations: [["todos", "complete"]],
+        },
+        freshness: {
+          queries: [{ path: ["todos", "count"], reads: ["Todo"] }],
+        },
+      },
+      utils: { singleFlight: true },
+    });
+    const qOpts = utils.todos.count.queryOptions();
+    const stop = new QueryObserver(qc, qOpts).subscribe(() => {});
+    await qc.fetchQuery(qOpts);
+    expect(fetches).toBe(1);
+
+    await new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate({ input: 1 });
+    await tick(20);
+    expect(fetches).toBe(2);
+    expect(qc.getQueryData(qOpts.queryKey)).toEqual({ total: 2 });
+
+    slotMode = "unversioned";
+    await new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate({ input: 2 });
+    await tick(20);
+    expect(fetches).toBe(3);
+    expect(qc.getQueryData(qOpts.queryKey)).toEqual({ total: 3 });
+    stop();
   });
 });

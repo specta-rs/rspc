@@ -7,6 +7,8 @@ import {
   connectChangeFeed,
   extractContextIds,
   type Invalidation,
+  isRspcError,
+  type MutationResult,
   parseRevision,
   type QueryFreshness,
   type RefreshedEntry,
@@ -1072,6 +1074,7 @@ function applyRefreshedSlot(
   baseKey: readonly unknown[],
   providers: Providers,
   matches: (query: Query) => boolean,
+  mutationChange: ChangeEvent | undefined,
 ): boolean {
   const { query, state, owner } = entry;
   if (
@@ -1081,6 +1084,17 @@ function applyRefreshedSlot(
     !eligible(query, runtime, baseKey, providers)
   ) {
     return false;
+  }
+  const mutRev =
+    mutationChange?.scope && mutationChange.rev ? parseRevision(mutationChange.rev) : undefined;
+  if (mutRev && mutationChange?.scope) {
+    const slotRev =
+      slot.fresh?.scope === mutationChange.scope && slot.fresh.rev
+        ? parseRevision(slot.fresh.rev)
+        : undefined;
+    if (!slotRev || slotRev.epoch !== mutRev.epoch || slotRev.seq < mutRev.seq) {
+      return false;
+    }
   }
   const effectiveTags = mergeTags(slot.fresh?.tags, queryStaticReads(runtime, owner.request.path));
   if (
@@ -1213,6 +1227,40 @@ async function runScopeEffects(
   }
 }
 
+function collectMutationChangeEffects(
+  store: FreshnessStore,
+  runtime: ClientRuntime,
+  baseKey: readonly unknown[],
+  change: ChangeEvent,
+  localOrigin: ChangeOrigin,
+): ScopeEffect[] {
+  const effects: ScopeEffect[] = [];
+  if (change.scope) {
+    const { earlier, overflowed } = store.takeDeferredBefore(change.scope, change.rev);
+    if (overflowed) effects.push({ kind: "resync-all", scope: change.scope });
+    for (const prevChange of earlier) {
+      effects.push(
+        ...store.applyChange(
+          change.scope,
+          prevChange,
+          { kind: "remote" },
+          {
+            connId: undefined,
+            hasHydratedQueries: store.hasHydratedQueries(runtime, baseKey),
+          },
+        ),
+      );
+    }
+  }
+  effects.push(
+    ...store.applyChange(change.scope, change, localOrigin, {
+      connId: undefined,
+      hasHydratedQueries: store.hasHydratedQueries(runtime, baseKey),
+    }),
+  );
+  return effects;
+}
+
 /** Only generated, explicitly non-invalidating mutations may skip overlap tracking. */
 export async function executeMutation(
   runtime: ClientRuntime,
@@ -1251,36 +1299,34 @@ export async function executeMutation(
       : [];
     const opts =
       offer && entries.length ? { ...call, ...mode, refresh: entries.map((e) => e.request) } : call;
-    const { data, invalidations, refreshed, change } = await runtime.mutation(path, input, opts);
+    let result: MutationResult;
+    try {
+      result = await runtime.mutation(path, input, opts);
+    } catch (err) {
+      if (isRspcError(err) && err.change) {
+        if (!tracked) writes.generation++;
+        try {
+          const effects = collectMutationChangeEffects(
+            store,
+            runtime,
+            baseKey,
+            err.change,
+            localOrigin,
+          );
+          await runScopeEffects(client, store, runtime, baseKey, effects);
+        } catch (reconcileErr) {
+          report(reconcileErr);
+        }
+      }
+      throw err;
+    }
+    const { data, invalidations, refreshed, change } = result;
     if (!invalidations.length && !change) return data;
     if (!tracked) writes.generation++;
     try {
-      const effects: ScopeEffect[] = [];
-      if (change?.scope) {
-        const { earlier, overflowed } = store.takeDeferredBefore(change.scope, change.rev);
-        if (overflowed) effects.push({ kind: "resync-all", scope: change.scope });
-        for (const prevChange of earlier) {
-          effects.push(
-            ...store.applyChange(
-              change.scope,
-              prevChange,
-              { kind: "remote" },
-              {
-                connId: undefined,
-                hasHydratedQueries: store.hasHydratedQueries(runtime, baseKey),
-              },
-            ),
-          );
-        }
-      }
-      if (change) {
-        effects.push(
-          ...store.applyChange(change.scope, change, localOrigin, {
-            connId: undefined,
-            hasHydratedQueries: store.hasHydratedQueries(runtime, baseKey),
-          }),
-        );
-      }
+      const effects = change
+        ? collectMutationChangeEffects(store, runtime, baseKey, change, localOrigin)
+        : [];
       await runScopeEffects(client, store, runtime, baseKey, effects, {
         hintMatch: invalidations.length ? hintPredicate(baseKey, ids, invalidations) : undefined,
         beforeInvalidate: (matches, applied) => {
@@ -1289,7 +1335,17 @@ export async function executeMutation(
             if (!entry || writes.generation !== generation) continue;
             try {
               if (
-                applyRefreshedSlot(client, store, runtime, entry, slot, baseKey, providers, matches)
+                applyRefreshedSlot(
+                  client,
+                  store,
+                  runtime,
+                  entry,
+                  slot,
+                  baseKey,
+                  providers,
+                  matches,
+                  change,
+                )
               ) {
                 applied.add(entry.query);
               }

@@ -49,8 +49,9 @@ use std::{fmt, sync::Arc, time::Duration};
 
 pub use rspc_macros::Tag;
 pub use rspc_procedure::freshness::{
-    ChangeEvent, ChangeLog, ChangeLogError, DEFAULT_MAX_TAGS, InMemoryChangeLog, QueryFreshness,
-    ReplayResult, Revision, Tag, TagSegment,
+    BoxFuture, ChangeEvent, ChangeListener, ChangeLog, ChangeLogError, DEFAULT_CHANGE_BYTE_BUDGET,
+    DEFAULT_MAX_TAGS, InMemoryChangeLog, MAX_REVISION_SEQ, PreparedChange, QueryFreshness,
+    ReplayResult, Revision, SharedChangeLog, SubscriptionGuard, Tag, TagSegment, conformance,
 };
 
 #[doc(hidden)]
@@ -72,6 +73,28 @@ impl Deps {
 
     pub(crate) fn detached() -> Self {
         Self(rspc_procedure::freshness::Deps::new())
+    }
+
+    /// The freshness partition scope extracted for this call (e.g. `Some("org:acme")`), if any.
+    pub fn scope(&self) -> Option<&str> {
+        self.0.scope()
+    }
+
+    /// Non-destructively snapshot pending static + dynamic writes/evicts into a bounded
+    /// [`PreparedChange`] to persist inside your database transaction.
+    ///
+    /// Returns `None` if unscoped, empty, or backed by a non-transactional [`ChangeLog`].
+    pub fn pending_change(&self) -> Option<PreparedChange> {
+        self.0.pending_change()
+    }
+
+    /// Register a [`ChangeEvent`] already persisted inside your database transaction.
+    ///
+    /// Infallible and self-healing: skips re-recording those tags post-handler, triggers the
+    /// advisory [`ChangeLog::on_committed`] wakeup, and degrades safely to conservative
+    /// invalidation if anything in the event is mismatched or invalid.
+    pub fn mark_committed(&self, event: ChangeEvent) {
+        self.0.mark_committed(event);
     }
 
     /// Record a read dependency tag (queries).
@@ -118,7 +141,7 @@ impl Deps {
 
 /// Router-level freshness configuration attached via [`crate::Router::freshness`].
 pub struct Freshness<TCtx> {
-    pub(crate) changelog: Option<Arc<dyn ChangeLog>>,
+    pub(crate) changelog: Option<SharedChangeLog>,
     pub(crate) scope_extractor: Option<rspc_procedure::freshness::ScopeExtractor<TCtx>>,
     pub(crate) max_tags: usize,
 }
@@ -148,16 +171,19 @@ impl<TCtx> Freshness<TCtx> {
     /// Stateful freshness backed by a bounded LRU/TTL [`InMemoryChangeLog`] with scoped
     /// `epoch:rev` causal tracking.
     ///
-    /// Defaults to a single `"default"` scope; call [Self::scope] for multi-tenant isolation.
+    /// Defaults to a single `"default"` scope; call [`Self::scope`] for multi-tenant isolation.
     pub fn in_memory() -> Self {
-        Self::with_changelog(Arc::new(InMemoryChangeLog::new()))
+        Self::with_changelog(InMemoryChangeLog::new())
     }
 
-    /// Stateful freshness backed by any [`ChangeLog`] (e.g. a shared [`InMemoryChangeLog`] for
-    /// out-of-band publishing and `rspc_axum::ChangeFeed`, or a custom Postgres / Redis backend).
-    pub fn with_changelog(changelog: Arc<dyn ChangeLog>) -> Self {
+    /// Stateful freshness backed by any [`ChangeLog`] (e.g. a shared `Arc<InMemoryChangeLog>`,
+    /// [`SharedChangeLog`], or a custom Postgres / SQLite / Redis backend).
+    ///
+    /// Defaults to a single `"default"` scope; call [`Self::scope`] for multi-tenant isolation
+    /// (strongly recommended for database-backed per-scope counter logs).
+    pub fn with_changelog(changelog: impl ChangeLog) -> Self {
         Self {
-            changelog: Some(changelog),
+            changelog: Some(SharedChangeLog::new(changelog)),
             scope_extractor: Some(Arc::new(|_| Some("default".to_owned()))),
             ..Self::stateless()
         }

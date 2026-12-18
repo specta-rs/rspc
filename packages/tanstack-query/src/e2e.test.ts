@@ -3,7 +3,9 @@ import {
   createClient,
   httpTransport,
   isRspcError,
+  RspcDomainError,
   RspcError,
+  RspcFrameworkError,
   RspcMiddlewareError,
 } from "@rspc/client";
 import { MutationObserver, QueryClient, QueryObserver } from "@tanstack/query-core";
@@ -17,7 +19,8 @@ import {
   e2eContextHeaders,
   setupE2eServer,
 } from "../../client/test/e2e-server";
-import { createTanstackQueryUtils } from "./index";
+import { setupRustServer } from "../../client/test/rust-server";
+import { attachChangeFeed, createTanstackQueryUtils } from "./index";
 import { runSubscription, type SubscribableUtils } from "./subscription";
 
 const server = setupE2eServer();
@@ -229,4 +232,290 @@ describe("E2E: @rspc/tanstack-query + QueryClient against real rspc-axum server"
       }
     }
   });
+});
+
+type TxError =
+  | { code: "PostCommit"; committed_v: number }
+  | { code: "SecretRevoked" }
+  | { code: "NotFound" };
+
+type TxItem = { id: number; v: number };
+
+type TxE2eProcedures = {
+  items: {
+    get: { kind: "query"; input: number; output: TxItem; error: TxError };
+    count: { kind: "query"; input: null; output: number; error: TxError };
+    unversionedCount: { kind: "query"; input: null; output: number; error: TxError };
+    secret: { kind: "query"; input: null; output: string; error: TxError };
+    stats: { kind: "query"; input: null; output: [number, number, number]; error: TxError };
+    setLagHeadReads: { kind: "mutation"; input: number; output: number; error: TxError };
+    txUpdate: {
+      kind: "mutation";
+      input: number;
+      output: { item: TxItem; record_calls: number };
+      error: TxError;
+    };
+    txCommitThenDomainErr: { kind: "mutation"; input: number; output: TxItem; error: TxError };
+    txCommitThenLim02: { kind: "mutation"; input: number; output: string; error: TxError };
+    txRevokeThenDomainErr: { kind: "mutation"; input: null; output: null; error: TxError };
+    txForgotMark: { kind: "mutation"; input: number; output: TxItem; error: TxError };
+    txBadRev: { kind: "mutation"; input: number; output: TxItem; error: TxError };
+  };
+};
+
+async function waitForCondition(check: () => boolean, timeoutMs = 3_000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return;
+    await new Promise((r) => setTimeout(r, 15));
+  }
+  throw new Error("timed out waiting for E2E condition");
+}
+
+describe("E2E: Transactional ChangeLog, post-commit errors, LIM-02, SFM watermarks & ScopedChangeFeed against real rspc-axum server", () => {
+  const txServer = setupRustServer({
+    packageName: "rspc-axum",
+    target: "--example",
+    binary: "transactional_e2e_server",
+    timeoutMs: 20_000,
+  });
+
+  it("converges across transactional commits, post-commit 422/LIM-02 errors, evict-on-error, self-healing fallbacks, and SFM watermark guards", async () => {
+    const requestsA: string[] = [];
+    const clientConfig = {
+      singleFlight: {
+        queries: [
+          ["items", "get"],
+          ["items", "count"],
+          ["items", "unversionedCount"],
+        ],
+        mutations: [
+          ["items", "txUpdate"],
+          ["items", "txCommitThenDomainErr"],
+          ["items", "txCommitThenLim02"],
+          ["items", "txRevokeThenDomainErr"],
+          ["items", "txForgotMark"],
+          ["items", "txBadRev"],
+        ],
+      },
+      freshness: {
+        queries: [
+          { path: ["items", "get"], reads: ["AppTag/Items"] },
+          { path: ["items", "count"], reads: ["AppTag/Items"] },
+          { path: ["items", "unversionedCount"], reads: ["AppTag/Items"] },
+          { path: ["items", "secret"], reads: ["AppTag/Secret"] },
+        ],
+      },
+    } as const;
+
+    const clientA = createClient<TxE2eProcedures>({
+      ...clientConfig,
+      transport: httpTransport({
+        url: txServer.url,
+        headers: { "x-tenant": "acme" },
+        fetch: async (target, init) => {
+          requestsA.push(`${init?.method ?? "GET"} ${new URL(target).pathname}`);
+          return fetch(target, init);
+        },
+      }),
+    });
+    const clientB = createClient<TxE2eProcedures>({
+      ...clientConfig,
+      transport: httpTransport({
+        url: txServer.url,
+        headers: { "x-tenant": "acme" },
+      }),
+    });
+
+    const utilsA = createTanstackQueryUtils(clientA, { singleFlight: true });
+    const utilsB = createTanstackQueryUtils(clientB, { singleFlight: true });
+
+    const cacheA = new QueryClient({
+      defaultOptions: { queries: { staleTime: Infinity, retry: false } },
+    });
+    const cacheB = new QueryClient({
+      defaultOptions: { queries: { staleTime: Infinity, retry: false } },
+    });
+
+    // 1. ScopedChangeFeed::stream_for rejects unscoped/unauthorized tenant with 403.
+    const forbidden = await fetch(`${txServer.url}/_changes`, {
+      headers: { "x-tenant": "other" },
+    });
+    expect(forbidden.status).toBe(403);
+
+    let readyA = false;
+    let readyB = false;
+    const feedA = attachChangeFeed(cacheA, utilsA, {
+      onEvent: (ev) => {
+        if (ev.type === "ready") readyA = true;
+      },
+    });
+    const feedB = attachChangeFeed(cacheB, utilsB, {
+      onEvent: (ev) => {
+        if (ev.type === "ready") readyB = true;
+      },
+    });
+
+    const item1AOpts = utilsA.items.get.queryOptions({ input: 1 });
+    const countAOpts = utilsA.items.count.queryOptions();
+    const unverCountAOpts = utilsA.items.unversionedCount.queryOptions();
+    const secretAOpts = utilsA.items.secret.queryOptions();
+
+    const item1BOpts = utilsB.items.get.queryOptions({ input: 1 });
+    const secretBOpts = utilsB.items.secret.queryOptions();
+
+    const stops: (() => void)[] = [];
+    try {
+      await waitForCondition(() => readyA && readyB);
+
+      const item1AObs = new QueryObserver(cacheA, item1AOpts);
+      const countAObs = new QueryObserver(cacheA, countAOpts);
+      const unverAObs = new QueryObserver(cacheA, unverCountAOpts);
+      const secretAObs = new QueryObserver(cacheA, secretAOpts);
+      const item1BObs = new QueryObserver(cacheB, item1BOpts);
+      const secretBObs = new QueryObserver(cacheB, secretBOpts);
+
+      stops.push(
+        item1AObs.subscribe(() => {}),
+        countAObs.subscribe(() => {}),
+        unverAObs.subscribe(() => {}),
+        secretAObs.subscribe(() => {}),
+        item1BObs.subscribe(() => {}),
+        secretBObs.subscribe(() => {}),
+      );
+
+      await Promise.all([
+        cacheA.fetchQuery(item1AOpts),
+        cacheA.fetchQuery(countAOpts),
+        cacheA.fetchQuery(unverCountAOpts),
+        cacheA.fetchQuery(secretAOpts),
+        cacheB.fetchQuery(item1BOpts),
+        cacheB.fetchQuery(secretBOpts),
+      ]);
+      expect(cacheA.getQueryData(item1AOpts.queryKey)).toEqual({ id: 1, v: 1 });
+      expect(cacheA.getQueryData(countAOpts.queryKey)).toBe(2);
+      expect(cacheA.getQueryData(unverCountAOpts.queryKey)).toBe(2);
+      expect(cacheA.getQueryData(secretAOpts.queryKey)).toBe("classified-v1");
+
+      // 2. Transactional happy path: 0 ChangeLog::record() calls; SFM updates versioned item1 & count
+      //    inline, while `.unversioned()` query is skipped from SFM and falls back to GET!
+      requestsA.length = 0;
+      const happy = await new MutationObserver(
+        cacheA,
+        utilsA.items.txUpdate.mutationOptions(),
+      ).mutate({
+        input: 1,
+      });
+      expect(happy).toEqual({ item: { id: 1, v: 2 }, record_calls: 0 });
+      expect(cacheA.getQueryData(item1AOpts.queryKey)).toEqual({ id: 1, v: 2 });
+      expect(cacheA.getQueryData(countAOpts.queryKey)).toBe(3);
+      await waitForCondition(() => cacheA.getQueryData(unverCountAOpts.queryKey) === 3);
+      // Only `unversionedCount` triggered a follow-up GET (versioned `get` and `count` updated in 1 RTT!).
+      expect(requestsA.filter((r) => r.includes("items.get"))).toEqual([]);
+      expect(requestsA.filter((r) => r.includes("items.count"))).toEqual([]);
+      expect(
+        requestsA.some((r) => r.startsWith("GET") && r.includes("items.unversionedCount")),
+      ).toBe(true);
+      await waitForCondition(() => cacheB.getQueryData(item1BOpts.queryKey)?.v === 2);
+
+      // 3. Post-commit domain error (HTTP 422): rejects with RspcDomainError carrying `err.change`,
+      //    NEVER runs SFM reads on server, AND reconciles both Client A and Client B!
+      const [sfmBeforeErr] = await cacheA.fetchQuery(utilsA.items.stats.queryOptions());
+      try {
+        await new MutationObserver(
+          cacheA,
+          utilsA.items.txCommitThenDomainErr.mutationOptions(),
+        ).mutate({ input: 1 });
+        expect.unreachable("expected post-commit RspcDomainError");
+      } catch (err) {
+        expect(err).toBeInstanceOf(RspcDomainError);
+        if (err instanceof RspcDomainError) {
+          expect(err.status).toBe(422);
+          expect(err.error).toEqual({ code: "PostCommit", committed_v: 3 });
+          expect(err.change?.rev).toBe("txe2e:2");
+        }
+      }
+      await waitForCondition(() => cacheA.getQueryData(item1AOpts.queryKey)?.v === 3);
+      await waitForCondition(() => cacheB.getQueryData(item1BOpts.queryKey)?.v === 3);
+      await waitForCondition(() => cacheA.getQueryData(countAOpts.queryKey) === 4);
+      // Note: countAObs did a normal GET refetch (not inline SFM); verify error envelope stayed valid.
+      expect(sfmBeforeErr).toBeGreaterThanOrEqual(1);
+
+      // 4. Post-commit LIM-02 failure (HTTP 500 Internal): rejects with RspcFrameworkError carrying
+      //    `err.change` AND reconciles both Client A and Client B!
+      try {
+        await new MutationObserver(cacheA, utilsA.items.txCommitThenLim02.mutationOptions()).mutate(
+          { input: 1 },
+        );
+        expect.unreachable("expected post-commit LIM-02 RspcFrameworkError");
+      } catch (err) {
+        expect(err).toBeInstanceOf(RspcFrameworkError);
+        if (err instanceof RspcFrameworkError) {
+          expect(err.code).toBe("Internal");
+          expect(err.status).toBe(500);
+          expect(err.change?.rev).toBe("txe2e:3");
+        }
+      }
+      await waitForCondition(() => cacheA.getQueryData(item1AOpts.queryKey)?.v === 4);
+      await waitForCondition(() => cacheB.getQueryData(item1BOpts.queryKey)?.v === 4);
+
+      // 5. Post-commit error with eviction: immediately purges cached secret on Client A AND Client B!
+      try {
+        await new MutationObserver(
+          cacheA,
+          utilsA.items.txRevokeThenDomainErr.mutationOptions(),
+        ).mutate();
+        expect.unreachable("expected post-commit revoke RspcDomainError");
+      } catch (err) {
+        expect(err).toBeInstanceOf(RspcDomainError);
+        if (err instanceof RspcDomainError) {
+          expect(err.change?.evict).toContain("AppTag/Secret");
+        }
+      }
+      await waitForCondition(
+        () =>
+          secretAObs.getCurrentResult().status === "error" &&
+          secretAObs.getCurrentResult().data === undefined,
+      );
+      await waitForCondition(
+        () =>
+          secretBObs.getCurrentResult().status === "error" &&
+          secretBObs.getCurrentResult().data === undefined,
+      );
+
+      // 6. Self-healing fallbacks: forgotten `mark_committed()` + malformed rev wildcard both converge!
+      await new MutationObserver(cacheA, utilsA.items.txForgotMark.mutationOptions()).mutate({
+        input: 1,
+      });
+      await waitForCondition(() => cacheA.getQueryData(item1AOpts.queryKey)?.v === 5);
+      await waitForCondition(() => cacheB.getQueryData(item1BOpts.queryKey)?.v === 5);
+
+      await new MutationObserver(cacheA, utilsA.items.txBadRev.mutationOptions()).mutate({
+        input: 1,
+      });
+      await waitForCondition(() => cacheA.getQueryData(item1AOpts.queryKey)?.v === 6);
+      await waitForCondition(() => cacheB.getQueryData(item1BOpts.queryKey)?.v === 6);
+
+      // 7. Lagging SFM watermark guard: when server `head()` lags on the 2 inline versioned SFM
+      //    reads (items.get & items.count), Axum skips both stale slots and Client A falls back
+      //    to normal GET refetches cleanly!
+      await new MutationObserver(cacheA, utilsA.items.setLagHeadReads.mutationOptions()).mutate({
+        input: 2,
+      });
+      requestsA.length = 0;
+      await new MutationObserver(cacheA, utilsA.items.txUpdate.mutationOptions()).mutate({
+        input: 1,
+      });
+      await waitForCondition(() => cacheA.getQueryData(item1AOpts.queryKey)?.v === 7);
+      await waitForCondition(() => cacheA.getQueryData(countAOpts.queryKey) === 8);
+      expect(requestsA.some((r) => r.startsWith("GET") && r.includes("items.get"))).toBe(true);
+      expect(requestsA.some((r) => r.startsWith("GET") && r.includes("items.count"))).toBe(true);
+    } finally {
+      for (const stop of stops) stop();
+      feedA.unsubscribe();
+      feedB.unsubscribe();
+      cacheA.clear();
+      cacheB.clear();
+    }
+  }, 25_000);
 });

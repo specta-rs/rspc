@@ -46,7 +46,7 @@ mod endpoint;
 mod extractors;
 mod response_meta;
 
-pub use change_feed::{ChangeCursor, ChangeFeed};
+pub use change_feed::{ChangeCursor, ChangeFeed, ScopedChangeFeed};
 pub use endpoint::{
     DEFAULT_BODY_LIMIT, DEFAULT_KEEP_ALIVE, DEFAULT_MAX_CONCURRENT_MUTATIONS,
     DEFAULT_MAX_INFINITE_SFM_PAGES, DEFAULT_RESPONSE_LIMIT, DEFAULT_SUBSCRIPTION_SETUP_TIMEOUT,

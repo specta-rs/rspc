@@ -17,6 +17,7 @@ pub(crate) type Handler<C> = Arc<
             Root<C>,
             rspc_procedure::DynInput,
             rspc_procedure::ParsedContextHeaders,
+            Option<String>,
         ) -> rspc_procedure::ProcedureStream
         + Send
         + Sync,
@@ -109,7 +110,9 @@ impl<C: Send + 'static> ErasedProcedure<C> {
             signature: self.signature,
             bind: Box::new(move |meta, changes, freshness| {
                 let handler = (self.bind)(meta, changes, freshness);
-                Arc::new(move |ctx, input, parsed| handler(ctx.wrap(layer.clone()), input, parsed))
+                Arc::new(move |ctx, input, parsed, scope| {
+                    handler(ctx.wrap(layer.clone()), input, parsed, scope)
+                })
             }),
         }
     }

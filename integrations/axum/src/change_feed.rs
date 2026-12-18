@@ -21,7 +21,7 @@ use std::{
 use axum::{
     body::Body,
     extract::FromRequestParts,
-    http::{Response, request::Parts},
+    http::{Response, StatusCode, request::Parts},
     response::{
         IntoResponse, Sse,
         sse::{Event, KeepAlive},
@@ -32,8 +32,12 @@ use rspc_http::{
     DEFAULT_KEEP_ALIVE, apply_private_sse_headers, internal_error_response, parse_query_param,
     unavailable_response,
 };
-use rspc_procedure::freshness::{
-    ChangeEvent, ChangeLog, ChangeLogError, ReplayResult, Revision, SubscriptionGuard,
+use rspc_procedure::{
+    Procedures,
+    freshness::{
+        ChangeEvent, ChangeLog, ChangeLogError, ReplayResult, Revision, ScopeExtractor,
+        SharedChangeLog, SubscriptionGuard,
+    },
 };
 use tokio::sync::mpsc;
 
@@ -90,18 +94,35 @@ impl<S: Send + Sync> FromRequestParts<S> for ChangeCursor {
 /// ```
 #[derive(Clone)]
 pub struct ChangeFeed {
-    changelog: Arc<dyn ChangeLog>,
+    changelog: SharedChangeLog,
     keep_alive: Duration,
     shutdown: Option<ShutdownHandle>,
 }
 
 impl ChangeFeed {
-    pub fn new(changelog: Arc<dyn ChangeLog>) -> Self {
+    pub fn new(changelog: impl ChangeLog) -> Self {
         Self {
-            changelog,
+            changelog: SharedChangeLog::new(changelog),
             keep_alive: DEFAULT_KEEP_ALIVE,
             shutdown: None,
         }
+    }
+
+    /// Build a [`ScopedChangeFeed`] reusing the exact [`ChangeLog`] and scope extractor configured
+    /// on `procedures` (avoiding duplicated scope-formatting logic between RPC routes and
+    /// `/_changes`).
+    ///
+    /// Returns `None` if `procedures` was not configured with a changelog.
+    pub fn for_procedures<TCtx>(procedures: &Procedures<TCtx>) -> Option<ScopedChangeFeed<TCtx>> {
+        let changelog = procedures.freshness()?.changelog.clone()?;
+        Some(ScopedChangeFeed {
+            feed: Self {
+                changelog,
+                keep_alive: DEFAULT_KEEP_ALIVE,
+                shutdown: None,
+            },
+            scope_extractor: procedures.scope_extractor().cloned(),
+        })
     }
 
     /// Configure the SSE keepalive comment interval (default 15 seconds).
@@ -137,7 +158,7 @@ impl ChangeFeed {
         }
 
         let scope = scope.into();
-        let changelog = Arc::clone(&self.changelog);
+        let changelog = self.changelog.clone();
 
         // Subscribe BEFORE reading head / replaying so no committed event can slip into a gap.
         let (tx, rx) = mpsc::channel::<ChangeEvent>(CHANGE_FEED_CHANNEL_CAPACITY);
@@ -223,6 +244,57 @@ impl ChangeFeed {
     }
 }
 
+/// Router-bound SSE responder created by [`ChangeFeed::for_procedures`].
+///
+/// Reuses the router's own `Freshness::scope(...)` extractor so RPC procedures and `/_changes`
+/// always agree on scope names.
+pub struct ScopedChangeFeed<TCtx> {
+    feed: ChangeFeed,
+    scope_extractor: Option<ScopeExtractor<TCtx>>,
+}
+
+impl<TCtx> Clone for ScopedChangeFeed<TCtx> {
+    fn clone(&self) -> Self {
+        Self {
+            feed: self.feed.clone(),
+            scope_extractor: self.scope_extractor.clone(),
+        }
+    }
+}
+
+impl<TCtx> ScopedChangeFeed<TCtx> {
+    /// Configure the SSE keepalive comment interval (default 15 seconds).
+    pub fn keep_alive(mut self, interval: Duration) -> Self {
+        self.feed = self.feed.keep_alive(interval);
+        self
+    }
+
+    /// Link this change feed to an endpoint's [`ShutdownHandle`].
+    pub fn with_shutdown(mut self, shutdown: ShutdownHandle) -> Self {
+        self.feed = self.feed.with_shutdown(shutdown);
+        self
+    }
+
+    /// Resolve the freshness scope for `ctx` using the router's configured extractor.
+    pub fn scope_for(&self, ctx: &TCtx) -> Option<String> {
+        self.scope_extractor.as_ref().and_then(|f| f(ctx))
+    }
+
+    /// Stream scoped freshness changes for `ctx`, returning `403 Forbidden` if the router's scope
+    /// extractor returns `None` for this context.
+    pub async fn stream_for(&self, ctx: &TCtx, cursor: ChangeCursor) -> Response<Body> {
+        let Some(scope) = self.scope_for(ctx) else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        self.feed.stream(scope, cursor).await
+    }
+
+    /// Access the underlying unscoped [`ChangeFeed`] for custom scope routing.
+    pub fn inner(&self) -> &ChangeFeed {
+        &self.feed
+    }
+}
+
 fn encode_control_sse_event(kind: &str, scope: &str, rev: &str) -> Event {
     let data = serde_json::json!({ "scope": scope, "rev": rev }).to_string();
     let ev = Event::default().event(kind).data(data);
@@ -251,7 +323,7 @@ enum FeedPhase {
 
 struct ChangeFeedStream {
     scope: String,
-    changelog: Arc<dyn ChangeLog>,
+    changelog: SharedChangeLog,
     phase: FeedPhase,
     rx: mpsc::Receiver<ChangeEvent>,
     overflowed: Arc<AtomicBool>,
@@ -268,7 +340,7 @@ impl ChangeFeedStream {
         // Drain stale queued events before reading head so any event emitted AFTER head()
         // remains in `rx` while any event BEFORE head() is deduplicated by `last_emitted`.
         while self.rx.try_recv().is_ok() {}
-        let changelog = Arc::clone(&self.changelog);
+        let changelog = self.changelog.clone();
         let scope = self.scope.clone();
         self.phase = FeedPhase::Resyncing(Box::pin(async move { changelog.head(&scope).await }));
         true

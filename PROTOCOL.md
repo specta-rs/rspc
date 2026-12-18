@@ -488,7 +488,10 @@ fresh query data in the same response.
   responses and SSE event payloads (default 8 MiB; configurable at the
   endpoint, router, or procedure level). Exceeding the limit drops the
   procedure and sends `500 Internal` (RES-01) or a terminal `Internal` frame
-  (SSE-06).
+  (SSE-06). A committed mutation's bounded `change` object is exempt from
+  LIM-02 so cache convergence is never lost because of a response-size cap; if
+  a committed mutation's `data` exceeds LIM-02, the server still publishes the
+  change and attaches `change` to the `Internal` failure frame.
 - **LIM-03** A server MAY cap concurrent mutations (at the endpoint, router, or
   procedure level). Reaching the limit rejects new mutations without executing
   them and returns `503 Unavailable`.
@@ -630,7 +633,21 @@ envelope shape of plain RPC calls (procedures without freshness emit no
   }
   ```
 
-  Failed mutations MUST NOT record changes or advance the scope revision.
+  Uncommitted failed mutations MUST NOT record changes or advance the scope
+  revision. If a mutation already committed changes before failing (for
+  example, transactional `ChangeLog` persistence followed by a post-commit
+  domain/middleware error or LIM-02 response-size failure), the server MAY
+  attach that committed `change` object to the `error`, `middleware_error`, or
+  `failure` envelope; clients MUST reconcile cache state from `change` before
+  propagating the error and MUST NOT run single-flight reads for non-`ok`
+  responses.
+
+  When a versioned mutation (carrying `change.scope` and `change.rev`) runs
+  single-flight refresh reads (SFM), both server and client MUST skip inline
+  slots whose `fresh` metadata is unversioned, from a different scope or epoch,
+  or older than `change.rev`, falling back to normal invalidation/refetch. For
+  multi-page infinite SFM slots, `fresh.rev` is the minimum certified revision
+  across all included pages (or omitted if any page is unversioned).
 
 - **FRESH-04** Tag matching is symmetric hierarchical prefix matching: tag `A`
   matches `B` iff `A == "*"` or `B == "*"` or `A == B` or one is a `/`-delimited

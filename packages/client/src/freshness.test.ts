@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { decodeError } from "./codec";
 import {
   connectChangeFeed,
   decodeEnvelope,
@@ -7,6 +8,9 @@ import {
   mutationResult,
   parseRevision,
   queryResult,
+  RspcDomainError,
+  RspcFrameworkError,
+  RspcMiddlewareError,
   RspcTransportError,
   tagsHit,
 } from "./index";
@@ -373,5 +377,58 @@ describe("freshness envelope decoding & httpTransport", () => {
     await new Promise((r) => setTimeout(r, 35));
     defaultSub.unsubscribe();
     expect(defaultCalls).toBe(1);
+  });
+
+  it("parses optional committed change on error, middleware_error, and failure envelopes and preserves it through decodeError", () => {
+    const rawChange = {
+      scope: "org:1",
+      from: "ep:0",
+      rev: "ep:1",
+      tags: ["Todo/1"],
+      evict: ["Secret"],
+    };
+    const domain = decodeEnvelope(
+      { type: "error", error: { code: "post_commit" }, change: rawChange },
+      422,
+      false,
+    );
+    expect(domain).toBeInstanceOf(RspcDomainError);
+    if (!(domain instanceof RspcDomainError)) throw new Error("expected domain error");
+    expect(domain.change).toEqual(rawChange);
+
+    const decodedDomain = decodeError({ error: { decode: (wire) => ({ decoded: wire }) } }, domain);
+    expect(decodedDomain).toBeInstanceOf(RspcDomainError);
+    expect(decodedDomain.change).toEqual(rawChange);
+
+    const brokenDecode = decodeError(
+      {
+        error: {
+          decode() {
+            throw new Error("codec boom");
+          },
+        },
+      },
+      domain,
+    );
+    expect(brokenDecode).toBeInstanceOf(RspcTransportError);
+    expect(brokenDecode.change).toEqual(rawChange);
+
+    const mw = decodeEnvelope(
+      { type: "middleware_error", error: "blocked", change: rawChange },
+      403,
+      false,
+    );
+    expect(mw).toBeInstanceOf(RspcMiddlewareError);
+    if (!(mw instanceof RspcMiddlewareError)) throw new Error("expected middleware error");
+    expect(mw.change).toEqual(rawChange);
+
+    const failure = decodeEnvelope(
+      { type: "failure", code: "Internal", message: "response limit exceeded", change: rawChange },
+      500,
+      false,
+    );
+    expect(failure).toBeInstanceOf(RspcFrameworkError);
+    if (!(failure instanceof RspcFrameworkError)) throw new Error("expected framework error");
+    expect(failure.change).toEqual(rawChange);
   });
 });

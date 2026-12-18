@@ -141,8 +141,9 @@ impl ProcedurePolicy {
 
 // TODO: Discuss cancellation safety
 
-type ProcedureHandler<TCtx> =
-    Arc<dyn Fn(TCtx, DynInput, ParsedContextHeaders) -> ProcedureStream + Send + Sync>;
+type ProcedureHandler<TCtx> = Arc<
+    dyn Fn(TCtx, DynInput, ParsedContextHeaders, Option<String>) -> ProcedureStream + Send + Sync,
+>;
 
 /// Freshness metadata stored on a built [`Procedure`].
 pub struct ProcedureFreshness<TCtx> {
@@ -207,6 +208,23 @@ impl<TCtx> Procedure<TCtx> {
     /// Construct a [`Procedure`] with declared [`RegisteredContextHeader`] extractors.
     pub fn new_with_context_headers<
         F: Fn(TCtx, DynInput, ParsedContextHeaders) -> ProcedureStream + Send + Sync + 'static,
+    >(
+        kind: ProcedureKind,
+        context_headers: Vec<RegisteredContextHeader>,
+        handler: F,
+    ) -> Self {
+        Self::new_with_context_and_scope(kind, context_headers, move |ctx, input, headers, _| {
+            handler(ctx, input, headers)
+        })
+    }
+
+    /// Construct a [`Procedure`] receiving both declared context headers and the pre-extracted
+    /// freshness scope so request-scoped `Deps` has its scope before the handler closure runs.
+    pub fn new_with_context_and_scope<
+        F: Fn(TCtx, DynInput, ParsedContextHeaders, Option<String>) -> ProcedureStream
+            + Send
+            + Sync
+            + 'static,
     >(
         kind: ProcedureKind,
         context_headers: Vec<RegisteredContextHeader>,
@@ -336,10 +354,20 @@ impl<TCtx> Procedure<TCtx> {
         input: DynInput,
         context_headers: ParsedContextHeaders,
     ) -> ProcedureStream {
-        let (Ok(v) | Err(v)) = catch_unwind(AssertUnwindSafe(|| {
-            (self.handler)(ctx, input, context_headers)
+        let mut scope_for_stream = None;
+        let (Ok(mut v) | Err(mut v)) = catch_unwind(AssertUnwindSafe(|| {
+            let scope = if self.freshness.enabled {
+                self.extract_scope(&ctx)
+            } else {
+                None
+            };
+            scope_for_stream = scope.clone();
+            (self.handler)(ctx, input, context_headers, scope)
         }))
         .map_err(|err| ProcedureError::Unwind(err).into());
+        if self.freshness.enabled {
+            v.set_freshness_context(scope_for_stream, None);
+        }
         v
     }
 
@@ -357,14 +385,47 @@ impl<TCtx> Procedure<TCtx> {
         input: D,
         context_headers: ParsedContextHeaders,
     ) -> ProcedureStream {
+        let mut scope_for_stream = None;
+        let (Ok(mut v) | Err(mut v)) = catch_unwind(AssertUnwindSafe(|| {
+            let scope = if self.freshness.enabled {
+                self.extract_scope(&ctx)
+            } else {
+                None
+            };
+            scope_for_stream = scope.clone();
+            let mut deserializer = <dyn erased_serde::Deserializer>::erase(input);
+            let value = DynInput::new_deserializer(&mut deserializer);
+            (self.handler)(ctx, value, context_headers, scope)
+        }))
+        .map_err(|err| ProcedureError::Unwind(err).into());
+        if self.freshness.enabled {
+            v.set_freshness_context(scope_for_stream, None);
+        }
+        v
+    }
+
+    /// Execute with pre-extracted freshness `scope` and pre-read causal revision `rev`, passing
+    /// `scope` into `Deps` before invoking the handler closure and attaching `(scope, rev)` to
+    /// the returned stream.
+    pub fn exec_with_freshness<'de, D: Deserializer<'de> + Send>(
+        &self,
+        ctx: TCtx,
+        input: D,
+        context_headers: ParsedContextHeaders,
+        scope: Option<String>,
+        rev: Option<String>,
+    ) -> ProcedureStream {
         let mut deserializer = <dyn erased_serde::Deserializer>::erase(input);
         let value = DynInput::new_deserializer(&mut deserializer);
 
-        let (Ok(v) | Err(v)) = catch_unwind(AssertUnwindSafe(|| {
-            (self.handler)(ctx, value, context_headers)
+        let (Ok(mut stream) | Err(mut stream)) = catch_unwind(AssertUnwindSafe(|| {
+            (self.handler)(ctx, value, context_headers, scope.clone())
         }))
         .map_err(|err| ProcedureError::Unwind(err).into());
-        v
+        if self.freshness.enabled {
+            stream.set_freshness_context(scope, rev);
+        }
+        stream
     }
 }
 

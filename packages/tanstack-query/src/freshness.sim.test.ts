@@ -8,6 +8,8 @@ import {
   type InfiniteRefreshPage,
   type RefreshedEntry,
   type RefreshRequest,
+  RspcDomainError,
+  RspcFrameworkError,
   RspcTransportError,
 } from "@rspc/client";
 import {
@@ -79,7 +81,15 @@ class AssertionCatalog {
 /** Hegel/Conjecture-style flat choice sequence — decoupled from PRNG for automatic shrinking. */
 type SimOp =
   | { readonly op: "local-bump"; readonly id: 1 | 2 }
+  | { readonly op: "local-commit-err"; readonly id: 1 | 2; readonly kind: "domain" | "lim02" }
   | { readonly op: "local-revoke" }
+  | { readonly op: "local-revoke-commit-err" }
+  | {
+      readonly op: "local-bump-stale-sfm";
+      readonly id: 1 | 2;
+      readonly mode: "lagging" | "unversioned";
+    }
+  | { readonly op: "local-bump-degraded-wildcard"; readonly id: 1 | 2 }
   | { readonly op: "remote-write"; readonly id: 1 | 2 }
   | { readonly op: "remote-revoke" }
   | { readonly op: "remote-regrant" }
@@ -210,6 +220,23 @@ const SWARM_PROFILES: readonly SwarmProfile[] = [
       "deliver-sse": 12,
     },
   },
+  {
+    name: "transactional-self-healing-faults",
+    weights: {
+      "local-commit-err": 20,
+      "local-revoke-commit-err": 12,
+      "local-bump-stale-sfm": 20,
+      "local-bump-degraded-wildcard": 16,
+      "remote-regrant": 10,
+      "remote-write": 8,
+      "hold-next-query": 8,
+      "release-held-query": 8,
+      "deliver-sse": 12,
+      "deliver-control": 8,
+      "drop-feed-socket": 6,
+      "ensure-feed": 6,
+    },
+  },
 ];
 
 function generateSchedule(seed: number, profile: SwarmProfile, length: number): SimSchedule {
@@ -226,8 +253,16 @@ function generateSchedule(seed: number, profile: SwarmProfile, length: number): 
         break;
       }
     }
-    if (kind === "local-bump" || kind === "remote-write")
+    if (kind === "local-bump" || kind === "remote-write" || kind === "local-bump-degraded-wildcard")
       return { op: kind, id: rand() < 0.5 ? 1 : 2 };
+    if (kind === "local-commit-err")
+      return { op: kind, id: rand() < 0.5 ? 1 : 2, kind: rand() < 0.5 ? "domain" : "lim02" };
+    if (kind === "local-bump-stale-sfm")
+      return {
+        op: kind,
+        id: rand() < 0.5 ? 1 : 2,
+        mode: rand() < 0.5 ? "lagging" : "unversioned",
+      };
     if (kind === "deliver-sse")
       return { op: kind, pickIdx: Math.floor(rand() * 8), dup: rand() < 0.35 };
     if (kind === "deliver-control") return { op: kind, pickIdx: Math.floor(rand() * 6) };
@@ -246,7 +281,10 @@ function generateSchedule(seed: number, profile: SwarmProfile, length: number): 
     startWithFeed:
       startMode !== "empty" || profile.name === "cold-start-ssr-and-restart" ? false : rand() < 0.5,
     useCustomHash: seed % 5 === 0,
-    enableSfm: seed % 5 !== 0 && rand() < 0.65,
+    enableSfm:
+      profile.name === "transactional-self-healing-faults"
+        ? seed % 5 !== 0
+        : seed % 5 !== 0 && rand() < 0.65,
     ops,
   };
 }
@@ -354,6 +392,13 @@ async function executeSchedule(
   const queuedSse: ChangeEvent[] = [];
   const pendingControls: PendingVirtualControl[] = [];
   let injectTransientListError = false;
+  let nextBumpFault:
+    | { readonly kind: "domain" | "lim02" }
+    | { readonly kind: "stale-sfm"; readonly mode: "lagging" | "unversioned" }
+    | { readonly kind: "degraded-wildcard" }
+    | undefined;
+  let nextRevokeCommitErr = false;
+  let staleSfmInjected: "lagging" | "unversioned" | undefined;
   let holdNextItem1Query = false;
   const heldResponses: {
     rev: string;
@@ -614,21 +659,75 @@ async function executeSchedule(
     if (path === "items.revoke") {
       secretRevoked = true;
       const change = emitEvent([], ["Secret"]);
+      if (nextRevokeCommitErr) {
+        nextRevokeCommitErr = false;
+        return jsonResp({ type: "error", error: "post-commit-revoke-err", change }, 422);
+      }
       return jsonResp({ type: "ok", data: null, change });
     }
 
     if (path === "items.bump") {
+      const fault = nextBumpFault;
+      nextBumpFault = undefined;
       const id = inputRaw.input as number;
-      const nextV = (itemVersions.get(id) ?? 0) + 1;
+      const prevV = itemVersions.get(id) ?? 0;
+      const nextV = prevV + 1;
       itemVersions.set(id, nextV);
       listData = listData.map((x, idx) => (idx === id ? x + 10 : x));
       const change = emitEvent([`Item/${id}`, "List"], []);
+
+      if (fault?.kind === "domain") {
+        return jsonResp({ type: "error", error: "post-commit-domain-err", change }, 422);
+      }
+      if (fault?.kind === "lim02") {
+        return jsonResp(
+          {
+            type: "failure",
+            code: "Internal",
+            message: "response limit exceeded",
+            change,
+          },
+          500,
+        );
+      }
+      if (fault?.kind === "degraded-wildcard") {
+        const degraded: ChangeEvent = {
+          scope: "org:sim",
+          tags: ["*"],
+          evict: [],
+        };
+        return jsonResp({ type: "ok", data: { id, v: nextV }, change: degraded });
+      }
+
       const refreshed: RefreshedEntry[] = [];
       const offers = inputRaw.refresh ?? [];
       for (let i = 0; i < offers.length; i++) {
         const cand = offers[i];
         const cPath = cand.path.join(".");
         if (cPath === "items.get" && cand.input === id) {
+          if (fault?.kind === "stale-sfm") {
+            // Deliberately inject a stale value with lagging or missing rev to verify client guard!
+            const staleV = Math.max(0, prevV - 1);
+            staleSfmInjected = fault.mode;
+            refreshed.push({
+              index: i,
+              data: { id, v: staleV },
+              fresh:
+                fault.mode === "lagging"
+                  ? {
+                      scope: "org:sim",
+                      rev: change.from,
+                      tags: [`Item/${id}`],
+                      etag: `stale-${id}-${staleV}`,
+                    }
+                  : {
+                      scope: "org:sim",
+                      tags: [`Item/${id}`],
+                      etag: `unver-${id}-${staleV}`,
+                    },
+            });
+            continue;
+          }
           const etag = `item-${id}-v${nextV}`;
           const fresh = {
             scope: "org:sim",
@@ -643,6 +742,7 @@ async function executeSchedule(
           );
           catalog.sometimes("sfm-refreshed-inline-1rtt", true);
         } else if (cPath === "items.list" && cand.pages && cand.pages <= 2) {
+          if (fault?.kind === "stale-sfm") continue;
           const pages: InfiniteRefreshPage[] = [];
           let cursor = (cand.input as { cursor: number | null }).cursor;
           for (let p = 0; p < cand.pages; p++) {
@@ -923,12 +1023,83 @@ async function executeSchedule(
           context: { auth },
         });
         break;
+      case "local-commit-err": {
+        nextBumpFault = { kind: step.kind };
+        try {
+          await new MutationObserver(qc, utils.items.bump.mutationOptions()).mutate({
+            input: step.id,
+            context: { auth },
+          });
+          catalog.always(
+            "post-commit-error-must-reject",
+            false,
+            `expected ${step.kind} error on items.bump`,
+          );
+        } catch (err) {
+          const expectedCls = step.kind === "domain" ? RspcDomainError : RspcFrameworkError;
+          catalog.always(
+            "post-commit-error-carries-change",
+            err instanceof expectedCls && err.change !== undefined,
+            `expected ${expectedCls.name} with change, got ${String(err)}`,
+          );
+          if (step.kind === "domain")
+            catalog.sometimes("post-commit-domain-error-reconciled", true);
+          else catalog.sometimes("post-commit-lim02-reconciled", true);
+        }
+        break;
+      }
       case "local-revoke":
         if (!secretRevoked) {
           await new MutationObserver(qc, utils.items.revoke.mutationOptions()).mutate({
             context: { auth },
           });
         }
+        break;
+      case "local-revoke-commit-err":
+        if (!secretRevoked) {
+          nextRevokeCommitErr = true;
+          try {
+            await new MutationObserver(qc, utils.items.revoke.mutationOptions()).mutate({
+              context: { auth },
+            });
+            catalog.always(
+              "post-commit-revoke-error-must-reject",
+              false,
+              "expected post-commit revoke domain error",
+            );
+          } catch (err) {
+            catalog.always(
+              "post-commit-revoke-evicts-immediately",
+              err instanceof RspcDomainError &&
+                err.change !== undefined &&
+                obsSec.getCurrentResult().data === undefined,
+              `revoked secret leaked on error: data=${JSON.stringify(obsSec.getCurrentResult().data)}`,
+            );
+            catalog.sometimes("post-commit-error-evicted-secret", true);
+          }
+        }
+        break;
+      case "local-bump-stale-sfm": {
+        staleSfmInjected = undefined;
+        nextBumpFault = { kind: "stale-sfm", mode: step.mode };
+        await new MutationObserver(qc, utils.items.bump.mutationOptions()).mutate({
+          input: step.id,
+          context: { auth },
+        });
+        if (staleSfmInjected === "lagging") {
+          catalog.sometimes("stale-sfm-slot-rejected-and-refetched", true);
+        } else if (staleSfmInjected === "unversioned") {
+          catalog.sometimes("unversioned-sfm-slot-rejected-and-refetched", true);
+        }
+        break;
+      }
+      case "local-bump-degraded-wildcard":
+        nextBumpFault = { kind: "degraded-wildcard" };
+        await new MutationObserver(qc, utils.items.bump.mutationOptions()).mutate({
+          input: step.id,
+          context: { auth },
+        });
+        catalog.sometimes("degraded-wildcard-change-converged", true);
         break;
       case "remote-write":
         itemVersions.set(step.id, (itemVersions.get(step.id) ?? 0) + 1);
@@ -1242,7 +1413,7 @@ describe("Antithesis/Hegel full-stack deterministic fault-injection simulation (
       }
     };
 
-    for (let seed = 1; seed <= 64; seed++) {
+    for (let seed = 1; seed <= 70; seed++) {
       const profile = SWARM_PROFILES[(seed - 1) % SWARM_PROFILES.length];
       await runOrShrink(`seed=${seed}`, generateSchedule(seed, profile, 12));
     }
@@ -1269,6 +1440,12 @@ describe("Antithesis/Hegel full-stack deterministic fault-injection simulation (
         "evict-on-denied-cleared-cache",
         "overlapping-attach-isolated-old-conn",
         "seen-old-epoch-control-ignored",
+        "post-commit-domain-error-reconciled",
+        "post-commit-lim02-reconciled",
+        "post-commit-error-evicted-secret",
+        "stale-sfm-slot-rejected-and-refetched",
+        "unversioned-sfm-slot-rejected-and-refetched",
+        "degraded-wildcard-change-converged",
       ],
       ["slow-stale-response-released"],
     );

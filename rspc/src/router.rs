@@ -588,6 +588,7 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
             targets,
             setup: self.setup,
             freshness_runtime,
+            scope_extractor,
             procedures,
         })
     }
@@ -600,6 +601,7 @@ pub struct RouterPlan<TCtx = ()> {
     targets: Targets,
     setup: Vec<RouterSetup>,
     freshness_runtime: Option<FreshnessRuntime>,
+    scope_extractor: Option<rspc_procedure::freshness::ScopeExtractor<TCtx>>,
     // Keep the original BTreeMap's path order for procedure setup.
     procedures: Vec<PlannedProcedure<TCtx>>,
 }
@@ -674,11 +676,11 @@ impl<TCtx> RouterPlan<TCtx> {
             .map(|p| {
                 let meta = ProcedureMeta::new(p.key.clone(), p.kind, state.clone());
                 let handler = (p.bind)(meta, p.invalidations, p.bound_freshness);
-                let procedure = rspc_procedure::Procedure::new_with_context_headers(
+                let procedure = rspc_procedure::Procedure::new_with_context_and_scope(
                     p.kind,
                     p.context_headers,
-                    move |ctx, input, parsed| {
-                        handler(crate::middleware::Root::Direct(ctx), input, parsed)
+                    move |ctx, input, parsed, scope| {
+                        handler(crate::middleware::Root::Direct(ctx), input, parsed, scope)
                     },
                 )
                 .with_canonical_path(p.canonical_path)
@@ -691,6 +693,9 @@ impl<TCtx> RouterPlan<TCtx> {
         let mut built = Procedures::new(procedures, state);
         if let Some(runtime) = self.freshness_runtime {
             built = built.with_freshness(Some(runtime));
+        }
+        if let Some(scope_extractor) = self.scope_extractor {
+            built = built.with_scope_extractor(Some(scope_extractor));
         }
         (built, self.types)
     }
