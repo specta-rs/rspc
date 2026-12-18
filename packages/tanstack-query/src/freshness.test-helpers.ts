@@ -2,15 +2,21 @@ import {
   type ChangeEvent,
   type ChangeFeedEvent,
   type ClientOptions,
+  type ContextHeaderValue,
   createClient,
+  type FetchLike,
+  httpTransport,
   type MutationResult,
   type Procedures,
   type QueryResult,
   type RefreshedEntry,
+  type SingleFlightOptions,
   type Transport,
 } from "@rspc/client";
+import { changeFeed } from "@rspc/client/sse";
 import { type DefaultOptions, type QueryCache, QueryClient } from "@tanstack/query-core";
 
+import { freshness } from "./freshness";
 import {
   MAX_GAP_RANGES,
   MAX_SCOPE_RING,
@@ -94,7 +100,9 @@ export function setupFreshness<P extends Procedures>(
   transport: Transport,
   opts?: {
     client?: Omit<ClientOptions<P>, "transport">;
-    utils?: Parameters<typeof createTanstackQueryUtils>[1];
+    utils?: Parameters<typeof createTanstackQueryUtils>[1] & {
+      singleFlight?: boolean | SingleFlightOptions;
+    };
     queries?: DefaultOptions["queries"];
     queryCache?: QueryCache;
   },
@@ -103,7 +111,14 @@ export function setupFreshness<P extends Procedures>(
     transport,
     ...opts?.client,
   } as ClientOptions<P>);
-  const utils = createTanstackQueryUtils(client, opts?.utils);
+  const { singleFlight, freshness: customFreshness, ...restUtils } = opts?.utils ?? {};
+  const utils = createTanstackQueryUtils(client, {
+    ...restUtils,
+    freshness:
+      customFreshness !== undefined
+        ? customFreshness
+        : freshness(singleFlight !== undefined ? { singleFlight } : undefined),
+  });
   const qc = new QueryClient({
     ...(opts?.queryCache ? { queryCache: opts.queryCache } : {}),
     defaultOptions: {
@@ -183,4 +198,83 @@ export function assertScopeInvariants(
     }
     prevGapTo = g.to;
   }
+}
+
+export type LiveFeedTestProcedures = {
+  count: {
+    kind: "query";
+    input: null;
+    output: number;
+    error: string;
+    context: { auth: ContextHeaderValue<"auth"> };
+  };
+};
+
+export interface MockFeedStream {
+  url: string;
+  auth: string | null;
+  send: (chunk: string) => void;
+  close: () => void;
+  aborted: boolean;
+}
+
+export function createLiveFeedHarness() {
+  const enc = new TextEncoder();
+  const streams: MockFeedStream[] = [];
+  let nextStatus = 200;
+  const fetchMock: FetchLike = async (url, init) => {
+    if (url.includes("/_changes")) {
+      if (nextStatus !== 200) return new Response("denied", { status: nextStatus });
+      let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+      const rec: MockFeedStream = {
+        url,
+        auth: init?.headers?.get("authorization") ?? null,
+        send: (chunk) => ctrl.enqueue(enc.encode(chunk)),
+        close: () => {
+          try {
+            ctrl.close();
+          } catch {}
+        },
+        aborted: false,
+      };
+      const body = new ReadableStream<Uint8Array>({
+        start(c) {
+          ctrl = c;
+          init?.signal?.addEventListener("abort", () => {
+            rec.aborted = true;
+            try {
+              c.close();
+            } catch {}
+          });
+        },
+      });
+      streams.push(rec);
+      return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }
+    return new Response(
+      JSON.stringify({
+        type: "ok",
+        data: 1,
+        fresh: { scope: "s1", rev: "e1:0", tags: ["Count"], etag: "c-0" },
+      }),
+      { status: 200, headers: { "content-type": "application/json" } },
+    );
+  };
+  const client = createClient<LiveFeedTestProcedures>({
+    contextHeaders: { auth: "authorization" },
+    procedureContext: [[["count"], [["auth", true]]]],
+    features: { freshness: true },
+    transport: httpTransport({
+      url: "http://test/rpc",
+      fetch: fetchMock,
+      changeFeed: changeFeed({ reconnect: () => 5 }),
+    }),
+  });
+  return {
+    client,
+    streams,
+    setNextStatus: (s: number) => {
+      nextStatus = s;
+    },
+  };
 }

@@ -8,6 +8,7 @@ import {
   RspcFrameworkError,
   RspcMiddlewareError,
 } from "@rspc/client";
+import { changeFeed, subscriptions } from "@rspc/client/sse";
 import { MutationObserver, QueryClient, QueryObserver } from "@tanstack/query-core";
 import { describe, expect, it } from "vitest";
 
@@ -20,7 +21,8 @@ import {
   setupE2eServer,
 } from "../../client/test/e2e-server";
 import { setupRustServer } from "../../client/test/rust-server";
-import { attachChangeFeed, createTanstackQueryUtils } from "./index";
+import { attachChangeFeed, freshness } from "./freshness";
+import { createTanstackQueryUtils } from "./index";
 import { runSubscription, type SubscribableUtils } from "./subscription";
 
 const server = setupE2eServer();
@@ -34,6 +36,7 @@ it("reconnects a truncated HTTP stream by default with fresh headers and stops o
     createClient<E2eProcedures>({
       transport: httpTransport({
         url: server.url,
+        subscriptions: subscriptions(),
         headers: () => ({ "x-attempt": String(++connections) }),
         async fetch(url, init) {
           attempts.push(init!.headers!.get("x-attempt")!);
@@ -74,6 +77,7 @@ describe("E2E: @rspc/tanstack-query + QueryClient against real rspc-axum server"
     const client = createClient<E2eProcedures>({
       transport: httpTransport({
         url: server.url,
+        subscriptions: subscriptions(),
         fetch: (url, init) => {
           if (url.includes("/users.get")) reads++;
           return fetch(url, init);
@@ -126,6 +130,7 @@ describe("E2E: @rspc/tanstack-query + QueryClient against real rspc-axum server"
     const client = createClient<E2eProcedures>({
       transport: httpTransport({
         url: server.url,
+        subscriptions: subscriptions(),
         headers: async () => ({ Authorization: "Bearer tq-token" }),
       }),
     });
@@ -181,7 +186,7 @@ describe("E2E: @rspc/tanstack-query + QueryClient against real rspc-axum server"
   it("isolates TanStack Query caches by ContextHeader identity and propagates real RspcMiddlewareError", async () => {
     const client = createClient<ContextE2eProcedures>({
       contextHeaders: e2eContextHeaders,
-      transport: httpTransport({ url: server.url }),
+      transport: httpTransport({ url: server.url, subscriptions: subscriptions() }),
     });
     const rspc = createTanstackQueryUtils(client);
     const queryClient = new QueryClient();
@@ -313,6 +318,7 @@ describe("E2E: Transactional ChangeLog, post-commit errors, LIM-02, SFM watermar
       transport: httpTransport({
         url: txServer.url,
         headers: { "x-tenant": "acme" },
+        changeFeed: changeFeed(),
         fetch: async (target, init) => {
           requestsA.push(`${init?.method ?? "GET"} ${new URL(target).pathname}`);
           return fetch(target, init);
@@ -324,11 +330,16 @@ describe("E2E: Transactional ChangeLog, post-commit errors, LIM-02, SFM watermar
       transport: httpTransport({
         url: txServer.url,
         headers: { "x-tenant": "acme" },
+        changeFeed: changeFeed(),
       }),
     });
 
-    const utilsA = createTanstackQueryUtils(clientA, { singleFlight: true });
-    const utilsB = createTanstackQueryUtils(clientB, { singleFlight: true });
+    const utilsA = createTanstackQueryUtils(clientA, {
+      freshness: freshness({ singleFlight: true }),
+    });
+    const utilsB = createTanstackQueryUtils(clientB, {
+      freshness: freshness({ singleFlight: true }),
+    });
 
     const cacheA = new QueryClient({
       defaultOptions: { queries: { staleTime: Infinity, retry: false } },

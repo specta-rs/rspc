@@ -1,7 +1,20 @@
-use serde_json::{Value, json};
-use specta::{FormatError, Types as SpectaTypes};
+use std::{
+    collections::{BTreeMap, HashMap},
+    hash::{Hash, Hasher},
+};
 
-use crate::{ProcedureInfo, ProcedureKind, Types, types::visit_procedures};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use specta::{
+    FormatError, Types as SpectaTypes,
+    datatype::{
+        Attributes, DataType, Field, Fields, NamedReference, NamedReferenceType, Reference,
+    },
+};
+
+use crate::{
+    ProcedureInfo, ProcedureKind, Types, procedure::ProcedureType, types::visit_procedures,
+};
 
 /// Directional operation signatures and the single registry that resolves their references.
 /// Construct with [Types::operation_manifest]. Explicit Specta overrides need separate
@@ -18,7 +31,7 @@ impl Types {
 
 impl OperationManifest {
     /// Artifact schema version, independent of the transport protocol.
-    pub const SCHEMA_VERSION: u32 = 1;
+    pub const SCHEMA_VERSION: u32 = 2;
 
     /// Inputs use Deserialize. Outputs, domain errors and middleware errors use Serialize.
     /// Operations are ordered lexicographically by path segments.
@@ -26,31 +39,52 @@ impl OperationManifest {
         self.0.procedures()
     }
 
+    /// Whether the compiled router enables server-side freshness metadata / change tracking.
+    pub fn freshness_enabled(&self) -> bool {
+        self.0.freshness_enabled
+    }
+
     /// Resolve named references in [Self::operations] without expanding recursive types.
     pub fn specta_types(&self) -> &SpectaTypes {
         self.0.specta_types()
+    }
+
+    /// Deterministic, doc-free, name-free canonical JSON representation of the wire contract.
+    pub fn canonical_contract(&self) -> String {
+        let rows: Vec<Value> = self
+            .canonical_operations()
+            .into_iter()
+            .map(|(path, digest, canonical)| json!([path, digest, canonical]))
+            .collect();
+        serde_json::to_string_pretty(&json!(["rspc-contract-v1", rows]))
+            .expect("canonical contract is always serializable JSON")
+    }
+
+    /// Structural SHA-256 Merkle digest (`"v1-<24 lowercase hex>"`) of the directional wire contract.
+    ///
+    /// Changes whenever an operation path, kind, input/output/error wire shape, context requirement,
+    /// or declarative pagination cursor changes; ignores doc comments, source locations, Rust type
+    /// names, generic parameter names, struct field declaration order, registration order, and
+    /// runtime freshness tuning knobs (`reads`, `maxAgeMs`, `singleFlight`).
+    pub fn contract_hash(&self) -> String {
+        contract_hash_of(&self.0)
+    }
+
+    fn canonical_operations(&self) -> Vec<(Vec<String>, String, Value)> {
+        canonical_operations_of(&self.0)
     }
 
     /// Small, deterministic client projection. The type graph and source locations stay in tooling.
     pub fn runtime(&self) -> Value {
         let mut operations = Vec::new();
         visit_procedures(&self.0.procedures, &mut Vec::new(), &mut |path, op| {
-            let kind = match op.kind {
-                ProcedureKind::Query => "query",
-                ProcedureKind::Mutation => "mutation",
-                ProcedureKind::Subscription => "subscription",
-            };
-            let mut descriptor = json!({ "path": path, "kind": kind });
+            let mut descriptor = json!({ "path": path, "kind": kind_str(op.kind) });
             if !op.context_headers.is_empty() {
                 descriptor["context"] = op
                     .context_headers
                     .iter()
                     .map(|spec| {
-                        json!({
-                            "key": spec.key,
-                            "header": spec.header,
-                            "required": spec.required,
-                        })
+                        json!({ "key": spec.key, "header": spec.header, "required": spec.required })
                     })
                     .collect();
             }
@@ -70,16 +104,348 @@ impl OperationManifest {
                 if op.paginated {
                     descriptor["paginated"] = true.into();
                 }
+                if let Some(cursor) = &op.cursor {
+                    descriptor["cursor"] = cursor.to_json();
+                }
                 if let Some(ms) = op.max_age_ms {
                     descriptor["maxAgeMs"] = json!(ms);
                 }
             }
             operations.push(descriptor);
         });
-        let mut runtime = json!({ "schemaVersion": Self::SCHEMA_VERSION });
-        runtime["operations"] = Value::Array(operations);
+        let mut runtime = json!({
+            "schemaVersion": Self::SCHEMA_VERSION,
+            "contractHash": self.contract_hash(),
+            "features": { "freshness": self.0.freshness_enabled },
+            "operations": operations,
+        });
         // serde_json's preserve_order feature can be enabled by other workspace crates.
         runtime.sort_all_objects();
         runtime
+    }
+}
+
+const fn kind_str(kind: ProcedureKind) -> &'static str {
+    match kind {
+        ProcedureKind::Query => "query",
+        ProcedureKind::Mutation => "mutation",
+        ProcedureKind::Subscription => "subscription",
+    }
+}
+
+/// Compute the structural contract hash directly from resolved directional [`Types`].
+pub(crate) fn contract_hash_of(types: &Types) -> String {
+    let mut root = Sha256::new();
+    root.update(b"rspc-contract-v1\n");
+    for (path, op_digest, _) in canonical_operations_of(types) {
+        let path_json = serde_json::to_string(&path).expect("path segments are JSON strings");
+        root.update(path_json.as_bytes());
+        root.update(b" ");
+        root.update(op_digest.as_bytes());
+        root.update(b"\n");
+    }
+    let hex = hex_encode(&root.finalize());
+    format!("v1-{}", &hex[..24])
+}
+
+fn canonical_operations_of(types: &Types) -> Vec<(Vec<String>, String, Value)> {
+    let mut out = Vec::new();
+    visit_procedures(&types.procedures, &mut Vec::new(), &mut |path, op| {
+        let owned_path: Vec<String> = path.iter().map(|s| (*s).to_owned()).collect();
+        let canonical = canonical_operation(&owned_path, op, types.specta_types());
+        let bytes = serde_json::to_vec(&canonical).expect("canonical operation is valid JSON");
+        let op_digest = hex_encode(&Sha256::digest(&bytes));
+        out.push((owned_path, op_digest, canonical));
+    });
+    out
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Canonicalize a single [`DataType`] into a deterministic name-free, doc-free JSON array value.
+pub(crate) fn canonical_datatype_value(dt: &DataType, types: &SpectaTypes) -> Value {
+    let mut ctx = TypeCanonicalizer::new(types);
+    let root = ctx.visit(dt, &HashMap::new());
+    Value::Array(vec![root, Value::Array(ctx.defs)])
+}
+
+fn canonical_operation(path: &[String], op: &ProcedureType, types: &SpectaTypes) -> Value {
+    let mut ctx = TypeCanonicalizer::new(types);
+    let empty = HashMap::new();
+    let (input, output, error) = (
+        ctx.visit(&op.input, &empty),
+        ctx.visit(&op.output, &empty),
+        ctx.visit(&op.error, &empty),
+    );
+
+    // Canonicalize middleware errors as a sorted, deduplicated set.
+    let mw: BTreeMap<String, Value> = op
+        .middleware_errors
+        .iter()
+        .map(|dt| {
+            let v = ctx.visit(dt, &empty);
+            (serde_json::to_string(&v).expect("valid JSON"), v)
+        })
+        .collect();
+    let middleware_errors: Vec<Value> = mw.into_values().collect();
+
+    let ctx_map: BTreeMap<&str, bool> = op
+        .context_headers
+        .iter()
+        .map(|s| (s.key, s.required))
+        .collect();
+    let context: Vec<Value> = ctx_map
+        .into_iter()
+        .map(|(k, req)| json!([k, req]))
+        .collect();
+
+    let cursor = op.cursor.as_ref().map(|c| {
+        json!([
+            "cursor",
+            c.field,
+            c.next,
+            c.previous,
+            c.initial.as_str(),
+            c.next_optional
+        ])
+    });
+
+    json!([
+        "op",
+        path,
+        kind_str(op.kind),
+        input,
+        output,
+        error,
+        middleware_errors,
+        context,
+        cursor,
+        ctx.defs,
+    ])
+}
+
+struct TypeCanonicalizer<'a> {
+    types: &'a SpectaTypes,
+    seen: HashMap<NamedReference, usize>,
+    defs: Vec<Value>,
+}
+
+impl<'a> TypeCanonicalizer<'a> {
+    fn new(types: &'a SpectaTypes) -> Self {
+        Self {
+            types,
+            seen: HashMap::new(),
+            defs: Vec::new(),
+        }
+    }
+
+    fn visit(&mut self, dt: &DataType, generics: &HashMap<String, usize>) -> Value {
+        match dt {
+            DataType::Primitive(p) => json!(["prim", format!("{p:?}")]),
+            DataType::Nullable(inner) => json!(["null", self.visit(inner, generics)]),
+            DataType::List(list) => json!([
+                "list",
+                self.visit(&list.ty, generics),
+                list.length.map(|n| n as u64),
+                list.unique
+            ]),
+            DataType::Map(m) => json!([
+                "map",
+                self.visit(m.key_ty(), generics),
+                self.visit(m.value_ty(), generics)
+            ]),
+            DataType::Tuple(t) => json!([
+                "tuple",
+                t.elements
+                    .iter()
+                    .map(|e| self.visit(e, generics))
+                    .collect::<Vec<_>>()
+            ]),
+            DataType::Intersection(parts) => json!([
+                "intersection",
+                parts
+                    .iter()
+                    .map(|p| self.visit(p, generics))
+                    .collect::<Vec<_>>()
+            ]),
+            DataType::Struct(s) => json!([
+                "struct",
+                canonical_attributes(&s.attributes),
+                self.visit_fields(&s.fields, generics)
+            ]),
+            DataType::Enum(e) => {
+                // Preserve variant declaration order (significant for untagged enums).
+                let variants: Vec<Value> = e
+                    .variants
+                    .iter()
+                    .map(|(name, v)| {
+                        json!([
+                            name.as_ref(),
+                            v.skip,
+                            canonical_attributes(&v.attributes),
+                            self.visit_fields(&v.fields, generics)
+                        ])
+                    })
+                    .collect();
+                json!(["enum", canonical_attributes(&e.attributes), variants])
+            }
+            DataType::Generic(g) => match generics.get(g.name().as_ref()) {
+                Some(&idx) => json!(["generic", idx as u64]),
+                None => json!(["generic-unbound", g.name().as_ref()]),
+            },
+            DataType::Reference(Reference::Opaque(opaque)) => {
+                let mut hasher = Sha256Hasher(Sha256::new());
+                opaque.hash(&mut hasher);
+                json!([
+                    "opaque",
+                    opaque.type_name(),
+                    hex_encode(&hasher.0.finalize())
+                ])
+            }
+            DataType::Reference(Reference::Named(r)) => match &r.inner {
+                NamedReferenceType::Inline { dt: inner, .. } => self.visit(inner, generics),
+                NamedReferenceType::Reference { generics: args, .. } => {
+                    let (idx, ordered) = self.visit_named(r, args, generics);
+                    json!(["ref", idx as u64, ordered])
+                }
+                NamedReferenceType::Recursive(cycle) => {
+                    let (idx, ordered) = self.visit_named(r, cycle.generics(), generics);
+                    json!(["rec", idx as u64, ordered])
+                }
+            },
+        }
+    }
+
+    fn visit_named(
+        &mut self,
+        r: &NamedReference,
+        args: &[(specta::datatype::Generic, DataType)],
+        caller_generics: &HashMap<String, usize>,
+    ) -> (usize, Vec<Value>) {
+        let key = r.with_generics(Vec::new());
+        let ndt = self.types.get(&key);
+        let ordered_args = match ndt {
+            Some(ndt) => ndt
+                .generics
+                .iter()
+                .map(|gdef| {
+                    args.iter()
+                        .find(|(g, _)| g.name() == &gdef.name)
+                        .map(|(_, ty)| self.visit(ty, caller_generics))
+                        .or_else(|| {
+                            gdef.default
+                                .as_ref()
+                                .map(|ty| self.visit(ty, caller_generics))
+                        })
+                        .unwrap_or(Value::Null)
+                })
+                .collect(),
+            None => args
+                .iter()
+                .map(|(_, ty)| self.visit(ty, caller_generics))
+                .collect(),
+        };
+
+        if let Some(&existing) = self.seen.get(&key) {
+            return (existing, ordered_args);
+        }
+
+        let def_idx = self.defs.len();
+        self.defs.push(Value::Null);
+        self.seen.insert(key, def_idx);
+
+        self.defs[def_idx] = match ndt {
+            Some(ndt) => {
+                let inner_generics: HashMap<String, usize> = ndt
+                    .generics
+                    .iter()
+                    .enumerate()
+                    .map(|(i, g)| (g.name.as_ref().to_owned(), i))
+                    .collect();
+                let body = ndt
+                    .ty
+                    .as_ref()
+                    .map(|ty| self.visit(ty, &inner_generics))
+                    .unwrap_or(Value::Null);
+                serde_json::json!([ndt.generics.len() as u64, body])
+            }
+            None => Value::Null,
+        };
+        (def_idx, ordered_args)
+    }
+
+    fn visit_fields(&mut self, fields: &Fields, generics: &HashMap<String, usize>) -> Value {
+        match fields {
+            Fields::Unit => json!(["unit"]),
+            Fields::Unnamed(u) => json!([
+                "unnamed",
+                u.fields
+                    .iter()
+                    .map(|f| self.visit_field(f, generics))
+                    .collect::<Vec<_>>()
+            ]),
+            Fields::Named(n) => {
+                // Sort named fields by wire name so declaration order never busts hashes.
+                let sorted: BTreeMap<&str, &Field> =
+                    n.fields.iter().map(|(k, f)| (k.as_ref(), f)).collect();
+                let entries: Vec<Value> = sorted
+                    .into_iter()
+                    .map(|(name, f)| json!([name, self.visit_field(f, generics)]))
+                    .collect();
+                json!(["named", entries])
+            }
+        }
+    }
+
+    fn visit_field(&mut self, field: &Field, generics: &HashMap<String, usize>) -> Value {
+        let ty = field
+            .ty
+            .as_ref()
+            .map(|dt| self.visit(dt, generics))
+            .unwrap_or_else(|| json!("skipped"));
+        json!([field.optional, canonical_attributes(&field.attributes), ty])
+    }
+}
+
+fn canonical_attributes(attrs: &Attributes) -> Value {
+    let rspc_keys: Vec<String> = attrs
+        .iter()
+        .filter(|(k, _)| k.starts_with("rspc:"))
+        .map(|(k, _)| k.to_owned())
+        .collect();
+    if rspc_keys.is_empty() {
+        return if attrs.is_empty() {
+            json!([])
+        } else {
+            json!(format!("{attrs:?}"))
+        };
+    }
+    let mut cleaned = attrs.clone();
+    for key in rspc_keys {
+        cleaned.remove(&key);
+    }
+    if cleaned.is_empty() {
+        json!([])
+    } else {
+        json!(format!("{cleaned:?}"))
+    }
+}
+
+struct Sha256Hasher(Sha256);
+
+impl Hasher for Sha256Hasher {
+    fn write(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+    fn finish(&self) -> u64 {
+        0
     }
 }

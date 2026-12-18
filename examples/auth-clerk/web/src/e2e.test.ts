@@ -6,6 +6,7 @@ import {
   withContext,
 } from "@rspc/client";
 import { createTanstackQueryUtils } from "@rspc/tanstack-query";
+import { freshness } from "@rspc/tanstack-query/freshness";
 import { MutationObserver, QueryClient, QueryObserver } from "@tanstack/react-query";
 import { describe, expect, it, vi } from "vitest";
 
@@ -65,7 +66,9 @@ describe("E2E: Clerk RS256 JWKS + ContextHeader + TanStack Query", () => {
     expect(await client.public.health.query()).toBe("ok");
 
     // 2. Optional auth: anonymous (`null`) vs signed-in Alice cached separately.
-    const anonymous = createTanstackQueryUtils(withContext(client, { clerkAuth: null }));
+    const anonymous = createTanstackQueryUtils(withContext(client, { clerkAuth: null }), {
+      freshness: freshness(),
+    });
     const anonFeed = await queryClient.fetchQuery(anonymous.feed.list.queryOptions());
     expect(anonFeed).toEqual({
       viewer_id: null,

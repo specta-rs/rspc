@@ -1,5 +1,7 @@
 import { createClient, httpTransport } from "@rspc/client";
-import { attachChangeFeed, createTanstackQueryUtils } from "@rspc/tanstack-query";
+import { changeFeed } from "@rspc/client/sse";
+import { createTanstackQueryUtils } from "@rspc/tanstack-query";
+import { attachChangeFeed, freshness } from "@rspc/tanstack-query/freshness";
 import {
   InfiniteQueryObserver,
   MutationObserver,
@@ -38,6 +40,7 @@ it("runs end-to-end freshness: enum tags, 1-RTT infinite SFM, ETag zero-rerender
     transport: httpTransport({
       url,
       headers: { "x-tenant": "acme" },
+      changeFeed: changeFeed(),
       fetch: async (target, init) => {
         requestsA.push(`${init?.method} ${target}`);
         return fetch(target, init);
@@ -49,18 +52,23 @@ it("runs end-to-end freshness: enum tags, 1-RTT infinite SFM, ETag zero-rerender
     transport: httpTransport({
       url,
       headers: { "x-tenant": "acme" },
+      changeFeed: changeFeed(),
     }),
   });
 
   const utilsA = createTanstackQueryUtils(clientA, {
-    singleFlight: {
-      maxCandidates: 8,
-      maxReads: 8,
-      maxInfinitePages: 5,
-      timeoutMs: 400,
-    },
+    freshness: freshness({
+      singleFlight: {
+        maxCandidates: 8,
+        maxReads: 8,
+        maxInfinitePages: 5,
+        timeoutMs: 400,
+      },
+    }),
   });
-  const utilsB = createTanstackQueryUtils(clientB, { singleFlight: true });
+  const utilsB = createTanstackQueryUtils(clientB, {
+    freshness: freshness({ singleFlight: true }),
+  });
 
   const cacheA = new QueryClient({
     defaultOptions: { queries: { staleTime: Infinity } },
@@ -98,9 +106,7 @@ it("runs end-to-end freshness: enum tags, 1-RTT infinite SFM, ETag zero-rerender
     const countOpts = utilsA.todos.count.queryOptions();
     const noticeOpts = utilsA.todos.notice.queryOptions();
     const openListOpts = utilsA.todos.list.infiniteQueryOptions({
-      input: (cursor: number | null) => ({ done: false, cursor, limit: 2 }),
-      initialPageParam: null as number | null,
-      getNextPageParam: (page) => page.next_cursor,
+      input: { done: false, limit: 2 },
     });
 
     await cacheA.fetchQuery(todo3Opts);

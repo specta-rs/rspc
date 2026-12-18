@@ -26,7 +26,11 @@ impl Types {
         let types = resolve_serde_types(self.types.clone(), |visit| {
             visit_signature_types(&mut procedures, visit)
         })?;
-        Ok(Self { types, procedures })
+        Ok(Self {
+            types,
+            procedures,
+            freshness_enabled: self.freshness_enabled,
+        })
     }
 }
 

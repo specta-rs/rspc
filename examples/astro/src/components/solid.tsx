@@ -1,6 +1,7 @@
 /** @jsxImportSource @solidjs/web */
 
 import { createClient, httpTransport } from "@rspc/client";
+import { subscriptions } from "@rspc/client/sse";
 import { createTanstackQueryUtils, type inferOutput } from "@rspc/tanstack-query";
 import { createSubscription } from "@rspc/tanstack-query/solid";
 import {
@@ -21,7 +22,10 @@ const queryClient = new QueryClient({
 });
 
 const client = createClient<Procedures>({
-  transport: httpTransport({ url: "http://localhost:4000/rspc" }),
+  transport: httpTransport({
+    url: "http://localhost:4000/rspc",
+    subscriptions: subscriptions(),
+  }),
 });
 
 const utils = createTanstackQueryUtils(client);

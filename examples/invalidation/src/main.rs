@@ -6,7 +6,7 @@ use axum::{
     response::IntoResponse,
     routing::get,
 };
-use rspc::{Deps, Freshness, Router, Tag, freshness::InMemoryChangeLog, mutation, query};
+use rspc::{Deps, Freshness, Router, Tag, cursor, freshness::InMemoryChangeLog, mutation, query};
 use rspc_axum::{ChangeCursor, ChangeFeed, Endpoint, SingleFlight};
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -135,15 +135,7 @@ async fn main() {
     let todos_router = Router::<Ctx>::new()
         .single_flight(true)
         .query("get", get_todo)
-        .procedure(
-            "list",
-            query(list).next_page(|input: &ListInput, page: &TodoPage| {
-                page.next_cursor.map(|cursor| ListInput {
-                    cursor: Some(cursor),
-                    ..input.clone()
-                })
-            }),
-        )
+        .procedure("list", query(list).cursor(cursor!(cursor => next_cursor)))
         .procedure("count", query(count).reads([AppTag::Todos(TodoTag::All)]))
         .procedure("notice", query(get_notice).reads([AppTag::Notice]))
         .mutation("complete", complete)

@@ -229,4 +229,36 @@ describe("freshness architecture & protocol invariants", () => {
       `PROTOCOL.md rules without any test reference: ${uncovered.join(", ")}`,
     ).toEqual([]);
   });
+
+  it("keeps @rspc/client unary and @rspc/tanstack-query plain/react/solid entries free of SSE/freshness imports", () => {
+    const check = (dir: string, files: string[], forbidden: RegExp, msg: string) => {
+      const hits = files.filter((f) =>
+        forbidden.test(stripComments(readFileSync(join(dir, f), "utf8"))),
+      );
+      expect(hits, `${msg}: ${hits.join(", ")}`).toEqual([]);
+    };
+    check(
+      resolve(REPO_ROOT, "packages/client/src"),
+      [
+        "index.ts",
+        "http.ts",
+        "http-kit.ts",
+        "revision.ts",
+        "codec.ts",
+        "error.ts",
+        "bindings.ts",
+        "manifest.ts",
+        "stream.ts",
+        "types.ts",
+      ],
+      /from\s+["']eventsource-parser["']|from\s+["']\.\/sse["']/,
+      "Unary client files must never import SSE",
+    );
+    check(
+      HERE,
+      ["index.ts", "engine.ts", "keys.ts", "subscription.ts", "react.ts", "solid.ts"],
+      /from\s+["']\.\/(invalidation|freshness-machine|freshness)["']|from\s+["']@rspc\/client\/sse["']/,
+      "Plain/React/Solid entrypoints must never statically import freshness or SSE",
+    );
+  });
 });

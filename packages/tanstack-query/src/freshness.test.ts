@@ -8,6 +8,7 @@ import {
   RspcFrameworkError,
   RspcTransportError,
 } from "@rspc/client";
+import { changeFeed } from "@rspc/client/sse";
 import {
   dehydrate,
   hydrate,
@@ -17,6 +18,7 @@ import {
 } from "@tanstack/query-core";
 import { describe, expect, it } from "vitest";
 
+import { attachChangeFeed } from "./freshness";
 import {
   changeEv,
   freshOk,
@@ -26,7 +28,7 @@ import {
   setupFreshness,
   tick,
 } from "./freshness.test-helpers";
-import { attachChangeFeed, type createTanstackQueryUtils } from "./index";
+import type { createTanstackQueryUtils } from "./index";
 
 type TestProcedures = {
   todos: {
@@ -908,6 +910,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
 
     const transport = httpTransport({
       url: "http://example.test/rpc",
+      changeFeed: changeFeed(),
       fetch: async (url, init) => {
         if (url.includes("/_changes")) {
           feedAttempt++;

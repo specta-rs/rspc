@@ -45,6 +45,14 @@ export function subscriptionIterator(
 
   function open() {
     signal?.addEventListener("abort", cancel, { once: true });
+    if (!transport.subscription) {
+      finish({
+        error: new RspcTransportError(
+          'This transport does not support subscriptions. Configure `subscriptions: subscriptions()` from "@rspc/client/sse".',
+        ),
+      });
+      return;
+    }
     try {
       sub = transport.subscription(path, input, {
         ...opts,

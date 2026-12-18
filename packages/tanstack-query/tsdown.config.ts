@@ -1,7 +1,7 @@
 import { defineConfig } from "tsdown";
 
 export default defineConfig({
-  entry: ["src/index.ts", "src/react.ts", "src/solid.ts"],
+  entry: ["src/index.ts", "src/freshness.ts", "src/react.ts", "src/solid.ts"],
   format: ["esm"],
   // Runs in browsers, Node, Deno, etc.
   platform: "neutral",

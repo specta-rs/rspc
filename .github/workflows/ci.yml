@@ -125,7 +125,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile --filter @rspc/client... --filter @rspc/tauri... --filter @rspc/tanstack-query... --filter @rspc/examples-invalidation... --filter @rspc/examples-cursor-recovery... --filter @rspc/examples-dependent-reads...
+        run: pnpm install --frozen-lockfile --filter . --filter @rspc/client... --filter @rspc/tauri... --filter @rspc/tanstack-query... --filter @rspc/examples-invalidation... --filter @rspc/examples-cursor-recovery... --filter @rspc/examples-dependent-reads...
 
       - name: Build & typecheck TypeScript packages
         run: |
@@ -135,6 +135,9 @@ jobs:
           pnpm --filter @rspc/tauri typecheck
           pnpm --filter @rspc/tanstack-query build
           pnpm --filter @rspc/tanstack-query typecheck
+
+      - name: Check bundle budgets and tree-shaking isolation
+        run: node scripts/bundle-size.mjs
 
       - name: Unit tests
         run: |

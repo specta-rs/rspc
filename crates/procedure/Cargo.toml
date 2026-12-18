@@ -26,7 +26,7 @@ erased-serde = { workspace = true, default-features = false, features = [
     "std",
 ] }
 pin-project-lite = { workspace = true, default-features = false }
-sha2 = "0.11"
+sha2 = { workspace = true }
 
 [dev-dependencies]
 futures-util = { workspace = true }

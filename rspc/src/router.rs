@@ -478,11 +478,13 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
         let mut types = SpectaTypes::default();
         let mut procedure_types = BTreeMap::new();
         let mut procedures = Vec::with_capacity(self.procedures.len());
-        for (mut key, p) in self.procedures {
+        let mut router_freshness_enabled = freshness_runtime.is_some();
+        for (mut key, mut p) in self.procedures {
             let full_key = get_flattened_name(&key);
             let canonical_path: Vec<String> = key.iter().map(ToString::to_string).collect();
             let freshness_enabled = p.kind != ProcedureKind::Subscription
                 && (freshness_runtime.is_some() || p.freshness.is_configured());
+            router_freshness_enabled |= freshness_enabled;
             let effective_invalidates = p.invalidates || p.freshness.has_writes();
             let mut policy = p.policy;
             if !(p.kind == ProcedureKind::Query
@@ -497,6 +499,41 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
                 .filter_map(|f| f(&mut types))
                 .collect();
             let (input, output, error) = (p.signature)(&mut types);
+            if let Some(conflict_loc) = p.freshness.pagination_conflict {
+                let first_loc = p
+                    .freshness
+                    .cursor
+                    .as_ref()
+                    .map(|(_, loc)| *loc)
+                    .or(p.freshness.next_page_location)
+                    .unwrap_or(p.location);
+                self.errors.push(RouterBuildError::ConflictingPagination {
+                    path: key.clone(),
+                    original: first_loc,
+                    duplicate: conflict_loc,
+                });
+                continue;
+            }
+            let resolved_cursor = match p.freshness.cursor.take() {
+                Some((pending, loc)) => {
+                    match crate::cursor::resolve_cursor(&pending, &input, &output, &types) {
+                        Ok(resolved) => {
+                            p.freshness.cursor_stepper =
+                                Some(crate::cursor::build_json_cursor_stepper(&resolved));
+                            Some(resolved)
+                        }
+                        Err(reason) => {
+                            self.errors.push(RouterBuildError::InvalidCursor {
+                                path: key.clone(),
+                                reason,
+                                location: loc,
+                            });
+                            continue;
+                        }
+                    }
+                }
+                None => None,
+            };
             let wire_reads =
                 encode_static_tags(&p.freshness.static_reads, freshness_runtime.as_ref());
             let paginated = p.freshness.cursor_stepper.is_some();
@@ -515,6 +552,7 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
                     .collect(),
                 freshness_reads: wire_reads.clone(),
                 paginated,
+                cursor: resolved_cursor,
                 max_age_ms,
                 kind: p.kind,
                 location: p.location,
@@ -580,10 +618,15 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
             });
         }
 
+        if !self.errors.is_empty() {
+            return Err(self.errors);
+        }
+
         Ok(RouterPlan {
             types: Types {
                 types,
                 procedures: procedure_types,
+                freshness_enabled: router_freshness_enabled,
             },
             targets,
             setup: self.setup,
@@ -877,6 +920,18 @@ pub enum RouterBuildError {
         path: Vec<Cow<'static, str>>,
         location: Location<'static>,
     },
+    /// A declarative `.paginated(...)` cursor failed directional Serde shape validation.
+    InvalidCursor {
+        path: Vec<Cow<'static, str>>,
+        reason: String,
+        location: Location<'static>,
+    },
+    /// A query declared pagination more than once (e.g. combining `.paginated(...)` and `.next_page(...)`).
+    ConflictingPagination {
+        path: Vec<Cow<'static, str>>,
+        original: Location<'static>,
+        duplicate: Location<'static>,
+    },
 }
 
 impl RouterBuildError {
@@ -888,7 +943,9 @@ impl RouterBuildError {
             | Self::DuplicateProcedureKey { path, .. }
             | Self::InvalidProcedureKey { path, .. }
             | Self::InvalidContextHeader { path, .. }
-            | Self::NestedFreshness { path, .. } => path,
+            | Self::NestedFreshness { path, .. }
+            | Self::InvalidCursor { path, .. }
+            | Self::ConflictingPagination { path, .. } => path,
         };
         path.insert(0, prefix);
         self
@@ -953,6 +1010,24 @@ impl fmt::Debug for RouterBuildError {
             Self::NestedFreshness { path, location } => writeln!(
                 f,
                 "Router::freshness at {location} (path {path:?}) must be configured on the root router rather than a nested, merged, or .with()-wrapped child router"
+            ),
+            Self::InvalidCursor {
+                path,
+                reason,
+                location,
+            } => writeln!(
+                f,
+                "Invalid pagination cursor on '{}' at {location}: {reason}",
+                path.join(".")
+            ),
+            Self::ConflictingPagination {
+                path,
+                original,
+                duplicate,
+            } => writeln!(
+                f,
+                "Conflicting pagination declarations on '{}' (first at {original}, duplicate at {duplicate}). Use either .paginated(...) or .next_page(...), not both.",
+                path.join(".")
             ),
         }
     }

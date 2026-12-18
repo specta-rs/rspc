@@ -1,6 +1,20 @@
-import type { Procedure } from "@rspc/client";
+import {
+  type ChangeFeedEvent,
+  extractContextIds,
+  type Procedure,
+  type Procedures,
+  type RspcError,
+} from "@rspc/client";
+import { hashKey, type QueryClient } from "@tanstack/query-core";
 import { createEffect, createMemo, createSignal, untrack } from "solid-js";
 
+import {
+  type ChangeFeedHandle,
+  type ChangeFeedSnapshot,
+  type ChangeFeedState,
+  IDLE_CHANGE_FEED_SNAPSHOT,
+  readFeedUtils,
+} from "./engine";
 import {
   IDLE_STATE,
   runSubscription,
@@ -12,9 +26,105 @@ import {
   type TaggedSubscriptionState,
   UTILS_CLIENT,
 } from "./subscription";
-import type { ProcedureTypes, SubscribeArgs, SubscriptionProcedureUtils } from "./types";
+import type {
+  ProcedureTypes,
+  SubscribeArgs,
+  SubscriptionProcedureUtils,
+  TanstackQueryUtils,
+} from "./types";
 
+export type { ChangeFeedSnapshot, ChangeFeedState, ChangeFeedStatus } from "./engine";
 export type { SubscriptionState, SubscriptionStatus } from "./subscription";
+
+export interface CreateChangeFeedOptions {
+  /** Target TanStack `QueryClient` (for example from `useQueryClient()`). */
+  queryClient: QueryClient;
+  /** Set `false` to disconnect and stay `"idle"` (e.g. while signed out). Defaults to `true`. */
+  enabled?: boolean | undefined;
+  /** Optional observer invoked for every received feed event (`ready`, `change`, `resync`). */
+  onEvent?: ((event: ChangeFeedEvent) => void) | undefined;
+  /** Optional observer invoked on connection errors. */
+  onError?: ((error: RspcError<unknown, unknown>) => void) | undefined;
+}
+
+/** Subscribe to the scoped live SSE freshness change feed for the owning Solid 2 scope. */
+export function createChangeFeed<P extends Procedures, B = unknown>(
+  utils: TanstackQueryUtils<P, B> | (() => TanstackQueryUtils<P, B>),
+  options: () => CreateChangeFeedOptions,
+): ChangeFeedState {
+  const resolved = createMemo(() => {
+    const u =
+      typeof utils === "function" && !(utils as unknown as Record<symbol, unknown>)[UTILS_CLIENT]
+        ? utils()
+        : utils;
+    return readFeedUtils(u, "createChangeFeed", UTILS_CLIENT);
+  });
+  const resolvedOpts = createMemo(() => options());
+  const resolvedQc = createMemo(() => resolvedOpts().queryClient);
+  const resolvedRoot = createMemo(() => resolved().root);
+  const resolvedKey = createMemo(() => {
+    const { runtime, baseKey } = resolved();
+    return resolvedOpts().enabled === false
+      ? null
+      : hashKey([baseKey, extractContextIds(runtime.boundContext()) ?? null]);
+  });
+
+  // Validate synchronously at setup time so missing freshness engines fail immediately.
+  untrack(resolvedRoot);
+
+  const [snapshot, setSnapshot] = createSignal<ChangeFeedSnapshot>(IDLE_CHANGE_FEED_SNAPSHOT);
+  let activeHandle: ChangeFeedHandle | undefined;
+
+  createEffect(
+    () => ({ queryClient: resolvedQc(), root: resolvedRoot(), key: resolvedKey() }),
+    ({ queryClient, key }) => {
+      if (key === null) {
+        activeHandle = undefined;
+        setSnapshot(IDLE_CHANGE_FEED_SNAPSHOT);
+        return;
+      }
+      const { runtime, engine, baseKey } = untrack(resolved);
+      const handle = engine.acquireChangeFeed(
+        queryClient,
+        runtime,
+        baseKey,
+        {
+          onEvent: (ev) => untrack(resolvedOpts).onEvent?.(ev),
+          onError: (err) => untrack(resolvedOpts).onError?.(err),
+        },
+        true,
+        () => untrack(resolved).runtime,
+      );
+      activeHandle = handle;
+      setSnapshot(handle.getSnapshot());
+      const stop = handle.subscribe(() => setSnapshot(handle.getSnapshot()));
+      return () => {
+        stop();
+        if (activeHandle === handle) activeHandle = undefined;
+        handle.unsubscribe();
+      };
+    },
+  );
+
+  return {
+    get status() {
+      return snapshot().status;
+    },
+    get scope() {
+      return snapshot().scope;
+    },
+    get error() {
+      return snapshot().error;
+    },
+    get failureCount() {
+      return snapshot().failureCount;
+    },
+    get resyncCount() {
+      return snapshot().resyncCount;
+    },
+    reconnect: () => activeHandle?.reconnect(),
+  };
+}
 
 /**
  * Subscribe to a subscription procedure for the lifetime of the owning scope.

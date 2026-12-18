@@ -17,6 +17,8 @@ import type {
   ChangeFeedOptions,
   ContextBindings,
   ContextField,
+  CursorDescriptor,
+  CursorEntry,
   FreshnessMetadata,
   FreshQueryOptions,
   HasProcedureContext,
@@ -33,7 +35,9 @@ import type {
   QueryResult,
   RefreshedEntry,
   RefreshRequest,
+  RequiredTransport,
   RouterContextKeys,
+  RuntimeFeatures,
   SingleFlight,
   SingleFlightOptions,
   SubscriptionIterator,
@@ -52,11 +56,11 @@ export {
 export * from "./context";
 export * from "./download";
 export * from "./error";
-export * from "./freshness";
 export * from "./http";
 export type { OperationDescriptor, OperationManifest } from "./manifest";
 export type { WriteFailure, WriteOutcome } from "./outcome";
 export { decodeEnvelope, mutationResult, queryResult, reportCallbackError } from "./protocol";
+export { type ParsedRevision, parseRevision, tagsHit } from "./revision";
 export * from "./types";
 export * from "./upload";
 
@@ -192,8 +196,11 @@ export type ClientOptions<
 > = { codecs?: C } & (C extends undefined ? unknown : { codecs: C }) &
   (
     | {
-        transport: Transport;
+        transport: RequiredTransport<P>;
         manifest: OperationManifest<P>;
+        contractHash?: never;
+        features?: never;
+        cursors?: never;
         procedureContext?: never;
         contextHeaders?: never;
         singleFlight?: never;
@@ -201,8 +208,14 @@ export type ClientOptions<
       }
     | ({
         manifest?: never;
+        /** Generated structural contract digest (`contractHash` / `rpc.contractHash`). */
+        contractHash?: string | undefined;
+        /** Generated router-level runtime feature flags (`rpc.features`). */
+        features?: RuntimeFeatures | undefined;
+        /** Generated declarative pagination cursor descriptors (`rpc.cursors`). */
+        cursors?: readonly CursorEntry[] | undefined;
         procedureContext?: ProcedureContext;
-        transport: Transport;
+        transport: RequiredTransport<P>;
         /** Generated server eligibility metadata. Automatic refreshes require adapter opt-in. */
         singleFlight?: SingleFlight;
         /** Generated static freshness contract (`rpc.freshness`). */
@@ -292,7 +305,17 @@ export interface ClientRuntime {
   /** Look up generated metadata by exact path and kind when the client has a manifest. */
   operation?: (path: readonly string[], kind: ProcedureKind) => OperationDescriptor;
   readonly root: object;
+  /** Generated structural contract digest, if supplied via `...rpc` or `manifest`. */
+  readonly contractHash: string | undefined;
+  /** Generated router-level runtime feature flags, if supplied via `...rpc` or `manifest`. */
+  readonly features: RuntimeFeatures | undefined;
+  /** Look up a generated declarative pagination cursor descriptor by path segments. */
+  cursorOf(path: readonly string[]): CursorDescriptor | undefined;
   bind(bindings: Bindings): object;
+  /** Context header providers bound onto this client view via `withContext`. */
+  boundContext: ContextResolver["bound"];
+  /** Declared context header key -> HTTP header name map. */
+  readonly contextHeaders: Readonly<Record<string, string>> | undefined;
   resolveContext: ContextResolver["resolve"];
   /** Reads take encoded input so a cache adapter can reuse the value it hashed. */
   encodeInput(path: readonly string[], input: unknown): unknown;
@@ -302,7 +325,7 @@ export interface ClientRuntime {
     input: unknown,
     opts?: FreshQueryOptions,
   ): Promise<QueryResult>;
-  subscription: Transport["subscription"];
+  subscription: NonNullable<Transport["subscription"]>;
   iterate(
     path: readonly string[],
     input: unknown,
@@ -335,7 +358,18 @@ export function createClient<
   const forward = <T extends CallOptions>(opts?: T) =>
     contextHeaders !== undefined ? { ...opts, contextHeaders } : opts;
   const compiled = options.manifest && compileManifest(options.manifest);
-  const { contextHeaders, singleFlight, procedureContext, freshness } = compiled ?? options;
+  const {
+    contractHash,
+    features,
+    cursors,
+    contextHeaders,
+    singleFlight,
+    procedureContext,
+    freshness,
+  } = compiled ?? options;
+  const cursorMap = cursors?.length
+    ? new Map<string, CursorDescriptor>(cursors.map(([path, desc]) => [JSON.stringify(path), desc]))
+    : undefined;
   const writes: ClientRuntime["writes"] = new WeakMap();
   const root = view(contextResolver(procedureContext, contextHeaders));
   return root;
@@ -347,7 +381,12 @@ export function createClient<
       get root() {
         return root;
       },
+      contractHash,
+      features,
+      cursorOf: (path) => cursorMap?.get(JSON.stringify(path)),
       bind: (bindings) => view(context.bind(bindings)),
+      boundContext: () => context.bound(),
+      contextHeaders,
       resolveContext: (...args) => context.resolve(...args),
       encodeInput(path, input) {
         const codec = codecAt(codecs, path)?.input;
@@ -433,7 +472,31 @@ export function createClient<
           refreshed,
         };
       },
-      ...(transport.changeFeed ? { changeFeed: transport.changeFeed.bind(transport) } : {}),
+      ...(transport.changeFeed
+        ? {
+            changeFeed(feedOpts) {
+              const bound = context.bound();
+              const hasBound = Object.keys(bound).length > 0;
+              const rawCtx = feedOpts?.context;
+              const mergedContext =
+                typeof rawCtx === "function"
+                  ? () => {
+                      const extra = rawCtx();
+                      return hasBound || extra ? { ...bound, ...extra } : undefined;
+                    }
+                  : hasBound || rawCtx
+                    ? { ...bound, ...rawCtx }
+                    : undefined;
+              return transport.changeFeed!({
+                ...feedOpts,
+                ...(mergedContext ? { context: mergedContext } : {}),
+                ...(contextHeaders !== undefined
+                  ? { contextHeaders: feedOpts?.contextHeaders ?? contextHeaders }
+                  : {}),
+              });
+            },
+          }
+        : {}),
       singleFlight,
       freshness,
       writes,

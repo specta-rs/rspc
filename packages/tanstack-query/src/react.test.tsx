@@ -14,8 +14,9 @@ import {
 import { renderToString } from "react-dom/server";
 import { describe, expect, expectTypeOf, it } from "vitest";
 
+import { freshness } from "./freshness";
 import { createTanstackQueryUtils } from "./index";
-import { createRspcContext, type RspcContext } from "./react";
+import { createRspcContext, type RspcContext, useChangeFeed } from "./react";
 
 type AppError = { code: "NotFound" } | { code: "Unauthorized" };
 type User = { id: number; name: string };
@@ -236,6 +237,34 @@ describe("@rspc/tanstack-query/react", () => {
 
     expect(existsSync(resolve(distDir, "react.cjs"))).toBe(false);
     expect(existsSync(resolve(distDir, "index.cjs"))).toBe(false);
+  });
+
+  it("renders useChangeFeed safely on the server with idle status and zero network calls", () => {
+    let fetched = 0;
+    const client = createClient<PrimaryProcedures>({
+      transport: httpTransport({
+        url: "http://test/rspc",
+        fetch: async () => {
+          fetched++;
+          return new Response(JSON.stringify({ type: "ok", data: { id: 1, name: "ssr" } }));
+        },
+      }),
+    });
+    const utils = createTanstackQueryUtils(client, { freshness: freshness() });
+    const qc = new QueryClient();
+
+    function StatusBadge() {
+      const feed = useChangeFeed(utils);
+      return <span>{`feed:${feed.status}:${feed.failureCount}`}</span>;
+    }
+
+    const html = renderToString(
+      <QueryClientProvider client={qc}>
+        <StatusBadge />
+      </QueryClientProvider>,
+    );
+    expect(html).toContain("feed:idle:0");
+    expect(fetched).toBe(0);
   });
 });
 

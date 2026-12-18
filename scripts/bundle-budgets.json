@@ -1,0 +1,13 @@
+{
+  "client/unary": { "maxGzipBytes": 8800 },
+  "client/subscriptions": { "maxGzipBytes": 12000 },
+  "client/change-feed": { "maxGzipBytes": 12200 },
+  "client/full": { "maxGzipBytes": 13200 },
+  "tq/plain-only": { "maxGzipBytes": 5600 },
+  "tq/plain": { "maxGzipBytes": 13800 },
+  "tq/plain+react": { "maxGzipBytes": 14800 },
+  "tq/plain+solid": { "maxGzipBytes": 14800 },
+  "tq/freshness+react": { "maxGzipBytes": 29200 },
+  "tq/freshness+solid": { "maxGzipBytes": 28800 },
+  "tauri/client": { "maxGzipBytes": 7600 }
+}

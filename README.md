@@ -180,13 +180,17 @@ HTTP response, enable `.single_flight(true)` on the Rust router and opt in
 on the adapter. The generated `rpc` metadata alone leaves this off.
 
 ```ts
+import { freshness } from "@rspc/tanstack-query/freshness";
+
 import { rpc, type Procedures } from "./bindings";
 
 const client = createClient<Procedures>({ transport: httpTransport({ url: "/rspc" }), ...rpc });
-const api = createTanstackQueryUtils(client, { singleFlight: { maxReads: 6 } });
+const api = createTanstackQueryUtils(client, {
+  freshness: freshness({ singleFlight: { maxReads: 6 } }),
+});
 ```
 
-Use `singleFlight: true` to accept server defaults. In Axum, configure
+Use `freshness({ singleFlight: true })` to accept server defaults. In Axum, configure
 `Endpoint::single_flight` with `rspc_axum::SingleFlight`. Clients can send
 fewer inputs with `maxCandidates`, request fewer matching reads with
 `maxReads` or shorten the read deadline with `timeoutMs`. Remaining matches

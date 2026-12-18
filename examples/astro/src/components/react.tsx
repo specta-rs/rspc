@@ -1,4 +1,5 @@
 import { createClient, httpTransport } from "@rspc/client";
+import { subscriptions } from "@rspc/client/sse";
 import { createTanstackQueryUtils } from "@rspc/tanstack-query";
 import { useSubscription } from "@rspc/tanstack-query/react";
 import { QueryClient, QueryClientProvider, useMutation, useQuery } from "@tanstack/react-query";
@@ -11,6 +12,7 @@ const queryClient = new QueryClient();
 
 const transport = httpTransport({
   url: "http://localhost:4000/rspc",
+  subscriptions: subscriptions(),
   // Include cookies for cross-origin requests:
   //   credentials: "include",
 });

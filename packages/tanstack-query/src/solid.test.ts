@@ -1,4 +1,5 @@
 import {
+  type ChangeFeedEvent,
   type ContextHeaderValue,
   contextHeader,
   createClient,
@@ -6,12 +7,15 @@ import {
   httpTransport,
   withContext,
 } from "@rspc/client";
-import { skipToken } from "@tanstack/query-core";
+import { subscriptions } from "@rspc/client/sse";
+import { QueryClient, skipToken } from "@tanstack/query-core";
 import { createRoot, createSignal } from "solid-js";
 import { describe, expect, it } from "vitest";
 
+import { freshness } from "./freshness";
+import { createLiveFeedHarness } from "./freshness.test-helpers";
 import { createTanstackQueryUtils } from "./index";
-import { createSubscription } from "./solid";
+import { createChangeFeed, createSubscription } from "./solid";
 
 type Procedures = {
   ticks: {
@@ -56,7 +60,11 @@ function setup(offline = false) {
   };
   const utils = createTanstackQueryUtils(
     createClient<Procedures>({
-      transport: httpTransport({ url: "http://test/rspc", fetch }),
+      transport: httpTransport({
+        url: "http://test/rspc",
+        fetch,
+        subscriptions: subscriptions(),
+      }),
     }),
   );
   return { utils, requests, aborted };
@@ -200,6 +208,7 @@ it("tracks a bound procedure accessor by root and ID, reading the latest provide
     procedureContext: [[["ticks"], [["auth", true]]]],
     transport: httpTransport({
       url: "/rpc",
+      subscriptions: subscriptions(),
       fetch: async (_, init) => {
         requests.push(new Headers(init?.headers).get("authorization")!);
         return new Response(
@@ -240,4 +249,100 @@ it("tracks a bound procedure accessor by root and ID, reading the latest provide
   } finally {
     dispose();
   }
+});
+
+describe("createChangeFeed", () => {
+  it("tracks reactive status, shares connections, handles token rotation, identity switch, enabled toggle, and disposal", async () => {
+    const { client: root, streams } = createLiveFeedHarness();
+    const queryClient = new QueryClient();
+    const makeUtils = (id: string, token: string) =>
+      createTanstackQueryUtils(
+        withContext(root, { auth: contextHeader("auth", { id, value: () => token }) }),
+        { freshness: freshness() },
+      );
+
+    const [api, setApi] = createSignal({ utils: makeUtils("alice", "tok-1") });
+    const [enabled, setEnabled] = createSignal(true);
+    const [label, setLabel] = createSignal("L1");
+    const events: string[] = [];
+
+    const { feed, dispose } = createRoot((disposeRoot) => {
+      const primary = createChangeFeed(
+        () => api().utils,
+        () => {
+          const tag = label();
+          return {
+            queryClient,
+            enabled: enabled(),
+            onEvent: (ev: ChangeFeedEvent) => events.push(`${tag}:${ev.type}`),
+          };
+        },
+      );
+      createChangeFeed(
+        () => api().utils,
+        () => ({ queryClient, enabled: enabled() }),
+      );
+      return { feed: primary, dispose: disposeRoot };
+    });
+
+    try {
+      await waitFor(() => streams.length === 1);
+      expect([feed.status, streams[0]?.auth]).toEqual(["connecting", "tok-1"]);
+
+      streams[0].send('event: ready\nid: e1:0\ndata: {"scope":"alice","rev":"e1:0"}\n\n');
+      await waitFor(() => feed.status === "live");
+      expect(feed.scope).toBe("alice");
+
+      streams[0].send('event: resync\nid: e1:2\ndata: {"scope":"alice","rev":"e1:2"}\n\n');
+      await waitFor(() => feed.resyncCount === 1 && feed.status === "live");
+
+      setLabel("L2");
+      setApi({ utils: makeUtils("alice", "tok-2") });
+      await new Promise((r) => setTimeout(r, 15));
+      expect(streams).toHaveLength(1);
+      streams[0].send(
+        'event: change\nid: e1:3\ndata: {"scope":"alice","from":"e1:2","rev":"e1:3","tags":["Count"],"evict":[]}\n\n',
+      );
+      await waitFor(() => events.includes("L2:change"));
+
+      feed.reconnect();
+      await waitFor(() => streams.length === 2);
+      expect(streams[1]?.auth).toBe("tok-2");
+
+      setApi({ utils: makeUtils("bob", "tok-b") });
+      await waitFor(() => streams.length === 3);
+      expect(streams[1]?.aborted).toBe(true);
+      expect(streams[2]?.auth).toBe("tok-b");
+      expect(streams[2]?.url).not.toContain("after=e1");
+
+      setEnabled(false);
+      await waitFor(() => feed.status === "idle");
+      expect(streams[2]?.aborted).toBe(true);
+    } finally {
+      dispose();
+      await new Promise((r) => setTimeout(r, 5));
+      queryClient.clear();
+    }
+  });
+
+  it("throws when called on plain utils without freshness()", () => {
+    const plain = createTanstackQueryUtils(
+      createClient<{ ping: { kind: "query"; input: null; output: string; error: never } }>({
+        transport: httpTransport({
+          url: "http://test/rpc",
+          fetch: async () => new Response(JSON.stringify({ type: "ok", data: "ok" })),
+        }),
+      }),
+    );
+    const queryClient = new QueryClient();
+    expect(() =>
+      createRoot((dispose) => {
+        try {
+          createChangeFeed(plain, () => ({ queryClient }));
+        } finally {
+          dispose();
+        }
+      }),
+    ).toThrow(/createChangeFeed requires a freshness engine/);
+  });
 });

@@ -5,3 +5,9 @@ export type Procedures = {
 	counter: { kind: "query", input: null, output: [string, number], error: string },
 	increment: { kind: "mutation", input: null, output: null, error: string },
 }
+
+export const contractHash = "v1-15c817639a21b4c95bf08f85" as const;
+
+export const rpc = {
+	contractHash,
+} as const;

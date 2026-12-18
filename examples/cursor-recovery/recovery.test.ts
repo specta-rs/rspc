@@ -5,6 +5,7 @@ import {
   httpTransport,
   RspcTransportError,
 } from "@rspc/client";
+import { subscriptions } from "@rspc/client/sse";
 import { expect, it } from "vitest";
 
 import { setupRustServer } from "../../packages/client/test/rust-server";
@@ -16,7 +17,7 @@ const server = setupRustServer({ packageName: "example-cursor-recovery" });
 function client(fetch?: FetchLike) {
   return createClient<Procedures>({
     contextHeaders,
-    transport: httpTransport({ url: server.url, fetch }),
+    transport: httpTransport({ url: server.url, fetch, subscriptions: subscriptions() }),
   });
 }
 

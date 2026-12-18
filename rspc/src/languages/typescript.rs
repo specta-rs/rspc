@@ -155,8 +155,15 @@ impl Typescript {
 
     /// Like [Self::export_manifest_to], returning the generated file as a string.
     pub fn export_manifest(&self, manifest: &OperationManifest) -> Result<String, ExportError> {
-        self.build_exporter(self.procedures(&manifest.0), Some(manifest.runtime()))
-            .export(manifest.specta_types(), self.format(Resolved))
+        let contract_hash = manifest.contract_hash();
+        let freshness_enabled = manifest.freshness_enabled();
+        self.build_exporter(
+            self.procedures(&manifest.0),
+            contract_hash,
+            freshness_enabled,
+            Some(manifest.runtime()),
+        )
+        .export(manifest.specta_types(), self.format(Resolved))
     }
 
     pub fn export_with_format(
@@ -164,8 +171,15 @@ impl Typescript {
         types: &Types,
         format: impl Format,
     ) -> Result<String, ExportError> {
-        self.build_exporter(self.procedures(types), None)
-            .export(&types.types, self.format(format))
+        let contract_hash = crate::manifest::contract_hash_of(types);
+        let freshness_enabled = types.freshness_enabled;
+        self.build_exporter(
+            self.procedures(types),
+            contract_hash,
+            freshness_enabled,
+            None,
+        )
+        .export(&types.types, self.format(format))
     }
 
     fn format<F: Format>(&self, inner: F) -> CustomFormatWithBigInt<F> {
@@ -191,9 +205,12 @@ impl Typescript {
         manifest: Option<serde_json::Value>,
     ) -> Result<(), ExportError> {
         let format = self.format(format);
+        let contract_hash = crate::manifest::contract_hash_of(types);
+        let freshness_enabled = types.freshness_enabled;
         let procedures = self.procedures(types);
         if !self.generate_source_maps {
-            let exporter = self.build_exporter(procedures, manifest);
+            let exporter =
+                self.build_exporter(procedures, contract_hash, freshness_enabled, manifest);
             return exporter.export_to(path, &types.types, format);
         }
 
@@ -230,7 +247,8 @@ impl Typescript {
         let d_ts_out_clone = d_ts_out.clone();
 
         let exporter = self.inner.clone().framework_runtime(move |mut fw| {
-            let metadata = RuntimeMetadata::collect(&procedures);
+            let metadata =
+                RuntimeMetadata::collect(&procedures, contract_hash.clone(), freshness_enabled);
             let mut out = render_types_block(&mut fw)?;
             out += &format!("export type {{ Procedures }} from './{stem}_t';");
             metadata.render(
@@ -293,10 +311,13 @@ impl Typescript {
     fn build_exporter(
         &self,
         procedures: ProcedureTree,
+        contract_hash: String,
+        freshness_enabled: bool,
         manifest: Option<serde_json::Value>,
     ) -> Exporter {
         self.inner.clone().framework_runtime(move |mut fw| {
-            let metadata = RuntimeMetadata::collect(&procedures);
+            let metadata =
+                RuntimeMetadata::collect(&procedures, contract_hash.clone(), freshness_enabled);
             let mut out = String::new();
             if !metadata.headers.is_empty() {
                 out += "import type { ContextHeaderValue } from \"@rspc/client\";\n\n";
@@ -453,17 +474,24 @@ struct RenderedProcedure<'a> {
 
 #[derive(Default)]
 struct RuntimeMetadata<'a> {
+    contract_hash: String,
+    freshness_enabled: bool,
     headers: BTreeMap<&'static str, &'static str>,
     context: Vec<(Vec<&'a str>, Vec<(&'static str, bool)>)>,
     queries: Vec<Vec<&'a str>>,
     mutations: Vec<Vec<&'a str>>,
     non_invalidating: Vec<Vec<&'a str>>,
     freshness_queries: Vec<serde_json::Value>,
+    cursors: Vec<(Vec<&'a str>, serde_json::Value)>,
 }
 
 impl<'a> RuntimeMetadata<'a> {
-    fn collect(tree: &'a ProcedureTree) -> Self {
-        let mut metadata = Self::default();
+    fn collect(tree: &'a ProcedureTree, contract_hash: String, freshness_enabled: bool) -> Self {
+        let mut metadata = Self {
+            contract_hash,
+            freshness_enabled,
+            ..Self::default()
+        };
         visit_procedures(tree, &mut Vec::new(), &mut |path, ty| {
             metadata
                 .headers
@@ -487,20 +515,23 @@ impl<'a> RuntimeMetadata<'a> {
                 ProcedureKind::Query if ty.single_flight => metadata.queries.push(path.to_vec()),
                 _ => {}
             }
-            if ty.kind == ProcedureKind::Query
-                && (!ty.freshness_reads.is_empty() || ty.paginated || ty.max_age_ms.is_some())
-            {
-                let mut entry = json!({
-                    "path": path,
-                    "reads": ty.freshness_reads,
-                });
-                if ty.paginated {
-                    entry["paginated"] = json!(true);
+            if ty.kind == ProcedureKind::Query {
+                if let Some(cursor) = &ty.cursor {
+                    metadata.cursors.push((path.to_vec(), cursor.to_json()));
                 }
-                if let Some(ms) = ty.max_age_ms {
-                    entry["maxAgeMs"] = json!(ms);
+                if !ty.freshness_reads.is_empty() || ty.paginated || ty.max_age_ms.is_some() {
+                    let mut entry = json!({
+                        "path": path,
+                        "reads": ty.freshness_reads,
+                    });
+                    if ty.paginated {
+                        entry["paginated"] = json!(true);
+                    }
+                    if let Some(ms) = ty.max_age_ms {
+                        entry["maxAgeMs"] = json!(ms);
+                    }
+                    metadata.freshness_queries.push(entry);
                 }
-                metadata.freshness_queries.push(entry);
             }
         });
         metadata
@@ -511,6 +542,10 @@ impl<'a> RuntimeMetadata<'a> {
     }
 
     fn render(&self, out: &mut String, manifest: Option<&serde_json::Value>, procedures: &str) {
+        let quoted_hash = serde_json::to_string(&self.contract_hash)
+            .unwrap_or_else(|_| format!("\"{}\"", self.contract_hash));
+        *out += &format!("\n\nexport const contractHash = {quoted_hash} as const;");
+
         if let Some(manifest) = manifest {
             *out += &format!(
                 "\n\nexport const manifest: import(\"@rspc/client\").OperationManifest<{procedures}> = {manifest};"
@@ -530,10 +565,11 @@ impl<'a> RuntimeMetadata<'a> {
         }
         let has_sfm = !self.queries.is_empty() || !self.mutations.is_empty();
         let has_freshness = self.has_freshness();
-        if self.headers.is_empty() && !has_sfm && !has_freshness {
-            return;
-        }
         *out += "\n\nexport const rpc = {\n";
+        *out += "\tcontractHash,\n";
+        if self.freshness_enabled {
+            *out += "\tfeatures: { freshness: true },\n";
+        }
         if !self.headers.is_empty() {
             *out += &format!(
                 "\tcontextHeaders,\n\tprocedureContext: {},\n",
@@ -559,6 +595,9 @@ impl<'a> RuntimeMetadata<'a> {
                 "\tfreshness: {{ queries: {} }},\n",
                 json!(self.freshness_queries),
             );
+        }
+        if !self.cursors.is_empty() {
+            *out += &format!("\tcursors: {},\n", json!(self.cursors));
         }
         *out += "} as const;";
     }
@@ -646,6 +685,42 @@ fn generate_bindings(
                     if !middleware_errors.is_empty() {
                         *out += ", middlewareError: ";
                         *out += &middleware_errors.join(" | ");
+                    }
+
+                    if let Some(cursor) = &procedure_type.cursor {
+                        *out += ", cursor: { field: ";
+                        *out += &serde_json::to_string(&cursor.field)
+                            .unwrap_or_else(|_| format!("\"{}\"", cursor.field));
+                        *out += ", next: [";
+                        for (idx, seg) in cursor.next.iter().enumerate() {
+                            if idx > 0 {
+                                *out += ", ";
+                            }
+                            *out += &serde_json::to_string(seg)
+                                .unwrap_or_else(|_| format!("\"{seg}\""));
+                        }
+                        *out += "]";
+                        if let Some(prev) = &cursor.previous {
+                            *out += ", previous: [";
+                            for (idx, seg) in prev.iter().enumerate() {
+                                if idx > 0 {
+                                    *out += ", ";
+                                }
+                                *out += &serde_json::to_string(seg)
+                                    .unwrap_or_else(|_| format!("\"{seg}\""));
+                            }
+                            *out += "]";
+                        }
+                        *out += ", initial: ";
+                        *out += &serde_json::to_string(cursor.initial.as_str())
+                            .unwrap_or_else(|_| format!("\"{}\"", cursor.initial.as_str()));
+                        *out += ", nextOptional: ";
+                        *out += if cursor.next_optional {
+                            "true"
+                        } else {
+                            "false"
+                        };
+                        *out += " }";
                     }
 
                     *out += " }";
