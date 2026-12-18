@@ -19,3 +19,9 @@ export type Procedures = {
 	projectName: string,
 }, error: string },
 }
+
+export const contractHash = "v1-636deb40a316e7ea5348db68" as const;
+
+export const rpc = {
+	contractHash,
+} as const;

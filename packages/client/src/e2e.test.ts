@@ -19,6 +19,7 @@ import {
   RspcMiddlewareError,
   u64,
 } from "./index";
+import { subscriptions } from "./sse";
 
 const server = setupE2eServer();
 
@@ -63,7 +64,7 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
 
   it("delivers mutation hints once and discards queued hints on failure", async () => {
     const client = createClient<E2eProcedures>({
-      transport: httpTransport({ url: server.url }),
+      transport: httpTransport({ url: server.url, subscriptions: subscriptions() }),
     });
     const create = (name: string) => client.users.create.execute({ name }, {});
     const result = await create("Ada");
@@ -79,7 +80,7 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
   it("distinguishes HTTP admission from middleware with the same status", async () => {
     const client = createClient<ContextE2eProcedures>({
       contextHeaders: e2eContextHeaders,
-      transport: httpTransport({ url: server.url }),
+      transport: httpTransport({ url: server.url, subscriptions: subscriptions() }),
     });
     const update = (value: string) =>
       client.ctx.update.outcome(
@@ -109,6 +110,7 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
       transport: httpTransport({
         url: server.url,
         headers: async () => ({ Authorization: "Bearer secret-jwt" }),
+        subscriptions: subscriptions(),
       }),
     });
 
@@ -130,7 +132,7 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
 
   it("surfaces domain errors (422), 404 NotFound, 400 BadInput, and 500 Internal without leaks", async () => {
     const client = createClient<E2eProcedures>({
-      transport: httpTransport({ url: server.url }),
+      transport: httpTransport({ url: server.url, subscriptions: subscriptions() }),
     });
 
     // 422 domain error
@@ -190,7 +192,7 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
 
   it("rejects immediately without hanging when a unary query hits a subscription endpoint (B2 / CLIENT-03)", async () => {
     const client = createClient<E2eProcedures>({
-      transport: httpTransport({ url: server.url }),
+      transport: httpTransport({ url: server.url, subscriptions: subscriptions() }),
     });
 
     const beforeDrops = await client.events.droppedCount.query();
@@ -209,7 +211,7 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
 
   it("streams SSE subscriptions over GET and POST, handles terminal errors/panics, and drops idle stream on unsubscribe", async () => {
     const client = createClient<E2eProcedures>({
-      transport: httpTransport({ url: server.url }),
+      transport: httpTransport({ url: server.url, subscriptions: subscriptions() }),
     });
 
     // GET subscription
@@ -303,6 +305,7 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
         url: server.url,
         // Verify static headers matching contextHeaders are stripped before sending!
         headers: { Authorization: "Bearer SMUGGLED_SHOULD_BE_STRIPPED" },
+        subscriptions: subscriptions(),
       }),
     });
 

@@ -1,15 +1,18 @@
 import type {
   CallOptions,
   ContextField,
+  CursorDescriptor,
   inferProcedureMiddlewareError,
   Procedure,
   Procedures,
   RspcError,
-  SingleFlightOptions,
   SubscriptionOptions,
   Unsubscribable,
+  WireCodec,
 } from "@rspc/client";
 import type {
+  GetNextPageParamFunction,
+  GetPreviousPageParamFunction,
   InfiniteData,
   InfiniteQueryObserverOptions,
   InitialDataFunction,
@@ -24,6 +27,7 @@ import type {
   SkipToken,
 } from "@tanstack/query-core";
 
+import type { FreshnessEngine } from "./engine";
 import type {
   RspcInfiniteQueryKey,
   RspcMutationKey,
@@ -36,6 +40,14 @@ import type {
 import type { Reconnect } from "./subscription";
 
 type IsAny<T> = 0 extends 1 & T ? true : false;
+
+export type JsonValue =
+  | string
+  | number
+  | boolean
+  | null
+  | readonly JsonValue[]
+  | { readonly [key: string]: JsonValue | undefined };
 
 /** Per-call rspc options forwarded to `@rspc/client` (signal and context are supplied directly). */
 export type RspcCallOptions = Omit<CallOptions, "signal" | "context" | "contextHeaders">;
@@ -230,6 +242,129 @@ export type RspcSkipTokenInfiniteQueryOptionsResult<
   QueryFunction<Out, Key, Page> | SkipToken
 >;
 
+// ---- Declarative pagination cursor type inference ----
+
+type AtPath<T, Path extends readonly string[]> = Path extends readonly [
+  infer Head extends string,
+  ...infer Tail extends readonly string[],
+]
+  ? Head extends keyof NonNullable<T>
+    ? Tail extends readonly []
+      ? NonNullable<T>[Head]
+      : AtPath<NonNullable<T>[Head], Tail>
+    : never
+  : never;
+
+type CursorOf<P extends Procedure> = P extends { cursor: infer C extends CursorDescriptor }
+  ? C
+  : never;
+
+type HasCursor<P extends Procedure> = [CursorOf<P>] extends [never] ? false : true;
+
+type CursorField<P extends Procedure> = CursorOf<P>["field"] & keyof P["input"];
+
+type CursorDecodedVal<P extends Procedure> = NonNullable<AtPath<P["output"], CursorOf<P>["next"]>>;
+
+type IsJsonCursor<P extends Procedure> = [CursorDecodedVal<P>] extends [JsonValue] ? true : false;
+
+type CursorInitialMode<P extends Procedure> = CursorOf<P>["initial"];
+
+type CursorFilters<P extends Procedure> = Omit<P["input"], CursorField<P>> & {
+  [K in CursorField<P>]?: never;
+};
+
+type RequiredKeys<T> = {
+  [K in keyof T]-?: Omit<T, K> extends T ? never : K;
+}[keyof T];
+
+type CursorFilterInput<P extends Procedure> = [
+  RequiredKeys<Omit<P["input"], CursorField<P>>>,
+] extends [never]
+  ? { input?: CursorFilters<P> | undefined }
+  : { input: CursorFilters<P> };
+
+type CursorInitialParamField<P extends Procedure, Page> =
+  CursorInitialMode<P> extends "required"
+    ? { initialPageParam: Exclude<Page, null> }
+    : { initialPageParam?: Page | undefined };
+
+type AutoPageParam<P extends Procedure, Page> =
+  CursorInitialMode<P> extends "required" ? Exclude<Page, null> : Page;
+
+type AutoInfiniteBase<P extends Procedure, B, Page, Data> = Omit<
+  InfiniteBase<
+    P["output"],
+    P["error"],
+    Data,
+    AutoPageParam<P, Page>,
+    InfiniteKey<P, AutoPageParam<P, Page>>,
+    ProcMiddlewareError<P>
+  >,
+  "initialPageParam" | "getNextPageParam" | "getPreviousPageParam"
+> &
+  RspcOptionExtension &
+  CursorFilterInput<P> &
+  ContextField<P, B> &
+  CursorInitialParamField<P, Page> & {
+    getNextPageParam?: GetNextPageParamFunction<AutoPageParam<P, Page>, P["output"]> | undefined;
+    getPreviousPageParam?:
+      | GetPreviousPageParamFunction<AutoPageParam<P, Page>, P["output"]>
+      | undefined;
+    pagerKey?: string | undefined;
+  };
+
+type AutoJsonInfiniteOpts<P extends Procedure, B, Data> = AutoInfiniteBase<
+  P,
+  B,
+  CursorDecodedVal<P> | null,
+  Data
+> & { cursor?: never };
+
+type AutoCodecInfiniteOpts<P extends Procedure, B, Wire extends JsonValue, Data> = AutoInfiniteBase<
+  P,
+  B,
+  Wire | null,
+  Data
+> & {
+  /** Encode/decode non-JSON cursors (e.g. `u64` for `bigint`) so TanStack `pageParams` stay JSON-safe. */
+  cursor: WireCodec<CursorDecodedVal<P>, Wire>;
+};
+
+type CanOmitAutoArgs<P extends Procedure, B> =
+  ContextField<P, B> extends { context: unknown }
+    ? false
+    : CursorInitialMode<P> extends "required"
+      ? false
+      : [RequiredKeys<Omit<P["input"], CursorField<P>>>] extends [never]
+        ? true
+        : false;
+
+type AutoJsonArgs<P extends Procedure, B, Data> =
+  CanOmitAutoArgs<P, B> extends true
+    ? [opts?: AutoJsonInfiniteOpts<P, B, Data>]
+    : [opts: AutoJsonInfiniteOpts<P, B, Data>];
+
+type AutoJsonKeyOpts<P extends Procedure, B> = CursorFilterInput<P> &
+  ContextField<P, B> &
+  CursorInitialParamField<P, CursorDecodedVal<P> | null> & {
+    pagerKey?: string | undefined;
+    cursor?: never;
+  };
+
+type AutoCodecKeyOpts<P extends Procedure, B, Wire extends JsonValue> = CursorFilterInput<P> &
+  ContextField<P, B> &
+  CursorInitialParamField<P, Wire | null> & {
+    pagerKey?: string | undefined;
+    cursor: WireCodec<CursorDecodedVal<P>, Wire>;
+  };
+
+type AutoJsonKeyArgs<P extends Procedure, B> =
+  CanOmitAutoArgs<P, B> extends true
+    ? [opts?: AutoJsonKeyOpts<P, B>]
+    : [opts: AutoJsonKeyOpts<P, B>];
+
+// ---- End declarative pagination helpers ----
+
 type MutationBase<Out, Err, Vars, Ctx, M> = OmitKeyof<
   MutationObserverOptions<Out, RspcError<Err, M>, Vars, Ctx>,
   "mutationKey" | "mutationFn"
@@ -294,6 +429,95 @@ type PageResult<P extends Procedure, Page, Data, Skip = never> = QueryResult<
   QueryFunction<P["output"], InfiniteKey<P, Page>, Page> | Skip
 >;
 
+type AutoJsonPage<P extends Procedure> = AutoPageParam<P, CursorDecodedVal<P> | null>;
+
+type AutoInfiniteFilterOpts<P extends Procedure, B> = {
+  input?: Omit<P["input"], CursorField<P>> | undefined;
+} & Partial<ContextField<P, B>> &
+  OmitKeyof<QueryFilters, "queryKey">;
+
+type DeclarativeInfiniteMethods<P extends Procedure, B> =
+  HasCursor<P> extends true
+    ? IsJsonCursor<P> extends true
+      ? {
+          /** Partial filter matching infinite queries for this procedure (cursor field omitted). */
+          infiniteQueryFilter(opts?: AutoInfiniteFilterOpts<P, B>): QueryFilters;
+          /** Exact key matching declarative `infiniteQueryOptions()`. */
+          infiniteQueryKey(...args: AutoJsonKeyArgs<P, B>): InfiniteKey<P, AutoJsonPage<P>>;
+          /** Exact key with a custom cursor codec. */
+          infiniteQueryKey<Wire extends JsonValue>(
+            opts: AutoCodecKeyOpts<P, B, Wire>,
+          ): InfiniteKey<P, AutoPageParam<P, Wire | null>>;
+          /** Declarative infinite query options (cursor, `initialPageParam`, and `getNextPageParam` inferred). */
+          infiniteQueryOptions<Data = InfiniteData<P["output"], AutoJsonPage<P>>>(
+            opts: Defined<
+              AutoJsonInfiniteOpts<P, B, Data>,
+              InfiniteData<P["output"], AutoJsonPage<P>>
+            >,
+          ): Defined<
+            PageResult<P, AutoJsonPage<P>, Data>,
+            InfiniteData<P["output"], AutoJsonPage<P>>
+          >;
+          infiniteQueryOptions<Data = InfiniteData<P["output"], AutoJsonPage<P>>>(
+            ...args: AutoJsonArgs<P, B, Data>
+          ): PageResult<P, AutoJsonPage<P>, Data>;
+          infiniteQueryOptions<Data = InfiniteData<P["output"], AutoJsonPage<P>>>(
+            opts: AutoJsonInfiniteOpts<P, B, Data> | SkipToken,
+          ): PageResult<P, AutoJsonPage<P>, Data, SkipToken>;
+          infiniteQueryOptions<
+            Wire extends JsonValue,
+            Data = InfiniteData<P["output"], AutoPageParam<P, Wire | null>>,
+          >(
+            opts: Defined<
+              AutoCodecInfiniteOpts<P, B, Wire, Data>,
+              InfiniteData<P["output"], AutoPageParam<P, Wire | null>>
+            >,
+          ): Defined<
+            PageResult<P, AutoPageParam<P, Wire | null>, Data>,
+            InfiniteData<P["output"], AutoPageParam<P, Wire | null>>
+          >;
+          infiniteQueryOptions<
+            Wire extends JsonValue,
+            Data = InfiniteData<P["output"], AutoPageParam<P, Wire | null>>,
+          >(
+            opts: AutoCodecInfiniteOpts<P, B, Wire, Data>,
+          ): PageResult<P, AutoPageParam<P, Wire | null>, Data>;
+        }
+      : {
+          /** Partial filter matching infinite queries for this procedure (cursor field omitted). */
+          infiniteQueryFilter(opts?: AutoInfiniteFilterOpts<P, B>): QueryFilters;
+          /** Exact key with a required cursor codec for non-JSON cursors (e.g. `bigint` via `u64`). */
+          infiniteQueryKey<Wire extends JsonValue>(
+            opts: AutoCodecKeyOpts<P, B, Wire>,
+          ): InfiniteKey<P, AutoPageParam<P, Wire | null>>;
+          /** Declarative infinite query options with a required cursor codec (e.g. `u64`). */
+          infiniteQueryOptions<
+            Wire extends JsonValue,
+            Data = InfiniteData<P["output"], AutoPageParam<P, Wire | null>>,
+          >(
+            opts: Defined<
+              AutoCodecInfiniteOpts<P, B, Wire, Data>,
+              InfiniteData<P["output"], AutoPageParam<P, Wire | null>>
+            >,
+          ): Defined<
+            PageResult<P, AutoPageParam<P, Wire | null>, Data>,
+            InfiniteData<P["output"], AutoPageParam<P, Wire | null>>
+          >;
+          infiniteQueryOptions<
+            Wire extends JsonValue,
+            Data = InfiniteData<P["output"], AutoPageParam<P, Wire | null>>,
+          >(
+            opts: AutoCodecInfiniteOpts<P, B, Wire, Data>,
+          ): PageResult<P, AutoPageParam<P, Wire | null>, Data>;
+          infiniteQueryOptions<
+            Wire extends JsonValue,
+            Data = InfiniteData<P["output"], AutoPageParam<P, Wire | null>>,
+          >(
+            opts: AutoCodecInfiniteOpts<P, B, Wire, Data> | SkipToken,
+          ): PageResult<P, AutoPageParam<P, Wire | null>, Data, SkipToken>;
+        }
+    : unknown;
+
 interface QueryUtils<P extends Procedure, B = unknown>
   extends NamespaceUtils, ProcedureTypesBrand<P> {
   /** Tagged keys use only context IDs, never the wire value. */
@@ -302,6 +526,8 @@ interface QueryUtils<P extends Procedure, B = unknown>
   queryFilter(
     ...args: KeyArgs<P, B, OmitKeyof<QueryFilters, "queryKey">>
   ): QueryFilters<ProcedureKey<P>>;
+  /** Partial filter matching infinite queries for this procedure across pagers. */
+  infiniteQueryFilter(...args: KeyArgs<P, B, OmitKeyof<QueryFilters, "queryKey">>): QueryFilters;
   /** Exact key, with the same page builder and initial parameter as the options. */
   infiniteQueryKey<Page>(opts: ContextField<P, B> & Pager<P["input"], Page>): InfiniteKey<P, Page>;
   /** Partial key for matching across pagers. */
@@ -333,7 +559,8 @@ interface QueryUtils<P extends Procedure, B = unknown>
   ): PageResult<P, Page, Data, SkipToken>;
 }
 
-export type QueryProcedureUtils<P extends Procedure, B = unknown> = QueryUtils<P, B>;
+export type QueryProcedureUtils<P extends Procedure, B = unknown> = QueryUtils<P, B> &
+  DeclarativeInfiniteMethods<P, B>;
 
 interface MutationUtils<P extends Procedure, B = unknown> extends ProcedureTypesBrand<P> {
   /** Path prefix key for this procedure. */
@@ -536,8 +763,14 @@ export type SubscribeArgs<P extends Procedure, B = unknown> = CallArgs<
 >;
 
 export interface CreateTanstackQueryUtilsOptions {
-  /** Opt into automatic refreshes for eligible queries. maxReads limits matches per write. */
-  singleFlight?: boolean | SingleFlightOptions | undefined;
+  /**
+   * Inject the causal freshness & single-flight engine created by `freshness()` from
+   * `@rspc/tanstack-query/freshness`.
+   *
+   * Required when your generated bindings declare freshness or single-flight metadata;
+   * pass `false` to explicitly opt into conservative plain-tier invalidation instead.
+   */
+  freshness?: FreshnessEngine | false | undefined;
   /**
    * Leading key segments prepended to every generated key.
    * Defaults to `["rspc"]` so root `pathFilter()` only matches rspc queries

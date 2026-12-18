@@ -7,10 +7,12 @@ import {
   type Procedures,
   type QueryResult,
   type RefreshedEntry,
+  type SingleFlightOptions,
   type Transport,
 } from "@rspc/client";
 import { type DefaultOptions, type QueryCache, QueryClient } from "@tanstack/query-core";
 
+import { freshness } from "./freshness";
 import {
   MAX_GAP_RANGES,
   MAX_SCOPE_RING,
@@ -94,7 +96,9 @@ export function setupFreshness<P extends Procedures>(
   transport: Transport,
   opts?: {
     client?: Omit<ClientOptions<P>, "transport">;
-    utils?: Parameters<typeof createTanstackQueryUtils>[1];
+    utils?: Parameters<typeof createTanstackQueryUtils>[1] & {
+      singleFlight?: boolean | SingleFlightOptions;
+    };
     queries?: DefaultOptions["queries"];
     queryCache?: QueryCache;
   },
@@ -103,7 +107,14 @@ export function setupFreshness<P extends Procedures>(
     transport,
     ...opts?.client,
   } as ClientOptions<P>);
-  const utils = createTanstackQueryUtils(client, opts?.utils);
+  const { singleFlight, freshness: customFreshness, ...restUtils } = opts?.utils ?? {};
+  const utils = createTanstackQueryUtils(client, {
+    ...restUtils,
+    freshness:
+      customFreshness !== undefined
+        ? customFreshness
+        : freshness(singleFlight !== undefined ? { singleFlight } : undefined),
+  });
   const qc = new QueryClient({
     ...(opts?.queryCache ? { queryCache: opts.queryCache } : {}),
     defaultOptions: {

@@ -20,11 +20,14 @@ export type Procedures = {
 	watch: { kind: "subscription", input: Watch, output: Counter, error: ResumeError, context: { auth: ContextHeaderValue<"auth"> } },
 }
 
+export const contractHash = "v1-1d6d3729c872a60ea5da1231" as const;
+
 export const contextHeaders = {
 	auth: "authorization",
 } as const;
 
 export const rpc = {
+	contractHash,
 	contextHeaders,
 	procedureContext: [[["increment"],[["auth",true]]],[["snapshot"],[["auth",true]]],[["watch"],[["auth",true]]]],
 } as const;

@@ -41,6 +41,8 @@ pub struct ProcedureInfo {
     pub freshness_reads: Vec<String>,
     /// Whether this query declares a server-side cursor stepper for 1-RTT infinite SFM.
     pub paginated: bool,
+    /// Declarative pagination cursor contract resolved against directional Serde wire shapes.
+    pub cursor: Option<crate::ResolvedCursor>,
     /// Optional static max-age in milliseconds for time-dependent queries.
     pub max_age_ms: Option<u64>,
     /// Rust source location where the procedure builder was constructed (`#[track_caller]`).
@@ -52,6 +54,7 @@ pub struct ProcedureInfo {
 pub struct Types {
     pub(crate) types: SpectaTypes,
     pub(crate) procedures: BTreeMap<Cow<'static, str>, TypesOrType>,
+    pub(crate) freshness_enabled: bool,
 }
 
 impl fmt::Debug for Types {
@@ -68,6 +71,11 @@ impl Types {
         &self.types
     }
 
+    /// Whether the compiled router enables server-side freshness metadata or change tracking.
+    pub fn freshness_enabled(&self) -> bool {
+        self.freshness_enabled
+    }
+
     /// Return introspection metadata for every procedure in lexicographic path segment order.
     pub fn procedures(&self) -> Vec<ProcedureInfo> {
         let mut out = Vec::new();
@@ -80,6 +88,7 @@ impl Types {
                 invalidates_all: ty.invalidates_all.clone(),
                 freshness_reads: ty.freshness_reads.clone(),
                 paginated: ty.paginated,
+                cursor: ty.cursor.clone(),
                 max_age_ms: ty.max_age_ms,
                 kind: ty.kind,
                 input: ty.input.clone(),

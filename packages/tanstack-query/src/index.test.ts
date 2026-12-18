@@ -12,6 +12,7 @@ import {
   u64,
   withContext,
 } from "@rspc/client";
+import { subscriptions } from "@rspc/client/sse";
 import {
   dehydrate,
   hydrate,
@@ -35,6 +36,7 @@ import { useMutation as useVueMutation, QueryClient as VueQueryClient } from "@t
 import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { effectScope, nextTick, shallowRef } from "vue";
 
+import { freshness } from "./freshness";
 import { type CreateTanstackQueryUtilsOptions, createTanstackQueryUtils } from "./index";
 
 type AppError = { code: "NotFound"; detail: { id: number } } | { code: "EmptyName" };
@@ -70,7 +72,7 @@ type TestProcedures = {
 
 function testClient(fetch: FetchLike, url = "http://test/rspc") {
   return createClient<TestProcedures>({
-    transport: httpTransport({ url, fetch }),
+    transport: httpTransport({ url, fetch, subscriptions: subscriptions() }),
   });
 }
 
@@ -800,7 +802,7 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
         stream: AuthProcedure<"subscription", { ids: number[] }, number>;
       }>({
         contextHeaders: testContextHeaders,
-        transport: httpTransport({ url: "/rpc", fetch }),
+        transport: httpTransport({ url: "/rpc", fetch, subscriptions: subscriptions() }),
       }),
     ).stream;
     const input = { ids: [1] };
@@ -844,7 +846,7 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
     const api = createTanstackQueryUtils(
       createClient<ContextTestProcedures>({
         contextHeaders: testContextHeaders,
-        transport: httpTransport({ url: "/rpc", fetch }),
+        transport: httpTransport({ url: "/rpc", fetch, subscriptions: subscriptions() }),
       }),
     );
     const cache = freshCache();
@@ -989,7 +991,7 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
 
     const client = createClient<ContextTestProcedures>({
       contextHeaders: testContextHeaders,
-      transport: httpTransport({ url: "/rspc", fetch: mockFetch }),
+      transport: httpTransport({ url: "/rspc", fetch: mockFetch, subscriptions: subscriptions() }),
     });
     const rspc = createTanstackQueryUtils(client);
     const queryClient = new QueryClient();
@@ -1286,6 +1288,7 @@ describe("server-directed invalidation", () => {
       contextHeaders: testContextHeaders,
       transport: httpTransport({
         url: "/rspc",
+        subscriptions: subscriptions(),
         fetch: reply("saved", [
           { path: ["publicInfo"] },
           { path: ["ctx", "feed"] },
@@ -1340,7 +1343,7 @@ describe("single-flight cache reconciliation", () => {
     });
 
   function setup(
-    options: CreateTanstackQueryUtilsOptions = { singleFlight: true },
+    options: CreateTanstackQueryUtilsOptions = { freshness: freshness({ singleFlight: true }) },
     metadata = true,
   ) {
     const writes: {
@@ -1352,6 +1355,7 @@ describe("single-flight cache reconciliation", () => {
       ...(metadata ? { singleFlight } : {}),
       transport: httpTransport({
         url: "/rpc",
+        subscriptions: subscriptions(),
         fetch: async (_, init) => {
           if (init?.method === "GET")
             return jsonResponse({ type: "ok", data: `refetch-${++reads}` });
@@ -1391,7 +1395,10 @@ describe("single-flight cache reconciliation", () => {
       [false, true, false],
       [true, { maxReads: 1 }, true],
     ] as const) {
-      const { writes, cache, key, stop, write } = setup({ singleFlight: policy }, metadata);
+      const { writes, cache, key, stop, write } = setup(
+        { freshness: freshness({ singleFlight: policy }) },
+        metadata,
+      );
       try {
         const pending = write();
         await vi.waitFor(() => expect(writes).toHaveLength(1), { interval: 1 });
@@ -1461,6 +1468,7 @@ describe("single-flight cache reconciliation", () => {
       },
       transport: httpTransport({
         url: "/rpc",
+        subscriptions: subscriptions(),
         fetch: async (_, init) => {
           bodies.push(JSON.parse(String(init?.body)));
           return jsonResponse({ type: "ok", data: true });
@@ -1468,7 +1476,7 @@ describe("single-flight cache reconciliation", () => {
       }),
     });
     const api = createTanstackQueryUtils(client, {
-      singleFlight: { maxCandidates: 2, maxReads: 1, timeoutMs: 40 },
+      freshness: freshness({ singleFlight: { maxCandidates: 2, maxReads: 1, timeoutMs: 40 } }),
     });
     const cache = freshCache();
     const stops = [1, 2, 3].map((id) => {
@@ -1552,6 +1560,7 @@ describe("single-flight cache reconciliation", () => {
       },
       transport: httpTransport({
         url: "/rpc",
+        subscriptions: subscriptions(),
         fetch: async (url, init) => {
           if (url.endsWith("/ctx.ping")) {
             posted.resolve(JSON.parse(String(init?.body)));
@@ -1571,7 +1580,9 @@ describe("single-flight cache reconciliation", () => {
         },
       }),
     });
-    const api = createTanstackQueryUtils(client, { singleFlight: true }).ctx;
+    const api = createTanstackQueryUtils(client, {
+      freshness: freshness({ singleFlight: true }),
+    }).ctx;
     const auth = contextHeader("auth", { id: "alice", value: () => "first" });
     const context = { auth };
     const input = { cursor: "original" };
@@ -1633,6 +1644,7 @@ describe("single-flight cache reconciliation", () => {
     const offers: unknown[] = [];
     const transport = httpTransport({
       url: "/rpc",
+      subscriptions: subscriptions(),
       fetch: async (_, init) => {
         if (init?.method === "POST") offers.push(JSON.parse(String(init.body)).refresh);
         return jsonResponse({ type: "ok", data: "ok" });
@@ -1651,7 +1663,9 @@ describe("single-flight cache reconciliation", () => {
         },
       });
     const client = make();
-    const api = createTanstackQueryUtils(client, { singleFlight: true });
+    const api = createTanstackQueryUtils(client, {
+      freshness: freshness({ singleFlight: true }),
+    });
     const cache = freshCache();
     const makeAuth = () => contextHeader("auth", { id: "same", value: () => "token" });
     const auth = makeAuth();
@@ -1665,7 +1679,7 @@ describe("single-flight cache reconciliation", () => {
       new MutationObserver(
         cache,
         createTanstackQueryUtils(client, {
-          singleFlight: !disabled,
+          freshness: freshness({ singleFlight: !disabled }),
         }).ctx.ping.mutationOptions(),
       ).mutate({ context: { auth: provider } });
     const stop = await mount(api.ctx.feed.queryOptions(feed));
@@ -1680,7 +1694,7 @@ describe("single-flight cache reconciliation", () => {
         rspc: { headers: { "x-role": "other" } },
       }),
       createTanstackQueryUtils(make(), {
-        singleFlight: true,
+        freshness: freshness({ singleFlight: true }),
       }).ctx.feed.queryOptions(feed),
     ]) {
       const unmount = await mount(options);
@@ -1738,6 +1752,7 @@ it("keeps the final server value after shuffled commits, replies and delayed ref
     singleFlight: { queries: [["version"]], mutations: [["users", "create"]] },
     transport: httpTransport({
       url: "/rpc",
+      subscriptions: subscriptions(),
       fetch: async (_, init) => {
         await jitter();
         if (init?.method === "GET") {
@@ -1759,7 +1774,9 @@ it("keeps the final server value after shuffled commits, replies and delayed ref
       },
     }),
   });
-  const api = createTanstackQueryUtils(client, { singleFlight: true });
+  const api = createTanstackQueryUtils(client, {
+    freshness: freshness({ singleFlight: true }),
+  });
   const cache = freshCache();
   const options = api.version.queryOptions();
   await cache.fetchQuery(options);
@@ -1792,6 +1809,7 @@ it("applies a partial family response to the original entry only, then awaits th
     },
     transport: httpTransport({
       url: "/rpc",
+      subscriptions: subscriptions(),
       fetch: async (target, init) => {
         if (init?.method === "POST")
           return new Promise<Response>((resolve) => {
@@ -1803,7 +1821,9 @@ it("applies a partial family response to the original entry only, then awaits th
       },
     }),
   });
-  const api = createTanstackQueryUtils(client, { singleFlight: true });
+  const api = createTanstackQueryUtils(client, {
+    freshness: freshness({ singleFlight: true }),
+  });
   const cache = freshCache();
   const mount = (id: number) => {
     const q = api.users.get.queryOptions({
@@ -2147,7 +2167,7 @@ describe("infinite query fetchNextPage invalidation", () => {
 });
 
 describe("bound context", () => {
-  function root(fetch: FetchLike) {
+  function root(fetch: FetchLike, withSingleFlight = false) {
     const auth = [["auth", true]] as const;
     return createClient<ContextTestProcedures>({
       contextHeaders: testContextHeaders,
@@ -2161,11 +2181,15 @@ describe("bound context", () => {
         [["ctx", "update"], auth],
         [["ctx", "ping"], auth],
       ],
-      singleFlight: {
-        queries: [["ctx", "feed"]],
-        mutations: [["ctx", "ping"]],
-      },
-      transport: httpTransport({ url: "/rpc", fetch }),
+      ...(withSingleFlight
+        ? {
+            singleFlight: {
+              queries: [["ctx", "feed"]],
+              mutations: [["ctx", "ping"]],
+            },
+          }
+        : {}),
+      transport: httpTransport({ url: "/rpc", fetch, subscriptions: subscriptions() }),
     });
   }
 
@@ -2298,10 +2322,10 @@ describe("bound context", () => {
       return new Promise<Response>((resolve) =>
         writes.push({ ...JSON.parse(String(init.body)), resolve }),
       );
-    });
+    }, true);
     const auth = contextHeader("auth", "alice");
     const cache = freshCache();
-    const policy = { singleFlight: true };
+    const policy = { freshness: freshness({ singleFlight: true }) };
     const api = createTanstackQueryUtils(withContext(client, { auth }), policy);
     const input = { cursor: null };
     const query = api.ctx.feed.queryOptions({ input });
@@ -2424,6 +2448,7 @@ it("shares encoded inputs across keys, dispatch and offers and hydrates checked 
       singleFlight: { queries: [["get"]], mutations: [["write"]] },
       transport: httpTransport({
         url: "http://test/rpc",
+        subscriptions: subscriptions(),
         async fetch(url, init) {
           if (!init?.body) {
             reads.push(JSON.parse(new URL(url).searchParams.get("input")!));
@@ -2440,7 +2465,7 @@ it("shares encoded inputs across keys, dispatch and offers and hydrates checked 
         },
       }),
     }),
-    { singleFlight: true },
+    { freshness: freshness({ singleFlight: true }) },
   );
   const cache = new QueryClient();
   const opts = api.get.queryOptions({ input: id, staleTime: Infinity });

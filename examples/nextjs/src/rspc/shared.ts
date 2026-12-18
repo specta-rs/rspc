@@ -1,10 +1,13 @@
 import { createClient, type HttpTransportOptions, httpTransport } from "@rspc/client";
+import { subscriptions } from "@rspc/client/sse";
 import { QueryClient } from "@tanstack/react-query";
 
 import type { Procedures } from "./bindings";
 
 export function createRspcClient(options: HttpTransportOptions) {
-  return createClient<Procedures>({ transport: httpTransport(options) });
+  return createClient<Procedures>({
+    transport: httpTransport({ ...options, subscriptions: subscriptions() }),
+  });
 }
 
 export function makeQueryClient() {

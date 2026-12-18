@@ -2,6 +2,7 @@ import {
   type Client,
   type ClientRuntime,
   type ContextHeaderValue,
+  type CursorDescriptor,
   clientRuntime,
   extractContextIds,
   isRspcError,
@@ -9,22 +10,25 @@ import {
   RspcTransportError,
   singleFlightEnabled,
   traverseClient,
+  type WireCodec,
 } from "@rspc/client";
 import {
   experimental_streamedQuery,
   hashKey,
   type MutationFunctionContext,
-  type QueryClient,
   type QueryFunctionContext,
 } from "@tanstack/query-core";
 
 import {
-  type AttachChangeFeedOptions,
-  connectRuntimeChangeFeed,
-  executeFreshQuery,
-  executeMutation,
-  markQuery,
-} from "./invalidation";
+  assertConsistentRootMode,
+  DEFAULT_BASE_KEY,
+  executePlainMutation,
+  type FreshnessEngine,
+  isFreshnessEngine,
+  UTILS_BASE_KEY,
+  UTILS_ENGINE,
+  UTILS_RUNTIME,
+} from "./engine";
 import {
   buildInfiniteQueryKey,
   buildMutationKey,
@@ -41,46 +45,16 @@ import type {
   TanstackQueryUtils,
 } from "./types";
 
-export type { AttachChangeFeedOptions } from "./invalidation";
+export type {
+  AttachChangeFeedOptions,
+  ChangeFeedHandle,
+  ChangeFeedSnapshot,
+  ChangeFeedState,
+  ChangeFeedStatus,
+  FreshnessEngine,
+} from "./engine";
 export * from "./keys";
 export * from "./types";
-
-const DEFAULT_BASE_KEY: readonly unknown[] = ["rspc"];
-const UTILS_BASE_KEY = Symbol.for("@rspc/tanstack-query.baseKey");
-
-function unwrapUtils<P extends Procedures, B = unknown>(
-  utils: TanstackQueryUtils<P, B>,
-  callerName: string,
-) {
-  const raw = utils as unknown as {
-    [UTILS_CLIENT]?: object;
-    [UTILS_BASE_KEY]?: readonly unknown[];
-  };
-  const root = raw[UTILS_CLIENT];
-  if (!root) {
-    throw new TypeError(
-      `${callerName} expects a utils proxy created by createTanstackQueryUtils()`,
-    );
-  }
-  return {
-    runtime: clientRuntime(root),
-    baseKey: raw[UTILS_BASE_KEY] ?? DEFAULT_BASE_KEY,
-  };
-}
-
-/**
- * Attach a scoped live SSE freshness change feed (conventionally `GET {url}/_changes`) to a
- * TanStack `QueryClient`, automatically applying cross-tab/cross-client invalidations,
- * `evict` cache removals, early SSE echo deduplication, and `resync` on server restart/gaps.
- */
-export function attachChangeFeed<P extends Procedures, B = unknown>(
-  queryClient: QueryClient,
-  utils: TanstackQueryUtils<P, B>,
-  options?: AttachChangeFeedOptions,
-) {
-  const { runtime, baseKey } = unwrapUtils(utils, "attachChangeFeed");
-  return connectRuntimeChangeFeed(queryClient, runtime, baseKey, options);
-}
 
 const METHOD_NAMES = [
   "pathKey",
@@ -88,6 +62,7 @@ const METHOD_NAMES = [
   "queryKey",
   "queryFilter",
   "infiniteQueryKey",
+  "infiniteQueryFilter",
   "queryOptions",
   "infiniteQueryOptions",
   "mutationKey",
@@ -110,6 +85,7 @@ type BuilderOptions = CallFields & {
   refetchMode?: StreamedQueryRefetchMode | undefined;
   reducerKey?: string;
   pagerKey?: string;
+  cursor?: WireCodec<unknown, unknown> | undefined;
   reducer?: ((acc: unknown, chunk: unknown) => unknown) | undefined;
   initialValue?: unknown;
   [key: string]: unknown;
@@ -168,9 +144,130 @@ function includesPath(paths: readonly (readonly string[])[] | undefined, path: r
   );
 }
 
+function readCursorPath(page: unknown, segments: readonly string[]): unknown {
+  let cur: unknown = page;
+  for (const seg of segments) {
+    if (cur === null || typeof cur !== "object" || !Object.hasOwn(cur, seg)) {
+      return undefined;
+    }
+    cur = (cur as Record<string, unknown>)[seg];
+  }
+  return cur;
+}
+
 function createProxyTarget() {
   // Fresh target per proxy avoids shared module-level mutable state.
   return () => {};
+}
+
+interface NormalizedInfinite {
+  readonly build: (param: unknown) => unknown;
+  readonly initialPageParam: unknown;
+  readonly getNextPageParam:
+    | ((
+        lastPage: unknown,
+        allPages: unknown[],
+        lastPageParam: unknown,
+        allPageParams: unknown[],
+      ) => unknown)
+    | undefined;
+  readonly getPreviousPageParam:
+    | ((
+        firstPage: unknown,
+        allPages: unknown[],
+        firstPageParam: unknown,
+        allPageParams: unknown[],
+      ) => unknown)
+    | undefined;
+  readonly serverStepCompatible: boolean;
+}
+
+function normalizeInfinite(
+  path: readonly string[],
+  cursor: CursorDescriptor | undefined,
+  raw: BuilderOptions,
+  requirePager: boolean,
+): NormalizedInfinite | undefined {
+  // Manual mode: `input` is a function mapping pageParam -> input.
+  if (typeof raw.input === "function") {
+    const fn = raw.input as (param: unknown) => unknown;
+    const getNext =
+      typeof raw.getNextPageParam === "function"
+        ? (raw.getNextPageParam as NormalizedInfinite["getNextPageParam"])
+        : undefined;
+    const getPrev =
+      typeof raw.getPreviousPageParam === "function"
+        ? (raw.getPreviousPageParam as NormalizedInfinite["getPreviousPageParam"])
+        : undefined;
+    return {
+      build: fn,
+      initialPageParam: raw.initialPageParam,
+      getNextPageParam: getNext,
+      getPreviousPageParam: getPrev,
+      // When the server declared a cursor descriptor, a manual input builder might diverge
+      // from the server stepper; disable automatic infinite SFM safely.
+      serverStepCompatible: cursor === undefined,
+    };
+  }
+
+  // Declarative cursor mode: derive input injection and continuation from the Rust cursor descriptor.
+  if (!cursor) {
+    if (!requirePager) return undefined;
+    throw new TypeError(
+      `infiniteQueryOptions at "${path.join(".")}" requires either a declarative cursor on the Rust query (.cursor(...) / .paginated(...)) or a manual \`input: (pageParam) => ...\` function.`,
+    );
+  }
+
+  const codec = raw.cursor;
+  const hasExplicitInitial = "initialPageParam" in raw && raw.initialPageParam !== undefined;
+  if (!hasExplicitInitial && cursor.initial === "required") {
+    if (!requirePager) return undefined;
+    throw new TypeError(
+      `infiniteQueryOptions at "${path.join(".")}" requires an explicit initialPageParam because "${cursor.field}" is required and non-nullable.`,
+    );
+  }
+  const initialPageParam = hasExplicitInitial ? raw.initialPageParam : null;
+  const rawFilters = raw.input;
+  const filters =
+    rawFilters !== null && rawFilters !== undefined && typeof rawFilters === "object"
+      ? { ...(rawFilters as Record<string, unknown>) }
+      : {};
+
+  const build = (param: unknown): unknown => {
+    if (param === null && cursor.initial === "omit") {
+      return { ...filters };
+    }
+    const appCursor = param !== null && param !== undefined && codec ? codec.decode(param) : param;
+    return { ...filters, [cursor.field]: appCursor };
+  };
+
+  const defaultNext = (lastPage: unknown): unknown => {
+    const val = readCursorPath(lastPage, cursor.next);
+    if (val === null || val === undefined) return undefined;
+    return codec ? codec.encode(val) : val;
+  };
+  const defaultPrev = cursor.previous
+    ? (firstPage: unknown): unknown => {
+        const val = readCursorPath(firstPage, cursor.previous!);
+        if (val === null || val === undefined) return undefined;
+        return codec ? codec.encode(val) : val;
+      }
+    : undefined;
+
+  const customNext = typeof raw.getNextPageParam === "function";
+  const customPrev = typeof raw.getPreviousPageParam === "function";
+
+  return {
+    build,
+    initialPageParam,
+    getNextPageParam: customNext
+      ? (raw.getNextPageParam as NormalizedInfinite["getNextPageParam"])
+      : defaultNext,
+    getPreviousPageParam: customPrev
+      ? (raw.getPreviousPageParam as NormalizedInfinite["getPreviousPageParam"])
+      : defaultPrev,
+    serverStepCompatible: !customNext && !customPrev,
+  };
 }
 
 /**
@@ -178,25 +275,50 @@ function createProxyTarget() {
  * `infiniteQueryOptions`, `mutationOptions`, `streamedQueryOptions`, `queryKey`,
  * `pathKey`, `subscribe`) wrapping an `@rspc/client` client.
  *
- * Works with `@tanstack/react-query`, `@tanstack/solid-query`, `@tanstack/vue-query`,
- * `@tanstack/svelte-query`, and standalone `QueryClient` during SSR / RSC.
+ * Plain RPC apps pay only for lightweight option builders and ordinary path/input
+ * invalidation. For causal freshness, ETags, single-flight refreshes, or live
+ * `/_changes` feeds, inject `freshness()` from `@rspc/tanstack-query/freshness`.
  */
 export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
   client: Client<P, B>,
   options?: CreateTanstackQueryUtilsOptions,
 ): TanstackQueryUtils<P, B> {
   const runtime = clientRuntime(client);
-  const policy = options?.singleFlight;
+  const freshnessOpt = options?.freshness;
+  const engine: FreshnessEngine | undefined = isFreshnessEngine(freshnessOpt)
+    ? freshnessOpt
+    : undefined;
+  if (freshnessOpt !== undefined && freshnessOpt !== false && !engine) {
+    throw new TypeError(
+      'Expected `freshness` option to be a FreshnessEngine from freshness() ("@rspc/tanstack-query/freshness") or `false`.',
+    );
+  }
+
+  const serverUsesFreshnessOrSfm = Boolean(
+    runtime.features?.freshness ||
+    runtime.freshness?.queries.some((q) => q.reads.length > 0 || q.maxAgeMs !== undefined) ||
+    runtime.singleFlight?.queries.length ||
+    runtime.singleFlight?.mutations.length,
+  );
+  if (serverUsesFreshnessOrSfm && freshnessOpt === undefined) {
+    throw new TypeError(
+      'This rspc router declares freshness or single-flight metadata. Pass `freshness: freshness()` from "@rspc/tanstack-query/freshness" to createTanstackQueryUtils(), or pass `freshness: false` to opt into conservative invalidation.',
+    );
+  }
+  assertConsistentRootMode(runtime.root, engine !== undefined);
+
+  const policy = engine?.singleFlight;
   const { maxReads, maxCandidates, timeoutMs, maxInfinitePages } =
     typeof policy === "object" ? policy : {};
   const limits = { maxReads, maxCandidates, timeoutMs, maxInfinitePages };
-  const enabled =
-    policy === true ||
-    maxReads !== undefined ||
-    maxCandidates !== undefined ||
-    timeoutMs !== undefined ||
-    maxInfinitePages !== undefined;
-  const manifest = enabled && singleFlightEnabled(limits) ? runtime.singleFlight : undefined;
+  const sfEnabled =
+    engine !== undefined &&
+    (policy === true ||
+      maxReads !== undefined ||
+      maxCandidates !== undefined ||
+      timeoutMs !== undefined ||
+      maxInfinitePages !== undefined);
+  const manifest = sfEnabled && singleFlightEnabled(limits) ? runtime.singleFlight : undefined;
   const freshnessQueryOf = (path: readonly string[]) =>
     runtime.freshness?.queries.find(
       (q) => q.path.length === path.length && q.path.every((part, i) => part === path[i]),
@@ -207,8 +329,18 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
     path: readonly string[],
     kind: "query" | "infinite" | "streamed",
     opts: BuilderOptions,
+    requireInfinitePager = false,
   ) {
-    const { input, context: providers, rspc, singleFlight, pagerKey, reducerKey, ...rest } = opts;
+    const {
+      input,
+      context: providers,
+      rspc,
+      singleFlight,
+      pagerKey,
+      reducerKey,
+      cursor: _cursorCodec,
+      ...rest
+    } = opts;
     if (
       kind === "streamed" &&
       rest.reducer !== undefined &&
@@ -223,17 +355,33 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
       method: rspc?.method,
       headers: copyHeaders(rspc?.headers),
     };
-    // Without a page, infiniteQueryKey is a partial filter on raw input.
-    const page =
-      kind === "infinite" && "initialPageParam" in rest
-        ? {
-            initialPageParam: snapshotInput(rest.initialPageParam),
-            ...(pagerKey !== undefined && { pagerKey }),
-          }
-        : undefined;
+
+    const cursorDesc = kind === "infinite" ? runtime.cursorOf(path) : undefined;
+    const isExactInfinite =
+      kind === "infinite" &&
+      (requireInfinitePager ||
+        typeof input === "function" ||
+        "initialPageParam" in opts ||
+        cursorDesc !== undefined);
+
+    const normalized = isExactInfinite
+      ? normalizeInfinite(path, cursorDesc, opts, requireInfinitePager)
+      : undefined;
+
+    const page = normalized
+      ? {
+          initialPageParam: snapshotInput(normalized.initialPageParam),
+          ...(pagerKey !== undefined && { pagerKey }),
+        }
+      : undefined;
     const initial = page?.initialPageParam;
-    if (page) rest.initialPageParam = initial;
-    const build = page ? (input as (param: unknown) => unknown) : undefined;
+    if (page && normalized) {
+      rest.initialPageParam = initial;
+      if (normalized.getNextPageParam) rest.getNextPageParam = normalized.getNextPageParam;
+      if (normalized.getPreviousPageParam)
+        rest.getPreviousPageParam = normalized.getPreviousPageParam;
+    }
+    const build = normalized?.build;
     const request = {
       path,
       input: snapshotInput(runtime.encodeInput(path, build ? build(initial) : input)),
@@ -265,7 +413,11 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
 
     const freshnessMeta = freshnessQueryOf(path);
     const refresh =
-      (kind === "query" || (kind === "infinite" && freshnessMeta?.paginated === true)) &&
+      engine !== undefined &&
+      (kind === "query" ||
+        (kind === "infinite" &&
+          freshnessMeta?.paginated === true &&
+          normalized?.serverStepCompatible !== false)) &&
       singleFlight !== false &&
       includesPath(manifest?.queries, path) &&
       !hasOverrides(call);
@@ -300,7 +452,9 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
         if (typeof key !== "string") {
           if (key === Symbol.toStringTag) return "rspcTanstackQueryUtils";
           if (key === UTILS_CLIENT) return runtime.root;
+          if (key === UTILS_RUNTIME) return runtime;
           if (key === UTILS_BASE_KEY) return baseKey;
+          if (key === UTILS_ENGINE) return engine;
           return undefined;
         }
         if (key === "then" || key === "toJSON") {
@@ -344,10 +498,18 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
         return { ...rest, queryKey };
       }
 
+      case "infiniteQueryFilter": {
+        const { input, context: providers, rspc: _r, singleFlight: _sf, ...rest } = opts;
+        const ids = extractContextIds(providers && { ...providers });
+        const encoded =
+          input !== undefined ? snapshotInput(runtime.encodeInput(path, input)) : undefined;
+        return { ...rest, queryKey: buildInfiniteQueryKey(baseKey, path, encoded, false, ids) };
+      }
+
       case "queryKey":
         return prepareRead(path, "query", opts).queryKey;
       case "infiniteQueryKey":
-        return prepareRead(path, "infinite", opts).queryKey;
+        return prepareRead(path, "infinite", opts, false).queryKey;
       case "streamedQueryKey":
         return prepareRead(path, "streamed", opts).queryKey;
 
@@ -374,33 +536,42 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
               }
             : { queryKey, queryFn: arg };
         }
-        if (infinite && (!arg || typeof arg !== "object")) {
+        const hasCursor = infinite && runtime.cursorOf(path) !== undefined;
+        if (infinite && !hasCursor && (!arg || typeof arg !== "object")) {
           throw new Error(`infiniteQueryOptions at "${path.join(".")}" requires an options object`);
         }
         const { queryKey, request, call, inputFor, rest, refresh, initial, freshnessMeta } =
-          prepareRead(path, infinite ? "infinite" : "query", opts);
-        const queryFn = async ({ client: qClient, signal, pageParam }: QueryFunctionContext) => {
-          try {
-            return await executeFreshQuery({
-              client: qClient,
-              runtime,
-              baseKey,
-              path: request.path,
-              queryKey,
-              input: inputFor(pageParam),
-              call,
-              signal,
-              infinite,
-              pageParam,
-              initialPageParam: initial,
-              inputFor: infinite ? inputFor : undefined,
-            });
-          } catch (cause) {
-            adapterError(cause, signal);
-          }
-        };
-        if (refresh)
-          markQuery(queryFn, {
+          prepareRead(path, infinite ? "infinite" : "query", opts, infinite);
+        const queryFn = engine
+          ? async ({ client: qClient, signal, pageParam }: QueryFunctionContext) => {
+              try {
+                return await engine.executeQuery({
+                  client: qClient,
+                  runtime,
+                  baseKey,
+                  path: request.path,
+                  queryKey,
+                  input: inputFor(pageParam),
+                  call,
+                  signal,
+                  infinite,
+                  pageParam,
+                  initialPageParam: initial,
+                  inputFor: infinite ? inputFor : undefined,
+                });
+              } catch (cause) {
+                adapterError(cause, signal);
+              }
+            }
+          : async ({ signal, pageParam }: QueryFunctionContext) => {
+              try {
+                return await runtime.query(request.path, inputFor(pageParam), { ...call, signal });
+              } catch (cause) {
+                adapterError(cause, signal);
+              }
+            };
+        if (refresh && engine)
+          engine.markQuery(queryFn, {
             runtime,
             queryHash: hashKey(queryKey),
             context: call.context,
@@ -464,11 +635,21 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
               const context = runtime.resolveContext(path, variables?.context);
               const call = context || rspcOpts ? { ...rspcOpts, context } : undefined;
               if (!mutation) return (await runtime.mutation(path, input, call)).data;
-              return await executeMutation(
+              if (engine) {
+                return await engine.executeMutation({
+                  runtime,
+                  client: mutation.client,
+                  baseKey,
+                  mode,
+                  path,
+                  input,
+                  call,
+                });
+              }
+              return await executePlainMutation(
                 runtime,
                 mutation.client,
                 baseKey,
-                mode,
                 path,
                 input,
                 call,

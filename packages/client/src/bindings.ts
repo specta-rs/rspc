@@ -8,6 +8,7 @@ export type Bindings = Readonly<
 
 export interface ContextResolver {
 	bind(bindings: Bindings): ContextResolver;
+	bound(): Providers;
 	resolve(
 		path: readonly string[],
 		overrides?: Providers,
@@ -32,7 +33,9 @@ export function contextResolver(
 		for (const [key, required] of keys) if (!required) nullable.add(key);
 	}
 	function view(bound: Providers): ContextResolver {
+		const frozen = Object.freeze(bound);
 		return {
+			bound: () => frozen,
 			bind(bindings: Bindings) {
 				if (!metadata) {
 					throw new TypeError(

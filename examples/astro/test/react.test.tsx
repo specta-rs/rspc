@@ -1,4 +1,5 @@
 import { type Client, type RspcError, createClient, httpTransport } from "@rspc/client";
+import { subscriptions } from "@rspc/client/sse";
 import { createTanstackQueryUtils } from "@rspc/tanstack-query";
 import { type SubscriptionStatus, useSubscription } from "@rspc/tanstack-query/react";
 import { QueryClient, QueryClientProvider, useMutation, useQuery } from "@tanstack/react-query";
@@ -6,7 +7,10 @@ import { QueryClient, QueryClientProvider, useMutation, useQuery } from "@tansta
 import type { Error as AppError, Procedures } from "../../bindings";
 
 export const client = createClient<Procedures>({
-  transport: httpTransport({ url: "http://localhost:4000/rspc" }),
+  transport: httpTransport({
+    url: "http://localhost:4000/rspc",
+    subscriptions: subscriptions(),
+  }),
 });
 
 export const utils = createTanstackQueryUtils(client);

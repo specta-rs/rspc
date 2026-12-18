@@ -19,7 +19,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = []
 
-typescript = ["dep:specta-typescript", "specta-serde"]
+specta-serde = []
+typescript = ["dep:specta-typescript"]
 rust = [] # TODO: "dep:specta-rust"]
 
 [dependencies]
@@ -35,8 +36,9 @@ specta = { workspace = true, features = ["std", "derive"] }
 # Private
 pin-project-lite = { workspace = true }
 futures-timer = "3"
+sha2 = { workspace = true }
+specta-serde = { workspace = true }
 specta-typescript = { workspace = true, optional = true, features = [] }
-specta-serde = { workspace = true, optional = true }
 # specta-rust = { git = "https://github.com/specta-rs/specta", optional = true, rev = "bf3a0937cceb29eca11df207076b9e1b942ba7bb" }
 
 [dev-dependencies]

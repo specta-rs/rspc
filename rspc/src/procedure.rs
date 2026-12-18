@@ -56,6 +56,7 @@ pub(crate) struct ProcedureType {
     pub(crate) invalidates_all: Vec<Vec<String>>,
     pub(crate) freshness_reads: Vec<String>,
     pub(crate) paginated: bool,
+    pub(crate) cursor: Option<crate::ResolvedCursor>,
     pub(crate) max_age_ms: Option<u64>,
     pub(crate) kind: ProcedureKind,
     pub(crate) input: DataType,
@@ -290,10 +291,54 @@ macro_rules! impl_query_freshness_methods {
             self
         }
 
+        /// Declare cursor pagination using [`crate::cursor!`] with compile-time Rust field and
+        /// cursor-type verification plus automatic Serde rename resolution during [`crate::Router::compile`].
+        ///
+        /// Automatically installs the server-side JSON cursor stepper for 1-RTT infinite single-flight
+        /// refreshes and emits TypeScript cursor metadata so `infiniteQueryOptions` infers
+        /// `initialPageParam` and `getNextPageParam` automatically.
+        ///
+        /// Mutually exclusive with [`Self::paginated`] and [`Self::next_page`].
+        #[track_caller]
+        pub fn cursor<TCursor>(
+            mut self,
+            cursor: crate::TypedCursor<$input, $output, TCursor>,
+        ) -> Self {
+            let loc = *std::panic::Location::caller();
+            if self.$($field).+.cursor.is_some() || self.$($field).+.cursor_stepper.is_some() {
+                self.$($field).+.pagination_conflict.get_or_insert(loc);
+            } else {
+                self.$($field).+.cursor = Some((cursor.into_pending(), loc));
+            }
+            self
+        }
+
+        /// Declare wire-path cursor pagination using [`crate::Cursor::field`] (supporting nested
+        /// output paths like `["pageInfo", "endCursor"]`, flattened inputs, and bidirectional
+        /// `previous` cursors).
+        ///
+        /// Validated during [`crate::Router::compile`] / [`crate::Router::build`]. Automatically
+        /// installs the server-side JSON cursor stepper and emits TypeScript cursor metadata.
+        ///
+        /// Mutually exclusive with [`Self::cursor`] and [`Self::next_page`].
+        #[track_caller]
+        pub fn paginated(mut self, cursor: crate::Cursor) -> Self {
+            let loc = *std::panic::Location::caller();
+            if self.$($field).+.cursor.is_some() || self.$($field).+.cursor_stepper.is_some() {
+                self.$($field).+.pagination_conflict.get_or_insert(loc);
+            } else {
+                self.$($field).+.cursor = Some((cursor.into_pending(), loc));
+            }
+            self
+        }
+
         /// Enable 1-RTT server-side cursor-chained infinite SFM for this paginated query.
         ///
         /// Given `(&current_input, &page_output)`, return `Some(next_input)` to fetch the next
         /// page or `None` when pagination has reached the end.
+        ///
+        /// Escape hatch for non-declarative pagination logic; mutually exclusive with [`Self::paginated`].
+        #[track_caller]
         pub fn next_page(
             mut self,
             step: impl Fn(&$input, &$output) -> Option<$input> + Send + Sync + 'static,
@@ -302,17 +347,23 @@ macro_rules! impl_query_freshness_methods {
             $input: serde::Serialize + serde::de::DeserializeOwned + 'static,
             $output: serde::de::DeserializeOwned + 'static,
         {
-            self.$($field).+.cursor_stepper = Some(std::sync::Arc::new(move |input_json, output_json| {
-                let input: $input = serde_json::from_str(input_json).map_err(|e| e.to_string())?;
-                let output: $output =
-                    serde_json::from_str(output_json).map_err(|e| e.to_string())?;
-                match step(&input, &output) {
-                    Some(next) => serde_json::to_string(&next)
-                        .map(Some)
-                        .map_err(|e| e.to_string()),
-                    None => Ok(None),
-                }
-            }));
+            let loc = *std::panic::Location::caller();
+            if self.$($field).+.cursor.is_some() || self.$($field).+.cursor_stepper.is_some() {
+                self.$($field).+.pagination_conflict.get_or_insert(loc);
+            } else {
+                self.$($field).+.next_page_location = Some(loc);
+                self.$($field).+.cursor_stepper = Some(std::sync::Arc::new(move |input_json, output_json| {
+                    let input: $input = serde_json::from_str(input_json).map_err(|e| e.to_string())?;
+                    let output: $output =
+                        serde_json::from_str(output_json).map_err(|e| e.to_string())?;
+                    match step(&input, &output) {
+                        Some(next) => serde_json::to_string(&next)
+                            .map(Some)
+                            .map_err(|e| e.to_string()),
+                        None => Ok(None),
+                    }
+                }));
+            }
             self
         }
     };

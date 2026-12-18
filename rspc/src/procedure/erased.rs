@@ -29,7 +29,10 @@ pub(crate) struct ErasedFreshness {
     pub(crate) static_writes: Vec<String>,
     pub(crate) static_evicts: Vec<String>,
     pub(crate) has_deps: bool,
+    pub(crate) cursor: Option<(crate::cursor::PendingCursor, Location<'static>)>,
     pub(crate) cursor_stepper: Option<CursorStepper>,
+    pub(crate) next_page_location: Option<Location<'static>>,
+    pub(crate) pagination_conflict: Option<Location<'static>>,
     pub(crate) max_age: Option<Duration>,
     pub(crate) unversioned: bool,
 }
@@ -40,7 +43,6 @@ impl ErasedFreshness {
             || !self.static_writes.is_empty()
             || !self.static_evicts.is_empty()
             || self.has_deps
-            || self.cursor_stepper.is_some()
             || self.max_age.is_some()
             || self.unversioned
     }

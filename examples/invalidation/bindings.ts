@@ -23,12 +23,17 @@ export type Procedures = {
 		create: { kind: "mutation", input: null, output: Todo, error: string },
 		deleteNotice: { kind: "mutation", input: null, output: null, error: string },
 		get: { kind: "query", input: number, output: Todo, error: string },
-		list: { kind: "query", input: ListInput, output: TodoPage, error: string },
+		list: { kind: "query", input: ListInput, output: TodoPage, error: string, cursor: { field: "cursor", next: ["next_cursor"], initial: "null", nextOptional: false } },
 		notice: { kind: "query", input: null, output: string, error: string },
 	},
 }
 
+export const contractHash = "v1-249482653fefbccf4f5105bb" as const;
+
 export const rpc = {
+	contractHash,
+	features: { freshness: true },
 	singleFlight: { queries: [["todos","count"],["todos","get"],["todos","list"],["todos","notice"]], mutations: [["todos","complete"],["todos","create"],["todos","deleteNotice"]] },
 	freshness: { queries: [{"path":["todos","count"],"reads":["AppTag/Todos"]},{"paginated":true,"path":["todos","list"],"reads":[]},{"path":["todos","notice"],"reads":["AppTag/Notice"]}] },
+	cursors: [[["todos","list"],{"field":"cursor","initial":"null","next":["next_cursor"],"nextOptional":false}]],
 } as const;

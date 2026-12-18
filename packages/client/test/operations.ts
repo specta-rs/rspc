@@ -28,7 +28,9 @@ export type Procedures = {
 	},
 }
 
-export const manifest: import("@rspc/client").OperationManifest<Procedures> = {"operations":[{"kind":"subscription","path":["events"]},{"invalidates":false,"kind":"mutation","path":["plain"]},{"context":[{"header":"authorization","key":"auth","required":true},{"header":"x-tenant-id","key":"tenant","required":false}],"kind":"query","path":["todos","get.tree"],"singleFlight":true},{"context":[{"header":"authorization","key":"auth","required":true},{"header":"x-tenant-id","key":"tenant","required":false}],"invalidates":true,"invalidatesAll":[["todos","get.tree"]],"kind":"mutation","path":["todos","save"],"singleFlight":true}],"schemaVersion":1};
+export const contractHash = "v1-bc118439714d7688bb74d819" as const;
+
+export const manifest: import("@rspc/client").OperationManifest<Procedures> = {"contractHash":"v1-bc118439714d7688bb74d819","features":{"freshness":false},"operations":[{"kind":"subscription","path":["events"]},{"invalidates":false,"kind":"mutation","path":["plain"]},{"context":[{"header":"authorization","key":"auth","required":true},{"header":"x-tenant-id","key":"tenant","required":false}],"kind":"query","path":["todos","get.tree"],"singleFlight":true},{"context":[{"header":"authorization","key":"auth","required":true},{"header":"x-tenant-id","key":"tenant","required":false}],"invalidates":true,"invalidatesAll":[["todos","get.tree"]],"kind":"mutation","path":["todos","save"],"singleFlight":true}],"schemaVersion":2};
 
 type Read = Procedures["todos"]["get.tree"];
 export const request = {"children":[{"children":[],"value":{"count":255,"draft":"leaf"}}],"value":{"draft":"root"}} satisfies Read["input"];

@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import { decodeError } from "./codec";
 import {
-  connectChangeFeed,
   decodeEnvelope,
   httpTransport,
   mutationResult,
@@ -15,6 +14,7 @@ import {
   tagsHit,
 } from "./index";
 import { tagMatches } from "./protocol";
+import { changeFeed, connectChangeFeed } from "./sse";
 
 describe("freshness tag & revision primitives", () => {
   it("matches hierarchical slash-delimited prefixes without separator spoofing [FRESH-04]", () => {
@@ -430,5 +430,107 @@ describe("freshness envelope decoding & httpTransport", () => {
     expect(failure).toBeInstanceOf(RspcFrameworkError);
     if (!(failure instanceof RspcFrameworkError)) throw new Error("expected framework error");
     expect(failure.change).toEqual(rawChange);
+  });
+
+  it("rejects missing subscriptions capability asynchronously and propagates withContext into changeFeed", async () => {
+    const unary = httpTransport({ url: "http://example.test/rpc" });
+    expect("subscription" in unary).toBe(false);
+    expect("changeFeed" in unary).toBe(false);
+
+    // Runtime fallback when dynamic caller invokes subscribe/iterate without subscriptions capability.
+    const { createClient, withContext, contextHeader, clientRuntime } = await import("./index");
+    type SubRoutes = {
+      ping: { kind: "subscription"; input: null; output: string; error: never };
+      get: {
+        kind: "query";
+        input: null;
+        output: string;
+        error: never;
+        context: { auth: ReturnType<typeof contextHeader<"auth">> };
+      };
+    };
+
+    const subErr = await new Promise<unknown>((resolve) => {
+      const badClient = createClient<SubRoutes>({
+        // @ts-expect-error SubRoutes includes a subscription so unary transport is rejected at type level
+        transport: unary,
+        contextHeaders: { auth: "authorization" },
+      });
+      badClient.ping.subscribe(null, { onError: resolve });
+    });
+    expect(subErr).toBeInstanceOf(RspcTransportError);
+    expect((subErr as Error).message).toContain("@rspc/client/sse");
+
+    // Bound `withContext` headers are resolved on changeFeed connect attempts, and 401 retries once.
+    let tokenCalls = 0;
+    const seenAuth: (string | null)[] = [];
+    const seenAfter: (string | null)[] = [];
+    const states: string[] = [];
+    const encoder = new TextEncoder();
+
+    const feedTransport = httpTransport({
+      url: "http://example.test/rpc",
+      headers: { Authorization: "Bearer SMUGGLED_SHOULD_BE_STRIPPED" },
+      changeFeed: changeFeed(),
+      fetch: async (_url, init) => {
+        seenAuth.push(init?.headers?.get("authorization") ?? null);
+        seenAfter.push(init?.headers?.get("last-event-id") ?? null);
+        if (seenAuth.length === 1) {
+          return new Response("expired", { status: 401 });
+        }
+        const stream = new ReadableStream({
+          start(controller) {
+            // Malformed frame with an id MUST NOT advance lastEventId!
+            controller.enqueue(
+              encoder.encode(
+                "event: change\nid: bad:999\ndata: not-json\n\n" +
+                  'event: ready\nid: e1:1\ndata: {"scope":"t1","rev":"e1:1"}\n\n',
+              ),
+            );
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        });
+      },
+    });
+
+    type QueryOnly = {
+      get: SubRoutes["get"];
+    };
+    const root = createClient<QueryOnly>({
+      transport: feedTransport,
+      contractHash: "v1-0123456789abcdef01234567",
+      contextHeaders: { auth: "authorization" },
+      procedureContext: [[["get"], [["auth", true]]]],
+    });
+    expect(clientRuntime(root).contractHash).toBe("v1-0123456789abcdef01234567");
+
+    const scoped = withContext(root, {
+      auth: contextHeader("auth", {
+        id: "alice",
+        value: async () => `Bearer tok-${++tokenCalls}`,
+      }),
+    });
+
+    let readyRev = "";
+    const sub = clientRuntime(scoped).changeFeed!({
+      // Authoritative dynamic after() returning undefined must NOT fall back to transport lastEventId.
+      after: () => undefined,
+      onState: (s) => states.push(s.type),
+      onEvent(ev) {
+        if (ev.type === "ready") readyRev = ev.rev;
+      },
+    });
+
+    await new Promise((r) => setTimeout(r, 400));
+    sub.unsubscribe();
+
+    expect(seenAuth).toEqual(["Bearer tok-1", "Bearer tok-2"]);
+    expect(seenAfter).toEqual([null, null]);
+    expect(readyRev).toBe("e1:1");
+    expect(states).toContain("connecting");
+    expect(states).toContain("retrying");
   });
 });

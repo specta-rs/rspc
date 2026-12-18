@@ -29,6 +29,7 @@ erased-serde = { version = "0.4", default-features = false }
 specta = { version = "=2.0.0-rc.29", default-features = false }
 serde = { version = "1", default-features = false }
 serde_json = { version = "1", default-features = false }
+sha2 = "0.11"
 futures = { version = "0.3", default-features = false }
 futures-core = { version = "0.3", default-features = false }
 futures-util = { version = "0.3", default-features = false }

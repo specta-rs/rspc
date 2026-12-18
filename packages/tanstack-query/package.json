@@ -25,6 +25,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./freshness": {
+      "types": "./dist/freshness.d.ts",
+      "default": "./dist/freshness.js"
+    },
     "./react": {
       "types": "./dist/react.d.ts",
       "default": "./dist/react.js"
@@ -37,7 +41,7 @@
   "scripts": {
     "dev": "tsdown --watch",
     "build": "tsdown",
-    "test": "vitest run src/index.test.ts src/architecture.test.ts src/freshness.test.ts src/freshness.model.test.ts src/freshness.sim.test.ts src/react.test.tsx src/subscription.test.ts && vitest run --config vitest.solid.config.ts",
+    "test": "vitest run src/index.test.ts src/dx.test.ts src/architecture.test.ts src/freshness.test.ts src/freshness.model.test.ts src/freshness.sim.test.ts src/react.test.tsx src/react-change-feed.test.tsx src/subscription.test.ts && vitest run --config vitest.solid.config.ts",
     "test:e2e": "vitest run src/e2e.test.ts",
     "typecheck": "tsc --noEmit",
     "prepare": "tsdown"
@@ -50,6 +54,7 @@
     "@types/node": "^26.6.12",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
+    "happy-dom": "^21.0.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "solid-js": "^2.0.5",
@@ -61,10 +66,14 @@
   "peerDependencies": {
     "@rspc/client": "workspace:^",
     "@tanstack/query-core": "^5.108.7",
+    "@tanstack/react-query": "^5.108.7",
     "react": ">=18.0.0",
     "solid-js": "^2.0.0"
   },
   "peerDependenciesMeta": {
+    "@tanstack/react-query": {
+      "optional": true
+    },
     "react": {
       "optional": true
     },

@@ -37,3 +37,9 @@ export type Procedures = {
 	posts: { kind: "query", input: number, output: Post[], error: ReadError },
 	postsWithAuthors: { kind: "query", input: number, output: PostWithAuthor[], error: ReadError },
 }
+
+export const contractHash = "v1-256de8dd6572084970bf0f2a" as const;
+
+export const rpc = {
+	contractHash,
+} as const;

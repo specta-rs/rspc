@@ -229,4 +229,57 @@ describe("freshness architecture & protocol invariants", () => {
       `PROTOCOL.md rules without any test reference: ${uncovered.join(", ")}`,
     ).toEqual([]);
   });
+
+  it("keeps @rspc/client root entry free of SSE and eventsource-parser imports", () => {
+    const clientSrcDir = resolve(REPO_ROOT, "packages/client/src");
+    const unaryFiles = [
+      "index.ts",
+      "http.ts",
+      "http-kit.ts",
+      "revision.ts",
+      "codec.ts",
+      "error.ts",
+      "bindings.ts",
+      "manifest.ts",
+      "stream.ts",
+      "types.ts",
+    ];
+    const violations: string[] = [];
+    for (const file of unaryFiles) {
+      const src = stripComments(readFileSync(join(clientSrcDir, file), "utf8"));
+      if (/from\s+["']eventsource-parser["']|from\s+["']\.\/sse["']/.test(src)) {
+        violations.push(file);
+      }
+    }
+    expect(
+      violations,
+      `Unary client files must never import SSE: ${violations.join(", ")}`,
+    ).toEqual([]);
+  });
+
+  it("keeps @rspc/tanstack-query plain, react, and solid entries free of static freshness/SSE imports", () => {
+    const plainFiles = [
+      "index.ts",
+      "engine.ts",
+      "keys.ts",
+      "subscription.ts",
+      "react.ts",
+      "solid.ts",
+    ];
+    const violations: string[] = [];
+    for (const file of plainFiles) {
+      const src = stripComments(readFileSync(join(HERE, file), "utf8"));
+      if (
+        /from\s+["']\.\/(invalidation|freshness-machine|freshness)["']|from\s+["']@rspc\/client\/sse["']/.test(
+          src,
+        )
+      ) {
+        violations.push(file);
+      }
+    }
+    expect(
+      violations,
+      `Plain/React/Solid entrypoints must never statically import freshness or SSE: ${violations.join(", ")}`,
+    ).toEqual([]);
+  });
 });

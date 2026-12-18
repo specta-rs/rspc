@@ -20,6 +20,7 @@ import {
   withContext,
   type TransportSubscriptionOptions,
 } from "./index";
+import { subscriptions } from "./sse";
 
 type AppError = { code: "NotFound"; detail: { id: number } } | { code: "EmptyName" };
 
@@ -44,9 +45,19 @@ type TestProcedures = {
   };
 };
 
-function testClient(options: Omit<HttpTransportOptions, "url">) {
+function testClient(
+  options: Omit<HttpTransportOptions, "url" | "subscriptions"> & {
+    subscriptionMethod?: "GET" | "POST";
+    maxSseBufferSize?: number;
+  },
+) {
+  const { subscriptionMethod, maxSseBufferSize, ...rest } = options;
   return createClient<TestProcedures>({
-    transport: httpTransport({ url: "/rspc", ...options }),
+    transport: httpTransport({
+      url: "/rspc",
+      ...rest,
+      subscriptions: subscriptions({ method: subscriptionMethod, maxSseBufferSize }),
+    }),
   });
 }
 
@@ -110,6 +121,7 @@ describe("CLIENT-01: URL construction, methods, inputs, headers", () => {
       transport: httpTransport({
         url: "https://api.example.com/rspc/",
         fetch: mockFetch,
+        subscriptions: subscriptions(),
       }),
     });
 
@@ -276,6 +288,7 @@ describe("CLIENT-04 / CLIENT-05 / CLIENT-06: Error discrimination and envelope v
         fetch: async () => {
           throw networkErr;
         },
+        subscriptions: subscriptions(),
       }),
     });
 
@@ -717,7 +730,10 @@ describe("CLIENT-11 & Proxy hygiene", () => {
     const origFetch = globalThis.fetch;
     try {
       const client = createClient<TestProcedures>({
-        transport: httpTransport({ url: "http://example.test/rspc" }),
+        transport: httpTransport({
+          url: "http://example.test/rspc",
+          subscriptions: subscriptions(),
+        }),
       });
 
       globalThis.fetch = async () => jsonResponse({ type: "ok", data: "v1" });
@@ -831,6 +847,7 @@ describe("Audit regressions: B2, I1–I8, and edge cases", () => {
     const client = createClient<AnyProcs>({
       transport: httpTransport({
         url: "/rspc",
+        subscriptions: subscriptions(),
         fetch: async (url) => {
           urls.push(url);
           return jsonResponse({ type: "ok", data: "ok" });
@@ -921,6 +938,7 @@ describe("Audit regressions: B2, I1–I8, and edge cases", () => {
     const urls: string[] = [];
     const transport = httpTransport({
       url: "/rspc",
+      subscriptions: subscriptions(),
       fetch: async (url) => {
         urls.push(url);
         return jsonResponse({ type: "ok", data: "ok" });
@@ -1011,7 +1029,7 @@ describe("Base URL query/fragment handling and headers abort races", () => {
     };
     const clientFor = (url: string) =>
       createClient<TestProcedures>({
-        transport: httpTransport({ url, fetch: mockFetch }),
+        transport: httpTransport({ url, fetch: mockFetch, subscriptions: subscriptions() }),
       });
 
     await clientFor("https://api/rspc?token=abc").users.get.query({ id: 1 });
@@ -1157,10 +1175,19 @@ const ctxHeaders = {
   tenant: "x-tenant-id",
 } as const;
 
-function contextClient(options: Omit<HttpTransportOptions, "url">) {
+function contextClient(
+  options: Omit<HttpTransportOptions, "url" | "subscriptions"> & {
+    subscriptionMethod?: "GET" | "POST";
+  },
+) {
+  const { subscriptionMethod, ...rest } = options;
   return createClient<ContextProcedures>({
     contextHeaders: ctxHeaders,
-    transport: httpTransport({ url: "/rspc", ...options }),
+    transport: httpTransport({
+      url: "/rspc",
+      ...rest,
+      subscriptions: subscriptions({ method: subscriptionMethod }),
+    }),
   });
 }
 
@@ -1351,6 +1378,7 @@ describe("ContextHeader & RspcMiddlewareError (CTX-06, CTX-07, ENV-01)", () => {
   it("enforces compile-time ContextHeader safety", () => {
     const transport = httpTransport({
       url: "/rspc",
+      subscriptions: subscriptions(),
       fetch: async () => jsonResponse({ type: "ok", data: "ok" }),
     });
 
@@ -1831,7 +1859,10 @@ describe("typed write outcomes", () => {
       throw cause;
     });
     const client = createClient<TestProcedures>({
-      transport: { ...httpTransport({ url: "/rspc" }), mutation },
+      transport: {
+        ...httpTransport({ url: "/rspc", subscriptions: subscriptions() }),
+        mutation,
+      },
     });
     const outcome = await client.users.create.outcome(input);
     if (outcome.write !== "unknown") expect.unreachable();
@@ -1847,7 +1878,10 @@ describe("typed write outcomes", () => {
       refreshed: [],
     }));
     const client = createClient<TestProcedures>({
-      transport: { ...httpTransport({ url: "/rspc" }), mutation },
+      transport: {
+        ...httpTransport({ url: "/rspc", subscriptions: subscriptions() }),
+        mutation,
+      },
     });
     const signal = AbortSignal.abort("cancelled");
     await expect(client.users.create.outcome(input, { signal })).resolves.toEqual({
@@ -1865,6 +1899,7 @@ describe("typed write outcomes", () => {
   it("does not use a wrapped HTTP call to prove the whole custom mutation was rejected", async () => {
     const http = httpTransport({
       url: "/rspc",
+      subscriptions: subscriptions(),
       fetch: async () =>
         jsonResponse({ type: "failure", code: "Unavailable", message: "busy" }, 503),
     });
@@ -1959,6 +1994,7 @@ describe("generated operation manifest", () => {
     const transport = httpTransport({
       url: "/rspc",
       queryMethod: "POST",
+      subscriptions: subscriptions(),
       headers: { "x-tenant-id": "strip-me" },
       fetch: async (url, init) => {
         expect(init?.headers?.get("authorization")).toBe("Bearer alice");
@@ -2012,6 +2048,7 @@ describe("generated operation manifest", () => {
     const transport = httpTransport({
       url: "/rspc",
       queryMethod: "POST",
+      subscriptions: subscriptions(),
       async fetch(_, init) {
         expect(JSON.parse(String(init?.body)).input).toEqual({
           value: { draft: "9007199254740993" },
@@ -2088,11 +2125,11 @@ describe("generated operation manifest", () => {
 
   it("rejects version, path, kind and context mismatches before dispatch", () => {
     const fetch = vi.fn();
-    const transport = httpTransport({ url: "/rspc", fetch });
+    const transport = httpTransport({ url: "/rspc", fetch, subscriptions: subscriptions() });
     const client = createClient({ transport, manifest });
     expect(() =>
       // @ts-expect-error unknown artifact version
-      createClient({ transport, manifest: { ...manifest, schemaVersion: 2 } }),
+      createClient({ transport, manifest: { ...manifest, schemaVersion: 99 } }),
     ).toThrow(/version/);
     // @ts-expect-error a dot inside a segment is not a namespace boundary
     expect(() => client.todos.get.tree.query(request)).toThrow(/Unknown/);
@@ -2107,7 +2144,7 @@ describe("generated operation manifest", () => {
 });
 
 describe("withContext", () => {
-  const transport = httpTransport({ url: "/rspc" });
+  const transport = httpTransport({ url: "/rspc", subscriptions: subscriptions() });
   const options = { transport, contextHeaders: ctxHeaders };
   const root = createClient<
     ContextProcedures & {
@@ -2199,7 +2236,7 @@ describe("procedure codecs", () => {
   const make = (fetch: FetchLike) =>
     createClient<Routes, typeof codecs>({
       codecs,
-      transport: httpTransport({ url: "/rpc", fetch }),
+      transport: httpTransport({ url: "/rpc", fetch, subscriptions: subscriptions() }),
     });
 
   it("checks application types and rejects invalid IDs before sending", async () => {

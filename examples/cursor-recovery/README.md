@@ -25,13 +25,14 @@ the exact cursor used to reconnect.
 
 ```ts
 import { contextHeader, createClient, httpTransport } from "@rspc/client";
+import { subscriptions } from "@rspc/client/sse";
 
 import { contextHeaders, type Procedures } from "./bindings";
 import { counterFeed } from "./recovery";
 
 const client = createClient<Procedures>({
   contextHeaders,
-  transport: httpTransport({ url }),
+  transport: httpTransport({ url, subscriptions: subscriptions() }),
 });
 let revision = 0;
 const auth = contextHeader("auth", {

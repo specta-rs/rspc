@@ -12,6 +12,7 @@ import {
   RspcFrameworkError,
   RspcTransportError,
 } from "@rspc/client";
+import { changeFeed } from "@rspc/client/sse";
 import {
   dehydrate,
   hydrate,
@@ -28,6 +29,7 @@ import {
 import { describe, expect, it } from "vitest";
 import { createRenderer, defineComponent, h } from "vue";
 
+import { attachChangeFeed, freshness } from "./freshness";
 import {
   assertScopeInvariants,
   changeEv,
@@ -36,7 +38,7 @@ import {
   setupFreshness,
   tick,
 } from "./freshness.test-helpers";
-import { attachChangeFeed, createTanstackQueryUtils } from "./index";
+import { createTanstackQueryUtils } from "./index";
 import { getFreshnessStore } from "./invalidation";
 
 /** Deterministic mulberry32 PRNG — every schedule reproduces identically from its seed. */
@@ -781,6 +783,7 @@ async function executeSchedule(
   const transport = httpTransport({
     url: "http://sim.test/rpc",
     fetch: virtualFetch,
+    changeFeed: changeFeed(),
   });
 
   const makeClientSetup = (withUserlandAuthHandler = false) =>
@@ -1472,7 +1475,9 @@ describe("Antithesis/Hegel full-stack deterministic fault-injection simulation (
         return freshOk(secretData, rev, ["Secret"], secretData);
       },
     });
-    const utils = createTanstackQueryUtils(createClient<VueProcs>({ transport }));
+    const utils = createTanstackQueryUtils(createClient<VueProcs>({ transport }), {
+      freshness: freshness(),
+    });
     const qc = new VueQueryClient({
       defaultOptions: { queries: { staleTime: Infinity, retry: false } },
     });

@@ -5,11 +5,15 @@ import {
   type inferProcedureInput,
   type inferProcedureOutput,
 } from "@rspc/client";
+import { subscriptions } from "@rspc/client/sse";
 
 import type { Error as AppError, Procedures } from "../../bindings";
 
 export const client = createClient<Procedures>({
-  transport: httpTransport({ url: "http://localhost:4000/rspc" }),
+  transport: httpTransport({
+    url: "http://localhost:4000/rspc",
+    subscriptions: subscriptions(),
+  }),
 });
 
 function assert<T>(_t: T) {}

@@ -194,13 +194,17 @@ eligible paths. Automatic offers stay off until you enable them on the
 adapter or React's `RspcProvider`.
 
 ```ts
+import { freshness } from "@rspc/tanstack-query/freshness";
+
 const client = createClient<Procedures>({ transport, ...rpc });
 const api = createTanstackQueryUtils(client, {
-  singleFlight: { maxCandidates: 12, maxReads: 6, timeoutMs: 150 },
+  freshness: freshness({
+    singleFlight: { maxCandidates: 12, maxReads: 6, timeoutMs: 150 },
+  }),
 });
 ```
 
-Use `singleFlight: true` to accept the server defaults. Each client limit
+Use `freshness({ singleFlight: true })` to accept the server defaults. Each client limit
 is optional and also works on the plain client's `.execute()` call with
 `refresh`. A zero value disables offers. Use non-negative safe integers.
 

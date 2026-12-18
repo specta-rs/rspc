@@ -5,6 +5,7 @@ import {
   type RspcError,
   RspcTransportError,
 } from "@rspc/client";
+import { subscriptions } from "@rspc/client/sse";
 import { skipToken } from "@tanstack/query-core";
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 
@@ -71,7 +72,11 @@ function sseFetch(opts: { fail?: boolean; hold?: boolean } = {}) {
 function utilsFor(fetch: FetchLike) {
   return createTanstackQueryUtils(
     createClient<TestProcedures>({
-      transport: httpTransport({ url: "http://test/rspc", fetch }),
+      transport: httpTransport({
+        url: "http://test/rspc",
+        fetch,
+        subscriptions: subscriptions(),
+      }),
     }),
   );
 }
@@ -385,7 +390,7 @@ describe("runSubscription", () => {
 describe("utils client identity", () => {
   it("exposes the client behind every utils proxy", () => {
     const client = createClient<TestProcedures>({
-      transport: httpTransport({ url: "http://test/rspc" }),
+      transport: httpTransport({ url: "http://test/rspc", subscriptions: subscriptions() }),
     });
     const utils = createTanstackQueryUtils(client);
     const proc = utils.ticks as unknown as SubscribableUtils;

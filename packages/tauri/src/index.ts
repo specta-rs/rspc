@@ -10,8 +10,8 @@ import {
   RspcFrameworkError,
   RspcTransportError,
   reportCallbackError,
+  type SubscriptionCapableTransport,
   type SubscriptionOptions,
-  type Transport,
   type Unsubscribable,
 } from "@rspc/client";
 import { Channel, invoke } from "@tauri-apps/api/core";
@@ -251,7 +251,7 @@ function executeSubscription(path: string, input: unknown, opts?: StreamOptions)
 /** Protocol v3 over Tauri channels. Requires the matching Rust plugin.
  * HTTP headers and inline refreshes are unavailable. Mutation hints are preserved.
  */
-export function tauriTransport(): Transport {
+export function tauriTransport(): SubscriptionCapableTransport {
   return {
     async query(path, input, opts) {
       const res = await executeQuery(path.join("."), input, opts);

@@ -4,27 +4,30 @@ import {
   type ChangeFeedEvent,
   type ChangeFeedOptions,
   type ClientRuntime,
-  connectChangeFeed,
   extractContextIds,
-  type Invalidation,
+  type FeedTransportState,
   isRspcError,
   type MutationResult,
   parseRevision,
   type QueryFreshness,
   type RefreshedEntry,
   type RefreshRequest,
+  type RspcError,
   RspcTransportError,
   type SingleFlightOptions,
   type Unsubscribable,
 } from "@rspc/client";
-import {
-  hashKey,
-  type InfiniteData,
-  type Query,
-  type QueryClient,
-  type QueryFilters,
-} from "@tanstack/query-core";
+import { hashKey, type InfiniteData, type Query, type QueryClient } from "@tanstack/query-core";
 
+import {
+  type AttachChangeFeedOptions,
+  type ChangeFeedHandle,
+  type ChangeFeedSnapshot,
+  hintPredicate,
+  invalidateMatchedQueries,
+  type QueryOwner,
+  report,
+} from "./engine";
 import {
   assertNever,
   baseFresh,
@@ -68,23 +71,7 @@ interface DeferredFeedItem {
   event: ChangeFeedEvent;
 }
 
-export type Owner = {
-  runtime: ClientRuntime;
-  queryHash: string;
-  context: Providers;
-  request: RefreshRequest;
-  infinite?: boolean | undefined;
-  initialPageParam?: unknown;
-  inputFor?: ((param: unknown) => unknown) | undefined;
-  getNextPageParam?:
-    | ((
-        lastPage: unknown,
-        allPages: unknown[],
-        lastPageParam: unknown,
-        allPageParams: unknown[],
-      ) => unknown)
-    | undefined;
-};
+export type Owner = QueryOwner;
 
 const owners = new WeakMap<object, Owner>();
 export function markQuery(fn: object, owner: Owner) {
@@ -97,6 +84,8 @@ const findExactQuery = (client: QueryClient, queryKey: readonly unknown[], defau
 
 class FreshnessStore {
   readonly machines = new Map<string, ScopeMachineState>();
+  /** Maps feed identity key (`[baseKey, boundContextIds]`) to its observed server scope. */
+  readonly scopeByIdentity = new Map<string, string>();
   /** Unified per-Query WeakMap (committed + staged) — zero string-hash drift or leaks. */
   readonly entries = new WeakMap<Query, QueryEntry>();
   readonly rspcManualWrites = new WeakSet<Query>();
@@ -108,6 +97,21 @@ class FreshnessStore {
     string,
     DeferredFeedItem[] | { overflow: true; runtime: ClientRuntime; baseKey: readonly unknown[] }
   >();
+
+  /** Resolve a safe tentative scope for a connecting feed identity without hijacking another identity's scope. */
+  tentativeScopeFor(identityKey: string): string | undefined {
+    const known = this.scopeByIdentity.get(identityKey);
+    if (known) return known;
+    if (this.machines.size !== 1) return undefined;
+    const onlyScope = this.machines.keys().next().value;
+    if (!onlyScope) return undefined;
+    for (const [ownerKey, claimedScope] of this.scopeByIdentity) {
+      if (claimedScope === onlyScope && ownerKey !== identityKey) {
+        return undefined;
+      }
+    }
+    return onlyScope;
+  }
 
   /** Read-only view of scope phase (retained for diagnostics/test invariant checks). */
   getScopePhase(scope: string): ScopePhase | undefined {
@@ -735,36 +739,6 @@ export async function executeFreshQuery(params: ExecuteFreshQueryParams): Promis
   throw new RspcTransportError("rspc query exhausted freshness retries");
 }
 
-function hintPredicate(
-  baseKey: readonly unknown[],
-  ids: Ids | undefined,
-  hints: readonly Invalidation[],
-): (query: Query) => boolean {
-  const targets = new Map<string, Set<string> | "all">();
-  for (const hint of hints) {
-    const path = hashKey([...baseKey, ...hint.path]);
-    const inputs = targets.get(path) ?? new Set<string>();
-    if (inputs === "all") continue;
-    targets.set(path, Object.hasOwn(hint, "input") ? inputs.add(hashKey([hint.input])) : "all");
-  }
-  return ({ queryKey }) => {
-    const meta = queryKey.at(-1) as
-      | { type?: string; skipped?: boolean; input?: unknown; context?: Ids }
-      | undefined;
-    if (!meta || meta.skipped || (meta.type !== "query" && meta.type !== "infinite")) return false;
-    const inputs = targets.get(hashKey(queryKey.slice(0, -1)));
-    if (!inputs) return false;
-    if (
-      meta.context &&
-      !Object.entries(meta.context).every(
-        ([key, id]) => ids && Object.hasOwn(ids, key) && ids[key] === id,
-      )
-    )
-      return false;
-    return inputs === "all" || (meta.type === "query" && inputs.has(hashKey([meta.input ?? null])));
-  };
-}
-
 function resolveQueryDeps(
   store: FreshnessStore,
   runtime: ClientRuntime,
@@ -927,114 +901,6 @@ function snapshot(
     report(err);
     return [];
   }
-}
-
-const staleInfinite = new WeakMap<QueryClient, WeakSet<Query>>();
-function trackInfiniteStale(client: QueryClient, query: Query) {
-  let tracked = staleInfinite.get(client);
-  if (!tracked) {
-    const set = new WeakSet<Query>();
-    tracked = set;
-    staleInfinite.set(client, set);
-    const cache = client.getQueryCache();
-    cache.subscribe((event) => {
-      if (event.type === "removed") {
-        set.delete(event.query);
-        return;
-      }
-      if (event.type !== "updated" || event.action.type !== "success" || !set.has(event.query))
-        return;
-      const fetchMore = (event.query.state.fetchMeta as { fetchMore?: unknown } | null)?.fetchMore;
-      if (!event.action.manual && fetchMore) {
-        const target = event.query;
-        target.invalidate();
-        queueMicrotask(() => {
-          if (
-            set.has(target) &&
-            cache.get(target.queryHash) === target &&
-            target.isActive() &&
-            !target.isStatic() &&
-            target.state.fetchStatus === "idle"
-          ) {
-            void target.fetch().catch(() => undefined);
-          }
-        });
-      } else {
-        set.delete(event.query);
-      }
-    });
-  }
-  tracked.add(query);
-}
-
-const isPaused = (query: Query) => query.state.fetchStatus === "paused";
-
-function report(error: unknown) {
-  try {
-    const host = globalThis as { reportError?: (error: unknown) => void };
-    if (typeof host.reportError === "function") host.reportError(error);
-    else console.error("rspc cache reconciliation failed", error);
-  } catch {}
-}
-
-async function invalidateMatchedQueries(
-  client: QueryClient,
-  predicate: (query: Query) => boolean,
-  applied: Set<Query>,
-): Promise<void> {
-  const filters: QueryFilters = {
-    predicate: (q) => !applied.has(q) && predicate(q),
-  };
-  const cache = client.getQueryCache();
-  const pending: Promise<unknown>[] = [];
-  for (const query of cache.findAll(filters)) {
-    if ((query.queryKey.at(-1) as { type?: string } | undefined)?.type === "infinite") {
-      trackInfiniteStale(client, query);
-    }
-    if (query.state.fetchStatus !== "fetching") continue;
-    const prevPromise = query.promise;
-    if (query.getObserversCount() && (query.isDisabled() || query.isStatic())) {
-      void query.cancel({ revert: true });
-      if (prevPromise && query.state.fetchStatus === "fetching") {
-        pending.push(
-          prevPromise.then(
-            () => {
-              if (cache.get(query.queryHash) === query && query.state.fetchStatus === "idle") {
-                query.invalidate();
-              }
-              return undefined;
-            },
-            () => undefined,
-          ),
-        );
-      }
-      continue;
-    }
-    void query.cancel({ silent: true, revert: true });
-    query.invalidate();
-    if (cache.get(query.queryHash) !== query) continue;
-    applied.add(query);
-    if (prevPromise && query.state.fetchStatus === "fetching") {
-      pending.push(
-        prevPromise
-          .catch(() => undefined)
-          .then(() => {
-            if (cache.get(query.queryHash) !== query) return;
-            query.invalidate();
-            if (query.getObserversCount() && (query.isDisabled() || query.isStatic())) return;
-            if (query.state.fetchStatus !== "idle") {
-              return query.promise?.catch(() => undefined);
-            }
-            const next = query.fetch().catch(() => undefined);
-            return isPaused(query) ? undefined : next;
-          }),
-      );
-      continue;
-    }
-    const refreshed = query.fetch().catch(() => undefined);
-    if (!isPaused(query)) pending.push(refreshed);
-  }
-  await Promise.all([...pending, client.invalidateQueries(filters)]);
 }
 
 async function evictMatchedQueries(
@@ -1386,14 +1252,381 @@ export async function executeMutation(
   }
 }
 
-export interface AttachChangeFeedOptions extends Omit<
-  ChangeFeedOptions,
-  "url" | "after" | "onEvent"
-> {
-  /** Optional explicit base URL when the transport does not expose `changeFeed`. */
-  url?: string | undefined;
-  /** Optional observer callback invoked for every received feed event (`ready`, `change`, `resync`). */
+export type { AttachChangeFeedOptions };
+
+interface FeedLeaseRecord {
   onEvent?: ((event: ChangeFeedEvent) => void) | undefined;
+  onError?: ((error: RspcError<unknown, unknown>) => void) | undefined;
+  deferDispose: boolean;
+  getRuntime?: (() => ClientRuntime) | undefined;
+}
+
+class SharedChangeFeed {
+  private readonly leases = new Set<FeedLeaseRecord>();
+  private readonly listeners = new Set<() => void>();
+  private snapshot: ChangeFeedSnapshot = Object.freeze({
+    status: "connecting",
+    scope: undefined,
+    error: null,
+    failureCount: 0,
+    resyncCount: 0,
+  });
+  private activeSub: Unsubscribable | undefined;
+  private boundScope: string | undefined;
+  private tentativeScope: string | undefined;
+  private activeConnId = 0;
+  private connectionGen = 0;
+  private teardownScheduled = false;
+  private disposed = false;
+
+  constructor(
+    private readonly client: QueryClient,
+    private readonly runtime: ClientRuntime,
+    private readonly baseKey: readonly unknown[],
+    private readonly identityKey: string,
+    private readonly options: AttachChangeFeedOptions | undefined,
+    private readonly onDispose: () => void,
+  ) {}
+
+  acquire(lease: FeedLeaseRecord): ChangeFeedHandle {
+    this.leases.add(lease);
+    this.teardownScheduled = false;
+    if (!this.activeSub && !this.disposed) {
+      this.openConnection();
+    }
+
+    let released = false;
+    return {
+      getSnapshot: () => this.snapshot,
+      subscribe: (listener) => {
+        this.listeners.add(listener);
+        return () => {
+          this.listeners.delete(listener);
+        };
+      },
+      reconnect: () => {
+        if (released || this.disposed) return;
+        this.reconnect();
+      },
+      unsubscribe: () => {
+        if (released) return;
+        released = true;
+        this.leases.delete(lease);
+        if (this.leases.size === 0) {
+          if (lease.deferDispose) {
+            if (!this.teardownScheduled) {
+              this.teardownScheduled = true;
+              queueMicrotask(() => {
+                if (!this.teardownScheduled || this.leases.size > 0) return;
+                this.dispose();
+              });
+            }
+          } else {
+            this.teardownScheduled = false;
+            this.dispose();
+          }
+        }
+      },
+    };
+  }
+
+  private setSnapshot(next: Partial<ChangeFeedSnapshot>) {
+    const updated: ChangeFeedSnapshot = Object.freeze({
+      status: next.status ?? this.snapshot.status,
+      scope: "scope" in next ? next.scope : this.snapshot.scope,
+      error: "error" in next ? (next.error ?? null) : this.snapshot.error,
+      failureCount: next.failureCount ?? this.snapshot.failureCount,
+      resyncCount: next.resyncCount ?? this.snapshot.resyncCount,
+    });
+    if (
+      updated.status === this.snapshot.status &&
+      updated.scope === this.snapshot.scope &&
+      updated.error === this.snapshot.error &&
+      updated.failureCount === this.snapshot.failureCount &&
+      updated.resyncCount === this.snapshot.resyncCount
+    ) {
+      return;
+    }
+    this.snapshot = updated;
+    for (const listener of Array.from(this.listeners)) {
+      try {
+        listener();
+      } catch (err) {
+        report(err);
+      }
+    }
+  }
+
+  private closeActiveSub() {
+    const store = getFreshnessStore(this.client, this.runtime);
+    const prevTarget = this.boundScope ?? this.tentativeScope;
+    if (prevTarget && this.activeConnId) {
+      store.markFeedDisconnect(prevTarget, this.activeConnId);
+    }
+    const sub = this.activeSub;
+    this.activeSub = undefined;
+    this.activeConnId = 0;
+    this.boundScope = undefined;
+    this.tentativeScope = undefined;
+    sub?.unsubscribe();
+  }
+
+  private reconnect() {
+    if (this.disposed || this.leases.size === 0) return;
+    this.closeActiveSub();
+    this.setSnapshot({ status: "connecting", error: null, failureCount: 0 });
+    this.openConnection();
+  }
+
+  private openConnection() {
+    if (this.disposed || this.leases.size === 0) return;
+    if (!this.runtime.changeFeed) {
+      throw new TypeError(
+        'Live change feeds require `changeFeed: changeFeed()` from "@rspc/client/sse" on httpTransport().',
+      );
+    }
+    const gen = ++this.connectionGen;
+    const store = getFreshnessStore(this.client, this.runtime);
+    let activeConnId = ++store.feedGeneration;
+    this.activeConnId = activeConnId;
+    let boundScope: string | undefined;
+    let tentativeScope: string | undefined = store.tentativeScopeFor(this.identityKey);
+    this.tentativeScope = tentativeScope;
+    let attachStartEpochGen = store.epochGeneration;
+    let lastRequestedAfter: string | undefined = tentativeScope
+      ? store.reconnectAfterRev(tentativeScope)
+      : undefined;
+    if (tentativeScope) {
+      store.markFeedConnect(
+        tentativeScope,
+        activeConnId,
+        0,
+        lastRequestedAfter,
+        attachStartEpochGen,
+      );
+    } else {
+      store.epochGeneration++;
+    }
+
+    let connectAttempt = 0;
+    const resolveAfter = () => {
+      const attempt = connectAttempt++;
+      if (attempt === 0) {
+        return lastRequestedAfter;
+      }
+      activeConnId = ++store.feedGeneration;
+      this.activeConnId = activeConnId;
+      attachStartEpochGen = store.epochGeneration;
+      const targetScope = boundScope ?? tentativeScope ?? store.tentativeScopeFor(this.identityKey);
+      if (!boundScope) {
+        tentativeScope = targetScope;
+        this.tentativeScope = tentativeScope;
+      }
+      const next = targetScope ? store.reconnectAfterRev(targetScope) : undefined;
+      lastRequestedAfter = next;
+      if (targetScope) {
+        store.markFeedConnect(targetScope, activeConnId, attempt, next, attachStartEpochGen);
+      } else {
+        store.epochGeneration++;
+      }
+      return next;
+    };
+
+    const onEvent = (ev: ChangeFeedEvent) => {
+      if (this.disposed || gen !== this.connectionGen) return;
+      const eventScope = ev.type === "change" ? ev.event.scope : ev.scope || undefined;
+      if (!boundScope && eventScope) {
+        if (tentativeScope && tentativeScope !== eventScope) {
+          store.markFeedDisconnect(tentativeScope, activeConnId);
+          store.markFeedConnect(
+            eventScope,
+            activeConnId,
+            Math.max(0, connectAttempt - 1),
+            undefined,
+            attachStartEpochGen,
+          );
+        } else if (!tentativeScope) {
+          store.markFeedConnect(
+            eventScope,
+            activeConnId,
+            Math.max(0, connectAttempt - 1),
+            lastRequestedAfter,
+            attachStartEpochGen,
+          );
+        }
+        boundScope = eventScope;
+        this.boundScope = boundScope;
+        store.scopeByIdentity.set(this.identityKey, eventScope);
+        tentativeScope = undefined;
+        this.tentativeScope = undefined;
+      }
+      const connId =
+        boundScope && eventScope && eventScope !== boundScope ? undefined : activeConnId;
+
+      if (ev.type === "resync") {
+        this.setSnapshot({
+          status: "resyncing",
+          scope: eventScope ?? this.snapshot.scope,
+          error: null,
+          failureCount: 0,
+          resyncCount: this.snapshot.resyncCount + 1,
+        });
+      }
+
+      void (async () => {
+        try {
+          await applyChangeFeedEvent(this.client, this.runtime, this.baseKey, ev, connId);
+          if (this.disposed || gen !== this.connectionGen) return;
+          if (ev.type === "ready" || ev.type === "resync") {
+            this.setSnapshot({
+              status: "live",
+              scope: eventScope ?? this.snapshot.scope,
+              error: null,
+              failureCount: 0,
+            });
+          }
+        } catch (err) {
+          report(err);
+        }
+      })();
+
+      for (const lease of Array.from(this.leases)) {
+        if (!lease.onEvent) continue;
+        try {
+          lease.onEvent(ev);
+        } catch (err) {
+          report(err);
+        }
+      }
+    };
+
+    const onError = (err: RspcError<unknown, unknown>) => {
+      if (this.disposed || gen !== this.connectionGen) return;
+      this.setSnapshot({ error: err });
+      for (const lease of Array.from(this.leases)) {
+        if (!lease.onError) continue;
+        try {
+          lease.onError(err);
+        } catch (cbErr) {
+          report(cbErr);
+        }
+      }
+    };
+
+    const onState = (state: FeedTransportState) => {
+      if (this.disposed || gen !== this.connectionGen) return;
+      switch (state.type) {
+        case "connecting":
+          if (state.attempt === 0 && this.snapshot.status === "idle") {
+            this.setSnapshot({ status: "connecting" });
+          }
+          break;
+        case "retrying":
+          this.setSnapshot({
+            status: "reconnecting",
+            failureCount: this.snapshot.failureCount + 1,
+            ...(isRspcError(state.error) ? { error: state.error } : {}),
+          });
+          break;
+        case "closed":
+          this.setSnapshot({
+            status: "error",
+            failureCount: this.snapshot.failureCount + (state.error ? 1 : 0),
+            ...(isRspcError(state.error) ? { error: state.error } : {}),
+          });
+          break;
+      }
+    };
+
+    const resolveLatestContext = () => {
+      let rt = this.runtime;
+      for (const lease of this.leases) {
+        if (lease.getRuntime) rt = lease.getRuntime();
+      }
+      const bound = rt.boundContext();
+      const extra =
+        typeof this.options?.context === "function"
+          ? this.options.context()
+          : this.options?.context;
+      return Object.keys(bound).length > 0 || extra ? { ...bound, ...extra } : undefined;
+    };
+
+    const feedOpts: Omit<ChangeFeedOptions, "url"> & { url?: string | undefined } = {
+      ...this.options,
+      context: resolveLatestContext,
+      after: resolveAfter,
+      onEvent,
+      onError,
+      onState,
+    };
+    this.activeSub = this.runtime.changeFeed(feedOpts);
+  }
+
+  private dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    this.connectionGen++;
+    this.closeActiveSub();
+    this.listeners.clear();
+    this.onDispose();
+  }
+}
+
+const feedRegistry = new WeakMap<QueryClient, WeakMap<object, Map<string, SharedChangeFeed>>>();
+
+/**
+ * Acquire a ref-counted live change-feed handle shared per
+ * `(queryClient, client root, baseKey, public context IDs, url, credentials)`.
+ */
+export function acquireSharedChangeFeed(
+  client: QueryClient,
+  runtime: ClientRuntime,
+  baseKey: readonly unknown[],
+  options?: AttachChangeFeedOptions,
+  deferDispose = false,
+  getRuntime?: () => ClientRuntime,
+): ChangeFeedHandle {
+  if (!runtime.changeFeed) {
+    throw new TypeError(
+      'Live change feeds require `changeFeed: changeFeed()` from "@rspc/client/sse" on httpTransport().',
+    );
+  }
+  const extraCtx = typeof options?.context === "function" ? options.context() : options?.context;
+  const boundIds = extractContextIds(
+    extraCtx ? { ...runtime.boundContext(), ...extraCtx } : runtime.boundContext(),
+  );
+  const identityKey = hashKey([baseKey, boundIds ?? null]);
+  const key = hashKey([
+    baseKey,
+    boundIds ?? null,
+    options?.url ?? null,
+    options?.credentials ?? null,
+  ]);
+
+  let byRoot = feedRegistry.get(client);
+  if (!byRoot) {
+    byRoot = new WeakMap();
+    feedRegistry.set(client, byRoot);
+  }
+  let byIdentity = byRoot.get(runtime.root);
+  if (!byIdentity) {
+    byIdentity = new Map();
+    byRoot.set(runtime.root, byIdentity);
+  }
+  let shared = byIdentity.get(key);
+  if (!shared) {
+    const mapRef = byIdentity;
+    shared = new SharedChangeFeed(client, runtime, baseKey, identityKey, options, () => {
+      if (mapRef.get(key) === shared) mapRef.delete(key);
+    });
+    byIdentity.set(key, shared);
+  }
+  return shared.acquire({
+    onEvent: options?.onEvent,
+    onError: options?.onError,
+    deferDispose,
+    getRuntime: getRuntime ?? (() => runtime),
+  });
 }
 
 /** Apply an out-of-band or SSE [`ChangeFeedEvent`] directly into a TanStack `QueryClient`. */
@@ -1453,110 +1686,6 @@ export function connectRuntimeChangeFeed(
   runtime: ClientRuntime,
   baseKey: readonly unknown[],
   options?: AttachChangeFeedOptions,
-): Unsubscribable {
-  const store = getFreshnessStore(client, runtime);
-  let active = true;
-  let activeConnId = ++store.feedGeneration;
-  let boundScope: string | undefined;
-  let tentativeScope: string | undefined =
-    store.machines.size === 1 ? store.machines.keys().next().value : undefined;
-  let attachStartEpochGen = store.epochGeneration;
-  let lastRequestedAfter: string | undefined = tentativeScope
-    ? store.reconnectAfterRev(tentativeScope)
-    : undefined;
-  if (tentativeScope) {
-    store.markFeedConnect(tentativeScope, activeConnId, 0, lastRequestedAfter, attachStartEpochGen);
-  } else {
-    store.epochGeneration++;
-  }
-
-  let connectAttempt = 0;
-  const resolveAfter = () => {
-    const attempt = connectAttempt++;
-    if (attempt === 0) {
-      return lastRequestedAfter;
-    }
-    activeConnId = ++store.feedGeneration;
-    attachStartEpochGen = store.epochGeneration;
-    const targetScope =
-      boundScope ??
-      tentativeScope ??
-      (store.machines.size === 1 ? store.machines.keys().next().value : undefined);
-    if (!boundScope) tentativeScope = targetScope;
-    const next = targetScope ? store.reconnectAfterRev(targetScope) : undefined;
-    lastRequestedAfter = next;
-    if (targetScope) {
-      store.markFeedConnect(targetScope, activeConnId, attempt, next, attachStartEpochGen);
-    } else {
-      store.epochGeneration++;
-    }
-    return next;
-  };
-
-  const onEvent = (ev: ChangeFeedEvent) => {
-    if (!active) return;
-    const eventScope = ev.type === "change" ? ev.event.scope : ev.scope || undefined;
-    // Bind the connection lazily to the scope reported by the server's feed events.
-    if (!boundScope && eventScope) {
-      if (tentativeScope && tentativeScope !== eventScope) {
-        store.markFeedDisconnect(tentativeScope, activeConnId);
-        store.markFeedConnect(
-          eventScope,
-          activeConnId,
-          Math.max(0, connectAttempt - 1),
-          undefined,
-          attachStartEpochGen,
-        );
-      } else if (!tentativeScope) {
-        store.markFeedConnect(
-          eventScope,
-          activeConnId,
-          Math.max(0, connectAttempt - 1),
-          lastRequestedAfter,
-          attachStartEpochGen,
-        );
-      }
-      boundScope = eventScope;
-      tentativeScope = undefined;
-    }
-    const connId = boundScope && eventScope && eventScope !== boundScope ? undefined : activeConnId;
-    void applyChangeFeedEvent(client, runtime, baseKey, ev, connId).catch(report);
-    if (options?.onEvent) {
-      try {
-        options.onEvent(ev);
-      } catch (err) {
-        report(err);
-      }
-    }
-  };
-
-  const feedOpts: Omit<ChangeFeedOptions, "url"> & {
-    url?: string | undefined;
-  } = {
-    ...options,
-    after: resolveAfter,
-    onEvent,
-  };
-  const sub =
-    runtime.changeFeed && !options?.url
-      ? runtime.changeFeed(feedOpts)
-      : (() => {
-          if (!options?.url) {
-            throw new TypeError(
-              "attachChangeFeed requires an HTTP transport or an explicit `url` option",
-            );
-          }
-          return connectChangeFeed({ ...feedOpts, url: options.url });
-        })();
-  return {
-    unsubscribe() {
-      if (!active) return;
-      active = false;
-      const target = boundScope ?? tentativeScope;
-      if (target) {
-        store.markFeedDisconnect(target, activeConnId);
-      }
-      sub.unsubscribe();
-    },
-  };
+): ChangeFeedHandle {
+  return acquireSharedChangeFeed(client, runtime, baseKey, options);
 }

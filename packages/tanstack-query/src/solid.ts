@@ -1,6 +1,25 @@
-import type { Procedure } from "@rspc/client";
+import {
+  type ChangeFeedEvent,
+  type ClientRuntime,
+  extractContextIds,
+  type Procedure,
+  type Procedures,
+  type RspcError,
+} from "@rspc/client";
+import { hashKey, type QueryClient } from "@tanstack/query-core";
 import { createEffect, createMemo, createSignal, untrack } from "solid-js";
 
+import {
+  type ChangeFeedHandle,
+  type ChangeFeedSnapshot,
+  type ChangeFeedState,
+  DEFAULT_BASE_KEY,
+  type FreshnessEngine,
+  IDLE_CHANGE_FEED_SNAPSHOT,
+  UTILS_BASE_KEY,
+  UTILS_ENGINE,
+  UTILS_RUNTIME,
+} from "./engine";
 import {
   IDLE_STATE,
   runSubscription,
@@ -12,9 +31,152 @@ import {
   type TaggedSubscriptionState,
   UTILS_CLIENT,
 } from "./subscription";
-import type { ProcedureTypes, SubscribeArgs, SubscriptionProcedureUtils } from "./types";
+import type {
+  ProcedureTypes,
+  SubscribeArgs,
+  SubscriptionProcedureUtils,
+  TanstackQueryUtils,
+} from "./types";
 
+export type { ChangeFeedSnapshot, ChangeFeedState, ChangeFeedStatus } from "./engine";
 export type { SubscriptionState, SubscriptionStatus } from "./subscription";
+
+export interface CreateChangeFeedOptions {
+  /** Target TanStack `QueryClient` (for example from `useQueryClient()`). */
+  queryClient: QueryClient;
+  /** Set `false` to disconnect and stay `"idle"` (e.g. while signed out). Defaults to `true`. */
+  enabled?: boolean | undefined;
+  /** Optional observer invoked for every received feed event (`ready`, `change`, `resync`). */
+  onEvent?: ((event: ChangeFeedEvent) => void) | undefined;
+  /** Optional observer invoked on connection errors. */
+  onError?: ((error: RspcError<unknown, unknown>) => void) | undefined;
+}
+
+interface UtilsInternals {
+  [UTILS_CLIENT]?: object;
+  [UTILS_RUNTIME]?: ClientRuntime;
+  [UTILS_BASE_KEY]?: readonly unknown[];
+  [UTILS_ENGINE]?: FreshnessEngine;
+}
+
+/**
+ * Subscribe to the scoped live SSE freshness change feed (`GET {url}/_changes`) for the
+ * lifetime of the owning Solid 2 reactive scope.
+ *
+ * ```tsx
+ * const feed = createChangeFeed(() => api(), () => ({ queryClient, enabled: signedIn() }));
+ * <p>{feed.status}</p>
+ * ```
+ *
+ * The returned fields are reactive getters — do not destructure them.
+ */
+export function createChangeFeed<P extends Procedures, B = unknown>(
+  utils: TanstackQueryUtils<P, B> | (() => TanstackQueryUtils<P, B>),
+  options: () => CreateChangeFeedOptions,
+): ChangeFeedState {
+  // Utils are callable proxies too. Only an accessor lacks the client symbol.
+  const resolvedUtils = createMemo(
+    () =>
+      (typeof utils === "function" && !(utils as unknown as UtilsInternals)[UTILS_CLIENT]
+        ? utils()
+        : utils) as unknown as UtilsInternals,
+  );
+  const resolvedOpts = createMemo(() => options());
+  const resolvedQc = createMemo(() => resolvedOpts().queryClient);
+  const resolvedRoot = createMemo(() => {
+    const u = resolvedUtils();
+    const runtime = u[UTILS_RUNTIME];
+    if (!runtime) {
+      throw new TypeError(
+        "createChangeFeed expects a utils proxy created by createTanstackQueryUtils()",
+      );
+    }
+    if (!u[UTILS_ENGINE]) {
+      throw new TypeError(
+        'createChangeFeed requires a freshness engine. Pass `freshness: freshness()` from "@rspc/tanstack-query/freshness" to createTanstackQueryUtils().',
+      );
+    }
+    return u[UTILS_CLIENT] ?? runtime.root;
+  });
+  const resolvedKey = createMemo(() => {
+    const u = resolvedUtils();
+    const o = resolvedOpts();
+    const runtime = u[UTILS_RUNTIME];
+    if (!runtime || !u[UTILS_ENGINE]) {
+      // Force validation error from resolvedRoot()
+      resolvedRoot();
+      return null;
+    }
+    if (o.enabled === false) return null;
+    const baseKey = u[UTILS_BASE_KEY] ?? DEFAULT_BASE_KEY;
+    return hashKey([baseKey, extractContextIds(runtime.boundContext()) ?? null]);
+  });
+
+  // Validate synchronously at setup time so missing freshness engines fail immediately.
+  untrack(resolvedRoot);
+
+  const [snapshot, setSnapshot] = createSignal<ChangeFeedSnapshot>(IDLE_CHANGE_FEED_SNAPSHOT);
+  let activeHandle: ChangeFeedHandle | undefined;
+
+  createEffect(
+    () => ({ queryClient: resolvedQc(), root: resolvedRoot(), key: resolvedKey() }),
+    ({ queryClient, key }) => {
+      if (key === null) {
+        activeHandle = undefined;
+        setSnapshot(IDLE_CHANGE_FEED_SNAPSHOT);
+        return;
+      }
+      const u = untrack(resolvedUtils);
+      const runtime = u[UTILS_RUNTIME]!;
+      const engine = u[UTILS_ENGINE]!;
+      const baseKey = u[UTILS_BASE_KEY] ?? DEFAULT_BASE_KEY;
+      const handle = engine.acquireChangeFeed(
+        queryClient,
+        runtime,
+        baseKey,
+        {
+          onEvent: (ev) => untrack(resolvedOpts).onEvent?.(ev),
+          onError: (err) => untrack(resolvedOpts).onError?.(err),
+        },
+        true,
+        () => untrack(resolvedUtils)[UTILS_RUNTIME] ?? runtime,
+      );
+      activeHandle = handle;
+      setSnapshot(handle.getSnapshot());
+      const stop = handle.subscribe(() => {
+        setSnapshot(handle.getSnapshot());
+      });
+      return () => {
+        stop();
+        if (activeHandle === handle) activeHandle = undefined;
+        handle.unsubscribe();
+      };
+    },
+  );
+
+  const reconnect = () => {
+    activeHandle?.reconnect();
+  };
+
+  return {
+    get status() {
+      return snapshot().status;
+    },
+    get scope() {
+      return snapshot().scope;
+    },
+    get error() {
+      return snapshot().error;
+    },
+    get failureCount() {
+      return snapshot().failureCount;
+    },
+    get resyncCount() {
+      return snapshot().resyncCount;
+    },
+    reconnect,
+  };
+}
 
 /**
  * Subscribe to a subscription procedure for the lifetime of the owning scope.

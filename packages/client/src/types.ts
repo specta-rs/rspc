@@ -1,7 +1,22 @@
 import type { ContextHeaderValue } from "./context";
 import type { RspcError } from "./error";
+import type { HttpCapability } from "./http-kit";
 
 export type ProcedureKind = "query" | "mutation" | "subscription";
+
+export interface CursorDescriptor {
+  readonly field: string;
+  readonly next: readonly string[];
+  readonly previous?: readonly string[] | undefined;
+  readonly initial: "null" | "omit" | "required";
+  readonly nextOptional: boolean;
+}
+
+export type CursorEntry = readonly [path: readonly string[], cursor: CursorDescriptor];
+
+export interface RuntimeFeatures {
+  readonly freshness?: boolean | undefined;
+}
 
 export type Procedure = {
   kind: ProcedureKind;
@@ -10,6 +25,7 @@ export type Procedure = {
   error: unknown;
   context?: Record<string, ContextHeaderValue | null>;
   middlewareError?: unknown;
+  cursor?: CursorDescriptor;
 };
 
 export type Procedures = {
@@ -168,6 +184,11 @@ export type ChangeFeedEvent =
   | { readonly type: "change"; readonly event: ChangeEvent }
   | { readonly type: "resync"; readonly scope: string; readonly rev: string };
 
+export type FeedTransportState =
+  | { readonly type: "connecting"; readonly attempt: number }
+  | { readonly type: "retrying"; readonly delayMs: number; readonly error?: unknown }
+  | { readonly type: "closed"; readonly error?: unknown };
+
 export interface ChangeFeedOptions {
   /** Base rspc endpoint URL (e.g. "/rspc" or "https://api.example.com/rspc"). */
   url: string;
@@ -178,6 +199,13 @@ export interface ChangeFeedOptions {
   after?: string | (() => string | undefined) | undefined;
   /** Static or dynamic request headers. */
   headers?: HeadersInput | undefined;
+  /** Bound context header providers (or dynamic getter) resolved on every connection attempt. */
+  context?:
+    | Record<string, ContextHeaderValue | null>
+    | (() => Record<string, ContextHeaderValue | null> | undefined)
+    | undefined;
+  /** Mapping from context header key to HTTP header name. */
+  contextHeaders?: Readonly<Record<string, string>> | undefined;
   /** Custom fetch implementation. Defaults to `globalThis.fetch`. */
   fetch?: FetchLike | undefined;
   /** Fetch credentials mode (`"include"`, `"same-origin"`, `"omit"`). */
@@ -187,12 +215,30 @@ export interface ChangeFeedOptions {
   /** Maximum buffered SSE frame size in characters (default 16 MiB). */
   maxSseBufferSize?: number | undefined;
   /**
-   * Automatic reconnect policy (default `true` with jittered exponential backoff; stops on 4xx
-   * responses other than 408/429). Passing a custom function overrides the default retry rule.
+   * Automatic reconnect policy (default `true` with jittered exponential backoff; retries once on
+   * 401 when dynamic headers or context providers are configured before stopping on other 4xx
+   * responses besides 408/429). Passing a custom function overrides the default retry rule.
    */
   reconnect?: boolean | ((attempt: number, error?: unknown) => number | false) | undefined;
   onEvent?: ((event: ChangeFeedEvent) => void) | undefined;
   onError?: ((error: RspcError<unknown, unknown>) => void) | undefined;
+  onState?: ((state: FeedTransportState) => void) | undefined;
+}
+
+export interface HttpSubscriptionOptions {
+  /** Default HTTP method for subscriptions. Defaults to `"GET"` (CLIENT-01). */
+  method?: "GET" | "POST" | undefined;
+  /** Maximum buffered SSE frame size in characters before aborting (default: 16 MiB). */
+  maxSseBufferSize?: number | undefined;
+}
+
+export interface HttpChangeFeedOptions {
+  /** Optional explicit feed base URL (defaults to the HTTP transport's `url`). */
+  url?: string | undefined;
+  /** Maximum buffered SSE frame size in characters (default 16 MiB). */
+  maxSseBufferSize?: number | undefined;
+  /** Automatic reconnect policy (see `ChangeFeedOptions["reconnect"]`). */
+  reconnect?: ChangeFeedOptions["reconnect"];
 }
 
 export interface SubscriptionObserver<TValue, TError, TMiddlewareError = never> {
@@ -236,16 +282,50 @@ export interface Transport {
     input: unknown,
     opts?: MutationCallOptions,
   ): Promise<MutationResult>;
-  subscription(
+  /** Optional subscription capability (on HTTP, attach `subscriptions()` from `@rspc/client/sse`). */
+  subscription?(
     path: readonly string[],
     input: unknown,
     opts?: TransportSubscriptionOptions,
   ): Unsubscribable;
-  /** Optional live SSE `/_changes` feed reusing transport URL, headers, fetch, and credentials. */
+  /** Optional live SSE `/_changes` feed (on HTTP, attach `changeFeed()` from `@rspc/client/sse`). */
   changeFeed?(opts?: Omit<ChangeFeedOptions, "url"> & { url?: string | undefined }): Unsubscribable;
 }
 
-export interface HttpTransportOptions {
+export type SubscriptionCapableTransport = Transport & {
+  subscription: NonNullable<Transport["subscription"]>;
+};
+
+type IsWideProcedures<P> = string extends keyof P ? true : false;
+
+export type HasSubscriptions<P extends Procedures> =
+  IsWideProcedures<P> extends true
+    ? false
+    : {
+          [K in keyof P]: P[K] extends Procedure
+            ? P[K]["kind"] extends "subscription"
+              ? true
+              : never
+            : P[K] extends Procedures
+              ? HasSubscriptions<P[K]> extends true
+                ? true
+                : never
+              : never;
+        }[keyof P] extends never
+      ? false
+      : true;
+
+export type RequiredTransport<P extends Procedures> =
+  HasSubscriptions<P> extends true ? SubscriptionCapableTransport : Transport;
+
+export interface HttpTransportOptions<
+  TSub extends HttpCapability<NonNullable<Transport["subscription"]>> | undefined =
+    | HttpCapability<NonNullable<Transport["subscription"]>>
+    | undefined,
+  TFeed extends HttpCapability<NonNullable<Transport["changeFeed"]>> | undefined =
+    | HttpCapability<NonNullable<Transport["changeFeed"]>>
+    | undefined,
+> {
   /** Trim optional offers to a known intermediary limit, in UTF-8 bytes. */
   maxRequestBytes?: number;
   /** Base URL where the rspc endpoint is mounted, e.g. "/rspc" or "https://api.example.com/rspc". */
@@ -256,12 +336,12 @@ export interface HttpTransportOptions {
   headers?: HeadersInput | undefined;
   /** Default HTTP method for queries. Defaults to `"GET"` (CLIENT-01). */
   queryMethod?: "GET" | "POST" | undefined;
-  /** Default HTTP method for subscriptions. Defaults to `"GET"` (CLIENT-01). */
-  subscriptionMethod?: "GET" | "POST" | undefined;
   /** Credentials mode forwarded to `fetch` (e.g. `"include"` or `"same-origin"`). */
   credentials?: RequestCredentialsMode | undefined;
-  /** Maximum buffered SSE frame size in characters before aborting with a transport error (default: 16 MiB). */
-  maxSseBufferSize?: number | undefined;
+  /** Opt into SSE subscriptions via `subscriptions()` from `@rspc/client/sse`. */
+  subscriptions?: TSub;
+  /** Opt into the live SSE freshness change feed via `changeFeed()` from `@rspc/client/sse`. */
+  changeFeed?: TFeed;
 }
 
 export type inferProcedureInput<P extends Procedure> = P["input"];

@@ -11,3 +11,9 @@ export type Procedures = {
 		get: { kind: "query", input: number, output: Todo, error: string },
 	},
 }
+
+export const contractHash = "v1-23973ce7ed3d53321d2d409b" as const;
+
+export const rpc = {
+	contractHash,
+} as const;
