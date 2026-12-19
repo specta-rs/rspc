@@ -11,6 +11,19 @@ const outcome = await client.todos.complete.outcome(1, {
   refresh: [client.todos.get.at(1)],
 });
 
+// For create mutations whose output carries a new scalar ID, use `.fromResult(...)`
+// (0–4 nested JSON member names) to evaluate a single-flight query in the same POST:
+const created = await client.todos.create.execute(
+  { title: "Ship it" },
+  {
+    refresh: [
+      client.todos.get.fromResult("id"), // reads wire `result.id`
+      client.todos.list.at(null), // mixes freely with `.at(...)`
+    ],
+  },
+);
+// created.refreshed is typed as [Todo | undefined, Todo[] | undefined]
+
 if (outcome.write === "acknowledged") {
   const { data, invalidations, refreshed } = outcome.result;
   // A missing refresh leaves refreshed[0] undefined. Keep the invalidations.

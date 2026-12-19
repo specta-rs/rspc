@@ -7,6 +7,7 @@ import {
   extractContextIds,
   isRspcError,
   type Procedures,
+  type RefreshRequest,
   RspcTransportError,
   singleFlightEnabled,
   traverseClient,
@@ -577,7 +578,8 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
         return mutationKey(path);
 
       case "mutationOptions": {
-        const { rspc, context: _ignoredContext, singleFlight, ...rest } = opts;
+        const { rspc, context: _ignoredContext, singleFlight, refresh, ...rest } = opts;
+        const asks = refresh ? Array.from(refresh as readonly RefreshRequest[]) : [];
         const headers = rspc?.headers;
         const rspcOpts = {
           method: rspc?.method,
@@ -591,6 +593,10 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
             : includesPath(runtime.singleFlight?.nonInvalidatingMutations, path)
               ? "nonInvalidating"
               : "invalidate";
+        if (asks.length) {
+          if (!engine) throw new TypeError("refresh needs freshness({ singleFlight })");
+          engine.validateRefresh(runtime, manifest?.queries, mode, path, asks);
+        }
         const key = mutationKey(path, headers);
         const issued = mutationOwners.get(mutationMarker(key));
         const mutationFn = async (variables?: CallFields, mutation?: MutationFunctionContext) => {
@@ -600,6 +606,10 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
             throw new RspcTransportError(
               "Cannot resume a mutation without its original rspc client, operation and headers",
             );
+          }
+          const mutationId = (mutation as { mutationId?: unknown } | undefined)?.mutationId;
+          if (asks.length && mutation && typeof mutationId !== "number") {
+            engine!.validateRefresh();
           }
           try {
             const input = variables?.input;
@@ -615,6 +625,9 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
                 path,
                 input,
                 call,
+                refresh: asks,
+                overrides: variables?.context,
+                mutationId: typeof mutationId === "number" ? mutationId : undefined,
               });
             }
             return await executePlainMutation(

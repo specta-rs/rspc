@@ -1027,13 +1027,13 @@ fn sfm_04_reserves_base_bytes_and_counts_only_complete_entries() {
     let mut response = Response::new(base.to_vec());
     let mut budget = RefreshBudget::new(base.len(), None, DEFAULT_REFRESH_OUTPUT_LIMIT);
     assert_eq!(budget.remaining(), DEFAULT_REFRESH_OUTPUT_LIMIT);
-    assert!(budget.append(&mut response, &read, 31));
+    assert!(budget.append(&mut response, &read, 31, None));
     let first = response.body().len();
     assert_eq!(
         budget.remaining(),
         DEFAULT_REFRESH_OUTPUT_LIMIT - (first - base.len())
     );
-    assert!(budget.append(&mut response, &read, 0));
+    assert!(budget.append(&mut response, &read, 0, None));
     assert_eq!(
         budget.remaining(),
         DEFAULT_REFRESH_OUTPUT_LIMIT - (response.body().len() - base.len())
@@ -1045,7 +1045,10 @@ fn sfm_04_reserves_base_bytes_and_counts_only_complete_entries() {
     for limit in [first - 1, first] {
         let mut response = Response::new(base.to_vec());
         let mut budget = RefreshBudget::new(base.len(), Some(limit), DEFAULT_REFRESH_OUTPUT_LIMIT);
-        assert_eq!(budget.append(&mut response, &read, 31), limit == first);
+        assert_eq!(
+            budget.append(&mut response, &read, 31, None),
+            limit == first
+        );
         if limit < first {
             assert_eq!(response.body(), base);
         } else {
@@ -1217,4 +1220,161 @@ fn freshness_unary_collector_order_and_exact_sfm_tag_classification() {
         classify_candidate(other_tagged, &[], Some(&wildcard_change), &procedures),
         CandidateAction::Refresh
     );
+}
+
+#[test]
+fn result_offers_resolve_one_bounded_scalar_or_drop() {
+    use rspc_procedure::ProcedurePolicy;
+    let mut procedures = sample_procedures();
+    procedures.insert(
+        "write".into(),
+        Procedure::new(ProcedureKind::Mutation, |_, _| noop_stream()).with_policy(
+            ProcedurePolicy {
+                single_flight: Some(true),
+                ..Default::default()
+            },
+        ),
+    );
+    let parse = |refresh: &str| {
+        let parts = req_parts(
+            Method::POST,
+            "/rpc/write",
+            &[("content-type", "application/json")],
+        );
+        let HeadDecision::ReadBody { mut body, .. } =
+            evaluate_head("/rpc", &parts, &procedures, DEFAULT_BODY_LIMIT)
+        else {
+            panic!("expected body")
+        };
+        body.push(format!(r#"{{"input":null,"refresh":[{refresh}]}}"#).as_bytes())
+            .unwrap();
+        body.finish().unwrap().candidates
+    };
+    let resolve = |from: &str, body: &str| {
+        let mut candidates = parse(&format!(r#"{{"path":["get"],"from":{from}}}"#));
+        assert_eq!(candidates.len(), 1, "offer {from} must parse");
+        rspc_http::resolve_result_offers(&mut candidates, Some(body.as_bytes()));
+        candidates.pop().map(|c| c.input)
+    };
+    let ok = |data: &str| format!(r#"{{"type":"ok","data":{data}}}"#);
+    let long = "x".repeat(257);
+
+    // Accepted: the input is the source token, byte for byte.
+    for (from, data, input) in [
+        (r#"["id"]"#, r#"{"id":7}"#, "7"),
+        (r#"["id"]"#, r#"{"id":-7}"#, "-7"),
+        (r#"["id"]"#, r#"{ "title" : "x" , "id" : 7 }"#, "7"),
+        (r#"[]"#, "7", "7"),
+        (r#"[]"#, r#""a""#, r#""a""#),
+        (r#"["todo","id"]"#, r#"{"todo":{"id":7}}"#, "7"),
+        (
+            r#"["a","b","c","d"]"#,
+            r#"{"a":{"b":{"c":{"d":"x"}}}}"#,
+            r#""x""#,
+        ),
+        (
+            r#"["id"]"#,
+            r#"{"id":"18446744073709551615"}"#,
+            r#""18446744073709551615""#,
+        ),
+        (
+            r#"["id"]"#,
+            r#"{"id":9007199254740991}"#,
+            "9007199254740991",
+        ),
+        (r#"["id"]"#, r#"{"id":"a\u0062\"c"}"#, r#""a\u0062\"c""#),
+        // Duplicate members: the last one wins, exactly as `JSON.parse` reads the same bytes.
+        (r#"["id"]"#, r#"{"id":1,"id":2}"#, "2"),
+        (r#"["id"]"#, &format!(r#"{{"id":"{}"}}"#, &long[..256]), ""),
+    ] {
+        let got = resolve(from, &ok(data));
+        if input.is_empty() {
+            assert_eq!(
+                got.map(|s| s.len()),
+                Some(258),
+                "256-byte string is accepted"
+            );
+        } else {
+            assert_eq!(got.as_deref(), Some(input), "{from} over {data}");
+        }
+    }
+
+    // Dropped: anything that is not one canonical bounded scalar at an own member path.
+    for (from, data) in [
+        (r#"["id"]"#, r#"{"id":7.0}"#.to_owned()),
+        (r#"["id"]"#, r#"{"id":1e2}"#.to_owned()),
+        (r#"["id"]"#, r#"{"id":-0}"#.to_owned()),
+        (r#"["id"]"#, r#"{"id":9007199254740992}"#.to_owned()),
+        (r#"["id"]"#, r#"{"id":18446744073709551615}"#.to_owned()),
+        (r#"["id"]"#, r#"{"id":null}"#.to_owned()),
+        (r#"["id"]"#, r#"{"id":true}"#.to_owned()),
+        (r#"["id"]"#, r#"{"id":{"a":1}}"#.to_owned()),
+        (r#"["id"]"#, r#"{"x":1}"#.to_owned()),
+        (r#"["ids","0"]"#, r#"{"ids":[7]}"#.to_owned()),
+        (r#"["id"]"#, r#"[{"id":7}]"#.to_owned()),
+        (r#"["id"]"#, r#"{"id":"\ud800"}"#.to_owned()),
+        (r#"["id"]"#, format!(r#"{{"id":"{long}"}}"#)),
+        (r#"["id","x"]"#, r#"{"id":7}"#.to_owned()),
+    ] {
+        assert_eq!(resolve(from, &ok(&data)), None, "{from} over {data}");
+    }
+    // Only a confirmed `ok` envelope is a source; an evicting write passes `None`.
+    assert_eq!(
+        resolve(r#"["id"]"#, r#"{"type":"error","error":{"id":7}}"#),
+        None
+    );
+    assert_eq!(
+        resolve(r#"["id"]"#, r#"{"type":"ok","unchanged":true}"#),
+        None
+    );
+    let mut all = parse(r#"{"path":["get"],"from":["id"]},{"path":["get"],"input":1}"#);
+    rspc_http::resolve_result_offers(&mut all, None);
+    assert_eq!(all.len(), 1, "automatic offers are untouched");
+    assert!(all[0].from.is_none());
+
+    // Grammar: a result offer names its source and nothing else.
+    for bad in [
+        r#"{"path":["get"],"from":["id"],"input":1}"#,
+        r#"{"path":["get"],"from":["id"],"etag":"e"}"#,
+        r#"{"path":["get"],"from":["id"],"tags":["T"]}"#,
+        r#"{"path":["get"],"from":["id"],"pages":2}"#,
+        r#"{"path":["get"],"from":["a","b","c","d","e"]}"#,
+        r#"{"path":["get"],"from":[""]}"#,
+        r#"{"path":["get"],"from":"id"}"#,
+        r#"{"path":["get"],"from":["id"],"into":"id"}"#,
+        r#"{"path":["get"]}"#,
+    ] {
+        assert!(parse(bad).is_empty(), "{bad} must be rejected");
+    }
+}
+
+#[test]
+fn result_offer_slot_echoes_its_input_and_counts_the_bytes() {
+    use rspc_http::{DEFAULT_REFRESH_OUTPUT_LIMIT, RefreshBudget};
+    let json = |body: &str| {
+        Response::builder()
+            .status(StatusCode::OK)
+            .body(body.as_bytes().to_vec())
+            .unwrap()
+    };
+    let base = r#"{"type":"ok","data":{"id":7}}"#;
+    let read = json(r#"{"type":"ok","data":{"id":7,"t":"x"},"fresh":{"etag":"e"}}"#);
+    let mut response = json(base);
+    let mut budget = RefreshBudget::new(base.len(), None, DEFAULT_REFRESH_OUTPUT_LIMIT);
+    assert!(budget.append(&mut response, &read, 0, Some("7")));
+    assert_eq!(
+        std::str::from_utf8(response.body()).unwrap(),
+        r#"{"type":"ok","data":{"id":7},"refreshed":[{"index":0,"input":7,"data":{"id":7,"t":"x"},"fresh":{"etag":"e"}}]}"#
+    );
+    let with_echo = DEFAULT_REFRESH_OUTPUT_LIMIT - budget.remaining();
+    let mut plain = json(base);
+    let mut plain_budget = RefreshBudget::new(base.len(), None, DEFAULT_REFRESH_OUTPUT_LIMIT);
+    assert!(plain_budget.append(&mut plain, &read, 0, None));
+    assert_eq!(
+        with_echo - (DEFAULT_REFRESH_OUTPUT_LIMIT - plain_budget.remaining()),
+        r#","input":7"#.len()
+    );
+    // A slot keyed by its echo always carries data: `unchanged` is refused.
+    let unchanged = json(r#"{"type":"ok","unchanged":true,"fresh":{"etag":"e"}}"#);
+    assert!(!budget.append(&mut response, &unchanged, 1, Some("7")));
 }
