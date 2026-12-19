@@ -2695,10 +2695,10 @@ describe("result-derived single-flight offers (.fromResult())", () => {
       json({
         type: "ok",
         data: { id: 42 },
-        invalidations: [{ path: ["todos", "list"] }],
+        change: { tags: ["Todos/List"] },
         refreshed: [
           { index: 0, input: 42, data: { id: 42, title: "created" } },
-          { index: 1, data: [42] },
+          { index: 1, data: [42], fresh: { etag: "list-1", tags: ["Todos/List"] } },
         ],
       });
     const res = await client.todos.create.execute(
@@ -2759,6 +2759,11 @@ describe("result-derived single-flight offers (.fromResult())", () => {
         refreshed: [{ index: 0, input: 9007199254740992, data: { id: 1, title: "a" } }],
       },
       { type: "ok", data: { id: 1 }, refreshed: [{ index: 0, input: 1, unchanged: true }] },
+      {
+        type: "ok",
+        data: { id: 1 },
+        refreshed: [{ index: 0, input: 1, data: { id: 1, title: "a" }, pages: [] }],
+      },
       { type: "ok", data: { id: 1 }, refreshed: [{ index: 0, data: { id: 1, title: "a" } }] },
       {
         type: "ok",

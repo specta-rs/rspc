@@ -508,6 +508,41 @@ describe("post-create .fromResult() with ctx.mutationId", () => {
     await p1;
     expect(qc.getQueryData(api.todos.byId.queryKey({ input: 42 }))).toBeUndefined();
 
+    // 1b. Concurrent SSE resync bumps writes.generation and blocks unversioned cold slot.
+    const resyncStarted = Promise.withResolvers<void>();
+    const resyncGate = Promise.withResolvers<void>();
+    const cResync = createClient<Procs>({
+      singleFlight,
+      transport: httpTransport({
+        url: "http://test/rpc",
+        fetch: async () => {
+          resyncStarted.resolve();
+          await resyncGate.promise;
+          return json({
+            type: "ok",
+            data: { id: 43 },
+            refreshed: [{ index: 0, input: 43, data: { id: 43, title: "stale-43" } }],
+          });
+        },
+      }),
+    });
+    const aResync = createTanstackQueryUtils(cResync, {
+      freshness: freshness({ singleFlight: true }),
+    });
+    const pResync = new MutationObserver(
+      qc,
+      aResync.todos.createUnit.mutationOptions({ refresh: [cResync.todos.byId.fromResult("id")] }),
+    ).mutate(undefined);
+    await resyncStarted.promise;
+    await applyChangeFeedEvent(qc, clientRuntime(cResync), ["rspc"], {
+      type: "resync",
+      scope: "s1",
+      rev: "e2:1",
+    });
+    resyncGate.resolve();
+    await pResync;
+    expect(qc.getQueryData(aResync.todos.byId.queryKey({ input: 43 }))).toBeUndefined();
+
     // 2. Warm entry removed while POST is in flight is NOT resurrected by publishCold.
     const post2Started = Promise.withResolvers<void>();
     const gate2 = Promise.withResolvers<void>();

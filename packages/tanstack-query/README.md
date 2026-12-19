@@ -319,20 +319,26 @@ const createTodo = useMutation(
 ```
 
 - **How it works:** After `todos.create` commits, the server extracts the
-  bounded scalar (`string` ≤ 256 UTF-8 bytes or canonical safe integer
-  `|n| < 2^53`) from the mutation's wire result, runs `todos.byId(id)` through
-  its normal middleware/authorization path in the same `POST`, and echoes
-  `input` alongside `data` and `fresh` metadata (`rev`, `tags`, `etag`,
-  `maxAgeMs`). Before `onSuccess` fires, `@rspc/tanstack-query` atomically
-  seeds the cold `QueryCache` entry via `queryCache.build(...)` (or routes
-  through the warm deduplication path if `todos.byId(id)` is already cached).
+  bounded scalar (a JSON string ≤ 258 raw JSON bytes including quotes, or a
+  canonical safe integer `|n| < 2^53`) from the mutation's wire result, runs
+  `todos.byId(id)` through its normal middleware/authorization path in the same
+  `POST`, and echoes `input` alongside `data` and `fresh` metadata (`rev`,
+  `tags`, `etag`, `maxAgeMs`). Before `onSuccess` fires, `@rspc/tanstack-query`
+  atomically seeds the cold `QueryCache` entry via `queryCache.build(...)` (or
+  routes through the warm deduplication path if `todos.byId(id)` is already
+  cached).
 - **Zero navigation GETs:** Configure `staleTime: Infinity` (or `staleTime > 0`
-  / server `max_age`) on your queries so the mounted `<TodoDetail id={id} />`
-  renders straight from the seeded entry without a mount-time refetch.
+  / server `max_age`) and a non-zero `gcTime` on your queries so the mounted
+  `<TodoDetail id={id} />` renders straight from the seeded entry without a
+  mount-time refetch. Overlapping tracked mutations skip inline offers and fall
+  back safely to normal invalidation/refetch.
 - **Logout contract:** Always clear sessions with `queryClient.clear()` (which
   removes in-flight mutations from `MutationCache`). Any in-flight `.fromResult()`
-  mutation cleared before or during the request is dropped and never cold-inserts
-  stale or cross-tenant data.
+  mutation cleared before or during the request is blocked from cold-inserting
+  stale or cross-tenant data (`clear()` does not cancel the underlying HTTP
+  write). Note that `removeQueries()`, `resetQueries()`, and
+  `queryCache.clear()` do not remove entries from `MutationCache` and therefore
+  do not cancel a pending cold seed.
 - **Direct `@rspc/client`:** `client.todos.create.execute(input, { refresh: [client.todos.byId.fromResult("id")] })`
   works out of the box with no TanStack Query patch.
 
@@ -358,7 +364,8 @@ Upstream proposal: [TanStack/query#12870](https://github.com/TanStack/query/disc
 Until upstream ships `ctx.mutationId`, apply the 1-line runtime patch to
 `@tanstack/query-core` using `pnpm patch @tanstack/query-core` (or
 `patch-package`). In `build/modern/mutation.js` (and `build/modern/mutation.cjs`
-if you use CJS, plus `build/legacy/mutation.{js,cjs}` for legacy bundlers):
+if you use CJS, `build/legacy/mutation.{js,cjs}` for legacy bundlers, or
+`src/mutation.ts` for React Native / Metro):
 
 ```diff
  		const mutationFnContext = {

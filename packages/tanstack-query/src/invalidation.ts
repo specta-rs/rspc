@@ -2078,6 +2078,10 @@ export async function applyChangeFeedEvent(
     default:
       return assertNever(feedEvent);
   }
+  if (effects.some((e) => e.kind === "resync-all")) {
+    const writes = runtime.writes.get(client);
+    if (writes) writes.generation++;
+  }
   if (effects.length) {
     await runScopeEffects(client, store, runtime, baseKey, effects);
   }

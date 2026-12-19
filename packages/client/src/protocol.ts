@@ -352,7 +352,7 @@ export function mutationResult(envelope: Success, offers?: Offer[]): MutationRes
           isBoundedResultScalar(input) &&
             Object.hasOwn(entry, "data") &&
             data !== undefined &&
-            !pages &&
+            !Object.hasOwn(entry, "pages") &&
             entry.unchanged !== true
             ? { data, input, ...(fresh ? { fresh } : {}) }
             : "invalid",

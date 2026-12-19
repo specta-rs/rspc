@@ -1366,6 +1366,27 @@ async fn result_derived_single_flight_offers_echo_input_dedup_warm_and_honor_evi
     assert_eq!(slots[0]["index"], json!(0));
     assert_eq!(slots[0]["input"], json!(42));
 
+    // 2b. An earlier unmatched ordinary offer must NOT shadow a later explicit result offer.
+    by_id_reads.store(0, Ordering::SeqCst);
+    let body = post_json(
+        &app,
+        "/rpc/createNoChange",
+        json!({
+            "input": null,
+            "refresh": [
+                { "path": ["byId"], "input": 55 },
+                { "path": ["byId"], "from": ["id"] }
+            ]
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(by_id_reads.load(Ordering::SeqCst), 1);
+    let slots = body["refreshed"].as_array().unwrap();
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0]["index"], json!(1));
+    assert_eq!(slots[0]["input"], json!(55));
+
     // 3. Bare scalar (`from: []`), nested (`from: ["todo", "id"]`), and no-change mutation.
     let scalar = post_json(
         &app,

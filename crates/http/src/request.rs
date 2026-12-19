@@ -277,6 +277,9 @@ impl Candidate {
 /// The scalar is a JSON string of at most 256 bytes (at most 258 raw JSON bytes including quotes)
 /// or a canonical integer with `|n| < 2^53`. It becomes the target's whole input, byte for byte.
 pub fn resolve_result_offers(candidates: &mut Vec<Candidate>, ok_body: Option<&[u8]>) {
+    use serde::Deserializer;
+    use std::collections::HashMap;
+
     #[derive(Deserialize)]
     struct Ok<'a> {
         #[serde(rename = "type")]
@@ -284,9 +287,9 @@ pub fn resolve_result_offers(candidates: &mut Vec<Candidate>, ok_body: Option<&[
         #[serde(borrow)]
         data: &'a RawValue,
     }
-    struct Member<'a>(&'a str);
-    impl<'de> serde::de::Visitor<'de> for Member<'_> {
-        type Value = Option<&'de RawValue>;
+    struct Members<'a>(&'a [&'a str]);
+    impl<'de> serde::de::Visitor<'de> for Members<'_> {
+        type Value = Vec<Option<&'de RawValue>>;
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
             f.write_str("a JSON object")
         }
@@ -294,10 +297,10 @@ pub fn resolve_result_offers(candidates: &mut Vec<Candidate>, ok_body: Option<&[
             self,
             mut map: A,
         ) -> Result<Self::Value, A::Error> {
-            let mut found = None;
+            let mut found = vec![None; self.0.len()];
             while let Some(key) = map.next_key::<Cow<'de, str>>()? {
-                if key == self.0 {
-                    found = Some(map.next_value()?);
+                if let Some(pos) = self.0.iter().position(|&want| want == key.as_ref()) {
+                    found[pos] = Some(map.next_value()?);
                 } else {
                     map.next_value::<IgnoredAny>()?;
                 }
@@ -305,14 +308,7 @@ pub fn resolve_result_offers(candidates: &mut Vec<Candidate>, ok_body: Option<&[
             Ok(found)
         }
     }
-    fn scalar(mut raw: &str, from: &[String]) -> Option<String> {
-        use serde::Deserializer;
-        for name in from {
-            raw = serde_json::Deserializer::from_str(raw)
-                .deserialize_map(Member(name))
-                .ok()??
-                .get();
-        }
+    fn bounded_scalar(raw: &str) -> Option<String> {
         let ok = if raw.starts_with('"') {
             raw.len() <= 258 && serde_json::from_str::<String>(raw).is_ok()
         } else {
@@ -328,9 +324,56 @@ pub fn resolve_result_offers(candidates: &mut Vec<Candidate>, ok_body: Option<&[
         .and_then(|body| serde_json::from_slice::<Ok>(body).ok())
         .filter(|ok| ok.kind == "ok")
         .map(|ok| ok.data.get());
+
+    // Resolve level-by-level, sharing each JSON object scan across all offers at the same node.
+    let mut current: Vec<Option<&str>> = candidates
+        .iter()
+        .map(|c| c.from.as_ref().and(data))
+        .collect();
+    type ParentGroup<'r, 'k> = (&'r str, Vec<(usize, &'k str)>);
+    for depth in 0..4 {
+        let mut by_parent: HashMap<usize, ParentGroup<'_, '_>> = HashMap::new();
+        for (idx, c) in candidates.iter().enumerate() {
+            let Some(raw) = current[idx] else { continue };
+            let Some(name) = c.from.as_ref().and_then(|f| f.get(depth)) else {
+                continue;
+            };
+            by_parent
+                .entry(raw.as_ptr() as usize)
+                .or_insert_with(|| (raw, Vec::new()))
+                .1
+                .push((idx, name.as_str()));
+        }
+        if by_parent.is_empty() {
+            break;
+        }
+        for (raw, group) in by_parent.into_values() {
+            let mut keys: Vec<&str> = Vec::with_capacity(group.len());
+            for &(_, name) in &group {
+                if !keys.contains(&name) {
+                    keys.push(name);
+                }
+            }
+            let values = serde_json::Deserializer::from_str(raw)
+                .deserialize_map(Members(&keys))
+                .ok();
+            for (idx, name) in group {
+                current[idx] = values
+                    .as_ref()
+                    .and_then(|vals| keys.iter().position(|&k| k == name).and_then(|p| vals[p]))
+                    .map(RawValue::get);
+            }
+        }
+    }
+
+    let mut idx = 0;
     candidates.retain_mut(|c| {
-        let Some(from) = &c.from else { return true };
-        let Some(input) = data.and_then(|data| scalar(data, from)) else {
+        let cur = current[idx];
+        idx += 1;
+        if c.from.is_none() {
+            return true;
+        }
+        let Some(input) = cur.and_then(bounded_scalar) else {
             return false;
         };
         c.value = serde_json::from_str(&input).unwrap_or_default();
@@ -457,21 +500,25 @@ pub fn matching_candidates<'a, TCtx>(
     change: Option<&'a rspc_procedure::freshness::ChangeEvent>,
     procedures: &'a Procedures<TCtx>,
 ) -> impl Iterator<Item = &'a Candidate> {
-    candidates.iter().enumerate().filter_map(move |(i, c)| {
-        let duplicate = candidates[..i]
+    let mut accepted: Vec<&'a Candidate> = Vec::new();
+    candidates.iter().filter(move |c| {
+        // A resolved result offer is explicit: it needs no tag match.
+        let should_run = c.from.is_some()
+            || matches!(
+                classify_candidate(c, change, procedures),
+                CandidateAction::Refresh
+            );
+        if !should_run {
+            return false;
+        }
+        let duplicate = accepted
             .iter()
             .any(|prev| prev.path == c.path && prev.value == c.value && prev.pages == c.pages);
         if duplicate {
-            return None;
+            return false;
         }
-        // A resolved result offer is explicit: it needs no tag match.
-        if c.from.is_some() {
-            return Some(c);
-        }
-        match classify_candidate(c, change, procedures) {
-            CandidateAction::Refresh => Some(c),
-            CandidateAction::Evict | CandidateAction::Ignore => None,
-        }
+        accepted.push(c);
+        true
     })
 }
 

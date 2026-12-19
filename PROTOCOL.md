@@ -320,25 +320,24 @@ fresh query data in the same response.
 
 - **SFM-01** The client opts in by sending `refresh`. Each offer has a
   segmented `path` (a nonempty array of nonempty router segments in order;
-  literal dots stay within their segment) and EITHER:
-  - an explicit `input` with optional freshness fields `etag`, `tags`, `pages`
-    (positive integer; `0` is invalid), and `etags` (FRESH-06), OR
-  - a result-derived source `from` (an array of 0–4 non-empty JSON object
-    member names leading to one scalar in the mutation's `ok` `data` payload),
-    with no `input`, `etag`, `tags`, `pages`, or `etags` fields.
-    Unknown candidate fields are rejected as invalid offers.
-    Credentials remain in HTTP headers. Only a mutation with `refresh` MAY
-    include `maxReads` (maximum matching reads to attempt) and `timeoutMs` (total
-    optional read budget in milliseconds after the write), both optional unsigned
-    64-bit JSON integers. Omission leaves server limits in force; zero disables
-    reads. Malformed framing produces `400 BadInput` before dispatch. The
-    `refresh` array, optional integers, and their JSON field markers
-    (`,"refresh":`, `,"maxReads":`, `,"timeoutMs":`) MUST together fit within
-    8,192 UTF-8 bytes; excess bytes produce `413 PayloadTooLarge`. All other
-    request bytes count against IN-05. A server with SFM disabled MUST ignore
-    well-formed offers within this allowance. The server inspects at most the
-    first 32 offers, skipping invalid entries while preserving indices.
-    Client-side offer caps are local and never appear on the wire.
+  literal dots stay within their segment) and EITHER an explicit `input` with
+  optional freshness fields `etag`, `tags`, `pages` (positive integer; `0` is
+  invalid), and `etags` (FRESH-06), OR a result-derived source `from` (an array
+  of 0–4 non-empty JSON object member names leading to one scalar in the
+  mutation's `ok` `data` payload) with no `input`, `etag`, `tags`, `pages`, or
+  `etags` fields. Unknown candidate fields are rejected as invalid offers.
+  Credentials remain in HTTP headers. Only a mutation with `refresh` MAY
+  include `maxReads` (maximum matching reads to attempt) and `timeoutMs` (total
+  optional read budget in milliseconds after the write), both optional unsigned
+  64-bit JSON integers. Omission leaves server limits in force; zero disables
+  reads. Malformed framing produces `400 BadInput` before dispatch. The
+  `refresh` array, optional integers, and their JSON field markers
+  (`,"refresh":`, `,"maxReads":`, `,"timeoutMs":`) MUST together fit within
+  8,192 UTF-8 bytes; excess bytes produce `413 PayloadTooLarge`. All other
+  request bytes count against IN-05. A server with SFM disabled MUST ignore
+  well-formed offers within this allowance. The server inspects at most the
+  first 32 offers, skipping invalid entries while preserving indices.
+  Client-side offer caps are local and never appear on the wire.
 - **SFM-02** Inline reads run only after a successful mutation passes RES-02,
   its response (including `change`) fits LIM-02, and mutation permits and
   supervision have ended. Both the mutation and target query MUST opt in.
