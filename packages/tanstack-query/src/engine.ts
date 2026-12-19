@@ -5,7 +5,6 @@ import {
   type ClientRuntime,
   extractContextIds,
   type Invalidation,
-  isRspcError,
   type RefreshRequest,
   type RspcError,
   type SingleFlightOptions,
@@ -276,13 +275,14 @@ export async function invalidateMatchedQueries(
   client: QueryClient,
   predicate: (query: Query) => boolean,
   applied: Set<Query>,
+  uncertain = false,
 ): Promise<void> {
-  const filters: QueryFilters = {
-    predicate: (q) => !applied.has(q) && predicate(q),
-  };
   const cache = client.getQueryCache();
-  const pending: Promise<unknown>[] = [];
-  for (const query of cache.findAll(filters)) {
+  const targets = new Set(cache.findAll({ predicate: (q) => !applied.has(q) && predicate(q) }));
+  if (!targets.size) return;
+  const filters: QueryFilters = { predicate: (q) => targets.has(q) && !applied.has(q) };
+  const started = new Map<Query, Promise<unknown>>();
+  for (const query of targets) {
     if ((query.queryKey.at(-1) as { type?: string } | undefined)?.type === "infinite") {
       trackInfiniteStale(client, query);
     }
@@ -291,7 +291,8 @@ export async function invalidateMatchedQueries(
     if (query.getObserversCount() && (query.isDisabled() || query.isStatic())) {
       void query.cancel({ revert: true });
       if (prevPromise && query.state.fetchStatus === "fetching") {
-        pending.push(
+        started.set(
+          query,
           prevPromise.then(
             () => {
               if (cache.get(query.queryHash) === query && query.state.fetchStatus === "idle") {
@@ -310,35 +311,123 @@ export async function invalidateMatchedQueries(
     if (cache.get(query.queryHash) !== query) continue;
     applied.add(query);
     if (prevPromise && query.state.fetchStatus === "fetching") {
-      pending.push(
-        prevPromise
-          .catch(() => undefined)
-          .then(() => {
-            if (cache.get(query.queryHash) !== query) return;
-            query.invalidate();
-            if (query.getObserversCount() && (query.isDisabled() || query.isStatic())) return;
-            if (query.state.fetchStatus !== "idle") {
-              return query.promise?.catch(() => undefined);
-            }
-            const next = query.fetch().catch(() => undefined);
-            return isPaused(query) ? undefined : next;
-          }),
-      );
+      const restart = () => {
+        if (cache.get(query.queryHash) !== query) return;
+        query.invalidate();
+        if (query.getObserversCount() && (query.isDisabled() || query.isStatic())) return;
+        if (query.state.fetchStatus !== "idle") {
+          return query.promise?.catch(() => undefined);
+        }
+        const next = query.fetch().catch(() => undefined);
+        return isPaused(query) ? undefined : next;
+      };
+      started.set(query, prevPromise.then(restart, restart));
       continue;
     }
-    const refreshed = query.fetch().catch(() => undefined);
-    if (!isPaused(query)) pending.push(refreshed);
+    const refreshed = query.fetch();
+    void refreshed.catch(() => undefined);
+    if (!isPaused(query)) started.set(query, query.promise ?? refreshed);
   }
-  await Promise.all([...pending, client.invalidateQueries(filters)]);
+  // TanStack resumes paused mutations before paused queries, and adapters such as
+  // Vue Query defer `invalidateQueries` refetches via `nextTick()`. Track each
+  // matched active read independently: follow replacement fetches on concurrent
+  // cancel/restart, and release early only on removal, pause, or uncertain first fail.
+  const waiters = new Map<Query, () => void>();
+  const tracked = new Map<Query, Promise<void>>();
+  const releasedQueries = new Set<Query>();
+  let releaseInvalidation!: () => void;
+  const invalidationInterrupted = new Promise<void>((resolve) => {
+    releaseInvalidation = resolve;
+  });
+  const interruptInvalidation = () => {
+    // Queue behind any microtask already scheduled by `invalidateQueries` (e.g. Vue's `nextTick`).
+    void Promise.resolve().then(releaseInvalidation);
+  };
+  const track = (query: Query, initial: Promise<unknown>) => {
+    if (tracked.has(query) || releasedQueries.has(query)) return;
+    let released = false;
+    const stopWait = new Promise<void>((resolve) => {
+      waiters.set(query, () => {
+        released = true;
+        resolve();
+      });
+    });
+    const follow = (async () => {
+      let p: Promise<unknown> | undefined = initial;
+      while (p) {
+        await p.catch(() => undefined);
+        if (released || cache.get(query.queryHash) !== query || isPaused(query)) return;
+        let next = query.promise;
+        if (!next) {
+          await Promise.resolve();
+          if (released || cache.get(query.queryHash) !== query || isPaused(query)) return;
+          next = query.promise;
+        }
+        p = next && next !== p ? next : undefined;
+      }
+    })();
+    tracked.set(
+      query,
+      Promise.race([follow, stopWait]).finally(() => {
+        waiters.delete(query);
+      }),
+    );
+  };
+  for (const [query, initial] of started) track(query, initial);
+
+  const stop = cache.subscribe((e) => {
+    if (!targets.has(e.query)) return;
+    if (e.type === "removed") {
+      releasedQueries.add(e.query);
+      waiters.get(e.query)?.();
+      return;
+    }
+    if (e.type !== "updated") return;
+    if (e.action.type === "fetch") {
+      if (e.query.promise && !isPaused(e.query)) track(e.query, e.query.promise);
+      return;
+    }
+    if (e.action.type === "pause" || (uncertain && e.action.type === "failed")) {
+      releasedQueries.add(e.query);
+      waiters.get(e.query)?.();
+      interruptInvalidation();
+    }
+  });
+  const trackFetching = () => {
+    for (const query of targets) {
+      if (query.state.fetchStatus === "fetching" && query.promise) track(query, query.promise);
+    }
+  };
+  try {
+    const invalidated = client.invalidateQueries(filters).catch(() => undefined);
+    if ([...targets].some((q) => !applied.has(q) && isPaused(q))) interruptInvalidation();
+    trackFetching();
+    await Promise.race([invalidated, invalidationInterrupted]);
+    trackFetching();
+    await Promise.all(tracked.values());
+  } finally {
+    stop();
+  }
 }
 
-function namespaceQueryPredicate(baseKey: readonly unknown[]): (query: Query) => boolean {
+export function namespaceQueryPredicate(
+  baseKey: readonly unknown[],
+  ids?: Ids,
+): (query: Query) => boolean {
   const prefix = hashKey(baseKey);
   return ({ queryKey }) => {
     if (queryKey.length <= baseKey.length + 1) return false;
     if (hashKey(queryKey.slice(0, baseKey.length)) !== prefix) return false;
-    const meta = queryKey.at(-1) as { type?: string; skipped?: boolean } | undefined;
-    return !!meta && !meta.skipped && (meta.type === "query" || meta.type === "infinite");
+    const meta = queryKey.at(-1) as { type?: string; skipped?: boolean; context?: Ids } | undefined;
+    return (
+      !!meta &&
+      !meta.skipped &&
+      (meta.type === "query" || meta.type === "infinite") &&
+      (!ids ||
+        Object.entries(meta.context ?? {}).every(
+          ([k, v]) => !Object.hasOwn(ids, k) || ids[k] === v,
+        ))
+    );
   };
 }
 
@@ -384,33 +473,28 @@ export async function executePlainMutation(
   baseKey: readonly unknown[],
   path: readonly string[],
   input: unknown,
-  call?: CallOptions,
+  call: CallOptions | undefined,
+  invalidating = true,
 ): Promise<unknown> {
   const ids = extractContextIds(call?.context);
-  let result;
-  try {
-    result = await runtime.mutation(path, input, call);
-  } catch (err) {
-    if (isRspcError(err) && err.change) {
-      try {
-        await conservativeNamespaceReconcile(client, baseKey, err.change.evict.length > 0);
-      } catch (reconcileErr) {
-        report(reconcileErr);
-      }
-    }
-    throw err;
-  }
-
-  const { data, invalidations, change } = result;
-  if (!invalidations.length && !change) return data;
+  const attempt = await runtime.tryMutation(path, input, call);
+  const { change } = attempt.ok ? attempt.value : attempt;
   try {
     if (change) {
       await conservativeNamespaceReconcile(client, baseKey, change.evict.length > 0);
     } else {
-      await invalidateMatchedQueries(client, hintPredicate(baseKey, ids, invalidations), new Set());
+      const pred = !attempt.ok
+        ? invalidating && attempt.unanswered
+          ? namespaceQueryPredicate(baseKey, ids)
+          : undefined
+        : attempt.value.invalidations.length
+          ? hintPredicate(baseKey, ids, attempt.value.invalidations)
+          : undefined;
+      if (pred) await invalidateMatchedQueries(client, pred, new Set(), !attempt.ok);
     }
   } catch (reconcileErr) {
     report(reconcileErr);
   }
-  return data;
+  if (!attempt.ok) throw attempt.error;
+  return attempt.value.data;
 }

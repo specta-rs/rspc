@@ -1,4 +1,6 @@
 import {
+  type ContextHeaderValue,
+  contextHeader,
   createClient,
   type CursorDescriptor,
   type FetchLike,
@@ -6,6 +8,7 @@ import {
   RspcDomainError,
   type RspcError,
   u64,
+  withContext,
 } from "@rspc/client";
 import {
   dehydrate,
@@ -13,14 +16,19 @@ import {
   type InfiniteData,
   InfiniteQueryObserver,
   MutationObserver,
+  onlineManager,
   QueryClient,
   skipToken,
 } from "@tanstack/query-core";
-import { useInfiniteQuery, useSuspenseInfiniteQuery } from "@tanstack/react-query";
+import {
+  useInfiniteQuery,
+  useMutationState,
+  useSuspenseInfiniteQuery,
+} from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 
 import { freshness } from "./freshness";
-import { createTanstackQueryUtils } from "./index";
+import { createTanstackQueryUtils, type Pending, pending } from "./index";
 
 type AppError = { code: "Boom" };
 type ItemPage = { items: string[]; nextCursor: string | null };
@@ -528,5 +536,191 @@ function useCursorTypeChecks(
 describe("declarative pagination cursor type checks", () => {
   it("enforces cursor inference, required initialPageParam, and non-JSON codec requirements", () => {
     expect(typeof useCursorTypeChecks).toBe("function");
+  });
+});
+
+describe("pending() optimistic mutation selector", () => {
+  type OptAuthProc<K, I, O> = {
+    kind: K;
+    input: I;
+    output: O;
+    error: AppError;
+    context: { auth: ContextHeaderValue<"auth"> | null };
+  };
+  type PendingProcs = {
+    todos: {
+      list: OptAuthProc<"query", null, string[]>;
+      add: OptAuthProc<"mutation", { title: string }, { id: number }>;
+      clear: OptAuthProc<"mutation", null, boolean>;
+    };
+  };
+
+  const selectPending = <T extends Record<string, any>>(
+    client: QueryClient,
+    spec: ReturnType<typeof pending<T>>,
+  ) => client.getMutationCache().findAll(spec.filters).map(spec.select);
+
+  it("discriminates concurrent/identical inputs with seq & paused, survives view/client/token churn, and rejects foreign/forged/bigint keys", async () => {
+    const gates: Array<PromiseWithResolvers<Response>> = [];
+    let closed = false;
+    const makeClient = () =>
+      createClient<PendingProcs>({
+        contextHeaders: { auth: "authorization" },
+        procedureContext: ["list", "add", "clear"].map((k) => [["todos", k], [["auth", false]]]),
+        transport: httpTransport({
+          url: "http://test/rpc",
+          fetch: async () => {
+            if (closed) return json({ type: "ok", data: { id: 1 } });
+            const g = Promise.withResolvers<Response>();
+            gates.push(g);
+            return g.promise;
+          },
+        }),
+      });
+    const [root1, root2] = [makeClient(), makeClient()];
+    const view = (root: ReturnType<typeof makeClient>, id: string | null, tok?: string) =>
+      createTanstackQueryUtils(
+        withContext(root, {
+          auth: id === null ? null : contextHeader("auth", { id, value: () => tok ?? id }),
+        }),
+      );
+    const [alice1, aliceRotated, aliceNewClient, bob, anon] = [
+      view(root1, "alice", "tok-1"),
+      view(root1, "alice", "tok-2"),
+      view(root2, "alice", "tok-3"),
+      view(root1, "bob"),
+      view(root1, null),
+    ];
+
+    expect(() => pending({ a: alice1.todos.add, b: alice1.todos.add })).toThrow(TypeError);
+
+    const forgedGate = Promise.withResolvers<unknown>();
+    const bigintGate = Promise.withResolvers<unknown>();
+    const inflight = [
+      new MutationObserver(
+        qc,
+        alice1.todos.add.mutationOptions({ rspc: { headers: { "Idempotency-Key": "k1" } } }),
+      ).mutate({ input: { title: "milk" } }),
+      new MutationObserver(qc, alice1.todos.add.mutationOptions()).mutate({
+        input: { title: "milk" },
+      }),
+      new MutationObserver(qc, alice1.todos.clear.mutationOptions()).mutate(),
+      new MutationObserver(qc, bob.todos.add.mutationOptions()).mutate({
+        input: { title: "bob-only" },
+      }),
+      new MutationObserver(qc, alice1.todos.add.mutationOptions()).mutate({
+        input: { title: "per-call-override" },
+        context: { auth: contextHeader("auth", "bob") },
+      }),
+      new MutationObserver(qc, anon.todos.add.mutationOptions()).mutate({
+        input: { title: "anon-only" },
+      }),
+      new MutationObserver(qc, {
+        mutationKey: alice1.todos.add.mutationKey(),
+        mutationFn: () => forgedGate.promise,
+      }).mutate({ input: { title: "forged" } } as never),
+      (() => {
+        const addOpts = alice1.todos.add.mutationOptions();
+        const splicedKey = [
+          ...alice1.todos.clear.mutationKey().slice(0, -1),
+          addOpts.mutationKey.at(-1),
+        ];
+        return new MutationObserver(qc, {
+          mutationKey: splicedKey,
+          mutationFn: addOpts.mutationFn,
+        }).mutate({ input: { title: "spliced" } });
+      })(),
+      (() => {
+        const addOpts = alice1.todos.add.mutationOptions();
+        return new MutationObserver(qc, {
+          mutationKey: [1n, ...addOpts.mutationKey],
+          mutationFn: addOpts.mutationFn,
+        }).mutate({ input: { title: "bigint-spliced" } });
+      })(),
+      new MutationObserver(qc, {
+        mutationKey: ["foreign", 42n],
+        mutationFn: () => bigintGate.promise,
+      }).mutate(),
+    ];
+
+    onlineManager.setOnline(false);
+    let pPaused!: Promise<unknown>;
+    try {
+      pPaused = new MutationObserver(qc, alice1.todos.add.mutationOptions()).mutate({
+        input: { title: "offline" },
+      });
+      const sel1 = pending({ add: alice1.todos.add, clear: alice1.todos.clear });
+      const items = selectPending(qc, sel1);
+      expect(items.map(({ kind, input, paused }) => ({ kind, input, paused }))).toEqual([
+        { kind: "add", input: { title: "milk" }, paused: false },
+        { kind: "add", input: { title: "milk" }, paused: false },
+        { kind: "clear", input: undefined, paused: false },
+        { kind: "add", input: { title: "offline" }, paused: true },
+      ]);
+      expect(items[0].seq).toBeLessThan(items[1].seq);
+      expect(
+        selectPending(
+          qc,
+          pending({ add: aliceRotated.todos.add, clear: aliceRotated.todos.clear }),
+        ),
+      ).toEqual(items);
+      expect(
+        selectPending(
+          qc,
+          pending({ add: aliceNewClient.todos.add, clear: aliceNewClient.todos.clear }),
+        ),
+      ).toEqual(items);
+      expect(selectPending(qc, pending({ add: bob.todos.add })).map((x) => x.input)).toEqual([
+        { title: "bob-only" },
+      ]);
+      expect(selectPending(qc, pending({ add: anon.todos.add })).map((x) => x.input)).toEqual([
+        { title: "anon-only" },
+      ]);
+
+      // JSON-hydrated mutation loses ownership proof.
+      const snap = JSON.parse(
+        JSON.stringify(
+          dehydrate(qc, {
+            shouldDehydrateQuery: () => false,
+            shouldDehydrateMutation: (m) => m.options.mutationKey?.[0] === "rspc",
+          }),
+        ),
+      );
+      const restored = new QueryClient();
+      hydrate(restored, snap);
+      expect(selectPending(restored, sel1)).toEqual([]);
+      restored.clear();
+    } finally {
+      closed = true;
+      onlineManager.setOnline(true);
+      pPaused?.catch(() => {});
+      for (const g of gates) g.resolve(json({ type: "ok", data: { id: 1 } }));
+      forgedGate.resolve(null);
+      bigintGate.resolve(null);
+      qc.clear();
+      await Promise.allSettled(inflight);
+    }
+    expect(selectPending(qc, pending({ add: alice1.todos.add }))).toEqual([]);
+  });
+
+  it("narrows Pending<T> by kind and rejects query procedures at compile time", () => {
+    function usePendingTypeCheck(api: ReturnType<typeof createTanstackQueryUtils<PendingProcs>>) {
+      const family = { add: api.todos.add, clear: api.todos.clear };
+      const items = useMutationState(pending(family));
+      expectTypeOf(items).toEqualTypeOf<Pending<typeof family>[]>();
+      for (const item of items) {
+        if (item.kind === "add") {
+          expectTypeOf(item.input).toEqualTypeOf<{ title: string }>();
+        } else {
+          expectTypeOf(item.kind).toEqualTypeOf<"clear">();
+          expectTypeOf(item.input).toEqualTypeOf<null | undefined>();
+        }
+        expectTypeOf(item.seq).toEqualTypeOf<number>();
+        expectTypeOf(item.paused).toEqualTypeOf<boolean>();
+      }
+      // @ts-expect-error query procedures are not valid in pending()
+      pending({ list: api.todos.list });
+    }
+    expect(typeof usePendingTypeCheck).toBe("function");
   });
 });

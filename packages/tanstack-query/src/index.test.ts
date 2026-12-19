@@ -7,14 +7,18 @@ import {
   type Invalidation,
   isRspcError,
   type MutationResult,
+  RspcDomainError,
   type RspcError,
+  RspcFrameworkError,
   RspcMiddlewareError,
+  RspcTransportError,
   u64,
   withContext,
 } from "@rspc/client";
 import { subscriptions } from "@rspc/client/sse";
 import {
   dehydrate,
+  focusManager,
   hydrate,
   type InfiniteData,
   InfiniteQueryObserver,
@@ -2518,4 +2522,370 @@ it("shares encoded inputs across keys, dispatch and offers and hydrates checked 
     refresh: [{ path: ["get"], input: String(id) }],
   };
   expect(offers).toEqual([body, body]);
+});
+
+describe("mutation settlement: reconnect deadlocks, per-read interruption, and lost-ack recovery", () => {
+  const mkQc = (retry: number | false = false, retryDelay?: number) =>
+    new QueryClient({
+      defaultOptions: {
+        queries: {
+          staleTime: Infinity,
+          retry,
+          ...(retryDelay !== undefined ? { retryDelay } : {}),
+        },
+      },
+    });
+
+  it("avoids scoped-mutation reconnect deadlocks when reconciliation GET pauses offline", async () => {
+    let value = 0;
+    let getAttempts = 0;
+    const get1Failed = Promise.withResolvers<void>();
+    const api = createTanstackQueryUtils(
+      createClient<{ count: Route<"query", null, number>; inc: Route<"mutation", number, number> }>(
+        {
+          transport: httpTransport({
+            url: "http://test/rpc",
+            async fetch(url, init) {
+              if (url.includes("/count")) {
+                if (++getAttempts === 2) {
+                  onlineManager.setOnline(false);
+                  focusManager.setFocused(false);
+                  get1Failed.resolve();
+                  throw new TypeError("network down");
+                }
+                return jsonResponse({ type: "ok", data: value });
+              }
+              value += JSON.parse(String(init?.body)).input as number;
+              return jsonResponse({
+                type: "ok",
+                data: value,
+                invalidations: [{ path: ["count"] }],
+              });
+            },
+          }),
+        },
+      ),
+    );
+    const qc = mkQc(3, 5);
+    const qOpts = api.count.queryOptions();
+    const stop = new QueryObserver(qc, qOpts).subscribe(() => {});
+    try {
+      await qc.fetchQuery(qOpts);
+      const mkMut = () =>
+        new MutationObserver(qc, { ...api.inc.mutationOptions(), scope: { id: "count" } });
+      const p1 = mkMut().mutate({ input: 1 });
+      await get1Failed.promise;
+      const p2 = mkMut().mutate({ input: 2 });
+      await new Promise((r) => setTimeout(r, 25));
+      onlineManager.setOnline(true);
+      focusManager.setFocused(true);
+      await qc.resumePausedMutations();
+      qc.getQueryCache().onOnline();
+      await expect(Promise.all([p1, p2])).resolves.toEqual([1, 3]);
+      expect(qc.getQueryData(qOpts.queryKey)).toBe(3);
+    } finally {
+      onlineManager.setOnline(true);
+      focusManager.setFocused(true);
+      stop();
+      qc.clear();
+    }
+  });
+
+  it("releases a fast-failing read independently without cutting short a healthy or restarted sibling read", async () => {
+    let v = "v1";
+    let fastFailed = false;
+    let slowCount = 0;
+    const slow1 = Promise.withResolvers<Response>();
+    const slow2 = Promise.withResolvers<Response>();
+    const slow1Started = Promise.withResolvers<void>();
+    const api = createTanstackQueryUtils(
+      createClient<{
+        fast: Route<"query", null, string>;
+        slow: Route<"query", null, string>;
+        write: Route<"mutation", string, string>;
+      }>({
+        transport: httpTransport({
+          url: "http://test/rpc",
+          async fetch(url, init) {
+            if (url.includes("/fast")) {
+              if (v !== "v1") {
+                fastFailed = true;
+                throw new TypeError("fast endpoint failed");
+              }
+              return jsonResponse({ type: "ok", data: "fast-v1" });
+            }
+            if (url.includes("/slow")) {
+              const n = ++slowCount;
+              if (n === 1) return jsonResponse({ type: "ok", data: "slow-v1" });
+              if (n === 2) {
+                slow1Started.resolve();
+                return slow1.promise;
+              }
+              return slow2.promise;
+            }
+            const next = JSON.parse(String(init?.body)).input as string;
+            v = next;
+            if (next === "v2") throw new TypeError("socket dropped after commit");
+            return jsonResponse({
+              type: "ok",
+              data: next,
+              invalidations: [{ path: ["slow"] }],
+            });
+          },
+        }),
+      }),
+    );
+    const qc = mkQc(2, 5_000);
+    const [fastOpts, slowOpts] = [api.fast.queryOptions(), api.slow.queryOptions()];
+    const stops = [fastOpts, slowOpts].map((o) => new QueryObserver(qc, o).subscribe(() => {}));
+    try {
+      await Promise.all([qc.fetchQuery(fastOpts), qc.fetchQuery(slowOpts)]);
+      let settled = false;
+      const write1 = new MutationObserver(qc, api.write.mutationOptions())
+        .mutate({ input: "v2" })
+        .then(
+          () => ((settled = true), undefined),
+          (err) => ((settled = true), err),
+        );
+      await Promise.all([vi.waitFor(() => expect(fastFailed).toBe(true)), slow1Started.promise]);
+      await new Promise((r) => setTimeout(r, 25));
+      expect(settled).toBe(false);
+
+      // Overlapping write cancels & restarts `slow`; write1 must still wait for the replacement fetch.
+      const write2 = new MutationObserver(qc, api.write.mutationOptions()).mutate({ input: "v3" });
+      await vi.waitFor(() => expect(slowCount).toBe(3));
+      slow1.resolve(jsonResponse({ type: "ok", data: "slow-v2-stale" }));
+      await new Promise((r) => setTimeout(r, 25));
+      expect(settled).toBe(false);
+      expect(qc.getQueryData(slowOpts.queryKey)).toBe("slow-v1");
+
+      slow2.resolve(jsonResponse({ type: "ok", data: "slow-v3" }));
+      expect(await write1).toBeInstanceOf(RspcTransportError);
+      await expect(write2).resolves.toBe("v3");
+      expect(qc.getQueryData(slowOpts.queryKey)).toBe("slow-v3");
+    } finally {
+      for (const s of stops) s();
+      qc.clear();
+    }
+  });
+
+  it("settles lost-ack recovery after the first failed GET instead of waiting on query retries", async () => {
+    let down = false;
+    let gets = 0;
+    const api = createTanstackQueryUtils(
+      createClient<{ item: Route<"query", null, string>; save: Route<"mutation", string, string> }>(
+        {
+          transport: httpTransport({
+            url: "http://test/rpc",
+            async fetch(url) {
+              if (url.includes("/item")) {
+                gets++;
+                if (down) throw new TypeError("still offline");
+                return jsonResponse({ type: "ok", data: "initial" });
+              }
+              down = true;
+              throw new TypeError("lost ack");
+            },
+          }),
+        },
+      ),
+    );
+    const qc = mkQc(3, 5_000);
+    const qOpts = api.item.queryOptions();
+    const stop = new QueryObserver(qc, qOpts).subscribe(() => {});
+    try {
+      await qc.fetchQuery(qOpts);
+      const start = Date.now();
+      await expect(
+        new MutationObserver(qc, api.save.mutationOptions()).mutate({ input: "next" }),
+      ).rejects.toBeInstanceOf(RspcTransportError);
+      expect(Date.now() - start).toBeLessThan(1_000);
+      expect(gets).toBe(2);
+    } finally {
+      stop();
+      qc.clear();
+    }
+  });
+
+  it("recovers context-compatibly on lost ack / 500, sends 0 GETs on domain/middleware/provider/nonInvalidating errors", async () => {
+    type AuthProc<K, I, O> = {
+      kind: K;
+      input: I;
+      output: O;
+      error: { code: "Invalid" };
+      middlewareError: { code: "Denied" };
+      context: { auth: ContextHeaderValue<"auth"> };
+    };
+    type P = {
+      item: AuthProc<"query", null, string>;
+      save: AuthProc<"mutation", string, string>;
+      ping: AuthProc<"mutation", null, boolean>;
+    };
+    let mode: "drop" | "500" | "422" | "401" = "drop";
+    let failAuth = false;
+    let aliceValue = "a1";
+    const getLog: string[] = [];
+    const root = createClient<P>({
+      contextHeaders: { auth: "authorization" },
+      procedureContext: [
+        [["item"], [["auth", true]]],
+        [["save"], [["auth", true]]],
+        [["ping"], [["auth", true]]],
+      ],
+      singleFlight: { queries: [], mutations: [], nonInvalidatingMutations: [["ping"]] },
+      transport: httpTransport({
+        url: "http://test/rpc",
+        async fetch(url, init) {
+          const who = new Headers(init?.headers).get("authorization") ?? "";
+          if (url.includes("/item")) {
+            getLog.push(who);
+            return jsonResponse({ type: "ok", data: who === "alice" ? aliceValue : "b1" });
+          }
+          if (mode === "drop") {
+            aliceValue = "a2";
+            throw new TypeError("socket dropped");
+          }
+          if (mode === "500") {
+            aliceValue = "a3";
+            return jsonResponse({ type: "failure", code: "Internal", message: "boom" }, 500);
+          }
+          return mode === "422"
+            ? jsonResponse({ type: "error", error: { code: "Invalid" } }, 422)
+            : jsonResponse({ type: "middleware_error", error: { code: "Denied" } }, 401);
+        },
+      }),
+    });
+    const aliceView = withContext(root, {
+      auth: contextHeader("auth", {
+        id: "alice",
+        value: () => {
+          if (failAuth) throw new Error("provider boom");
+          return "alice";
+        },
+      }),
+    });
+    const bobView = withContext(root, { auth: contextHeader("auth", "bob") });
+    const [aliceApi, bobApi, otherBaseApi] = [
+      createTanstackQueryUtils(aliceView, { freshness: false, baseKey: ["app"] }),
+      createTanstackQueryUtils(bobView, { freshness: false, baseKey: ["app"] }),
+      createTanstackQueryUtils(aliceView, { freshness: false, baseKey: ["other"] }),
+    ];
+    const qc = mkQc();
+    const [aOpts, bOpts, oOpts] = [aliceApi, bobApi, otherBaseApi].map((a) =>
+      a.item.queryOptions(),
+    );
+    const stops = [aOpts, bOpts, oOpts].map((o) => new QueryObserver(qc, o).subscribe(() => {}));
+    try {
+      await Promise.all([aOpts, bOpts, oOpts].map((o) => qc.fetchQuery(o)));
+      const runSave = () =>
+        new MutationObserver(qc, aliceApi.save.mutationOptions()).mutate({ input: "x" });
+
+      for (const [m, errCls, val] of [
+        ["drop", RspcTransportError, "a2"],
+        ["500", RspcFrameworkError, "a3"],
+      ] as const) {
+        getLog.length = 0;
+        mode = m;
+        await expect(runSave()).rejects.toBeInstanceOf(errCls);
+        expect([getLog, qc.getQueryData(aOpts.queryKey), qc.getQueryData(oOpts.queryKey)]).toEqual([
+          ["alice"],
+          val,
+          "a1",
+        ]);
+      }
+
+      getLog.length = 0;
+      mode = "422";
+      await expect(runSave()).rejects.toBeInstanceOf(RspcDomainError);
+      mode = "401";
+      await expect(runSave()).rejects.toBeInstanceOf(RspcMiddlewareError);
+      failAuth = true;
+      await expect(runSave()).rejects.toBeInstanceOf(RspcTransportError);
+      failAuth = false;
+      mode = "drop";
+      await expect(
+        new MutationObserver(qc, aliceApi.ping.mutationOptions()).mutate(),
+      ).rejects.toBeInstanceOf(RspcTransportError);
+      expect(getLog).toEqual([]);
+    } finally {
+      for (const stop of stops) stop();
+      qc.clear();
+    }
+  });
+
+  it("waits past Vue Query's nextTick-deferred invalidateQueries for both success and lost-ack recovery", async () => {
+    let v = "v1";
+    let drop = false;
+    let getGate: PromiseWithResolvers<Response> | undefined;
+    let getStarted = Promise.withResolvers<void>();
+    const api = createTanstackQueryUtils(
+      createClient<{ item: Route<"query", null, string>; save: Route<"mutation", string, string> }>(
+        {
+          transport: httpTransport({
+            url: "http://test/rpc",
+            async fetch(url, init) {
+              if (url.includes("/item")) {
+                if (getGate) {
+                  const g = getGate;
+                  getGate = undefined;
+                  getStarted.resolve();
+                  return g.promise;
+                }
+                return jsonResponse({ type: "ok", data: v });
+              }
+              v = JSON.parse(String(init?.body)).input as string;
+              if (drop) throw new TypeError("socket dropped");
+              return jsonResponse({ type: "ok", data: v, invalidations: [{ path: ["item"] }] });
+            },
+          }),
+        },
+      ),
+    );
+    const vqc = new VueQueryClient({
+      defaultOptions: { queries: { retry: 2, retryDelay: 5_000 } },
+    });
+    const qOpts = api.item.queryOptions();
+    const stop = new QueryObserver(vqc, qOpts).subscribe(() => {});
+    try {
+      await vqc.fetchQuery(qOpts);
+      for (const [nextVal, shouldDrop] of [
+        ["v2", false],
+        ["v3", true],
+      ] as const) {
+        drop = shouldDrop;
+        const gate = Promise.withResolvers<Response>();
+        getGate = gate;
+        getStarted = Promise.withResolvers<void>();
+        let settled = false;
+        const p = new MutationObserver(vqc, api.save.mutationOptions())
+          .mutate({ input: nextVal })
+          .then(
+            (r) => ((settled = true), r),
+            (e) => ((settled = true), e),
+          );
+        await getStarted.promise;
+        await new Promise((r) => setTimeout(r, 25));
+        expect(settled).toBe(false);
+        gate.resolve(jsonResponse({ type: "ok", data: nextVal }));
+        const out = await p;
+        expect(shouldDrop ? out instanceof RspcTransportError : out === nextVal).toBe(true);
+        expect(vqc.getQueryData(qOpts.queryKey)).toBe(nextVal);
+      }
+
+      // Vue lost-ack recovery must reject after the first failed GET instead of waiting on retryDelay.
+      drop = true;
+      const failGate = Promise.withResolvers<Response>();
+      getGate = failGate;
+      getStarted = Promise.withResolvers<void>();
+      const start = Date.now();
+      const failing = new MutationObserver(vqc, api.save.mutationOptions()).mutate({ input: "v4" });
+      await getStarted.promise;
+      failGate.reject(new TypeError("still offline"));
+      await expect(failing).rejects.toBeInstanceOf(RspcTransportError);
+      expect(Date.now() - start).toBeLessThan(1_000);
+    } finally {
+      stop();
+      vqc.clear();
+    }
+  });
 });

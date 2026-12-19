@@ -1,6 +1,7 @@
 import { RspcDomainError, type RspcError, RspcMiddlewareError, RspcTransportError } from "./error";
 import { reportCallbackError } from "./protocol";
 import type {
+  ChangeEvent,
   inferProcedureMiddlewareError,
   Procedure,
   Procedures,
@@ -80,12 +81,12 @@ export function codecAt(tree: unknown, path: readonly string[]): Codec {
   return tree as Codec;
 }
 
-export function decode(codec: Decoder<unknown> | undefined, data: unknown) {
+export function decode(codec: Decoder<unknown> | undefined, data: unknown, change?: ChangeEvent) {
   if (!codec) return data;
   try {
     return codec.decode(data);
   } catch (cause) {
-    throw new RspcTransportError("Invalid rspc wire value", { cause });
+    throw new RspcTransportError("Invalid rspc wire value", { cause, change });
   }
 }
 

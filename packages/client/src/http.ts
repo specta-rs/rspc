@@ -167,7 +167,7 @@ export function httpTransport<
       // PROTOCOL.md CLIENT-07: an abort during header or context resolution rejects with the exact abort value.
       throwIfAborted(signal);
       if (cause instanceof HeaderResolutionError) {
-        if (attempt) throw cause.cause;
+        if (attempt?.mode === "outcome") throw cause.cause;
         throw new RspcTransportError("failed to resolve request headers", {
           cause: cause.cause,
         });

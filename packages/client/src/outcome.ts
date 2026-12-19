@@ -48,10 +48,14 @@ export type TrackedOptions = MutationCallOptions & {
 export class WriteAttempt {
   // A wrapper may make other calls before or after forwarding these options.
   // Only the mutation method invoked directly by the client can attest dispatch.
-  constructor(readonly mutation: Transport["mutation"]) {}
+  constructor(
+    readonly mutation: Transport["mutation"],
+    readonly mode: "outcome" | "adapter" = "outcome",
+  ) {}
 
   phase: "local" | "custom" | "provider" | "transport" | "cancelled" | "protocol" | "response" =
     "local";
+  answered = false;
 
   failed(cause: unknown, signal?: AbortSignal): WriteOutcome<never, unknown, unknown> {
     const write = this.phase === "local" || this.phase === "provider" ? "rejected" : "unknown";
@@ -66,6 +70,7 @@ export class WriteAttempt {
     if (
       this.phase === "response" &&
       cause instanceof RspcFrameworkError &&
+      !cause.change &&
       admissionRejected(cause)
     )
       return { write: "rejected", failure: cause };
