@@ -22,6 +22,7 @@ pub use request::{
     Post, RSPC_ETAG_HEADER, allowed_methods, classify_candidate, evaluate_head,
     extract_last_event_id, extract_validator_etag, lookup_procedure, lookup_procedure_with_key,
     matching_candidates, normalize_prefix, parse_query_param, procedure_path,
+    resolve_result_offers,
 };
 pub use response::{
     DEFAULT_REFRESH_OUTPUT_LIMIT, InfinitePageRefresh, JSON_CACHE_CONTROL, JSON_CONTENT_TYPE,

@@ -786,7 +786,7 @@ where
     let method = parts.method.clone();
 
     // ORD-01 steps 1 to 5 (pure sans-I/O check via rspc-http; runs no application code).
-    let (procedure, raw_json, candidates, limits) = match evaluate_head(
+    let (procedure, raw_json, mut candidates, limits) = match evaluate_head(
         &config.prefix,
         &parts,
         &config.procedures,
@@ -903,7 +903,9 @@ where
     .await;
     let response = match response {
         CallResponse::Json(mut response, meta) => {
-            let has_refresh_trigger = response.status().is_success() && meta.change.is_some();
+            // A result offer is explicit: it stands even when this call wrote nothing.
+            let has_refresh_trigger = response.status().is_success()
+                && (meta.change.is_some() || candidates.iter().any(|c| c.from.is_some()));
             // A changelog-backed scope whose receipt has no certified revision has no watermark
             // to hold inline reads to. Skip them; the client reconciles through normal reads.
             let degraded_receipt = procedure
@@ -930,6 +932,22 @@ where
             } else if let Some(source) =
                 snapshot.as_ref().filter(|_| refresh && has_refresh_trigger)
             {
+                // Result offers take their input from the confirmed result. An evicting write
+                // revokes access, so none of them may run.
+                let offered = candidates.len();
+                let evicts = meta.change.as_ref().is_some_and(|c| !c.evict.is_empty());
+                rspc_http::resolve_result_offers(
+                    &mut candidates,
+                    (!evicts).then(|| response.body().as_slice()),
+                );
+                if candidates.len() < offered {
+                    let reason = if evicts {
+                        "result-evict"
+                    } else {
+                        "result-unresolved"
+                    };
+                    refresh_diagnostic(trace_id, None, reason);
+                }
                 let matches =
                     matching_candidates(&candidates, meta.change.as_ref(), &config.procedures);
                 let reads = refresh_queries(
@@ -973,8 +991,9 @@ fn refresh_diagnostic(trace_id: Option<u64>, index: Option<usize>, reason: &'sta
     tracing::debug!(target: "rspc::single_flight", trace_id, index, reason, "single-flight read");
 }
 
-enum RefreshOutcome {
-    Single(CallResponse),
+enum RefreshOutcome<'a> {
+    /// The read, and for a result offer the input it was resolved to.
+    Single(CallResponse, Option<&'a str>),
     Infinite {
         pages: Vec<InfinitePageRefresh>,
         fresh: Option<QueryFreshness>,
@@ -1056,6 +1075,14 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
         };
         if target.kind() != ProcedureKind::Query || target.policy().single_flight != Some(true) {
             refresh_diagnostic(trace_id, Some(candidate.index), "query-disabled");
+            return None;
+        }
+        // Result offers skip the classifier, the only other place that compares canonical paths.
+        if candidate.from.is_some()
+            && !target.canonical_path().is_empty()
+            && target.canonical_path() != candidate.path.as_slice()
+        {
+            refresh_diagnostic(trace_id, Some(candidate.index), "unknown-query");
             return None;
         }
         if !target.context_headers().iter().all(|q| {
@@ -1287,7 +1314,8 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
                         candidate.etag.clone(),
                     )
                     .await;
-                    (candidate.index, RefreshOutcome::Single(outcome))
+                    let echo = candidate.from.is_some().then_some(candidate.input.as_str());
+                    (candidate.index, RefreshOutcome::Single(outcome, echo))
                 })
                 .catch_unwind(),
             );
@@ -1298,10 +1326,10 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
             _ = tokio::time::sleep_until(deadline) => break,
             next = reads.next() => match next {
                 None => return,
-                Some(Ok((index, RefreshOutcome::Single(CallResponse::RefreshSkipped)))) => {
+                Some(Ok((index, RefreshOutcome::Single(CallResponse::RefreshSkipped, _)))) => {
                     refresh_diagnostic(trace_id, Some(index), "response-limit")
                 }
-                Some(Ok((index, RefreshOutcome::Single(CallResponse::Json(read, meta))))) => {
+                Some(Ok((index, RefreshOutcome::Single(CallResponse::Json(read, meta), echo)))) => {
                     let reason = if !read.status().is_success() {
                         "read-failed"
                     } else if !refresh_meets_watermark(
@@ -1310,7 +1338,7 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
                         mutation_rev.as_ref(),
                     ) {
                         "stale-refresh"
-                    } else if budget.append(response, &read, index) {
+                    } else if budget.append(response, &read, index, echo) {
                         "included"
                     } else {
                         "response-limit"

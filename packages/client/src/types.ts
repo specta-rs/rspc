@@ -128,11 +128,15 @@ export interface RefreshedEntry<T = unknown> {
   readonly unchanged?: boolean | undefined;
   readonly fresh?: QueryFreshness | undefined;
   readonly pages?: readonly InfiniteRefreshPage<T>[] | undefined;
+  /** Result offers only: the exact wire input the server resolved and ran the query with. */
+  readonly input?: unknown;
 }
 
 export interface RefreshRequest {
   readonly path: readonly string[];
-  readonly input: unknown;
+  readonly input?: unknown;
+  /** A result offer: member names leading to one scalar in the mutation's wire result. */
+  readonly from?: readonly string[] | undefined;
   readonly etag?: string | undefined;
   readonly tags?: readonly string[] | undefined;
   readonly pages?: number | undefined;

@@ -422,11 +422,15 @@ impl RefreshBudget {
 
     /// Append a complete successful query (changed or `unchanged: true`, with optional `fresh`)
     /// to a confirmed mutation. Never reserializes the base or partially extends it when full.
+    ///
+    /// `echo` is the exact JSON input a result offer was resolved to. The client keys the slot
+    /// by it, so such a slot always carries `data`.
     pub fn append(
         &mut self,
         base: &mut Response<Vec<u8>>,
         read: &Response<Vec<u8>>,
         index: usize,
+        echo: Option<&str>,
     ) -> bool {
         fn raw_present<'de, D>(
             deserializer: D,
@@ -458,6 +462,13 @@ impl RefreshBudget {
         }
         let mut entry = Vec::with_capacity(64 + result.data.map_or(0, |d| d.get().len()));
         entry.extend_from_slice(format!(r#"{{"index":{index}"#).as_bytes());
+        if let Some(input) = echo {
+            if result.unchanged {
+                return false;
+            }
+            entry.extend_from_slice(br#","input":"#);
+            entry.extend_from_slice(input.as_bytes());
+        }
         if result.unchanged {
             entry.extend_from_slice(br#","unchanged":true"#);
         } else if let Some(data) = result.data {

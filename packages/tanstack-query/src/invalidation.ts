@@ -16,7 +16,7 @@ import {
   type SingleFlightOptions,
   type Unsubscribable,
 } from "@rspc/client";
-import { hashKey, type InfiniteData, type Query, type QueryClient } from "@tanstack/query-core";
+import { hashKey, type InfiniteData, type Query, QueryClient } from "@tanstack/query-core";
 
 import {
   type AttachChangeFeedOptions,
@@ -57,6 +57,7 @@ import {
   transitionEvictCommitted,
   transitionManualWrite,
 } from "./freshness-machine";
+import { buildQueryKey } from "./keys";
 
 export { isSameCacheValue };
 
@@ -981,6 +982,159 @@ async function evictMatchedQueries(
   return evicted;
 }
 
+const MUTATION_ID_ERROR =
+  "mutationOptions({ refresh }) requires @tanstack/query-core to expose `mutationId` on `MutationFunctionContext`. Apply the 1-line patch documented in @rspc/tanstack-query README or upgrade once https://github.com/TanStack/query/discussions/12870 lands (tracked in https://github.com/specta-rs/rspc/issues/411).";
+
+let mutationIdSupported: boolean | undefined;
+
+export function validateRefresh(
+  runtime?: ClientRuntime,
+  manifestQueries?: readonly (readonly string[])[],
+  mode?: SingleFlightOptions | "invalidate" | "nonInvalidating",
+  path?: readonly string[],
+  asks?: readonly RefreshRequest[],
+): void {
+  if (!runtime || !path || !asks) throw new TypeError(MUTATION_ID_ERROR);
+  if (
+    typeof mode !== "object" ||
+    !asks.every(
+      (r) =>
+        r.from &&
+        runtime.owns(r) &&
+        manifestQueries?.some(
+          (parts) => parts.length === r.path.length && parts.every((part, i) => part === r.path[i]),
+        ),
+    )
+  ) {
+    throw new TypeError(
+      `refresh at "${path.join(".")}" needs freshness({ singleFlight }), an effectful single-flight mutation without rspc overrides, and this client's single-flight .fromResult() offers`,
+    );
+  }
+  if (mutationIdSupported === undefined) {
+    let seen = false;
+    const client = new QueryClient();
+    void client
+      .getMutationCache()
+      .build(client, {
+        gcTime: Infinity,
+        networkMode: "always",
+        onMutate: (_vars: void, ctx: unknown) => {
+          seen = typeof (ctx as { mutationId?: unknown } | undefined)?.mutationId === "number";
+        },
+        mutationFn: () => Promise.resolve(),
+      })
+      .execute(undefined)
+      .catch(() => undefined);
+    client.clear();
+    mutationIdSupported = seen;
+  }
+  if (!mutationIdSupported) throw new TypeError(MUTATION_ID_ERROR);
+}
+
+/** A versioned write accepts only an inline read at or past its own revision, matching scope. */
+function coversMutation(
+  fresh: QueryFreshness | undefined,
+  change: ChangeEvent | undefined,
+  prevScope?: string,
+) {
+  if (change?.scope) {
+    if (fresh?.scope !== change.scope) return false;
+    const mutRev = change.rev ? parseRevision(change.rev) : undefined;
+    if (mutRev) {
+      const rev = fresh.rev ? parseRevision(fresh.rev) : undefined;
+      return !!rev && rev.epoch === mutRev.epoch && rev.seq >= mutRev.seq;
+    }
+    return true;
+  }
+  return !(prevScope && fresh?.scope && fresh.scope !== prevScope);
+}
+
+/** An inline read must be current against the scope as it stands, without moving its epoch. */
+function admitInline(
+  store: FreshnessStore,
+  fresh: QueryFreshness | undefined,
+  tags: readonly string[],
+  dispatchEpochGen: number,
+) {
+  const rev = fresh?.scope ? parseRevision(fresh.rev) : undefined;
+  if (!fresh?.scope || !fresh.rev || !rev) return true;
+  const epoch = store.getScopeMachine(fresh.scope)?.phase?.epoch;
+  return (
+    (epoch === undefined || epoch === rev.epoch) &&
+    !store.isResponseStale(fresh.scope, fresh.rev, tags, dispatchEpochGen)
+  );
+}
+
+function commitFresh(
+  store: FreshnessStore,
+  query: Query,
+  fresh: QueryFreshness | undefined,
+  tags: readonly string[],
+  data: unknown,
+  dispatchEpochGen: number,
+  prevScope?: string,
+  pageEtagsByParam?: ReadonlyMap<string, string>,
+) {
+  if (!fresh) return;
+  if (fresh.scope && fresh.rev) {
+    store.evaluateQuery(fresh.scope, fresh.rev, tags, dispatchEpochGen);
+  }
+  store.setFreshCommitted(query, {
+    kind: "fresh",
+    scope: fresh.scope ?? prevScope,
+    rev: fresh.rev,
+    tags,
+    etag: fresh.etag,
+    ...(pageEtagsByParam ? { pageEtagsByParam } : {}),
+    maxAgeMs: fresh.maxAgeMs,
+    lastKnownData: data,
+  });
+}
+
+/**
+ * Publish a result-offer slot under its cache key while that key is absent. The query enters
+ * the cache already successful, so its first event is `added` with data: no fetch state, no
+ * synthetic success event, and nothing for a listener to race.
+ */
+function publishCold(
+  client: QueryClient,
+  store: FreshnessStore,
+  queryKey: readonly unknown[],
+  slot: RefreshedEntry,
+  tags: readonly string[],
+  dispatchEpochGen: number,
+  alive: () => boolean,
+) {
+  const cache = client.getQueryCache();
+  const options = client.defaultQueryOptions({ queryKey });
+  if (options.initialData !== undefined || cache.get(options.queryHash)) return;
+  const query = cache.build(client, options, {
+    data: slot.data,
+    dataUpdateCount: 1,
+    dataUpdatedAt: Date.now(),
+    error: null,
+    errorUpdateCount: 0,
+    errorUpdatedAt: 0,
+    fetchFailureCount: 0,
+    fetchFailureReason: null,
+    fetchMeta: null,
+    isInvalidated: false,
+    status: "success",
+    fetchStatus: "idle",
+  });
+  // `added` listeners ran synchronously. One that cleared the client takes the entry with it;
+  // one that wrote, refetched or replaced it owns it now, and gets no validator from the slot.
+  if (cache.get(options.queryHash) !== query) return;
+  if (!alive()) {
+    cache.remove(query);
+    return;
+  }
+  const { state } = query;
+  if (state.data === slot.data && state.dataUpdateCount === 1 && state.fetchStatus === "idle") {
+    commitFresh(store, query, slot.fresh, tags, slot.data, dispatchEpochGen);
+  }
+}
+
 function applyRefreshedSlot(
   client: QueryClient,
   store: FreshnessStore,
@@ -1003,31 +1157,9 @@ function applyRefreshedSlot(
     return false;
   }
   const prevScope = committedScope(store.getCommitted(query));
-  if (mutationChange?.scope) {
-    if (slot.fresh?.scope !== mutationChange.scope) {
-      return false;
-    }
-    const mutRev = mutationChange.rev ? parseRevision(mutationChange.rev) : undefined;
-    if (mutRev) {
-      const slotRev = slot.fresh.rev ? parseRevision(slot.fresh.rev) : undefined;
-      if (!slotRev || slotRev.epoch !== mutRev.epoch || slotRev.seq < mutRev.seq) {
-        return false;
-      }
-    }
-  } else if (prevScope && slot.fresh?.scope && slot.fresh.scope !== prevScope) {
-    return false;
-  }
+  if (!coversMutation(slot.fresh, mutationChange, prevScope)) return false;
   const effectiveTags = mergeTags(slot.fresh?.tags, queryStaticReads(runtime, owner.request.path));
-  if (slot.fresh?.scope && slot.fresh.rev) {
-    const slotRev = parseRevision(slot.fresh.rev);
-    const phaseEpoch = store.getScopeMachine(slot.fresh.scope)?.phase?.epoch;
-    if (
-      (phaseEpoch !== undefined && slotRev && phaseEpoch !== slotRev.epoch) ||
-      store.isResponseStale(slot.fresh.scope, slot.fresh.rev, effectiveTags, dispatchEpochGen)
-    ) {
-      return false;
-    }
-  }
+  if (!admitInline(store, slot.fresh, effectiveTags, dispatchEpochGen)) return false;
 
   const commitSlot = (
     nextData: unknown,
@@ -1037,21 +1169,16 @@ function applyRefreshedSlot(
     if (writeData) {
       store.withManualWrite(query, () => query.setData(nextData, { manual: true }));
     }
-    if (slot.fresh) {
-      if (slot.fresh.scope && slot.fresh.rev) {
-        store.evaluateQuery(slot.fresh.scope, slot.fresh.rev, effectiveTags, dispatchEpochGen);
-      }
-      store.setFreshCommitted(query, {
-        kind: "fresh",
-        scope: slot.fresh.scope ?? prevScope,
-        rev: slot.fresh.rev,
-        tags: effectiveTags,
-        etag: slot.fresh.etag,
-        ...(pageEtagsByParam ? { pageEtagsByParam } : {}),
-        maxAgeMs: slot.fresh.maxAgeMs,
-        lastKnownData: nextData,
-      });
-    }
+    commitFresh(
+      store,
+      query,
+      slot.fresh,
+      effectiveTags,
+      nextData,
+      dispatchEpochGen,
+      prevScope,
+      pageEtagsByParam,
+    );
     return true;
   };
 
@@ -1193,8 +1320,40 @@ export async function executeMutation(
   input: unknown,
   call?: CallOptions,
   onAttempt?: () => void,
+  refresh: readonly RefreshRequest[] = [],
+  overrides?: CallOptions["context"],
+  mutationId?: number,
 ) {
-  const ids = extractContextIds(call?.context);
+  if (refresh.length && typeof mutationId !== "number") {
+    validateRefresh();
+  }
+  const alive = () =>
+    typeof mutationId === "number" &&
+    client
+      .getMutationCache()
+      .getAll()
+      .some((m) => m.mutationId === mutationId);
+  const providers = call?.context && { ...call.context };
+  // The server runs each target with this request's headers, so a published key carries the
+  // same providers, projected onto the target's declared context.
+  const explicit = refresh.map((request) => ({
+    request,
+    key(wireInput: unknown) {
+      const target = runtime.resolveContext(request.path, overrides);
+      return Object.entries(target ?? {}).every(
+        ([k, p]) => providers && Object.hasOwn(providers, k) && providers[k] === p,
+      )
+        ? buildQueryKey(
+            baseKey,
+            request.path,
+            wireInput,
+            false,
+            extractContextIds(target && { ...target }),
+          )
+        : undefined;
+    },
+  }));
+  const ids = extractContextIds(providers);
   const writes = runtime.writes.get(client) ?? { generation: 0, active: 0 };
   runtime.writes.set(client, writes);
   const store = getFreshnessStore(client, runtime);
@@ -1220,8 +1379,10 @@ export async function executeMutation(
           mode.maxInfinitePages ?? DEFAULT_MAX_INFINITE_SFM_PAGES,
         )
       : [];
-    const opts =
-      offer && entries.length ? { ...call, ...mode, refresh: entries.map((e) => e.request) } : call;
+    // Result offers go first so the count and byte budgets favour them.
+    const asks = offer && alive() ? explicit : [];
+    const offers = [...asks, ...entries].map((e) => e.request);
+    const opts = offer && offers.length ? { ...call, ...mode, refresh: offers } : call;
     const attempt = await runtime.tryMutation(path, input, opts);
     if (attempt.ok || attempt.change || attempt.unanswered) onAttempt?.();
     if (!attempt.ok) {
@@ -1251,7 +1412,54 @@ export async function executeMutation(
       return attempt;
     }
     const { refreshed, change } = attempt.value;
-    if (!change) return attempt;
+    // Result-offer slots. A key that is already cached is warm: its slot goes through the
+    // warm path, so the server's read is never thrown away for a second request.
+    const cold = (matches?: (q: Query) => boolean, applied?: Set<Query>) => {
+      for (const slot of refreshed) {
+        const ask = asks[slot.index];
+        if (!ask || writes.generation !== generation || !alive()) continue;
+        try {
+          const queryKey = ask.key(slot.input);
+          if (!queryKey) continue;
+          const hash = client.defaultQueryOptions({ queryKey }).queryHash;
+          const entry = entries.find((e) => e.query.queryHash === hash);
+          if (entry) {
+            if (
+              matches &&
+              applyRefreshedSlot(
+                client,
+                store,
+                runtime,
+                entry,
+                slot,
+                baseKey,
+                ids,
+                matches,
+                change,
+                dispatchEpochGen,
+              )
+            ) {
+              applied?.add(entry.query);
+            }
+            continue;
+          }
+          const tags = mergeTags(slot.fresh?.tags, queryStaticReads(runtime, ask.request.path));
+          if (
+            coversMutation(slot.fresh, change) &&
+            admitInline(store, slot.fresh, tags, dispatchEpochGen)
+          ) {
+            publishCold(client, store, queryKey, slot, tags, dispatchEpochGen, alive);
+          }
+        } catch (err) {
+          report(err);
+        }
+      }
+    };
+    if (!change) {
+      // The write declared an effect but made none this time: its result offers still stand.
+      cold();
+      return attempt;
+    }
     if (!tracked) writes.generation++;
     try {
       const effects = collectMutationChangeEffects(store, runtime, baseKey, change, localOrigin);
@@ -1260,7 +1468,7 @@ export async function executeMutation(
           // A pass that must resync the scope lost events; no inline slot can be trusted fresh.
           if (effects.some((e) => e.kind === "resync-all")) return;
           for (const slot of refreshed) {
-            const entry = entries[slot.index];
+            const entry = entries[slot.index - asks.length];
             if (!entry || writes.generation !== generation) continue;
             try {
               if (
@@ -1283,6 +1491,7 @@ export async function executeMutation(
               report(err);
             }
           }
+          cold(matches, applied);
         },
       });
     } catch (err) {
@@ -1841,6 +2050,12 @@ export async function applyChangeFeedEvent(
       break;
     case "change": {
       const change = feedEvent.event;
+      // Any concurrent SSE eviction (versioned or unversioned) invalidates in-flight inline
+      // offers so an unversioned or cold slot can never resurrect an evicted entry.
+      const writes = runtime.writes.get(client);
+      if (writes && change.evict.length > 0) {
+        writes.generation++;
+      }
       if (store.inFlightLocalWrites > 0 && change.evict.length === 0) {
         store.deferFeedEvent(change.scope, {
           runtime,

@@ -281,12 +281,22 @@ function parseInfinitePages(raw: unknown): readonly InfiniteRefreshPage[] | unde
 
 export type Offer = RefreshRequest & { slots: number[] };
 
+const textEncoder = new TextEncoder();
+
+function isBoundedResultScalar(value: unknown): boolean {
+  if (typeof value === "string") {
+    return value.length <= 256 && textEncoder.encode(value).byteLength <= 256;
+  }
+  return typeof value === "number" && Number.isSafeInteger(value) && !Object.is(value, -0);
+}
+
 type ParsedSlot =
   | {
       data?: unknown;
       unchanged?: boolean;
       fresh?: QueryFreshness;
       pages?: readonly InfiniteRefreshPage[];
+      input?: unknown;
     }
   | "invalid";
 
@@ -297,6 +307,8 @@ function classifyOffer(
   change: ChangeEvent | undefined,
   slotFresh: QueryFreshness | undefined,
 ): OfferDecision {
+  // A result offer is explicit. An evicting write revokes access, so none is accepted.
+  if (offer.from) return change?.evict.length ? "ignore" : "refresh";
   // Eviction ALWAYS dominates freshness write tags.
   if (change !== undefined && change.evict.length > 0) {
     if (
@@ -332,7 +344,20 @@ export function mutationResult(envelope: Success, offers?: Offer[]): MutationRes
       }
       const fresh = parseQueryFreshness(entry.fresh);
       const pages = parseInfinitePages(entry.pages);
-      if (pages) {
+      if (offers[index]?.from) {
+        // Keyed by the echoed input alone: it must be the bounded scalar, with whole data.
+        const { input, data } = entry;
+        results.set(
+          index,
+          isBoundedResultScalar(input) &&
+            Object.hasOwn(entry, "data") &&
+            data !== undefined &&
+            !pages &&
+            entry.unchanged !== true
+            ? { data, input, ...(fresh ? { fresh } : {}) }
+            : "invalid",
+        );
+      } else if (pages) {
         results.set(index, { pages, ...(fresh ? { fresh } : {}) });
       } else if (entry.unchanged === true) {
         results.set(index, { unchanged: true, ...(fresh ? { fresh } : {}) });
