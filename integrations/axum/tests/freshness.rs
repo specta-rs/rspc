@@ -1114,3 +1114,122 @@ async fn scoped_change_feed_for_procedures_post_commit_error_and_sfm_watermark_g
     let inf_slot = &inf_body["refreshed"].as_array().unwrap()[0];
     assert_eq!(inf_slot["fresh"]["rev"], json!("wm1:4"));
 }
+
+#[tokio::test]
+async fn degraded_or_declined_delta_returns_uncertified_wildcard_and_skips_inline_reads() {
+    use rspc::freshness::{ChangeListener, SubscriptionGuard};
+    use std::sync::atomic::{AtomicU8, AtomicU32, Ordering};
+
+    #[derive(Tag)]
+    enum DTag {
+        A,
+        B,
+        Gone,
+    }
+
+    const DECLINE: u8 = 0;
+    const FAIL: u8 = 1;
+
+    struct DegradedLog {
+        mode: AtomicU8,
+        seq: AtomicU32,
+    }
+
+    impl ChangeLog for DegradedLog {
+        fn transactional(&self) -> bool {
+            true
+        }
+        async fn head(&self, _: &str) -> Result<String, ChangeLogError> {
+            Ok(format!("dg1:{}", self.seq.load(Ordering::SeqCst)))
+        }
+        async fn record(
+            &self,
+            _: &str,
+            _: Vec<String>,
+            _: Vec<String>,
+        ) -> Result<Option<ChangeEvent>, ChangeLogError> {
+            match self.mode.load(Ordering::SeqCst) {
+                DECLINE => Ok(None),
+                _ => Err(ChangeLogError::new("log unavailable")),
+            }
+        }
+        async fn since(&self, _: &str, _: &str) -> Result<ReplayResult, ChangeLogError> {
+            Ok(ReplayResult::Events(Vec::new()))
+        }
+        fn subscribe(&self, _: &str, _: ChangeListener) -> SubscriptionGuard {
+            SubscriptionGuard::noop()
+        }
+    }
+
+    #[derive(Clone)]
+    struct Ctx {
+        log: Arc<DegradedLog>,
+        reads: Arc<AtomicU32>,
+    }
+
+    let log = Arc::new(DegradedLog {
+        mode: AtomicU8::new(DECLINE),
+        seq: AtomicU32::new(0),
+    });
+    let reads = Arc::new(AtomicU32::new(0));
+    let (procedures, _) = Router::<Ctx>::new()
+        .freshness(Freshness::with_changelog(Arc::clone(&log)).scope(|_: &Ctx| Some("s".into())))
+        .single_flight(true)
+        .procedure(
+            "count",
+            query(|ctx: Ctx| async move {
+                ctx.reads.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, String>(1u32)
+            })
+            .reads([DTag::A, DTag::B]),
+        )
+        .mutation("commitThenLate", |ctx: Ctx, _: (), deps: Deps| async move {
+            deps.write(DTag::A);
+            let pending = deps.pending_change().unwrap();
+            let seq = ctx.log.seq.fetch_add(1, Ordering::SeqCst) + 1;
+            deps.mark_committed(pending.into_event("dg1", u64::from(seq)));
+            deps.write(DTag::B);
+            deps.evict(DTag::Gone);
+            Ok::<_, String>(())
+        })
+        .mutation("forgotMark", |_: Ctx, _: (), deps: Deps| async move {
+            deps.write(DTag::A);
+            Ok::<_, String>(())
+        })
+        .build()
+        .unwrap();
+    let ctx = Ctx {
+        log: Arc::clone(&log),
+        reads: Arc::clone(&reads),
+    };
+    let app = Endpoint::new(procedures, move |_: HeaderMap| ctx.clone())
+        .single_flight(SingleFlight::new().max_reads(8))
+        .mount("/rpc");
+    let offer = json!({
+        "input": null,
+        "refresh": [{ "path": ["count"], "input": null, "tags": ["DTag/A"] }]
+    });
+
+    // 1. Declined late delta degrades to uncertified scope wildcard, preserves evictions, skips SFM.
+    let body = post_json(&app, "/rpc/commitThenLate", offer.clone(), &[]).await;
+    assert_eq!(body["change"]["scope"], "s");
+    assert_eq!(body["change"]["tags"], json!(["*"]));
+    assert!(body["change"].get("rev").is_none() && body["change"].get("from").is_none());
+    assert_eq!(body["change"]["evict"], json!(["DTag/Gone"]));
+    assert!(body.get("refreshed").is_none());
+
+    // 2. Declined only receipt (no base) also emits uncertified scope wildcard and skips SFM.
+    let body = post_json(&app, "/rpc/forgotMark", offer.clone(), &[]).await;
+    assert_eq!(body["change"]["scope"], "s");
+    assert_eq!(body["change"]["tags"], json!(["*"]));
+    assert!(body["change"].get("rev").is_none());
+    assert!(body.get("refreshed").is_none());
+
+    // 3. Failed late delta after transactional commit also skips SFM.
+    log.mode.store(FAIL, Ordering::SeqCst);
+    let body = post_json(&app, "/rpc/commitThenLate", offer, &[]).await;
+    assert_eq!(body["change"]["tags"], json!(["*"]));
+    assert!(body["change"].get("rev").is_none());
+    assert!(body.get("refreshed").is_none());
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+}

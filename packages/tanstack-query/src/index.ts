@@ -519,14 +519,15 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
         const { queryKey, request, call, inputFor, rest, refresh, initial, freshnessMeta } =
           prepareRead(path, infinite ? "infinite" : "query", opts, infinite);
         const queryFn = engine
-          ? async ({ client: qClient, signal, pageParam }: QueryFunctionContext) => {
+          ? async ({ client: qClient, signal, pageParam, queryKey: own }: QueryFunctionContext) => {
               try {
                 return await engine.executeQuery({
                   client: qClient,
                   runtime,
                   baseKey,
                   path: request.path,
-                  queryKey,
+                  // The executing query's own key object identifies it under any hash function.
+                  queryKey: own ?? queryKey,
                   input: inputFor(pageParam),
                   call,
                   signal,

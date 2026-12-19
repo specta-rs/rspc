@@ -778,52 +778,45 @@ impl Call {
             && let Some(changelog) = pending.runtime.changelog
         {
             let max_tags = pending.runtime.max_tags;
-            let fallback_evicts = pending
-                .base_change
-                .as_ref()
-                .map(|_| pending.deps.evicts.clone());
+            let delta_evicts = pending.deps.evicts.clone();
+            // An unrecorded delta is never certified by an earlier base revision: self-heal to
+            // an uncertified scope wildcard that still carries every committed and pending evict.
+            let has_base = pending.base_change.is_some();
+            let base = pending.base_change.unwrap_or_else(|| ChangeEvent {
+                scope: Some(pending.scope.clone()),
+                from: None,
+                rev: None,
+                tags: Vec::new(),
+                evict: Vec::new(),
+            });
             let record = changelog.record(&pending.scope, pending.deps.writes, pending.deps.evicts);
             match race_deadline(record, deadline.as_mut()).await {
                 Some(Ok(Some(event))) => {
-                    let final_event = match pending.base_change {
-                        Some(base) => merge_recorded_delta(base, event, max_tags),
-                        None => event,
+                    let final_event = if has_base {
+                        merge_recorded_delta(base, event, max_tags)
+                    } else {
+                        event
                     };
                     frame.attach_change(final_event, None);
                 }
-                Some(Ok(None)) => {}
+                Some(Ok(None)) => {
+                    frame.attach_change(
+                        fallback_wildcard_change(base, delta_evicts, max_tags),
+                        None,
+                    );
+                }
+                Some(Err(_)) | None if has_base => {
+                    // A transactional commit already succeeded; self-heal by widening to a
+                    // scope wildcard instead of failing the committed mutation with 500.
+                    frame.attach_change(
+                        fallback_wildcard_change(base, delta_evicts, max_tags),
+                        None,
+                    );
+                }
                 Some(Err(err)) => {
-                    if let Some(base) = pending.base_change {
-                        // A transactional commit already succeeded; self-heal by widening to a
-                        // scope wildcard instead of failing the committed mutation with 500.
-                        frame.attach_change(
-                            fallback_wildcard_change(
-                                base,
-                                fallback_evicts.unwrap_or_default(),
-                                max_tags,
-                            ),
-                            None,
-                        );
-                    } else {
-                        return Frame::internal(format!(
-                            "freshness changelog record failed: {err}"
-                        ));
-                    }
+                    return Frame::internal(format!("freshness changelog record failed: {err}"));
                 }
-                None => {
-                    if let Some(base) = pending.base_change {
-                        frame.attach_change(
-                            fallback_wildcard_change(
-                                base,
-                                fallback_evicts.unwrap_or_default(),
-                                max_tags,
-                            ),
-                            None,
-                        );
-                    } else {
-                        return Frame::timeout();
-                    }
-                }
+                None => return Frame::timeout(),
             }
         }
         frame
