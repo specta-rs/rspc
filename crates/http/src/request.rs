@@ -105,11 +105,6 @@ impl BodyReader {
             #[serde(default, borrow, rename = "timeoutMs", deserialize_with = "present")]
             timeout_ms: Option<&'a RawValue>,
         }
-        fn present<'de, D: serde::Deserializer<'de>>(
-            d: D,
-        ) -> Result<Option<&'de RawValue>, D::Error> {
-            <&RawValue>::deserialize(d).map(Some)
-        }
         let bad = || bad_input_response("invalid POST envelope");
         let text = std::str::from_utf8(&self.buf).map_err(|_| bad())?;
         if !text.trim_start().starts_with('{') {
@@ -163,6 +158,10 @@ impl BodyReader {
     }
 }
 
+fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<&'de RawValue>, D::Error> {
+    <&RawValue>::deserialize(d).map(Some)
+}
+
 const MAX_REFRESH_BYTES: usize = 8192;
 
 /// Maximum number of candidate positions inspected in one mutation (SFM-01).
@@ -192,6 +191,9 @@ pub struct Candidate {
     pub pages: Option<usize>,
     /// Optional per-page ETags for infinite SFM (`etags[i]` corresponds to page `i`).
     pub etags: Vec<Option<String>>,
+    /// A result offer: member names leading to one scalar in the mutation's `data`. Its `input`
+    /// stays empty until [`resolve_result_offers`] fills it from the confirmed result.
+    pub from: Option<Vec<String>>,
 }
 
 impl Candidate {
@@ -200,8 +202,10 @@ impl Candidate {
         #[serde(deny_unknown_fields)]
         struct Descriptor<'a> {
             path: Vec<String>,
-            #[serde(borrow)]
-            input: &'a RawValue,
+            #[serde(default, borrow, deserialize_with = "present")]
+            input: Option<&'a RawValue>,
+            #[serde(default)]
+            from: Option<Vec<String>>,
             #[serde(default)]
             etag: Option<String>,
             #[serde(default)]
@@ -217,6 +221,7 @@ impl Candidate {
         let Descriptor {
             path,
             input,
+            from,
             etag,
             tags,
             pages,
@@ -228,11 +233,30 @@ impl Candidate {
         if pages == Some(0) {
             return None;
         }
-        let input = input.get().to_owned();
-        let value = serde_json::from_str(&input).ok()?;
-        if !unambiguous(&input, &value) {
+        // A result offer names its source and nothing else.
+        if let Some(names) = &from
+            && (input.is_some()
+                || etag.is_some()
+                || pages.is_some()
+                || !tags.is_empty()
+                || !etags.is_empty()
+                || names.len() > 4
+                || names.iter().any(String::is_empty))
+        {
             return None;
         }
+        let (input, value) = match (input, &from) {
+            (Some(raw), _) => {
+                let input = raw.get().to_owned();
+                let value = serde_json::from_str(&input).ok()?;
+                if !unambiguous(&input, &value) {
+                    return None;
+                }
+                (input, value)
+            }
+            (None, Some(_)) => Default::default(),
+            (None, None) => return None,
+        };
         Some(Self {
             index,
             path,
@@ -242,8 +266,77 @@ impl Candidate {
             tags: tags.into_iter().filter(|s| !s.is_empty()).collect(),
             pages,
             etags,
+            from,
         })
     }
+}
+
+/// Resolve every result offer against the confirmed mutation response, in place. An offer whose
+/// source is missing or is not one bounded scalar is dropped; `None` drops them all.
+///
+/// The scalar is a JSON string of at most 256 bytes (at most 258 raw JSON bytes including quotes)
+/// or a canonical integer with `|n| < 2^53`. It becomes the target's whole input, byte for byte.
+pub fn resolve_result_offers(candidates: &mut Vec<Candidate>, ok_body: Option<&[u8]>) {
+    #[derive(Deserialize)]
+    struct Ok<'a> {
+        #[serde(rename = "type")]
+        kind: &'a str,
+        #[serde(borrow)]
+        data: &'a RawValue,
+    }
+    struct Member<'a>(&'a str);
+    impl<'de> serde::de::Visitor<'de> for Member<'_> {
+        type Value = Option<&'de RawValue>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON object")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut found = None;
+            while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                if key == self.0 {
+                    found = Some(map.next_value()?);
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(found)
+        }
+    }
+    fn scalar(mut raw: &str, from: &[String]) -> Option<String> {
+        use serde::Deserializer;
+        for name in from {
+            raw = serde_json::Deserializer::from_str(raw)
+                .deserialize_map(Member(name))
+                .ok()??
+                .get();
+        }
+        let ok = if raw.starts_with('"') {
+            raw.len() <= 258 && serde_json::from_str::<String>(raw).is_ok()
+        } else {
+            raw.parse::<i64>()
+                .is_ok_and(|n| n.unsigned_abs() < 1 << 53 && n.to_string() == raw)
+        };
+        ok.then(|| raw.to_owned())
+    }
+    if candidates.iter().all(|c| c.from.is_none()) {
+        return;
+    }
+    let data = ok_body
+        .and_then(|body| serde_json::from_slice::<Ok>(body).ok())
+        .filter(|ok| ok.kind == "ok")
+        .map(|ok| ok.data.get());
+    candidates.retain_mut(|c| {
+        let Some(from) = &c.from else { return true };
+        let Some(input) = data.and_then(|data| scalar(data, from)) else {
+            return false;
+        };
+        c.value = serde_json::from_str(&input).unwrap_or_default();
+        c.input = input;
+        true
+    });
 }
 
 // The JSON is already valid. A Value can silently collapse duplicate names
@@ -397,6 +490,10 @@ pub fn matching_candidates_with_freshness<'a, TCtx>(
             .any(|prev| prev.path == c.path && prev.value == c.value && prev.pages == c.pages);
         if duplicate {
             return None;
+        }
+        // A resolved result offer is explicit: it needs no hint or tag match.
+        if c.from.is_some() {
+            return Some(c);
         }
         match classify_candidate(c, hints, change, procedures) {
             CandidateAction::Refresh => Some(c),

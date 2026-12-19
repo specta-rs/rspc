@@ -278,6 +278,87 @@ runs its own middleware on the mutation request's headers. Disable the
 optimization for credential changes and reads from lagging replicas.
 See the [todo example](../../examples/invalidation) and [protocol](../../PROTOCOL.md#single-flight-mutations).
 
+### Post-create result reads (`.fromResult()`)
+
+Warm single-flight refreshes automatically cover queries already in `QueryCache`
+(such as `todos.list`). For **create → navigate** flows where the destination
+query (`todos.byId(id)`) is still cold and its ID isn't known until the
+mutation finishes, pass `.fromResult(...)` offers to `mutationOptions({ refresh })`:
+
+```tsx
+const createTodo = useMutation(
+  api.todos.create.mutationOptions({
+    // Prepended ahead of auto-collected warm offers (e.g. `todos.list`).
+    // Supports 0–4 nested wire member names:
+    // - `.fromResult()`             when the mutation returns a bare scalar ID
+    // - `.fromResult("id")`         when the mutation returns `{ id }`
+    // - `.fromResult("todo", "id")` when the mutation returns `{ todo: { id } }`
+    refresh: [client.todos.byId.fromResult("id")],
+    onSuccess: ({ id }) => navigate(`/todos/${id}`),
+  }),
+);
+```
+
+- **How it works:** After `todos.create` commits, the server extracts the
+  bounded scalar (`string` ≤ 256 UTF-8 bytes or canonical safe integer
+  `|n| < 2^53`) from the mutation's wire result, runs `todos.byId(id)` through
+  its normal middleware/authorization path in the same `POST`, and echoes
+  `input` alongside `data` and `fresh` metadata (`rev`, `tags`, `etag`,
+  `maxAgeMs`). Before `onSuccess` fires, `@rspc/tanstack-query` atomically
+  seeds the cold `QueryCache` entry via `queryCache.build(...)` (or routes
+  through the warm deduplication path if `todos.byId(id)` is already cached).
+- **Zero navigation GETs:** Configure `staleTime: Infinity` (or `staleTime > 0`
+  / server `max_age`) on your queries so the mounted `<TodoDetail id={id} />`
+  renders straight from the seeded entry without a mount-time refetch.
+- **Logout contract:** Always clear sessions with `queryClient.clear()` (which
+  removes in-flight mutations from `MutationCache`). Any in-flight `.fromResult()`
+  mutation cleared before or during the request is dropped and never cold-inserts
+  stale or cross-tenant data.
+- **Direct `@rspc/client`:** `client.todos.create.execute(input, { refresh: [client.todos.byId.fromResult("id")] })`
+  works out of the box with no TanStack Query patch.
+
+#### Temporary `@tanstack/query-core` patch requirement
+
+In `@rspc/tanstack-query`, cold-seeding via `mutationOptions({ refresh })` is
+**runtime-gated** on `@tanstack/query-core` exposing `mutationId: number` on
+`MutationFunctionContext`. Without `ctx.mutationId`, a `mutationFn` cannot
+unambiguously distinguish an in-flight mutation cleared by `queryClient.clear()`
+during an `async onMutate` from a subsequent identical mutation, which would
+risk leaking pre-logout data into a newly signed-in user's cache.
+
+- **Unpatched `@tanstack/query-core`:** `mutationOptions({ refresh: [...] })`
+  fails fast with a `TypeError` (normal mutations and automatic warm
+  single-flight refreshes are unaffected).
+- **Patched `@tanstack/query-core` (or a future upstream release):** the runtime
+  gate detects `ctx.mutationId` automatically and enables `.fromResult()` with
+  no extra configuration.
+
+Upstream proposal: [TanStack/query#12870](https://github.com/TanStack/query/discussions/12870)
+· rspc tracking issue: [specta-rs/rspc#411](https://github.com/specta-rs/rspc/issues/411).
+
+Until upstream ships `ctx.mutationId`, apply the 1-line runtime patch to
+`@tanstack/query-core` using `pnpm patch @tanstack/query-core` (or
+`patch-package`). In `build/modern/mutation.js` (and `build/modern/mutation.cjs`
+if you use CJS, plus `build/legacy/mutation.{js,cjs}` for legacy bundlers):
+
+```diff
+ 		const mutationFnContext = {
+ 			client: this.#client,
+ 			meta: this.options.meta,
+-			mutationKey: this.options.mutationKey
++			mutationKey: this.options.mutationKey,
++			mutationId: this.mutationId
+ 		};
+```
+
+_(In `build/legacy/mutation.{js,cjs}`, `client` uses a private-field helper,
+while `this.mutationId` is still a plain property — the same
+`mutationId: this.mutationId` line works identically. You do not need to patch
+hashed `.d.ts` files.)_
+
+Once upstream `@tanstack/query-core` exposes `mutationId`, simply remove the
+patch and upgrade `@tanstack/query-core`.
+
 ## Optimistic UI & `pending()`
 
 Because rspc's `mutationFn` awaits reconciliation before resolving, pending

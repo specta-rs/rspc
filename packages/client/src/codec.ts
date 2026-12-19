@@ -25,8 +25,14 @@ export type ProcedureCodec<P extends Procedure> = {
   middlewareError?: Decoder<inferProcedureMiddlewareError<P>>;
 };
 
+declare const wireProcedure: unique symbol;
+/** The pre-codec procedure a decoded leaf came from. Result offers work on wire values. */
+export type WireOf<P> = P extends { readonly [wireProcedure]?: infer W extends Procedure } ? W : P;
+
 /** Change only configured fields. Preserve paths, context requirements and operation kinds. */
-export type DecodedProcedures<P, C> = {
+export type DecodedProcedures<P, C> = (P extends Procedure
+  ? { readonly [wireProcedure]?: P }
+  : unknown) & {
   [K in keyof P]: K extends keyof C
     ? P extends Procedure
       ? K extends "input"

@@ -3,6 +3,7 @@ import type {
   ContextField,
   CursorDescriptor,
   inferProcedureMiddlewareError,
+  MutationRefresh,
   Procedure,
   Procedures,
   RspcError,
@@ -556,7 +557,17 @@ interface MutationUtils<P extends Procedure, B = unknown> extends ProcedureTypes
       MutationVariables<P, B>,
       TContext,
       ProcMiddlewareError<P>
-    > & { context?: never },
+    > & {
+      context?: never;
+      /**
+       * Result offers: after the write, run each query with one scalar of the result as its
+       * input and publish it into the cache if that key is absent. Needs `freshness({ singleFlight })`
+       * and `@tanstack/query-core` exposing `mutationId` on `MutationFunctionContext`.
+       */
+      refresh?:
+        | readonly (MutationRefresh<P>[number] & { readonly from: readonly string[] })[]
+        | undefined;
+    },
   ): RspcMutationOptionsResult<
     P["output"],
     P["error"],
