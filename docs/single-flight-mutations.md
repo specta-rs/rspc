@@ -46,7 +46,9 @@ authorizes its own result. See the [execution design](execution-0.5.md) and
   (`extraPaths`) from paths relative to newly returned references (`refPaths`).
   This surfaces an important limit. A caller can request a filtered list before
   a create, but it usually cannot predict the new record's ID. Supporting
-  reads relative to a mutation result would be a separate feature.
+  reads relative to a mutation result would be a separate feature (see
+  [advanced cache patterns](advanced-cache-patterns.md#1-create--navigate-with-zero-navigation-gets)
+  for the recommended create → navigate recipes today).
   [Model.call](https://netflix.github.io/falcor/documentation/model.html)
 - **Rails and Hotwire Turbo** can send several targeted HTML changes in a form
   response. The same operations can arrive later over a stream. This shows
