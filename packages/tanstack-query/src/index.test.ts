@@ -4,7 +4,6 @@ import {
   createClient,
   type FetchLike,
   httpTransport,
-  type Invalidation,
   isRspcError,
   type MutationResult,
   RspcDomainError,
@@ -1234,8 +1233,8 @@ function useCtxTypeChecks(
 }
 
 describe("server-directed invalidation", () => {
-  function reply(data: unknown, invalidations: Invalidation[]): FetchLike {
-    return async () => jsonResponse({ type: "ok", data, invalidations });
+  function reply(data: unknown, tags: string[]): FetchLike {
+    return async () => jsonResponse({ type: "ok", data, change: { tags } });
   }
 
   async function runInvalidation(
@@ -1252,33 +1251,59 @@ describe("server-directed invalidation", () => {
     };
   }
 
-  it("distinguishes unit, exact and whole-query inputs, base keys and stream kinds", async () => {
-    const client = testClient(
-      reply(true, [
-        { path: ["anyInput"], input: null },
-        { path: ["users", "get"], input: { id: 1 } },
-        { path: ["users", "list"] },
-        { path: ["events", "ticks"] },
-      ]),
-      "/rspc",
-    );
+  it("distinguishes tagged queries, base keys, skipToken and stream kinds", async () => {
+    const client = createClient<TestProcedures>({
+      freshness: {
+        queries: [
+          { path: ["anyInput"], reads: ["Any"] },
+          { path: ["users", "list"], reads: ["Users/List"] },
+          { path: ["version"], reads: ["Version"] },
+        ],
+      },
+      transport: httpTransport({
+        url: "/rspc",
+        subscriptions: subscriptions(),
+        fetch: async (url, init) => {
+          if (init?.method === "POST") {
+            return jsonResponse({
+              type: "ok",
+              data: true,
+              change: { tags: ["Any", "Users/1", "Users/List"] },
+            });
+          }
+          const input = JSON.parse(new URL(url, "http://local").searchParams.get("input")!);
+          return jsonResponse({
+            type: "ok",
+            data: { id: input.id, name: `u-${input.id}` },
+            fresh: { etag: `u-${input.id}`, tags: [`Users/${input.id}`] },
+          });
+        },
+      }),
+    });
     const cache = new QueryClient();
-    const rspc = createTanstackQueryUtils(client, { baseKey: ["test", 1] });
+    const rspc = createTanstackQueryUtils(client, {
+      baseKey: ["test", 1],
+      freshness: freshness(),
+    });
     const list = { limit: 1, cursor: null };
+    const u1Opts = rspc.users.get.queryOptions({ input: { id: 1 } });
+    const u2Opts = rspc.users.get.queryOptions({ input: { id: 2 } });
+    await cache.fetchQuery(u1Opts);
+    await cache.fetchQuery(u2Opts);
     const stale = [
       rspc.anyInput.queryKey(),
-      rspc.users.get.queryKey({ input: { id: 1 } }),
+      u1Opts.queryKey,
       rspc.users.list.queryKey({ input: list }),
       rspc.users.list.infiniteQueryKey({ input: list }),
     ];
     const fresh = [
-      rspc.anyInput.queryKey({ input: 0 }),
-      rspc.anyInput.queryKey({ input: false }),
-      rspc.users.get.queryKey({ input: { id: 1, page: 2 } as { id: number } }),
+      u2Opts.queryKey,
+      rspc.version.queryKey(),
       rspc.events.ticks.streamedQueryKey({ input: 1 }),
       rspc.users.list.queryOptions(skipToken).queryKey,
-      createTanstackQueryUtils(client).users.list.queryKey({ input: list }),
-      ["test", 1, "users", "list", "descendant", { type: "query" }],
+      createTanstackQueryUtils(client, { freshness: freshness() }).users.list.queryKey({
+        input: list,
+      }),
     ];
     const { staleInvalidated, freshInvalidated } = await runInvalidation(cache, stale, fresh, () =>
       new MutationObserver(cache, rspc.users.reset.mutationOptions()).mutate(undefined),
@@ -1290,18 +1315,21 @@ describe("server-directed invalidation", () => {
   it("matches public and same-user queries and skips missing or different identities", async () => {
     const client = createClient<ContextTestProcedures>({
       contextHeaders: testContextHeaders,
+      freshness: {
+        queries: [
+          { path: ["publicInfo"], reads: ["Public"] },
+          { path: ["ctx", "feed"], reads: ["Feed"] },
+          { path: ["ctx", "profile"], reads: ["Profile"] },
+        ],
+      },
       transport: httpTransport({
         url: "/rspc",
         subscriptions: subscriptions(),
-        fetch: reply("saved", [
-          { path: ["publicInfo"] },
-          { path: ["ctx", "feed"] },
-          { path: ["ctx", "profile"] },
-        ]),
+        fetch: reply("saved", ["Public", "Feed", "Profile"]),
       }),
     });
     const cache = new QueryClient();
-    const rspc = createTanstackQueryUtils(client);
+    const rspc = createTanstackQueryUtils(client, { freshness: freshness() });
     const auth = contextHeader("auth", "alice");
     const feed = (user: typeof auth) =>
       rspc.ctx.feed.queryKey({
@@ -1338,12 +1366,15 @@ describe("single-flight cache reconciliation", () => {
     mutations: [["users", "reset"]],
     nonInvalidatingMutations: [["newsletter", "subscribe"]],
   };
+  const versionFreshness = {
+    queries: [{ path: ["version"], reads: ["Version"] }],
+  };
   const reply = (value: string) =>
     jsonResponse({
       type: "ok",
       data: true,
-      invalidations: [{ path: ["version"] }],
-      refreshed: [{ index: 0, data: value }],
+      change: { tags: ["Version"] },
+      refreshed: [{ index: 0, data: value, fresh: { etag: `v-${value}`, tags: ["Version"] } }],
     });
 
   function setup(
@@ -1356,6 +1387,7 @@ describe("single-flight cache reconciliation", () => {
     }[] = [];
     let reads = 0;
     const client = createClient<TestProcedures>({
+      freshness: versionFreshness,
       ...(metadata ? { singleFlight } : {}),
       transport: httpTransport({
         url: "/rpc",
@@ -1449,7 +1481,7 @@ describe("single-flight cache reconciliation", () => {
     }
   });
 
-  it("honors unexpected hints even if bindings classified a mutation as non-invalidating", async () => {
+  it("honors unexpected change metadata even if bindings classified a mutation as non-invalidating", async () => {
     const { writes, cache, key, stop, subscribe } = setup();
     try {
       const other = subscribe();
@@ -1558,6 +1590,9 @@ describe("single-flight cache reconciliation", () => {
     const reads: unknown[] = [];
     const client = createClient<ContextTestProcedures>({
       contextHeaders: testContextHeaders,
+      freshness: {
+        queries: [{ path: ["ctx", "feed"], reads: ["Feed"] }],
+      },
       singleFlight: {
         queries: [["ctx", "feed"]],
         mutations: [["ctx", "ping"]],
@@ -1627,8 +1662,14 @@ describe("single-flight cache reconciliation", () => {
         jsonResponse({
           type: "ok",
           data: "done",
-          invalidations: [request],
-          refreshed: [{ index: 0, data: { items: ["inline"], nextCursor: null } }],
+          change: { tags: ["Feed"] },
+          refreshed: [
+            {
+              index: 0,
+              data: { items: ["inline"], nextCursor: null },
+              fresh: { etag: "feed-1", tags: ["Feed"] },
+            },
+          ],
         }),
       );
       await pending;
@@ -1753,6 +1794,7 @@ it("keeps the final server value after shuffled commits, replies and delayed ref
   }
   let server = "initial";
   const client = createClient<TestProcedures>({
+    freshness: { queries: [{ path: ["version"], reads: ["Version"] }] },
     singleFlight: { queries: [["version"]], mutations: [["users", "create"]] },
     transport: httpTransport({
       url: "/rpc",
@@ -1772,8 +1814,10 @@ it("keeps the final server value after shuffled commits, replies and delayed ref
         return jsonResponse({
           type: "ok",
           data: { id: 1, name: input.name },
-          invalidations: [{ path: ["version"] }],
-          refreshed: refresh ? [{ index: 0, data }] : [],
+          change: { tags: ["Version"] },
+          refreshed: refresh
+            ? [{ index: 0, data, fresh: { etag: `v-${data}`, tags: ["Version"] } }]
+            : [],
         });
       },
     }),
@@ -1807,6 +1851,7 @@ it("applies a partial family response to the original entry only, then awaits th
   let post!: (response: Response) => void;
   const gets: number[] = [];
   const client = createClient<TestProcedures>({
+    freshness: { queries: [{ path: ["users", "get"], reads: ["Users"] }] },
     singleFlight: {
       queries: [["users", "get"]],
       mutations: [["users", "reset"]],
@@ -1845,8 +1890,10 @@ it("applies a partial family response to the original entry only, then awaits th
     jsonResponse({
       type: "ok",
       data: true,
-      invalidations: [{ path: ["users", "get"] }],
-      refreshed: [{ index: 0, data: { id: 1, name: "inline" } }],
+      change: { tags: ["Users"] },
+      refreshed: [
+        { index: 0, data: { id: 1, name: "inline" }, fresh: { etag: "u1", tags: ["Users"] } },
+      ],
     }),
   );
   await pending;
@@ -1870,7 +1917,7 @@ describe("loader reconciliation", () => {
         return jsonResponse({
           type: "ok",
           data: true,
-          invalidations: [{ path: ["version"] }],
+          change: { tags: ["Version"] },
         });
       const read = Promise.withResolvers<Response>();
       reads.push(read);
@@ -1990,7 +2037,7 @@ describe("loader reconciliation", () => {
           const resolveWrite = () =>
             writeReply.resolve({
               data: true,
-              invalidations: [{ path: ["version"] }],
+              change: { tags: ["Version"], evict: [] },
               refreshed: [],
             });
           const after = (hops: number, fn: () => void) => {
@@ -2036,7 +2083,7 @@ describe("infinite query fetchNextPage invalidation", () => {
         return jsonResponse({
           type: "ok",
           data: true,
-          invalidations: [{ path: ["users", "list"] }],
+          change: { tags: ["Users/List"] },
         });
       }
       const input = JSON.parse(new URL(url, "http://local").searchParams.get("input")!) as {
@@ -2103,7 +2150,7 @@ describe("infinite query fetchNextPage invalidation", () => {
         return jsonResponse({
           type: "ok",
           data: true,
-          invalidations: [{ path: ["users", "list"] }],
+          change: { tags: ["Users/List"] },
         });
       }
       const input = JSON.parse(new URL(url, "http://local").searchParams.get("input")!) as {
@@ -2187,6 +2234,7 @@ describe("bound context", () => {
       ],
       ...(withSingleFlight
         ? {
+            freshness: { queries: [{ path: ["ctx", "feed"], reads: ["Feed"] }] },
             singleFlight: {
               queries: [["ctx", "feed"]],
               mutations: [["ctx", "ping"]],
@@ -2346,8 +2394,8 @@ describe("bound context", () => {
       jsonResponse({
         type: "ok",
         data: "saved",
-        invalidations: [{ path: ["ctx", "feed"] }],
-        refreshed: [{ index: 0, data: "inline" }],
+        change: { tags: ["Feed"] },
+        refreshed: [{ index: 0, data: "inline", fresh: { etag: "f1", tags: ["Feed"] } }],
       });
     try {
       const pending = write();
@@ -2449,6 +2497,7 @@ it("shares encoded inputs across keys, dispatch and offers and hydrates checked 
   const api = createTanstackQueryUtils(
     createClient<Routes, typeof codecs>({
       codecs,
+      freshness: { queries: [{ path: ["get"], reads: ["Item"] }] },
       singleFlight: { queries: [["get"]], mutations: [["write"]] },
       transport: httpTransport({
         url: "http://test/rpc",
@@ -2463,8 +2512,14 @@ it("shares encoded inputs across keys, dispatch and offers and hydrates checked 
           return jsonResponse({
             type: "ok",
             data: "123",
-            invalidations: body.refresh,
-            refreshed: [{ index: 0, data: offers.length === 1 ? "123" : "0123" }],
+            change: { tags: ["Item"] },
+            refreshed: [
+              {
+                index: 0,
+                data: offers.length === 1 ? "123" : "0123",
+                fresh: { etag: `e-${offers.length}`, tags: ["Item"] },
+              },
+            ],
           });
         },
       }),
@@ -2517,11 +2572,16 @@ it("shares encoded inputs across keys, dispatch and offers and hydrates checked 
   expect(await write.mutate({ input: id })).toBe("123");
   expect(cache.getQueryData(opts.queryKey)).toBe(2n);
   expect(reads).toEqual([String(id), String(id)]);
-  const body = {
-    input: String(id),
-    refresh: [{ path: ["get"], input: String(id) }],
-  };
-  expect(offers).toEqual([body, body]);
+  expect(offers).toEqual([
+    {
+      input: String(id),
+      refresh: [{ path: ["get"], input: String(id) }],
+    },
+    {
+      input: String(id),
+      refresh: [{ path: ["get"], input: String(id), etag: "e-1", tags: ["Item"] }],
+    },
+  ]);
 });
 
 describe("mutation settlement: reconnect deadlocks, per-read interruption, and lost-ack recovery", () => {
@@ -2559,7 +2619,7 @@ describe("mutation settlement: reconnect deadlocks, per-read interruption, and l
               return jsonResponse({
                 type: "ok",
                 data: value,
-                invalidations: [{ path: ["count"] }],
+                change: { tags: ["Count"] },
               });
             },
           }),
@@ -2604,6 +2664,12 @@ describe("mutation settlement: reconnect deadlocks, per-read interruption, and l
         slow: Route<"query", null, string>;
         write: Route<"mutation", string, string>;
       }>({
+        freshness: {
+          queries: [
+            { path: ["fast"], reads: ["Fast"] },
+            { path: ["slow"], reads: ["Slow"] },
+          ],
+        },
         transport: httpTransport({
           url: "http://test/rpc",
           async fetch(url, init) {
@@ -2629,11 +2695,12 @@ describe("mutation settlement: reconnect deadlocks, per-read interruption, and l
             return jsonResponse({
               type: "ok",
               data: next,
-              invalidations: [{ path: ["slow"] }],
+              change: { tags: ["Slow"] },
             });
           },
         }),
       }),
+      { freshness: freshness() },
     );
     const qc = mkQc(2, 5_000);
     const [fastOpts, slowOpts] = [api.fast.queryOptions(), api.slow.queryOptions()];
@@ -2835,7 +2902,7 @@ describe("mutation settlement: reconnect deadlocks, per-read interruption, and l
               }
               v = JSON.parse(String(init?.body)).input as string;
               if (drop) throw new TypeError("socket dropped");
-              return jsonResponse({ type: "ok", data: v, invalidations: [{ path: ["item"] }] });
+              return jsonResponse({ type: "ok", data: v, change: { tags: ["Item"] } });
             },
           }),
         },

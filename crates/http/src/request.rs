@@ -298,25 +298,9 @@ fn unambiguous(raw: &str, value: &serde_json::Value) -> bool {
     count == members(value)
 }
 
-/// Match on segmented paths before flattening and preserve the original wire indices.
-pub fn matching_candidates<'a>(
-    candidates: &'a [Candidate],
-    hints: &'a [rspc_procedure::Invalidation],
-) -> impl Iterator<Item = &'a Candidate> {
-    candidates.iter().enumerate().filter_map(move |(i, c)| {
-        let matches = hints
-            .iter()
-            .any(|h| h.path == c.path && h.input.as_ref().is_none_or(|v| *v == c.value));
-        let duplicate = candidates[..i]
-            .iter()
-            .any(|prev| prev.path == c.path && prev.value == c.value && prev.pages == c.pages);
-        (matches && !duplicate).then_some(c)
-    })
-}
-
-/// Exhaustive policy decision for an SFM candidate against hints and freshness events.
+/// Exhaustive policy decision for an SFM candidate against freshness events.
 ///
-/// `Evict` is structurally evaluated before `Refresh`, making hint-over-evict bypasses impossible.
+/// `Evict` is structurally evaluated before `Refresh`, making tag-over-evict bypasses impossible.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CandidateAction {
     Evict,
@@ -324,19 +308,19 @@ pub enum CandidateAction {
     Ignore,
 }
 
-/// Classify a single SFM candidate against explicit [`rspc_procedure::Invalidation`] hints and
-/// freshness [`rspc_procedure::freshness::ChangeEvent`] tags/evictions.
+/// Classify a single SFM candidate against freshness [`rspc_procedure::freshness::ChangeEvent`]
+/// tags and evictions.
 pub fn classify_candidate<TCtx>(
     c: &Candidate,
-    hints: &[rspc_procedure::Invalidation],
     change: Option<&rspc_procedure::freshness::ChangeEvent>,
     procedures: &Procedures<TCtx>,
 ) -> CandidateAction {
+    let Some(change) = change else {
+        return CandidateAction::Ignore;
+    };
     let target = procedures.get(c.path.join(".").as_str());
-    // Eviction ALWAYS dominates both freshness tags and explicit invalidation hints.
-    if let Some(change) = change
-        && !change.evict.is_empty()
-    {
+    // Eviction ALWAYS dominates freshness write tags.
+    if !change.evict.is_empty() {
         if rspc_procedure::freshness::tags_hit(&c.tags, &change.evict) {
             return CandidateAction::Evict;
         }
@@ -350,15 +334,6 @@ pub fn classify_candidate<TCtx>(
             return CandidateAction::Evict;
         }
     }
-    let hint_match = hints
-        .iter()
-        .any(|h| h.path == c.path && h.input.as_ref().is_none_or(|v| *v == c.value));
-    if hint_match {
-        return CandidateAction::Refresh;
-    }
-    let Some(change) = change else {
-        return CandidateAction::Ignore;
-    };
     if change.tags.is_empty() {
         return CandidateAction::Ignore;
     }
@@ -379,15 +354,13 @@ pub fn classify_candidate<TCtx>(
     }
 }
 
-/// Match SFM candidates against explicit [`rspc_procedure::Invalidation`] hints OR freshness
-/// [`rspc_procedure::freshness::ChangeEvent`] tags (against target static reads and candidate
-/// forwarded tags).
+/// Match SFM candidates against freshness [`rspc_procedure::freshness::ChangeEvent`] tags
+/// (against target static reads and candidate forwarded tags).
 ///
 /// Evicted tags (`change.evict`) never trigger inline SFM refresh — clients remove evicted entries.
 #[deny(clippy::wildcard_enum_match_arm)]
-pub fn matching_candidates_with_freshness<'a, TCtx>(
+pub fn matching_candidates<'a, TCtx>(
     candidates: &'a [Candidate],
-    hints: &'a [rspc_procedure::Invalidation],
     change: Option<&'a rspc_procedure::freshness::ChangeEvent>,
     procedures: &'a Procedures<TCtx>,
 ) -> impl Iterator<Item = &'a Candidate> {
@@ -398,7 +371,7 @@ pub fn matching_candidates_with_freshness<'a, TCtx>(
         if duplicate {
             return None;
         }
-        match classify_candidate(c, hints, change, procedures) {
+        match classify_candidate(c, change, procedures) {
             CandidateAction::Refresh => Some(c),
             CandidateAction::Evict | CandidateAction::Ignore => None,
         }

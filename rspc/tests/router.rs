@@ -521,6 +521,10 @@ fn bind_with_state_shares_initial_values_with_setup_and_calls() {
         })
     }
 
+    #[derive(rspc::Tag)]
+    enum PlanTag {
+        Read,
+    }
     let plan = Router::new()
         .then(service)
         .setup(|state| {
@@ -528,13 +532,17 @@ fn bind_with_state_shares_initial_values_with_setup_and_calls() {
             *state.get_mut::<u32>().unwrap() += 1;
         })
         .nest("items", Router::new().query("read", read))
-        .merge(Router::new().procedure(
-            "write",
-            mutation(write).invalidates_all(read).setup(|state, meta| {
-                assert_eq!(meta.name(), "write");
-                *state.get_mut::<u32>().unwrap() += 1;
-            }),
-        ))
+        .merge(
+            Router::new().procedure(
+                "write",
+                mutation(write)
+                    .writes([PlanTag::Read])
+                    .setup(|state, meta| {
+                        assert_eq!(meta.name(), "write");
+                        *state.get_mut::<u32>().unwrap() += 1;
+                    }),
+            ),
+        )
         .compile()
         .unwrap();
     let info = plan.contract().procedures();
@@ -548,11 +556,8 @@ fn bind_with_state_shares_initial_values_with_setup_and_calls() {
     let caller = TestCaller::from_procedures(procedures);
     futures_executor::block_on(async {
         assert_eq!(caller.query((), read, ()).await.unwrap(), 42);
-        let ((), hints) = caller
-            .call_with_invalidations((), mutation(write).at(()), &[])
-            .await
-            .unwrap();
-        assert_eq!(hints[0].path, ["items", "read"]);
+        let res = caller.mutation_fresh((), write, ()).await.unwrap();
+        assert_eq!(res.change.unwrap().tags, ["PlanTag/Read"]);
     });
 }
 

@@ -75,9 +75,12 @@ it("reconnects a truncated HTTP stream by default with fresh headers and stops o
 });
 
 describe("E2E: @rspc/tanstack-query + QueryClient against real rspc-axum server", () => {
-  it("refetches the exact active input on a committed write and preserves onSuccess", async () => {
+  it("refetches the exact active tagged input on a committed write and preserves onSuccess", async () => {
     let reads = 0;
     const client = createClient<E2eProcedures>({
+      freshness: {
+        queries: [{ path: ["users", "list"], reads: ["E2eTag/UsersList"] }],
+      },
       transport: httpTransport({
         url: server.url,
         subscriptions: subscriptions(),
@@ -87,13 +90,18 @@ describe("E2E: @rspc/tanstack-query + QueryClient against real rspc-axum server"
         },
       }),
     });
-    const rspc = createTanstackQueryUtils(client, { baseKey: ["demo", 1] });
+    const rspc = createTanstackQueryUtils(client, {
+      baseKey: ["demo", 1],
+      freshness: freshness(),
+    });
     const cache = new QueryClient();
     const get = rspc.users.get;
     const opts = get.queryOptions({ input: 7, staleTime: Infinity });
+    const otherOpts = get.queryOptions({ input: 8, staleTime: Infinity });
+    await cache.fetchQuery(opts);
+    await cache.fetchQuery(otherOpts);
+    reads = 0;
     cache.setQueryData(opts.queryKey, { id: 7, name: "old" });
-    const other = get.queryKey({ input: 8 });
-    cache.setQueryData(other, { id: 8, name: "other" });
     const pages = [0, 1].map((input) => rspc.users.list.queryKey({ input }));
     for (const page of pages) cache.setQueryData(page, []);
     const observer = new QueryObserver(cache, opts);
@@ -118,7 +126,7 @@ describe("E2E: @rspc/tanstack-query + QueryClient against real rspc-axum server"
       expect(seen).toEqual(["Ada"]);
       for (const page of pages) expect(cache.getQueryState(page)?.isInvalidated).toBe(true);
       expect(cache.getQueryData(opts.queryKey)?.name).toBe("user-7");
-      expect(cache.getQueryState(other)?.isInvalidated).toBe(false);
+      expect(cache.getQueryState(otherOpts.queryKey)?.isInvalidated).toBe(false);
       unsubscribe();
       await mutation.mutate({ input: { name: "Grace" } });
       expect(cache.getQueryState(opts.queryKey)?.isInvalidated).toBe(true);

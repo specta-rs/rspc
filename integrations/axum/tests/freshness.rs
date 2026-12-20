@@ -444,7 +444,7 @@ async fn x_rspc_etag_eviction_dominates_hints_and_infinite_page_and_read_budgets
         .procedure(
             "item.delete",
             mutation(delete_with_hint)
-                .invalidates_all(read_item)
+                .writes([AppTag::Item(1)])
                 .evicts([AppTag::Item(1)]),
         )
         .build()
@@ -485,7 +485,7 @@ async fn x_rspc_etag_eviction_dominates_hints_and_infinite_page_and_read_budgets
     .await;
     assert!(post_inm.get("unchanged").is_none() && post_inm["data"] == json!(6));
 
-    // 2. Eviction dominates explicit invalidates_all hint: never inline-refreshed.
+    // 2. Eviction dominates write tag: never inline-refreshed.
     let del_body = post_json(
         &app,
         "/rpc/item.delete",

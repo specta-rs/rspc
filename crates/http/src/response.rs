@@ -240,8 +240,6 @@ pub enum UnaryStep {
     /// `response`.
     Respond {
         response: Response<Vec<u8>>,
-        /// The exact hints serialized into a confirmed success, empty on all failures.
-        invalidations: Vec<rspc_procedure::Invalidation>,
         /// Confirmed freshness metadata on a successful query.
         fresh: Option<Box<rspc_procedure::freshness::QueryFreshness>>,
         /// Confirmed change metadata on a successful mutation.
@@ -269,7 +267,6 @@ struct CollectorFreshness {
 pub struct UnaryCollector {
     encoder: Encoder,
     limit: Option<usize>,
-    hints: Option<rspc_procedure::Invalidations>,
     freshness: Option<CollectorFreshness>,
 }
 impl Default for UnaryCollector {
@@ -284,9 +281,8 @@ impl UnaryCollector {
     }
     pub fn with_response_limit(limit: Option<usize>) -> Self {
         Self {
-            encoder: Encoder::unary(limit, None),
+            encoder: Encoder::unary(limit),
             limit,
-            hints: None,
             freshness: None,
         }
     }
@@ -294,18 +290,12 @@ impl UnaryCollector {
         self.encoder = match &self.freshness {
             Some(f) => Encoder::unary_with_freshness(
                 self.limit,
-                self.hints.clone(),
                 f.kind,
                 f.freshness.clone(),
                 f.expected_etag.clone(),
             ),
-            None => Encoder::unary(self.limit, self.hints.clone()),
+            None => Encoder::unary(self.limit),
         };
-    }
-    pub fn with_invalidations(mut self, hints: Option<rspc_procedure::Invalidations>) -> Self {
-        self.hints = hints;
-        self.rebuild_encoder();
-        self
     }
     pub fn with_freshness(
         mut self,
@@ -325,7 +315,6 @@ impl UnaryCollector {
         match self.encoder.on_next(item) {
             None => UnaryStep::PollEnd,
             Some(mut frame) => {
-                let invalidations = std::mem::take(&mut frame.invalidations);
                 let fresh = frame.fresh.clone().map(Box::new);
                 let change = frame.change.take().map(Box::new);
                 let unchanged = frame.unchanged;
@@ -334,7 +323,6 @@ impl UnaryCollector {
                 let log_error = frame.log_error.take();
                 let response = frame_response(frame);
                 UnaryStep::Respond {
-                    invalidations,
                     fresh,
                     change,
                     unchanged,

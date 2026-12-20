@@ -17,21 +17,24 @@ in RFC 2119. Each rule has a stable identifier.
   before building context. The driver owns timers, cancellation, supervision,
   and I/O.
 - **CORE-02** All profiles use the outcomes in ENV-01 and the unary cardinality
-  rule in RES-02. A mutation emits `invalidations` or `change` metadata only
-  after its producer completes with `ok`. A failed or skipped optional refresh
-  MUST preserve the original write outcome and its metadata.
+  rule in RES-02. A mutation emits `change` metadata only after its producer
+  completes with `ok` (or after a transactional commit; see FRESH-03). A failed
+  or skipped optional refresh MUST preserve the original write outcome and its
+  metadata.
 - **CORE-03** Once started, a subscription emits zero or more `ok` items and at
   most one terminal outcome. Normal exhaustion emits `done`. The first error or
   failure terminates the stream; the server MUST NOT emit `done` after it.
   Cancellation MAY stop delivery before a terminal outcome. The driver MUST
   drop the producer on termination or cancellation, subject to CANCEL-01.
 - **CORE-04** Envelope size (LIM-02) is measured as the UTF-8 byte length of
-  the serialized JSON envelope—including optional metadata (`invalidations`,
-  `refreshed`, `fresh`, `unchanged`, `change`)—before adding transport framing,
-  and applies to every emitted value and typed error. A catchable application
-  panic or serialization failure produces a fixed `Internal` envelope;
-  diagnostics remain local. A panic while dropping a producer MUST NOT replace
-  an already-decided result.
+  the serialized JSON envelope—including `refreshed`, `fresh`, and `unchanged`—
+  before adding transport framing, and applies to every emitted value and typed
+  error. Mutation `change` metadata is independently bounded via tag collapsing
+  (FRESH-03) and exempt from LIM-02 so committed invalidation receipts are never
+  lost when a response hits the byte limit. A catchable application panic or
+  serialization failure produces a fixed `Internal` envelope; diagnostics remain
+  local. A panic while dropping a producer MUST NOT replace an already-decided
+  result.
 
 ### Tauri IPC
 
@@ -41,8 +44,7 @@ in RFC 2119. Each rule has a stable identifier.
   MUST fail with `BadInput`. Procedures that declare HTTP context headers MUST
   fail with `ContextHeader` before context construction. Clients MUST reject
   per-call HTTP headers and context headers locally. IPC does not execute
-  inline single-flight refreshes; clients refetch from `invalidations` or
-  `change` metadata.
+  inline single-flight refreshes; clients refetch from `change` metadata.
 - **IPC-02** The command returns `{"type":"started"}` or
   `{"type":"failed","frame":...}`. A failed start sends no channel messages.
   Each channel frame has the shape
@@ -177,10 +179,10 @@ These terms have fixed meanings throughout this document:
   | `done`             | `{"type":"done"}`                             | The stream ended normally.                 |
 
 - **ENV-02** The server sends only the keys shown in ENV-01 plus the optional
-  `ok`-envelope fields `invalidations` (INV-01), `refreshed` (SFM-04), `fresh`
-  (FRESH-01), `unchanged` (FRESH-02), and `change` (FRESH-03). On `ok`, `data`
-  MUST be present (even when `null`) unless `unchanged` is `true` (FRESH-02).
-  On `error` and `middleware_error`, `error` MUST be present (even when `null`).
+  `ok`-envelope fields `refreshed` (SFM-04), `fresh` (FRESH-01), `unchanged`
+  (FRESH-02), and `change` (FRESH-03). On `ok`, `data` MUST be present (even
+  when `null`) unless `unchanged` is `true` (FRESH-02). On `error` and
+  `middleware_error`, `error` MUST be present (even when `null`).
 - **ENV-03** `<E>` is the serialized domain error of the procedure; `<M>` is
   the serialized error of a middleware layer. The server MUST NOT synthesize an
   `error` or `middleware_error` envelope on its own.
@@ -253,32 +255,6 @@ These terms have fixed meanings throughout this document:
     `Cache-Control: private, no-store`, skips inline single-flight reads, and
     preserves all invalidation metadata (SFM-04).
 
-### Mutation invalidation
-
-- **INV-01** Only a successful mutation MAY include `invalidations` in its `ok`
-  envelope. Omit the field when empty. Hints count toward the response limit
-  (LIM-02) and apply only to the calling client.
-
-  ```json
-  {
-    "type": "ok",
-    "data": { "id": 7 },
-    "invalidations": [{ "path": ["users", "get"], "input": 7 }, { "path": ["users", "list"] }]
-  }
-  ```
-
-- **INV-02** Each entry identifies one query. Its `path` is a nonempty array of
-  nonempty router segments in order; literal dots stay within their segment. An
-  `input` value selects that exact JSON input (including `null`); omitting
-  `input` selects all inputs for that query. The server MUST NOT send
-  credentials or context headers in a hint. It SHOULD deduplicate entries and
-  omit exact-input hints already covered by a whole-query hint.
-- **INV-03** Clients MAY ignore hints. A client that applies them MUST scope
-  them to the calling API and matching cache identities. A hint grants no
-  permission to read data; each refetch is a separate query with its own
-  context. A malformed hint or failed refetch MUST NOT turn a successful
-  mutation into an error or trigger a mutation retry.
-
 ### Single-flight mutations
 
 A client MAY offer query inputs alongside a mutation so the server can return
@@ -287,7 +263,13 @@ fresh query data in the same response.
 ```json
 {
   "input": 1,
-  "refresh": [{ "path": ["todos", "list"], "input": false }],
+  "refresh": [
+    {
+      "path": ["todos", "list"],
+      "input": false,
+      "tags": ["AppTag/Todos/Bucket/false"]
+    }
+  ],
   "maxReads": 1,
   "timeoutMs": 75
 }
@@ -297,21 +279,28 @@ fresh query data in the same response.
 {
   "type": "ok",
   "data": null,
-  "invalidations": [{ "path": ["todos", "list"] }],
-  "refreshed": [{ "index": 0, "data": [] }]
+  "change": { "tags": ["AppTag/Todos/Bucket/false"] },
+  "refreshed": [
+    {
+      "index": 0,
+      "data": [],
+      "fresh": { "etag": "...", "tags": ["AppTag/Todos/Bucket/false"] }
+    }
+  ]
 }
 ```
 
 - **SFM-01** The client opts in by sending `refresh`. Each offer has a
-  segmented `path` (INV-02), an explicit `input`, and optional freshness fields
-  `etag`, `tags`, `pages` (positive integer; `0` is invalid), and `etags`
-  (FRESH-06). Unknown candidate fields are rejected as invalid offers.
-  Credentials remain in HTTP headers. Only a mutation with `refresh` MAY
-  include `maxReads` (maximum matching reads to attempt) and `timeoutMs` (total
-  optional read budget in milliseconds after the write), both optional unsigned
-  64-bit JSON integers. Omission leaves server limits in force; zero disables
-  reads. Malformed framing produces `400 BadInput` before dispatch. The
-  `refresh` array, optional integers, and their JSON field markers
+  segmented `path` (a nonempty array of nonempty router segments in order;
+  literal dots stay within their segment), an explicit `input`, and optional
+  freshness fields `etag`, `tags`, `pages` (positive integer; `0` is invalid),
+  and `etags` (FRESH-06). Unknown candidate fields are rejected as invalid
+  offers. Credentials remain in HTTP headers. Only a mutation with `refresh`
+  MAY include `maxReads` (maximum matching reads to attempt) and `timeoutMs`
+  (total optional read budget in milliseconds after the write), both optional
+  unsigned 64-bit JSON integers. Omission leaves server limits in force; zero
+  disables reads. Malformed framing produces `400 BadInput` before dispatch.
+  The `refresh` array, optional integers, and their JSON field markers
   (`,"refresh":`, `,"maxReads":`, `,"timeoutMs":`) MUST together fit within
   8,192 UTF-8 bytes; excess bytes produce `413 PayloadTooLarge`. All other
   request bytes count against IN-05. A server with SFM disabled MUST ignore
@@ -319,16 +308,15 @@ fresh query data in the same response.
   first 32 offers, skipping invalid entries while preserving indices.
   Client-side offer caps are local and never appear on the wire.
 - **SFM-02** Inline reads run only after a successful mutation passes RES-02,
-  its response (including hints and `change`) fits LIM-02, and mutation permits
-  and supervision have ended. Both the mutation and target query MUST opt in.
-  Offers match against explicit invalidation hints (INV-01/INV-02, exact path
-  segments and JSON input when specified) or freshness `change.tags`
-  (FRESH-04), EXCEPT that any match against `change.evict` (via candidate
-  `tags` or target static reads) MUST suppress inline refresh even if an
-  explicit invalidation hint matches (FRESH-05). JSON object key order has no
-  effect; missing keys and explicit `null` differ. Ambiguous inputs are
-  skipped, and identical `(path, input, pages)` offers are deduplicated by
-  keeping only the first index.
+  its response (including `change`) fits LIM-02, and mutation permits and
+  supervision have ended. Both the mutation and target query MUST opt in.
+  Offers match against freshness `change.tags` (FRESH-04) using target static
+  reads or candidate `tags`, EXCEPT that any match against `change.evict` (via
+  candidate `tags` or target static reads) MUST suppress inline refresh
+  (FRESH-05). JSON object key order has no effect; missing keys and explicit
+  `null` differ. Ambiguous inputs are skipped, and identical
+  `(path, input, pages)` offers are deduplicated by keeping only the first
+  index.
 - **SFM-03** Each inline read MUST execute a query with a fresh context cloned
   from a root context snapshot captured before mutation middleware ran (skip
   reads if cloning fails). Every declared context header of the target query,
@@ -342,27 +330,26 @@ fresh query data in the same response.
   disconnects. Default reference-server limits (configurable): 32 matches, 2
   concurrent reads per mutation, 64 shared read slots per endpoint, and 100 ms
   total read time after the write.
-- **SFM-04** All `invalidations` and `change` metadata MUST be preserved. Only
-  an `ok` mutation MAY carry `refreshed`. Each entry contains the zero-based
-  offer `index`, optional `fresh` metadata (FRESH-01), and one of `data` (which
-  MAY be `null`), `unchanged: true` (FRESH-06), or `pages` (cursor-chained
-  infinite pages per FRESH-07). Entry order has no meaning; omit `refreshed`
-  when empty. Responses containing inline reads MUST set
-  `Cache-Control: private, no-store`. Additional bytes including framing MUST
-  fit within both the configured optional response limit (default 256 KiB) and
-  the remaining space under LIM-02. A failed, denied, cancelled, or oversized
-  read MUST NOT alter the mutation outcome or drop other successful reads.
+- **SFM-04** All `change` metadata MUST be preserved. Only an `ok` mutation MAY
+  carry `refreshed`. Each entry contains the zero-based offer `index`, optional
+  `fresh` metadata (FRESH-01), and one of `data` (which MAY be `null`),
+  `unchanged: true` (FRESH-06), or `pages` (cursor-chained infinite pages per
+  FRESH-07). Entry order has no meaning; omit `refreshed` when empty. Responses
+  containing inline reads MUST set `Cache-Control: private, no-store`.
+  Additional bytes including framing MUST fit within both the configured
+  optional response limit (default 256 KiB) and the remaining space under
+  LIM-02. A failed, denied, cancelled, or oversized read MUST NOT alter the
+  mutation outcome or drop other successful reads.
 - **SFM-05** Inline results belong strictly to their mutation reply. Clients
   MUST NOT replay a write or resume its inline reads. Clients MUST ignore
-  malformed, duplicate, out-of-range, unmatched (neither hinted by
-  `invalidations` nor triggered by `change`), or evicted (FRESH-05) entries.
-  Cache adapters MUST apply inline data only to the same unchanged entry and
-  cache identity, discarding results on conflicting overlapping writes or
-  intervening cache updates (adapters MAY skip conflict tracking for mutations
-  whose generated metadata explicitly marks them non-invalidating, but MUST
-  still honor any `invalidations` or `change` received on the wire). Clients
-  MUST apply INV-03 (or FRESH-05 eviction) to every match that did not receive
-  inline data.
+  malformed, duplicate, out-of-range, unmatched (not triggered by `change`), or
+  evicted (FRESH-05) entries. Cache adapters MUST apply inline data only to the
+  same unchanged entry and cache identity, discarding results on conflicting
+  overlapping writes or intervening cache updates (adapters MAY skip conflict
+  tracking for mutations whose generated metadata explicitly marks them
+  non-invalidating, but MUST still honor any `change` received on the wire).
+  Clients MUST apply tag invalidation or eviction (FRESH-04, FRESH-05) to every
+  match that did not receive inline data.
 
 ## 6. Subscription responses (SSE)
 
@@ -652,12 +639,11 @@ envelope shape of plain RPC calls (procedures without freshness emit no
 - **FRESH-04** Tag matching is symmetric hierarchical prefix matching: tag `A`
   matches `B` iff `A == "*"` or `B == "*"` or `A == B` or one is a `/`-delimited
   path prefix of the other.
-- **FRESH-05** Tags listed in `change.evict` dominate both `change.tags` and
-  explicit invalidation hints (`invalidations`, INV-01). Clients MUST cancel
-  in-flight fetches, clear cached `data` immediately (`undefined`) on mounted
-  observers (keeping observers alive to refetch cleanly without displaying
-  evicted values), remove inactive matching entries from cache immediately, and
-  MUST NOT refresh evicted entries inline via SFM.
+- **FRESH-05** Tags listed in `change.evict` dominate `change.tags`. Clients
+  MUST cancel in-flight fetches, clear cached `data` immediately (`undefined`)
+  on mounted observers (keeping observers alive to refetch cleanly without
+  displaying evicted values), remove inactive matching entries from cache
+  immediately, and MUST NOT refresh evicted entries inline via SFM.
 
 ### 11.3 Single-Flight Extensions (`etag`, `tags`, and Infinite Cursor-Chained SFM)
 

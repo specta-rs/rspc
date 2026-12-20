@@ -93,9 +93,6 @@ impl OperationManifest {
             }
             if op.kind == ProcedureKind::Mutation {
                 descriptor["invalidates"] = op.invalidates.into();
-                if !op.invalidates_all.is_empty() {
-                    descriptor["invalidatesAll"] = json!(op.invalidates_all);
-                }
             }
             if op.kind == ProcedureKind::Query {
                 if !op.freshness_reads.is_empty() {

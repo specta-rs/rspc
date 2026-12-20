@@ -294,7 +294,7 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
           return json({
             type: "ok",
             data: serverTitle,
-            invalidations: [{ path: ["doc"] }, { path: ["flaky"] }],
+            change: { tags: ["Doc", "Flaky"] },
           });
         },
       }),

@@ -7,7 +7,6 @@ pub struct ProcedureMeta {
     name: Cow<'static, str>,
     kind: ProcedureKind,
     state: Arc<State>,
-    pub(crate) invalidations: Option<rspc_procedure::Invalidations>,
     pub(crate) deps: Option<rspc_procedure::freshness::Deps>,
 }
 
@@ -17,7 +16,6 @@ impl ProcedureMeta {
             name,
             kind,
             state,
-            invalidations: None,
             deps: None,
         }
     }

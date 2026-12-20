@@ -59,7 +59,7 @@ on the returned router. To override one timeout, use
 `.procedure("me", query(me).timeout(None))`. To protect an existing
 `Router<User>`, use `authed().nest("billing", billing())` or
 `authed().merge(billing())`. Handler and factory references still work
-in tests and invalidations across context changes. A module returning
+in tests across context changes. A module returning
 `Router<Request, User>` can keep adding user handlers. To return a plain
 `Router<Request>` with public siblings, use `Router::new().merge(group)`.
 

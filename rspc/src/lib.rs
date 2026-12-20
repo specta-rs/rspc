@@ -21,7 +21,6 @@ mod cursor;
 mod error;
 mod extension;
 mod handler;
-mod invalidation;
 mod languages;
 mod manifest;
 mod procedure;
@@ -38,7 +37,6 @@ pub use error::{Error, Failure, Fault, Internal, internal};
 pub use extension::Extension;
 pub use freshness::{__private, Deps, Freshness, Tag};
 pub use handler::{ProcedureTarget, Route, mutation, query, subscription};
-pub use invalidation::{InvalidationError, Invalidator};
 #[allow(unused)]
 pub use languages::*;
 pub use manifest::OperationManifest;
@@ -57,8 +55,8 @@ pub use types::{ProcedureInfo, Types};
 
 // We only re-export types that are useful for a general user.
 pub use rspc_procedure::{
-    CallEvent, CallObserver, CallOutcome, ContextHeaderSpec, DynInput, Invalidation,
-    ProcedureError, ProcedureKind, ProcedureStream, Procedures, ResolverError, State,
+    CallEvent, CallObserver, CallOutcome, ContextHeaderSpec, DynInput, ProcedureError,
+    ProcedureKind, ProcedureStream, Procedures, ResolverError, State,
 };
 
 // TODO: Potentially remove these once Axum stuff is sorted.

@@ -21,7 +21,6 @@ mod dyn_input;
 mod dyn_output;
 mod error;
 pub mod freshness;
-mod invalidation;
 mod kind;
 mod logger;
 mod procedure;
@@ -38,7 +37,6 @@ pub use context_header::{
 pub use dyn_input::DynInput;
 pub use dyn_output::DynOutput;
 pub use error::{DeserializeError, DowncastError, ProcedureError, ResolverError};
-pub use invalidation::{Invalidation, Invalidations};
 pub use kind::ProcedureKind;
 pub use logger::{CallEvent, CallObserver, CallOutcome};
 pub use procedure::{

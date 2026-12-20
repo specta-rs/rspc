@@ -107,13 +107,6 @@ impl<K, I, O, E> ProcedureRef<K, I, O, E> {
 /// let _ = get.at("42");
 /// ```
 ///
-/// Only queries may be invalidated:
-/// ```compile_fail
-/// use rspc::{Invalidator, Mutation};
-/// fn update() -> Mutation<(), u32, String, String> { todo!() }
-/// fn check(changes: Invalidator) { let _ = changes.invalidate(update, 42); }
-/// ```
-///
 /// Function pointers have lost the identity of the original factory:
 /// ```compile_fail,E0080
 /// use rspc::{ProcedureExt, Query};
@@ -160,7 +153,6 @@ impl<C, I, O, E: crate::Failure, K, F: Fn() -> Procedure<C, I, O, E, K> + 'stati
 pub(crate) struct Target {
     pub location: std::panic::Location<'static>,
     pub key: Cow<'static, str>,
-    pub path: Vec<String>,
 }
 pub(crate) type Targets = HashMap<TypeId, Target>;
 

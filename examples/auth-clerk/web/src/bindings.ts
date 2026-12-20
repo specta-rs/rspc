@@ -60,12 +60,17 @@ export type Procedures = {
 	},
 }
 
+export const contractHash = "v1-4b1c07916804b4db980b38d5" as const;
+
 export const contextHeaders = {
 	clerkAuth: "authorization",
 } as const;
 
 export const rpc = {
+	contractHash,
+	features: { freshness: true },
 	contextHeaders,
 	procedureContext: [[["feed","list"],[["clerkAuth",false]]],[["me","notifications"],[["clerkAuth",true]]],[["me","profile"],[["clerkAuth",true]]],[["me","updateBio"],[["clerkAuth",true]]],[["org","members"],[["clerkAuth",true]]]],
 	singleFlight: { queries: [["me","profile"]], mutations: [["me","updateBio"]] },
+	freshness: { queries: [{"path":["me","profile"],"reads":["ClerkTag/Profile"]}] },
 } as const;

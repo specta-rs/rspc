@@ -8,15 +8,24 @@ can serve both unary roles. Its signature cannot tell rspc what side effects
 it has. See the [working todo server](../examples/invalidation/src/main.rs).
 
 ```rust
-use rspc::{Invalidator, Router};
+use rspc::{Deps, Router, Tag};
 
-async fn get(db: Db, id: u32) -> Result<Todo, AppError> {
+#[derive(Tag)]
+enum TodoTag {
+    #[tag(all)]
+    All,
+    Id(u32),
+}
+
+async fn get(db: Db, id: u32, deps: Deps) -> Result<Todo, AppError> {
+    deps.read(TodoTag::Id(id));
     db.find(id).await
 }
 
-async fn complete(db: Db, id: u32, changes: Invalidator) -> Result<Todo, AppError> {
-    changes.invalidate(get, id)?;
-    db.complete(id).await
+async fn complete(db: Db, id: u32, deps: Deps) -> Result<Todo, AppError> {
+    let todo = db.complete(id).await?;
+    deps.write(TodoTag::Id(id));
+    Ok(todo)
 }
 
 let router = Router::new()
@@ -26,9 +35,11 @@ let router = Router::new()
 ```
 
 The context comes first. Omit the input for a unit request, as in
-`async fn list(db: Db)` or `async fn clear(db: Db, changes: Invalidator)`.
-Only mutations may take a final `Invalidator`. Queries and mutations return
-`Result<T, E>`. A subscription returns `Result<impl Stream<Item = Result<T, E>>, E>`.
+`async fn list(db: Db)` or `async fn clear(db: Db, deps: Deps)`.
+Queries and mutations may take a trailing `Deps` parameter to record dynamic
+freshness tags (`deps.read(...)` on queries, `deps.write(...)` /
+`deps.evict(...)` on mutations). Queries and mutations return `Result<T, E>`.
+A subscription returns `Result<impl Stream<Item = Result<T, E>>, E>`.
 
 When callers need different fields, return a named struct for each view.
 The [project example](../examples/projections) shows how to reuse a summary
@@ -37,15 +48,15 @@ in a detail response and skip reading notes for summary queries.
 ### Layers and policies
 
 `.query("get", get)` is shorthand for `.procedure("get", query(get))`.
-Use the longer form to configure the handler.
+Use the longer form to configure middleware, policies, or static freshness tags.
 
 ```rust
 use rspc::{mutation, query};
 
 let router = Router::new()
     .procedure("get", query(get).with(positive()).with(require_user()).timeout(Some(limit)))
-    .query("list", list)
-    .procedure("complete", mutation(complete).invalidates_all(list));
+    .procedure("list", query(list).reads([TodoTag::All]))
+    .procedure("complete", mutation(complete).writes([TodoTag::All]));
 ```
 
 Each `.with` wraps the existing route, just like `Router::with`. Here
@@ -121,28 +132,37 @@ The [Clerk example](../examples/auth-clerk/src/router.rs) uses a shared
 sign-in layer for a query, mutation and subscription, then extends it for
 organization membership.
 
-### Invalidation and testing
+### Freshness tags and testing
 
 ```rust
-changes.invalidate(get, id)?;
-changes.invalidate_all(list)?;
+// Inside handlers taking `deps: Deps`:
+deps.read(TodoTag::Id(id));
+deps.write(TodoTag::Id(id));
+deps.evict(TodoTag::Id(id));
 
+// In Rust unit tests:
 let todo = caller.query(db.clone(), get, id).await?;
-let updated = caller.mutation(db.clone(), complete, id).await?;
+let updated = caller.mutation_fresh(db.clone(), complete, id).await?;
+let report = caller
+    .verify_invalidation(db.clone(), query(get).at(id), mutation(complete).at(id))
+    .await?;
+assert!(!report.is_missed());
 let items = caller.subscription(db, updates, ()).await?;
 ```
 
-Here `AppError` converts from `InvalidationError`. Static hints such as
-`.invalidates_all(list)` are checked when the router builds. Dynamic hints
-can fail if the target is missing or the input cannot be serialized. Queue
-them before committing a write if you propagate these failures. Only
-successful mutations return hints.
+Declare static tags on routes with `.reads([...])`, `.writes([...])`, and
+`.evicts([...])`, or record input-dependent tags dynamically through `Deps`.
+Tag matching is hierarchical (`#[tag(all)]` matches any variant of the same
+enum). Tags work statelessly without a change log; add `Router::freshness(...)`
+to enable revision watermarks, ETag validation, and live SSE change feeds.
+Only committed mutations emit `change` metadata.
 
-Calling `get(db, id).await` directly bypasses middleware. The test caller
-executes the mounted route and deserializes its output and error. Use
+Calling `get(db, id, Deps::new()).await` directly bypasses middleware. The test
+caller executes the mounted route and deserializes its output and error. Use
 `query(get).at(id)` for a first-class call, for example with
-`caller.call_with_headers`. Use `mutation(complete).at(id)` with
-`caller.call_with_invalidations` to inspect the hints. For a finite stream,
+`caller.call_with_headers` or `caller.verify_invalidation`. Use
+`caller.query_fresh` and `caller.mutation_fresh` to inspect `QueryFreshness`
+and `ChangeEvent` metadata. For a finite stream,
 `caller.collect(db, subscription(updates).at(())).await?` collects the items.
 
 ### Testing live subscriptions
@@ -189,9 +209,8 @@ earlier items.
   handler. Checking `Send` at mount allows mutually referring functions.
 - The old string-based test methods are `query_by_key`, `mutation_by_key`
   and `subscription_by_key`. The explicit header methods still take paths.
-- Replace `Invalidator<C>` with `Invalidator`, `changes.invalidate(get.at(id))`
-  with `changes.invalidate(get, id)`, and `changes.invalidate_all(list.reference())`
-  with `changes.invalidate_all(list)`.
+- Use `#[derive(Tag)]` with `.reads(...)` / `.writes(...)` / `.evicts(...)` and
+  `Deps` for cache invalidation and single-flight refresh matching.
 - `ProcedureRef` and `Call` now take kind, input, emitted item and error.
   They keep their types across context changes. Generic helpers can use
   `ProcedureTarget<K, M>`. The old `Definition` trait is gone.
@@ -225,12 +244,13 @@ const todo = await client.get.query(42);
 ```
 
 The generated value carries `Procedures` for inference. Its runtime data
-matches `contract.runtime()`. Schema version 1 records paths as arrays
+matches `contract.runtime()`. Schema version 2 records paths as arrays
 (a dot inside a segment stays literal), kinds, required and optional context
-headers, inline refresh eligibility and mutation invalidation capabilities.
-`invalidatesAll` lists unconditional family hints. Dynamic hints still come
-from the actual mutation response. Cache adapters still opt into automatic
-refresh separately.
+headers, static freshness read tags, pagination cursors, inline refresh
+eligibility, and whether a mutation writes or evicts tags (`invalidates`).
+Dynamic tags still come from the actual response (`fresh` / `change`). Cache
+adapters opt into freshness reconciliation and automatic single-flight refresh
+separately.
 
 The client checks the artifact version at construction and checks paths,
 kinds and required context before dispatch. It forwards only the operation's
@@ -264,7 +284,7 @@ the client tests. To update them after an intentional contract change, run
 A plain Rust function gives rspc its argument and result types. A unary
 signature alone cannot tell a query from a mutation. Registration supplies
 the missing information. References carry the kind too, so mounting a
-function as a mutation never makes it a target for query invalidation.
+function as a mutation never satisfies a query reference in tests.
 The same function can be mounted once in each role.
 
 ### Earlier experiments
@@ -274,7 +294,7 @@ These are prototype spellings. Each let the router use a single
 
 | Where the kind lived | Example                                                       | Tradeoff                                                                                                                                        |
 | -------------------- | ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| Extra argument       | `async fn get(db: Db, id: u32, _: kind::Query)`               | Normal `Result` and `get.at(id)`, but direct calls need a marker. A mutation could use an invalidator as its marker.                            |
+| Extra argument       | `async fn get(db: Db, id: u32, _: kind::Query)`               | Normal `Result` and `get.at(id)`, but direct calls need a marker.                                                                               |
 | Input wrapper        | `async fn get(db: Db, Query(id): Query<u32>)`                 | Keeps two arguments. Direct calls wrap the input and unit handlers still need `_: Query`.                                                       |
 | Opaque reply         | `async fn get(db: Db, id: u32) -> impl Query<Todo, AppError>` | The body can use `?`, but callers need `.await.result()?` to recover the concrete result.                                                       |
 | Tagged future        | `fn get(db: Db, id: u32) -> impl Query<Todo, AppError>`       | Restores `.await?` at the cost of wrapping the body in `rpc(async move { … })`. Exposing only `IntoFuture` also complicates future combinators. |

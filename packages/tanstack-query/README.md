@@ -125,7 +125,7 @@ Inputs use `encode`. Outputs, subscription items, `error` and
 `middlewareError` use `decode`. For records, compose conversions only at
 declared fields. Unconfigured values pass through, including date-like strings.
 
-Keys, exact invalidations and refresh offers use wire inputs. Each inline
+Keys and refresh offers use wire inputs. Each inline
 result uses the target query's decoder. A bad slot becomes `undefined` in
 `.execute()` and leaves the query eligible for normal refetch. The write
 still succeeds. A malformed required result raises `RspcTransportError`.
@@ -153,13 +153,17 @@ Keep a distinct cache namespace for incompatible application types.
 
 Use `useMutation(utils.post.update.mutationOptions())` as usual. With
 `@tanstack/query-core` 5.108.7 or later in v5, the mutation supplies its
-`QueryClient` to rspc. The HTTP transport delivers the server's invalidation
-hints before your `onSuccess` runs. Calling `mutationFn` directly without the
+`QueryClient` to rspc. Enable `freshness()` on `createTanstackQueryUtils` (or
+`RspcProvider`) so rspc reconciles the server's `change` tags and evictions
+before your `onSuccess` runs. Calling `mutationFn` directly without the
 TanStack mutation context skips this integration.
 
-- An exact hint selects an ordinary query by its full path and JSON input.
-  A whole-query hint includes all ordinary and infinite variants at that path.
-  Neither affects descendants, skipped queries or streams.
+- With `freshness()`, queries match `change.tags` and `change.evict` via
+  hierarchical tag prefixes (combining static `rpc.freshness` metadata with
+  runtime `fresh.tags`). Evicted entries are purged immediately from inactive
+  cache and cleared on mounted observers. Without `freshness()`, a mutation
+  carrying a `change` envelope falls back safely to conservative namespace
+  invalidation/eviction under the same `baseKey`.
 - Only entries under the same `baseKey` qualify. Use distinct base keys for
   different APIs sharing a cache. Public queries are shared. Each context ID
   on a scoped query must be present and equal on the mutation. For example,
@@ -170,7 +174,9 @@ TanStack mutation context skips this integration.
   The minimum supported query-core version handles consecutive replacements
   when writes overlap. Other inactive entries stay stale. Eligible active
   queries refetch with their own providers before `onSuccess`. A refresh
-  error leaves the mutation successful.
+  error leaves the mutation successful. See
+  [advanced cache patterns](../../docs/advanced-cache-patterns.md) for
+  create → navigate and multi-tenant logout guidance.
 - Mutation keys include the procedure’s bound IDs. Overrides in mutation
   variables affect dispatch and invalidation. Use a distinct view to give a
   different owner its own mutation key. A paused write can run only through
@@ -211,7 +217,7 @@ is optional and also works on the plain client's `.execute()` call with
 | Client option   | What it controls                                                                                             |
 | --------------- | ------------------------------------------------------------------------------------------------------------ |
 | `maxCandidates` | How many inputs the client offers, newest data first in TanStack. The protocol allows up to 32 within 8 KiB. |
-| `maxReads`      | How many eligible matches the server attempts after checking hints and removing duplicates.                  |
+| `maxReads`      | How many eligible matches the server attempts after matching `change.tags` and removing duplicates.          |
 | `timeoutMs`     | How long to spend on all optional reads after the write, excluding the write and fallback refetches.         |
 
 The server can configure its own limits. For example, with procedures
@@ -252,7 +258,7 @@ manifest, both sides' opt-ins and the client limits. If the query was
 offered, enable `rspc::single_flight=debug` in Axum's tracing filter.
 Events give a reason and, when available, a trace ID and an index into
 `refresh`. For example, `no-match` means no offer matched the write's
-hints. `included` means Axum returned a result in `refreshed`. The client
+`change` tags. `included` means Axum returned a result in `refreshed`. The client
 can still discard it if the cache changed during the write.
 
 Eligible inputs such as search terms can appear in an unrelated mutation's

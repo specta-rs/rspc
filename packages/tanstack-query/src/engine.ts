@@ -4,7 +4,6 @@ import {
   type ChangeFeedOptions,
   type ClientRuntime,
   extractContextIds,
-  type Invalidation,
   type RefreshRequest,
   type RspcError,
   type SingleFlightOptions,
@@ -199,36 +198,6 @@ export function report(error: unknown) {
 }
 
 type Ids = Record<string, string | null>;
-
-export function hintPredicate(
-  baseKey: readonly unknown[],
-  ids: Ids | undefined,
-  hints: readonly Invalidation[],
-): (query: Query) => boolean {
-  const targets = new Map<string, Set<string> | "all">();
-  for (const hint of hints) {
-    const path = hashKey([...baseKey, ...hint.path]);
-    const inputs = targets.get(path) ?? new Set<string>();
-    if (inputs === "all") continue;
-    targets.set(path, Object.hasOwn(hint, "input") ? inputs.add(hashKey([hint.input])) : "all");
-  }
-  return ({ queryKey }) => {
-    const meta = queryKey.at(-1) as
-      | { type?: string; skipped?: boolean; input?: unknown; context?: Ids }
-      | undefined;
-    if (!meta || meta.skipped || (meta.type !== "query" && meta.type !== "infinite")) return false;
-    const inputs = targets.get(hashKey(queryKey.slice(0, -1)));
-    if (!inputs) return false;
-    if (
-      meta.context &&
-      !Object.entries(meta.context).every(
-        ([key, id]) => ids && Object.hasOwn(ids, key) && ids[key] === id,
-      )
-    )
-      return false;
-    return inputs === "all" || (meta.type === "query" && inputs.has(hashKey([meta.input ?? null])));
-  };
-}
 
 const staleInfinite = new WeakMap<QueryClient, WeakSet<Query>>();
 
@@ -461,10 +430,10 @@ async function conservativeNamespaceReconcile(
 }
 
 /**
- * Plain-tier mutation executor: applies path/input invalidation hints without pulling
- * `FreshnessStore`, `freshness-machine`, or single-flight machinery into the bundle.
+ * Plain-tier mutation executor: handles mutations without pulling `FreshnessStore`,
+ * `freshness-machine`, or single-flight machinery into the bundle.
  *
- * If a mutation unexpectedly returns a server `change` envelope (for example under `freshness: false`
+ * If a mutation returns a server `change` envelope (for example under `freshness: false`
  * opt-out), falls back safely to conservative namespace invalidation/eviction without failing the write.
  */
 export async function executePlainMutation(
@@ -482,15 +451,13 @@ export async function executePlainMutation(
   try {
     if (change) {
       await conservativeNamespaceReconcile(client, baseKey, change.evict.length > 0);
-    } else {
-      const pred = !attempt.ok
-        ? invalidating && attempt.unanswered
-          ? namespaceQueryPredicate(baseKey, ids)
-          : undefined
-        : attempt.value.invalidations.length
-          ? hintPredicate(baseKey, ids, attempt.value.invalidations)
-          : undefined;
-      if (pred) await invalidateMatchedQueries(client, pred, new Set(), !attempt.ok);
+    } else if (!attempt.ok && invalidating && attempt.unanswered) {
+      await invalidateMatchedQueries(
+        client,
+        namespaceQueryPredicate(baseKey, ids),
+        new Set(),
+        true,
+      );
     }
   } catch (reconcileErr) {
     report(reconcileErr);

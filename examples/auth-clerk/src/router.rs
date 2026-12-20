@@ -6,7 +6,7 @@ use std::{
 };
 
 use futures_util::stream;
-use rspc::{Error, Invalidator, ProcedureError, ResolverError, Router, Types};
+use rspc::{Error, ProcedureError, ResolverError, Router, Tag, Types, mutation, query};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
@@ -90,20 +90,18 @@ async fn profile(ctx: AuthedCtx) -> Result<Profile, AppError> {
     })
 }
 
-async fn update_bio(
-    ctx: AuthedCtx,
-    bio: String,
-    changes: Invalidator,
-) -> Result<Profile, AppError> {
+#[derive(Tag)]
+enum ClerkTag {
+    Profile,
+}
+
+async fn update_bio(ctx: AuthedCtx, bio: String) -> Result<Profile, AppError> {
     const MAX_LEN: usize = 160;
     if bio.len() > MAX_LEN {
         return Err(AppError::BioTooLong {
             max: MAX_LEN as u32,
         });
     }
-    changes
-        .invalidate(profile, ())
-        .expect("profile is registered and unit always serializes");
     if let Ok(mut map) = ctx.bios.write() {
         map.insert(ctx.user.user_id.clone(), bio.clone());
     }
@@ -151,8 +149,11 @@ async fn feed(ctx: OptionalAuthedCtx) -> Result<FeedResponse, Infallible> {
 pub fn build_router() -> Router<AppCtx> {
     let public = Router::new().query("health", |_: AppCtx| async { Ok::<_, Infallible>("ok") });
     let me = authed()
-        .query("profile", profile)
-        .mutation("updateBio", update_bio)
+        .procedure("profile", query(profile).reads([ClerkTag::Profile]))
+        .procedure(
+            "updateBio",
+            mutation(update_bio).writes([ClerkTag::Profile]),
+        )
         .subscription("notifications", notifications)
         .single_flight(true);
 

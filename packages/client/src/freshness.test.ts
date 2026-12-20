@@ -225,14 +225,15 @@ describe("freshness envelope decoding & httpTransport", () => {
       tags: ["AppTag/Todos"],
     });
 
-    // Eviction MUST dominate explicit invalidation hints in mutationResult!
+    // Eviction MUST dominate freshness write tags in mutationResult!
     const evictEnv = decodeEnvelope(
       {
         type: "ok",
         data: null,
-        invalidations: [{ path: ["notice", "get"] }],
-        change: { scope: "s1", from: "e1:0", rev: "e1:1", evict: ["Notice"] },
-        refreshed: [{ index: 0, data: "should-be-dropped" }],
+        change: { scope: "s1", from: "e1:0", rev: "e1:1", tags: ["Notice"], evict: ["Notice"] },
+        refreshed: [
+          { index: 0, data: "should-be-dropped", fresh: { etag: "n1", tags: ["Notice"] } },
+        ],
       },
       200,
       false,

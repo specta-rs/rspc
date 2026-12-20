@@ -35,7 +35,7 @@ async function expectStreamDropped(client: Client<E2eProcedures>, beforeDrops: n
 }
 
 describe("E2E: @rspc/client against real rspc-axum server", () => {
-  it("round trips canonical wide IDs through Serde, exact hints and optional reads", async () => {
+  it("round trips canonical wide IDs through Serde, change tags and optional reads", async () => {
     type Id<K> = { kind: K; input: string; output: string; error: never };
     type Routes = { wide: { get: Id<"query">; write: Id<"mutation"> } };
     const transport = httpTransport({ url: server.url });
@@ -49,7 +49,7 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
       expect(await wide.get.query(value)).toBe(value);
       expect(await wide.write.execute(value, { refresh: [wide.get.at(value)] })).toEqual({
         data: value,
-        invalidations: [{ path: ["wide", "get"], input: String(value) }],
+        change: { tags: ["E2eTag/Wide"], evict: [] },
         refreshed: [value],
       });
     }
@@ -62,7 +62,7 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
     }
   });
 
-  it("delivers mutation hints once and discards queued hints on failure", async () => {
+  it("delivers mutation change tags once and discards queued deps on failure", async () => {
     const client = createClient<E2eProcedures>({
       transport: httpTransport({ url: server.url, subscriptions: subscriptions() }),
     });
@@ -71,10 +71,8 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
     expect(result.data).toEqual({ id: 7, name: "Ada" });
     expect(result.refreshed).toEqual([]);
     await expect(create("")).rejects.toMatchObject({ kind: "domain" });
-    expect(result.invalidations).toEqual([
-      { path: ["users", "get"], input: 7 },
-      { path: ["users", "list"] },
-    ]);
+    expect(result.change?.evict).toEqual([]);
+    expect((result.change?.tags ?? []).toSorted()).toEqual(["E2eTag/User/7", "E2eTag/UsersList"]);
   });
 
   it("distinguishes HTTP admission from middleware with the same status", async () => {

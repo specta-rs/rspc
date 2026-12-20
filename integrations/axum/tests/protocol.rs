@@ -2408,16 +2408,23 @@ mod single_flight {
                 }
             })
             .response_limit(Some(512))
+            .reads([SfmTag::List])
+    }
+
+    #[derive(rspc::Tag)]
+    enum SfmTag {
+        List,
     }
 
     fn write() -> Mutation<Root, u32, u32, String> {
-        Procedure::builder::<String>().mutation_with_invalidation(|_, id, changes| async move {
-            changes.invalidate_all(read).unwrap();
-            if id == 0 {
-                return Err("failed write".into());
-            }
-            Ok(id)
-        })
+        Procedure::builder::<String>()
+            .mutation(|_, id| async move {
+                if id == 0 {
+                    return Err("failed write".into());
+                }
+                Ok(id)
+            })
+            .writes([SfmTag::List])
     }
 
     fn procedures(enabled: bool) -> rspc::Procedures<Root> {
@@ -2490,7 +2497,7 @@ mod single_flight {
             let res = post_envelope(addr, "/rpc/write", &post.to_string()).await;
             assert_eq!(res.status, 200);
             let body = res.json();
-            assert_eq!(body["invalidations"], json!([{"path":["read.list"]}]));
+            assert_eq!(body["change"], json!({"tags":["SfmTag/List"]}));
             assert_eq!(state.calls.load(Ordering::SeqCst), 1);
             assert_eq!(state.reads.load(Ordering::SeqCst), expected);
             // Snapshot only when both sides allow reads, then clone once per read.
@@ -2503,8 +2510,16 @@ mod single_flight {
             } else {
                 let items = body["refreshed"].as_array().unwrap();
                 assert_eq!(items.len(), expected);
-                assert!(items.contains(&json!({"index":1,"data":"result 5"})));
-                assert!(items.contains(&json!({"index":3,"data":"result 6"})));
+                assert!(
+                    items
+                        .iter()
+                        .any(|i| i["index"] == 1 && i["data"] == "result 5")
+                );
+                assert!(
+                    items
+                        .iter()
+                        .any(|i| i["index"] == 3 && i["data"] == "result 6")
+                );
             }
         }
     }
@@ -2532,9 +2547,12 @@ mod single_flight {
             assert_eq!(res.status, 200);
             assert_eq!(state.reads.load(Ordering::SeqCst), reads);
             let body = res.json();
-            assert_eq!(body["invalidations"], json!([{"path":["read.list"]}]));
+            assert_eq!(body["change"], json!({"tags":["SfmTag/List"]}));
             if reads == 2 {
-                assert_eq!(body["refreshed"], json!([{"index":1,"data":"result 5"}]));
+                let items = body["refreshed"].as_array().unwrap();
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0]["index"], 1);
+                assert_eq!(items[0]["data"], "result 5");
             } else {
                 assert!(body.get("refreshed").is_none());
             }
@@ -2571,7 +2589,7 @@ mod single_flight {
             let post = json!({"input":1,"refresh":[offer(input)]});
             let res = post_envelope(serve(app).await, "/rpc/write", &post.to_string()).await;
             assert_eq!(res.status, 200);
-            assert_eq!(res.json()["invalidations"], json!([{"path":["read.list"]}]));
+            assert_eq!(res.json()["change"], json!({"tags":["SfmTag/List"]}));
             let events = events.0.lock().unwrap();
             assert_eq!(events.len(), 2);
             assert_eq!(events[1].parent_trace_id, Some(events[0].trace_id));
@@ -2581,18 +2599,32 @@ mod single_flight {
     }
 
     #[tokio::test]
-    async fn optional_byte_limit_excludes_framing_overflow_without_losing_hints() {
+    async fn optional_byte_limit_excludes_framing_overflow_without_losing_change() {
+        let (probe_addr, _) =
+            server(true, SingleFlight::new(), rspc_axum::DEFAULT_BODY_LIMIT).await;
+        let base_len = post_json(probe_addr, "/rpc/write", "1").await.body.len();
+        let one_len = post_envelope(
+            probe_addr,
+            "/rpc/write",
+            &json!({"input":1, "refresh":[offer(5)]}).to_string(),
+        )
+        .await
+        .body
+        .len();
+        let first = one_len - base_len;
         let post = json!({"input":1, "refresh":[offer(5),offer(6)]}).to_string();
-        let first = r#","refreshed":[{"index":0,"data":"result 5"}]"#.len();
         for limit in [0, first - 1, first] {
             let limits = SingleFlight::new().response_limit(limit).concurrency(1);
             let (addr, state) = server(true, limits, rspc_axum::DEFAULT_BODY_LIMIT).await;
             let res = post_envelope(addr, "/rpc/write", &post).await;
             assert_eq!(res.status, 200);
             let body = res.json();
-            assert_eq!(body["invalidations"], json!([{"path":["read.list"]}]));
+            assert_eq!(body["change"], json!({"tags":["SfmTag/List"]}));
             if limit == first {
-                assert_eq!(body["refreshed"], json!([{"index":0,"data":"result 5"}]));
+                let items = body["refreshed"].as_array().unwrap();
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0]["index"], 0);
+                assert_eq!(items[0]["data"], "result 5");
             } else {
                 assert!(body.get("refreshed").is_none());
             }
@@ -2648,11 +2680,19 @@ mod single_flight {
             res.body.len()
         );
         let body = res.json();
-        assert_eq!(body["invalidations"], json!([{"path":["read.list"]}]));
+        assert_eq!(body["change"], json!({"tags":["SfmTag/List"]}));
         let results = body["refreshed"].as_array().unwrap();
         assert_eq!(results.len(), 2);
-        assert!(results.contains(&json!({"index":4,"data":"result 5"})));
-        assert!(results.contains(&json!({"index":6,"data":"result 6"})));
+        assert!(
+            results
+                .iter()
+                .any(|i| i["index"] == 4 && i["data"] == "result 5")
+        );
+        assert!(
+            results
+                .iter()
+                .any(|i| i["index"] == 6 && i["data"] == "result 6")
+        );
         assert_eq!(state.calls.load(Ordering::SeqCst), 2);
         assert_eq!(state.reads.load(Ordering::SeqCst), 2);
     }
@@ -2681,10 +2721,14 @@ mod single_flight {
             let post = json!({"input":1,"refresh":[offer(bad),offer(5)]});
             let res = post_envelope(addr, "/rpc/write", &post.to_string()).await;
             assert_eq!(res.status, 200);
-            assert_eq!(
-                res.json(),
-                json!({"type":"ok","data":1,"invalidations":[{"path":["read.list"]}],"refreshed":[{"index":1,"data":"result 5"}]})
-            );
+            let body = res.json();
+            assert_eq!(body["type"], "ok");
+            assert_eq!(body["data"], 1);
+            assert_eq!(body["change"], json!({"tags":["SfmTag/List"]}));
+            let refreshed = body["refreshed"].as_array().unwrap();
+            assert_eq!(refreshed.len(), 1);
+            assert_eq!(refreshed[0]["index"], 1);
+            assert_eq!(refreshed[0]["data"], "result 5");
         }
         let base = post_json(addr, "/rpc/write", "1").await;
         let tight = serve(
@@ -2749,13 +2793,19 @@ async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
         checks: Arc<AtomicUsize>,
     }
 
+    #[derive(rspc::Tag)]
+    enum AuthTag {
+        Null,
+        Item(u32),
+    }
+
     async fn protected(name: String, _: Option<u32>) -> Result<String, String> {
         Ok(name)
     }
 
-    async fn write(_: Identity, changes: rspc::Invalidator) -> Result<(), String> {
-        changes.invalidate(protected, None).unwrap();
-        changes.invalidate(protected, Some(1)).unwrap();
+    async fn write(_: Identity, deps: rspc::Deps) -> Result<(), String> {
+        deps.write(AuthTag::Null);
+        deps.write(AuthTag::Item(1));
         Ok(())
     }
 
@@ -2775,9 +2825,7 @@ async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
         .single_flight(true)
         .procedure("protected", rspc::query(protected).with(read_access))
         .procedure("write", rspc::mutation(write).with(write_access))
-        .mutation("unscoped", |ctx, changes: rspc::Invalidator| {
-            write(ctx, changes)
-        })
+        .mutation("unscoped", |ctx, deps: rspc::Deps| write(ctx, deps))
         .build()
         .unwrap();
     let extractions = Arc::new(AtomicUsize::new(0));
@@ -2799,7 +2847,7 @@ async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
     .mount_with_shutdown("/rpc");
     let addr = serve(app).await;
     let request = |path: &str, role: &str, user: &str| {
-        let body = r#"{"input":null,"refresh":[{"path":["protected"],"input":2},{"path":["protected"],"input":null},{"path":["protected"],"input":1}]}"#;
+        let body = r#"{"input":null,"refresh":[{"path":["protected"],"input":2,"tags":["AuthTag/Item/2"]},{"path":["protected"],"input":null,"tags":["AuthTag/Null"]},{"path":["protected"],"input":1,"tags":["AuthTag/Item/1"]}]}"#;
         format!(
             "POST /rpc/{path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Account: {role}\r\nCookie: demo={user}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
@@ -2815,12 +2863,9 @@ async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
         let res = send_raw(addr, &request(path, role, user)).await;
         assert_eq!(res.status, 200);
         let body = res.json();
-        assert_eq!(
-            body["invalidations"],
-            json!([
-                {"path":["protected"],"input":null}, {"path":["protected"],"input":1}
-            ])
-        );
+        let mut tags: Vec<String> = serde_json::from_value(body["change"]["tags"].clone()).unwrap();
+        tags.sort();
+        assert_eq!(tags, ["AuthTag/Item/1", "AuthTag/Null"]);
         if allowed {
             let reads = body["refreshed"].as_array().unwrap();
             assert_eq!(reads.len(), 2);
@@ -3025,23 +3070,22 @@ mod response_metadata {
             }
             Ok(ctx.workspace)
         }
-        async fn update(
-            ctx: Context,
-            switch: bool,
-            changes: rspc::Invalidator,
-        ) -> Result<(), String> {
+        #[derive(rspc::Tag)]
+        enum MetaTag {
+            Summary,
+        }
+        async fn update(ctx: Context, switch: bool) -> Result<(), String> {
             ctx.reply.set("x-primary", "yes").unwrap();
             ctx.retained.set(ctx.reply.clone()).unwrap();
             if switch {
                 ctx.reply.append_cookie("ws=b; Path=/").unwrap();
             }
-            changes.invalidate_all(summary).unwrap();
             Ok(())
         }
         let (procedures, _) = Router::new()
             .single_flight(true)
-            .query("summary", summary)
-            .mutation("update", update)
+            .procedure("summary", rspc::query(summary).reads([MetaTag::Summary]))
+            .procedure("update", rspc::mutation(update).writes([MetaTag::Summary]))
             .build()
             .unwrap();
         let reads = Arc::new(AtomicUsize::new(0));
@@ -3069,14 +3113,18 @@ mod response_metadata {
             assert_eq!(res.status, 200);
             assert_eq!(res.header("x-primary"), Some("yes"));
             assert_eq!(res.header("cache-control"), Some("private, no-store"));
-            assert_eq!(res.json()["invalidations"], json!([{"path":["summary"]}]));
+            let body = res.json();
+            assert_eq!(body["change"], json!({"tags":["MetaTag/Summary"]}));
             if switch {
                 assert_eq!(values(&res, "set-cookie"), ["ws=b; Path=/"]);
-                assert!(res.json().get("refreshed").is_none());
+                assert!(body.get("refreshed").is_none());
                 assert_eq!(reads.load(Ordering::SeqCst), 0);
             } else {
                 assert_eq!(res.header("set-cookie"), None);
-                assert_eq!(res.json()["refreshed"], json!([{"index":0,"data":"ws=a"}]));
+                let items = body["refreshed"].as_array().unwrap();
+                assert_eq!(items.len(), 1);
+                assert_eq!(items[0]["index"], 0);
+                assert_eq!(items[0]["data"], "ws=a");
                 assert_eq!(reads.load(Ordering::SeqCst), 2);
             }
         }

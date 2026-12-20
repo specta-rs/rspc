@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used)]
-use rspc_procedure::{DynOutput, Invalidation, Invalidations, ProcedureError, ResolverError};
+use rspc_procedure::{
+    DynOutput, ProcedureError, ProcedureKind, ResolverError, StreamFreshness, freshness::Deps,
+};
 use rspc_protocol::{Encoder, Frame, Outcome};
 
 fn item() -> Result<DynOutput<'static>, ProcedureError> {
@@ -9,14 +11,20 @@ fn item() -> Result<DynOutput<'static>, ProcedureError> {
 }
 
 #[test]
-fn unary_requires_one_item_and_only_commits_hints_on_success() {
+fn unary_requires_one_item_and_preserves_change_after_execution() {
     for count in 0..=2 {
-        let hints = Invalidations::default();
-        hints.push(Invalidation {
-            path: vec!["get".to_owned()],
-            input: None,
-        });
-        let mut encoder = Encoder::unary(None, Some(hints));
+        let deps = Deps::new();
+        rspc_procedure::freshness::__private::push_static_write(&deps, "Todos".into());
+        let sf = StreamFreshness {
+            deps,
+            runtime: None,
+            scope: None,
+            rev: None,
+            unversioned: false,
+            max_age: None,
+        };
+        let mut encoder =
+            Encoder::unary_with_freshness(None, ProcedureKind::Mutation, Some(sf), None);
         let mut value = 1;
         if count > 0 {
             assert!(
@@ -36,8 +44,10 @@ fn unary_requires_one_item_and_only_commits_hints_on_success() {
                 Outcome::Internal
             }
         );
-        assert_eq!(frame.invalidations.len(), usize::from(count == 1));
-        assert_eq!(frame.json.contains("invalidations"), count == 1);
+        // Zero items (uncommitted) emits no change; once item 1 ran, change metadata is preserved
+        // even if a broken stream yields a second item so clients still reconcile.
+        assert_eq!(frame.change.is_some(), count >= 1);
+        assert_eq!(frame.json.contains(r#""change""#), count >= 1);
         assert!(encoder.on_next(None).is_none());
     }
 }
@@ -97,7 +107,7 @@ fn private_status_suppresses_payload_and_retains_source_in_every_encoder() {
             )
         };
         assert!(!serde_json::to_string(&error()).unwrap().contains("hidden"));
-        for mut encoder in [Encoder::unary(None, None), Encoder::subscription(None)] {
+        for mut encoder in [Encoder::unary(None), Encoder::subscription(None)] {
             let frame = encoder.on_next(Some(Err(error()))).unwrap();
             assert_eq!(frame.outcome, Outcome::Internal);
             assert_eq!(frame.json, Frame::internal("").json);

@@ -1,15 +1,26 @@
 use futures_util::stream;
 use rspc::{
-    InvalidationError, Mutation, Procedure, ProcedureExt, Query, Router, RouterBuildError,
-    Subscription, TestCaller, TestError,
+    Mutation, Procedure, ProcedureExt, Query, Router, RouterBuildError, Subscription, Tag,
+    TestCaller, TestError,
 };
-use serde::Deserialize;
+
+#[derive(Tag)]
+enum RefTag {
+    Item(u32),
+    Other,
+    Scoped(u32, String),
+}
 
 fn get() -> Query<u32, u32, u32, String> {
-    Procedure::builder::<String>().query(|ctx: u32, id: u32| async move { Ok(ctx + id) })
+    Procedure::builder::<String>().query_with_deps(|ctx: u32, id: u32, deps| async move {
+        deps.read(RefTag::Item(id));
+        Ok(ctx + id)
+    })
 }
 fn other() -> Query<u32, u32, u32, String> {
-    Procedure::builder::<String>().query(|ctx: u32, id: u32| async move { Ok(ctx * id) })
+    Procedure::builder::<String>()
+        .query(|ctx: u32, id: u32| async move { Ok(ctx * id) })
+        .reads([RefTag::Other])
 }
 fn ticks() -> Subscription<u32, u32, u32, String> {
     Procedure::builder::<String>().subscription(|_, count: u32| async move {
@@ -18,12 +29,10 @@ fn ticks() -> Subscription<u32, u32, u32, String> {
 }
 
 fn edit() -> Mutation<u32, u32, u32, String> {
-    Procedure::builder::<String>().mutation_with_invalidation(|_, id: u32, changes| async move {
-        changes.invalidate(get, id).unwrap();
-        changes.invalidate(get, id).unwrap();
-        changes.invalidate(other, id).unwrap();
-        changes.invalidate_all(other).unwrap();
-        changes.invalidate(other, id + 1).unwrap();
+    Procedure::builder::<String>().mutation_with_deps(|_, id: u32, deps| async move {
+        deps.write(RefTag::Item(id));
+        deps.write(RefTag::Item(id));
+        deps.write(RefTag::Other);
         Ok(id)
     })
 }
@@ -83,59 +92,30 @@ fn ambiguous_mounts_fail_before_setup() {
 }
 
 #[test]
-fn hints_are_typed_deduplicated_and_isolated_between_calls() {
-    let (procedures, _) = Router::new()
-        .register("edit", edit)
-        .register("literal.dot", other)
-        .nest("posts", Router::new().register("read", get))
-        .build()
-        .unwrap();
-    let procedures = &procedures;
+fn deps_are_typed_deduplicated_and_isolated_between_calls() {
+    let caller = TestCaller::new(
+        Router::new()
+            .register("edit", edit)
+            .register("literal.dot", other)
+            .nest("posts", Router::new().register("read", get)),
+    )
+    .unwrap();
+    let caller = &caller;
     let invoke = |id: u32| async move {
-        let mut stream = procedures["edit"].exec_with_deserializer(0, serde_json::Value::from(id));
-        let queue = stream.take_invalidations().unwrap();
-        assert!(queue.take().is_empty());
-        assert!(stream.next().await.unwrap().is_ok());
-        assert!(stream.next().await.is_none());
+        let res = caller.mutation_fresh(0, edit, id).await.unwrap();
+        assert_eq!(res.data, id);
+        let mut tags = res.change.unwrap().tags;
+        tags.sort();
         assert_eq!(
-            serde_json::to_value(queue.take()).unwrap(),
-            serde_json::json!([
-                {"path":["posts","read"],"input":id},
-                {"path":["literal.dot"]}
-            ])
+            tags,
+            vec![format!("RefTag/Item/{id}"), "RefTag/Other".into()]
         );
     };
     futures_executor::block_on(futures_util::future::join(invoke(1), invoke(2)));
 }
 
 #[test]
-fn missing_target_is_fallible_and_whole_query_does_not_require_serialize() {
-    #[derive(Deserialize, specta::Type)]
-    struct Input {
-        id: u32,
-    }
-    fn read() -> Query<u32, Input, u32, String> {
-        Procedure::builder::<String>().query(|_, input: Input| async move { Ok(input.id) })
-    }
-    let caller = TestCaller::new(Router::new().register("read", read).procedure(
-        "write",
-        Procedure::builder::<String>().mutation_with_invalidation(
-            |_, (): (), changes| async move {
-                changes.invalidate_all(read).unwrap();
-                assert!(matches!(
-                    changes.invalidate(get, 1),
-                    Err(InvalidationError::Unregistered(_))
-                ));
-                Ok(())
-            },
-        ),
-    ))
-    .unwrap();
-    futures_executor::block_on(caller.mutation_by_key::<_, (), String>(0, "write", &())).unwrap();
-}
-
-#[test]
-fn different_middleware_contexts_use_the_public_query_input() {
+fn different_middleware_contexts_share_typed_tags() {
     use rspc::middleware::Layer;
 
     struct Viewer(u32);
@@ -156,10 +136,9 @@ fn different_middleware_contexts_use_the_public_query_input() {
             .with(Layer::transform(|ctx: u32, id: u32, next| async move {
                 next.exec(Editor(ctx), id).await
             }))
-            .mutation_with_invalidation(|editor: Editor, id, changes| async move {
-                changes
-                    .invalidate(read, (id, editor.0.to_string()))
-                    .map_err(|e| e.to_string())
+            .mutation_with_deps(|editor: Editor, id, deps| async move {
+                deps.write(RefTag::Scoped(id, editor.0.to_string()));
+                Ok(())
             })
     }
 
@@ -170,11 +149,8 @@ fn different_middleware_contexts_use_the_public_query_input() {
     )
     .unwrap();
     futures_executor::block_on(async {
-        let ((), hints) = caller
-            .call_with_invalidations(3, write.at(42), &[])
-            .await
-            .unwrap();
-        assert_eq!(hints[0].input, Some(serde_json::json!([42, "3"])));
+        let res = caller.mutation_fresh(3, write, 42).await.unwrap();
+        assert_eq!(res.change.unwrap().tags, ["RefTag/Scoped/42/3"]);
         assert_eq!(caller.call(3, read.at((42, "3".into()))).await.unwrap(), 45);
     });
 }
@@ -196,33 +172,11 @@ fn registered_paths_cannot_be_overwritten_on_a_clone() {
 }
 
 #[test]
-fn declared_targets_are_checked_before_setup() {
+fn successful_mutations_emit_declared_tags_once_per_call() {
     fn save() -> Mutation<u32, (), (), String> {
         Procedure::builder::<String>()
             .mutation(|_, ()| async { Ok(()) })
-            .invalidates_all(get)
-    }
-    let errors = Router::new()
-        .nest("admin", Router::new().register("save", save))
-        .setup(|_| panic!("setup must not run"))
-        .build()
-        .unwrap_err();
-    assert!(matches!(
-        &errors[..],
-        [RouterBuildError::UnregisteredInvalidationTarget { .. }]
-    ));
-    assert!(errors[0].to_string().contains("admin.save"));
-    assert!(errors[0].to_string().contains("::get"));
-}
-
-#[test]
-fn successful_mutations_emit_declared_families_once_per_call() {
-    fn save() -> Mutation<u32, (), (), String> {
-        Procedure::builder::<String>()
-            .mutation(|_, ()| async { Ok(()) })
-            .invalidates_all(get)
-            .invalidates_all(other)
-            .invalidates_all(get)
+            .writes([RefTag::Other, RefTag::Item(1), RefTag::Other])
     }
     let caller = TestCaller::new(
         Router::new()
@@ -233,16 +187,10 @@ fn successful_mutations_emit_declared_families_once_per_call() {
     .unwrap();
     futures_executor::block_on(async {
         for _ in 0..2 {
-            let ((), hints) = caller
-                .call_with_invalidations(3, save.at(()), &[])
-                .await
-                .unwrap();
-            assert_eq!(
-                serde_json::to_value(hints).unwrap(),
-                serde_json::json!([
-                    {"path":["items","read"]}, {"path":["literal.dot"]}
-                ])
-            );
+            let res = caller.mutation_fresh(3, save, ()).await.unwrap();
+            let mut tags = res.change.unwrap().tags;
+            tags.sort();
+            assert_eq!(tags, ["RefTag/Item/1", "RefTag/Other"]);
         }
     });
 }

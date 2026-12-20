@@ -41,7 +41,6 @@ export type OperationDescriptor = {
       readonly kind: "mutation";
       readonly singleFlight?: boolean;
       readonly invalidates: boolean;
-      readonly invalidatesAll?: readonly (readonly string[])[];
     }
   | { readonly kind: "subscription" }
 );

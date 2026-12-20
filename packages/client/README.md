@@ -1,6 +1,6 @@
 # Mutation outcomes
 
-Keep using `.mutate()` for data or `.execute()` for data, invalidations and
+Keep using `.mutate()` for data or `.execute()` for data, `change` metadata and
 refreshes. Both still throw on failure. To handle uncertainty explicitly,
 replace one of those calls with `.outcome(input, options)`. It runs the mutation
 once. Pass the same options as `.execute()`, including any required context.
@@ -12,8 +12,8 @@ const outcome = await client.todos.complete.outcome(1, {
 });
 
 if (outcome.write === "acknowledged") {
-  const { data, invalidations, refreshed } = outcome.result;
-  // A missing refresh leaves refreshed[0] undefined. Keep the invalidations.
+  const { data, change, refreshed } = outcome.result;
+  // A missing refresh leaves refreshed[0] undefined. Reconcile from `change`.
 } else {
   if (outcome.write === "unknown") {
     // Reconcile with the server before deciding whether to submit again.

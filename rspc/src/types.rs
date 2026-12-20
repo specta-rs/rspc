@@ -33,10 +33,8 @@ pub struct ProcedureInfo {
     pub middleware_errors: Vec<DataType>,
     /// Whether this query or invalidating mutation is eligible for inline refresh.
     pub single_flight: bool,
-    /// Whether this mutation can return invalidation hints.
+    /// Whether this mutation declares freshness writes/evictions (or takes [`crate::Deps`]).
     pub invalidates: bool,
-    /// Query families always invalidated on success. Dynamic hints are additional.
-    pub invalidates_all: Vec<Vec<String>>,
     /// Static freshness read tags declared on this query.
     pub freshness_reads: Vec<String>,
     /// Whether this query declares a server-side cursor stepper for 1-RTT infinite SFM.
@@ -85,7 +83,6 @@ impl Types {
                 key: Cow::Owned(path.join(".")),
                 single_flight: ty.single_flight,
                 invalidates: ty.invalidates,
-                invalidates_all: ty.invalidates_all.clone(),
                 freshness_reads: ty.freshness_reads.clone(),
                 paginated: ty.paginated,
                 cursor: ty.cursor.clone(),

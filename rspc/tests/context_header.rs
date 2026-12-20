@@ -730,13 +730,14 @@ fn router_layers_and_transforms_share_headers_errors_policies_and_factory_identi
             })
             .response_limit(None)
     }
+    #[derive(rspc::Tag)]
+    enum ProfileTag {
+        Profile,
+    }
     fn edit() -> rspc::Mutation<BaseCtx, (), (), String> {
         Procedure::builder::<String>()
-            .mutation_with_invalidation(|_, _, changes| async move {
-                changes.invalidate(profile, 1).unwrap();
-                Ok(())
-            })
-            .invalidates_all(profile)
+            .mutation(|_, _| async { Ok(()) })
+            .writes([ProfileTag::Profile])
     }
     let private = Router::new()
         .response_limit(Some(32))
@@ -792,13 +793,8 @@ fn router_layers_and_transforms_share_headers_errors_policies_and_factory_identi
             fetch(2, &headers).await,
             Err(TestError::Domain(DomainError::NotFound))
         ));
-        let (_, hints) = caller
-            .call_with_invalidations(ctx, edit.at(()), &[])
-            .await
-            .unwrap();
-        assert_eq!(hints.len(), 1);
-        assert_eq!(hints[0].path, ["private", "profile"]);
-        assert!(hints[0].input.is_none());
+        let res = caller.mutation_fresh(ctx, edit, ()).await.unwrap();
+        assert_eq!(res.change.unwrap().tags, ["ProfileTag/Profile"]);
     });
 }
 
@@ -838,6 +834,10 @@ fn generated_manifest_matches_serde_and_the_client_fixture() {
             ))
             .query(|_, draft: String| async move { Ok(!draft.is_empty()) })
     }
+    #[derive(rspc::Tag)]
+    enum ManifestTag {
+        Tree,
+    }
     let private = Router::new()
         .then(authenticate)
         .register("get.tree", get)
@@ -846,7 +846,7 @@ fn generated_manifest_matches_serde_and_the_client_fixture() {
             Procedure::builder::<String>()
                 .with(optional_tenant())
                 .mutation(|_, _: ()| async { Ok(()) })
-                .invalidates_all(get),
+                .writes([ManifestTag::Tree]),
         );
     let (procedures, types) = Router::new()
         .single_flight(true)
@@ -875,7 +875,7 @@ fn generated_manifest_matches_serde_and_the_client_fixture() {
     assert_eq!(read.middleware_errors.len(), 1);
     assert!(read.context_headers[0].required);
     assert!(!read.context_headers[1].required);
-    assert_eq!(ops[3].invalidates_all, [["todos", "get.tree"]]);
+    assert!(ops[3].invalidates);
     let caller = TestCaller::from_procedures(procedures);
     let mut request = json!({
         "value": {"draft": "root"},

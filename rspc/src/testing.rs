@@ -24,8 +24,8 @@ use rspc_protocol::{Call as ProtocolCall, Frame, Outcome, format_panic};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    Call, Invalidation, MutationKind, ProcedureRef, ProcedureTarget, QueryKind, Router,
-    RouterBuildError, SubscriptionKind, Unary,
+    Call, MutationKind, ProcedureRef, ProcedureTarget, QueryKind, Router, RouterBuildError,
+    SubscriptionKind, Unary,
 };
 
 /// Result of a freshness-aware query invoked through [`TestCaller`].
@@ -71,21 +71,17 @@ impl<O> QueryFreshResult<O> {
 pub struct MutationFreshResult<O> {
     /// Decoded mutation output payload.
     pub data: O,
-    /// Explicit procedure-level invalidation hints.
-    pub invalidations: Vec<Invalidation>,
     /// Committed freshness change event emitted by this mutation.
     pub change: Option<ChangeEvent>,
 }
 
 /// Outcome of [`TestCaller::verify_invalidation`], comparing a query's output ETag before and
-/// after a mutation against the mutation's freshness tags, evictions, and explicit invalidation
-/// hints.
+/// after a mutation against the mutation's freshness tags and evictions.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidationReport {
     /// True when the query's output ETag changed after the mutation ran.
     pub changed: bool,
-    /// True when the mutation's freshness tags, evictions, or explicit invalidation hints
-    /// covered the query.
+    /// True when the mutation's freshness tags or evictions covered the query.
     pub invalidated: bool,
     pub prev_etag: String,
     pub new_etag: String,
@@ -95,7 +91,7 @@ pub struct InvalidationReport {
 }
 
 impl InvalidationReport {
-    /// True when the query's output changed without any matching tag, eviction, or hint.
+    /// True when the query's output changed without any matching tag or eviction.
     pub fn is_missed(&self) -> bool {
         self.changed && !self.invalidated
     }
@@ -333,30 +329,6 @@ impl<TCtx> TestCaller<TCtx> {
             .await
     }
 
-    /// Execute a mutation and inspect the hints that would accompany its success response.
-    /// Pass an empty slice for a mutation without context headers.
-    pub async fn call_with_invalidations<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
-        &self,
-        ctx: TCtx,
-        call: Call<MutationKind, I, O, E>,
-        headers: &[(&str, &str)],
-    ) -> Result<(O, Vec<Invalidation>), TestError<E>> {
-        let key = self.registered_key(call.procedure)?;
-        let frame = self
-            .start_unary(
-                ctx,
-                ProcedureKind::Mutation,
-                key,
-                &call.input,
-                headers,
-                None,
-            )
-            .await?
-            .finish_frame()
-            .await;
-        Ok((decode(&frame)?, frame.invalidations))
-    }
-
     /// Execute a registered query and inspect its [`QueryFreshness`] metadata and optional ETag
     /// match (`unchanged: true`).
     pub async fn query_fresh<T: ProcedureTarget<QueryKind, M>, M>(
@@ -414,8 +386,7 @@ impl<TCtx> TestCaller<TCtx> {
         }
     }
 
-    /// Execute a registered mutation and inspect its explicit invalidation hints and committed
-    /// [`ChangeEvent`].
+    /// Execute a registered mutation and inspect its committed [`ChangeEvent`].
     pub async fn mutation_fresh<T: ProcedureTarget<MutationKind, M>, M>(
         &self,
         ctx: TCtx,
@@ -432,8 +403,7 @@ impl<TCtx> TestCaller<TCtx> {
         self.mutation_by_key_fresh(ctx, key, &call.input, &[]).await
     }
 
-    /// Execute a mutation by key and inspect its explicit invalidation hints and committed
-    /// [`ChangeEvent`].
+    /// Execute a mutation by key and inspect its committed [`ChangeEvent`].
     pub async fn mutation_by_key_fresh<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
@@ -449,17 +419,16 @@ impl<TCtx> TestCaller<TCtx> {
         let data: O = decode(&frame)?;
         Ok(MutationFreshResult {
             data,
-            invalidations: frame.invalidations,
             change: frame.change,
         })
     }
 
-    /// Verify in tests that a mutation's freshness tags, evictions, or explicit invalidation hints
-    /// cover any output change observed on a deterministic query.
+    /// Verify in tests that a mutation's freshness tags or evictions cover any output change
+    /// observed on a deterministic query.
     ///
     /// Runs `query`, then `mutation`, then `query` again with `ctx.clone()`. Returns an
     /// [`InvalidationReport`] where [`InvalidationReport::is_missed`] is `true` if the query's
-    /// serialized output ETag changed without matching any emitted tag, eviction, or hint.
+    /// serialized output ETag changed without matching any emitted tag or eviction.
     pub async fn verify_invalidation<QI, QO, QE, MI, MO, ME>(
         &self,
         ctx: TCtx,
@@ -487,13 +456,6 @@ impl<TCtx> TestCaller<TCtx> {
             .to_owned();
         let q_input_json = serde_json::to_string(&query.input)
             .map_err(|err| TestError::BadInput(err.to_string()))?;
-        let q_input_val: serde_json::Value = serde_json::from_str(&q_input_json)
-            .map_err(|err| TestError::BadInput(err.to_string()))?;
-        let q_path: Vec<String> = self
-            .procedures
-            .get(q_key.as_str())
-            .map(|p| p.canonical_path().to_vec())
-            .unwrap_or_default();
 
         let before = self
             .start_unary_json::<serde_json::Value>(
@@ -559,14 +521,10 @@ impl<TCtx> TestCaller<TCtx> {
             .unwrap_or_default();
         let tag_matched =
             tags_hit(&query_tags, &mutation_tags) || tags_hit(&query_tags, &mutation_evicts);
-        let hint_matched = mut_res
-            .invalidations
-            .iter()
-            .any(|h| h.path == q_path && h.input.as_ref().is_none_or(|v| *v == q_input_val));
 
         Ok(InvalidationReport {
             changed: prev_etag != new_etag,
-            invalidated: tag_matched || hint_matched,
+            invalidated: tag_matched,
             prev_etag,
             new_etag,
             query_tags,

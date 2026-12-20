@@ -53,7 +53,6 @@ pub(crate) type SetupHook = Box<dyn FnOnce(&mut State, ProcedureMeta)>;
 pub(crate) struct ProcedureType {
     pub(crate) single_flight: bool,
     pub(crate) invalidates: bool,
-    pub(crate) invalidates_all: Vec<Vec<String>>,
     pub(crate) freshness_reads: Vec<String>,
     pub(crate) paginated: bool,
     pub(crate) cursor: Option<crate::ResolvedCursor>,
@@ -99,8 +98,6 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
             build: Box::new(move |kind, layers, handler| ErasedProcedure {
                 kind,
                 factory: None,
-                invalidates: false,
-                families: Vec::new(),
                 setup: layers.setup,
                 location,
                 policy: ProcedurePolicy::default(),
@@ -114,21 +111,13 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                         TError::Public::definition(types),
                     )
                 },
-                bind: Box::new(move |meta, invalidates, bound_freshness| {
+                bind: Box::new(move |meta, bound_freshness| {
                     Arc::new(move |ctx, input, parsed_context_headers, scope| {
                         let input = match TInput::from_input(input) {
                             Ok(input) => input,
                             Err(err) => return err.into(),
                         };
                         let mut call_meta = meta.clone();
-                        let changes = invalidates.as_ref().map(|families| {
-                            let hints = rspc_procedure::Invalidations::default();
-                            for hint in families {
-                                hints.push(hint.clone());
-                            }
-                            hints
-                        });
-                        call_meta.invalidations = changes.clone();
                         let stream_freshness = bound_freshness.as_ref().and_then(|bf| {
                             if kind == ProcedureKind::Subscription {
                                 return None;
@@ -189,7 +178,6 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                                 setup.into_stream().try_flatten().into_stream(),
                             )
                         }
-                        .with_invalidations(changes)
                         .with_freshness(stream_freshness)
                     })
                 }),
@@ -397,25 +385,4 @@ impl<C: 'static, I, O, E> crate::Query<C, I, O, E> {
 
 impl<C: 'static, I, O, E> crate::Mutation<C, I, O, E> {
     impl_mutation_freshness_methods!(erased.freshness);
-
-    /// Invalidate every input of a named query on success. Chain for more targets.
-    /// The router resolves and validates the target after nesting and merging.
-    /// Use [`crate::Invalidator`] for conditional or exact-input hints.
-    ///
-    /// ```compile_fail
-    /// fn edit() -> rspc::Mutation<(), (), (), String> { todo!() }
-    /// let _ = edit().invalidates_all(edit);
-    /// ```
-    #[track_caller]
-    pub fn invalidates_all<Q: crate::ProcedureTarget<crate::QueryKind, M>, M>(
-        mut self,
-        query: Q,
-    ) -> Self {
-        let target = query.into_ref();
-        self.erased.invalidates = true;
-        self.erased
-            .families
-            .push((target.id, target.name, *Location::caller()));
-        self
-    }
 }

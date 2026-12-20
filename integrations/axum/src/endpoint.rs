@@ -31,8 +31,8 @@ use rspc_http::{
     HeadDecision, HeaderMapLookup, InfinitePageRefresh, JSON_PRIVATE_CACHE_CONTROL, SseFramer,
     apply_context_headers, apply_sse_headers, context_header_error_response, evaluate_head,
     extract_validator_etag, format_panic, frame_response, internal_error_response,
-    lookup_procedure, lookup_procedure_with_key, matching_candidates_with_freshness,
-    normalize_prefix, unavailable_response,
+    lookup_procedure, lookup_procedure_with_key, matching_candidates, normalize_prefix,
+    unavailable_response,
 };
 use rspc_procedure::{
     CallEvent, CallObserver, CallOutcome, ConcurrencyLimiter, ContextHeaderFailure,
@@ -881,8 +881,7 @@ where
     .await;
     let response = match response {
         CallResponse::Json(mut response, meta) => {
-            let has_refresh_trigger = response.status().is_success()
-                && (!meta.invalidations.is_empty() || meta.change.is_some());
+            let has_refresh_trigger = response.status().is_success() && meta.change.is_some();
             // A changelog-backed scope whose receipt has no certified revision has no watermark
             // to hold inline reads to. Skip them; the client reconciles through normal reads.
             let degraded_receipt = procedure
@@ -909,12 +908,8 @@ where
             } else if let Some(source) =
                 snapshot.as_ref().filter(|_| refresh && has_refresh_trigger)
             {
-                let matches = matching_candidates_with_freshness(
-                    &candidates,
-                    &meta.invalidations,
-                    meta.change.as_ref(),
-                    &config.procedures,
-                );
+                let matches =
+                    matching_candidates(&candidates, meta.change.as_ref(), &config.procedures);
                 let reads = refresh_queries(
                     &config,
                     procedure,
@@ -1319,7 +1314,6 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
 
 #[derive(Default)]
 struct UnaryMeta {
-    invalidations: Vec<rspc_procedure::Invalidation>,
     fresh: Option<QueryFreshness>,
     change: Option<ChangeEvent>,
     unchanged: bool,
@@ -1626,7 +1620,6 @@ fn finish_json(
             .and_then(|f| f.scope.as_ref())
             .is_some();
     let meta = UnaryMeta {
-        invalidations: std::mem::take(&mut frame.invalidations),
         fresh: frame.fresh.take(),
         change: frame.change.take(),
         unchanged: frame.unchanged,
@@ -1818,17 +1811,20 @@ mod tests {
 
     #[tokio::test]
     async fn saturated_refresh_pool_skips_work_and_disconnect_releases_read_permits() {
+        #[derive(rspc::Tag)]
+        enum WaitTag {
+            Item,
+        }
         async fn wait(_: ()) -> Result<(), String> {
             std::future::pending().await
         }
-        async fn write(_: (), changes: rspc::Invalidator) -> Result<(), String> {
-            changes.invalidate(wait, ()).unwrap();
+        async fn write(_: ()) -> Result<(), String> {
             Ok(())
         }
         let (procedures, _) = rspc::Router::new()
             .single_flight(true)
-            .query("wait", wait)
-            .mutation("write", write)
+            .procedure("wait", rspc::query(wait).reads([WaitTag::Item]))
+            .procedure("write", rspc::mutation(write).writes([WaitTag::Item]))
             .build()
             .unwrap();
         let (config, shutdown) = Endpoint::<_, _, _, ()>::new(procedures, |()| ())
@@ -1854,7 +1850,7 @@ mod tests {
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert_eq!(
             body.as_ref(),
-            br#"{"type":"ok","data":null,"invalidations":[{"path":["wait"],"input":null}]}"#
+            br#"{"type":"ok","data":null,"change":{"tags":["WaitTag/Item"]}}"#
         );
         drop(permits);
 
