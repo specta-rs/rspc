@@ -218,20 +218,20 @@ it("preserves application data resembling a legacy failure", async () => {
   await expect(result).rejects.toMatchObject({ kind: "domain", error });
 });
 
-it("sends a versioned mutation once and keeps invalidations without refreshes", async () => {
+it("sends a versioned mutation once and keeps change metadata without refreshes", async () => {
   const result = tauriTransport().mutation(["write"], 1);
   expect(invokeMock.mock.calls[0]?.[1].req).toEqual({
     method: "requestV3",
     params: { path: "write", input: 1, kind: "mutation" },
   });
-  const invalidations = [{ path: ["get"], input: 1 }];
+  const change = { tags: ["Item/1"], evict: [] };
   channels[0].onmessage({
     status: 200,
-    envelope: { type: "ok", data: null, invalidations },
+    envelope: { type: "ok", data: null, change },
   });
   await expect(result).resolves.toEqual({
     data: null,
-    invalidations,
+    change,
     refreshed: [],
   });
   expect(invokeMock).toHaveBeenCalledTimes(1);

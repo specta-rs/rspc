@@ -44,7 +44,6 @@ export function mockTransport(handlers: {
       handlers.mutation ??
       (async (): Promise<MutationResult> => ({
         data: null,
-        invalidations: [],
         refreshed: [],
       })),
     subscription: () => ({ unsubscribe() {} }),
@@ -91,7 +90,6 @@ export const mutOk = (
   data: unknown = null,
 ): MutationResult => ({
   data,
-  invalidations: [],
   refreshed,
   ...(change ? { change } : {}),
 });

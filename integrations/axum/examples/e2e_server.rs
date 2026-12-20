@@ -15,7 +15,7 @@ use futures_core::Stream;
 use futures_util::stream;
 use rspc::{
     ContextHeader, ContextHeaderError, Error, Procedure, ProcedureError, ResolverError, Router,
-    middleware::Layer,
+    Tag, middleware::Layer,
 };
 use rspc_axum::Endpoint;
 use serde::{Deserialize, Serialize};
@@ -124,8 +124,17 @@ impl From<WideId> for String {
     }
 }
 
+#[derive(Tag)]
+enum E2eTag {
+    Wide,
+    User(u32),
+    UsersList,
+}
+
 fn wide_id() -> rspc::Query<Ctx, WideId, WideId, AppError> {
-    Procedure::builder::<AppError>().query(|_, id| async move { Ok(id) })
+    Procedure::builder::<AppError>()
+        .query(|_, id| async move { Ok(id) })
+        .reads([E2eTag::Wide])
 }
 
 #[derive(Clone)]
@@ -152,7 +161,8 @@ impl Stream for IdleDropStream {
 }
 
 fn user() -> rspc::Query<Ctx, u32, User, AppError> {
-    Procedure::builder::<AppError>().query(|_, id: u32| async move {
+    Procedure::builder::<AppError>().query_with_deps(|_, id: u32, deps| async move {
+        deps.read(E2eTag::User(id));
         Ok(User {
             id,
             name: format!("user-{id}"),
@@ -161,7 +171,9 @@ fn user() -> rspc::Query<Ctx, u32, User, AppError> {
 }
 
 fn list() -> rspc::Query<Ctx, u32, Vec<User>, AppError> {
-    Procedure::builder::<AppError>().query(|_, _: u32| async { Ok(Vec::new()) })
+    Procedure::builder::<AppError>()
+        .query(|_, _: u32| async { Ok(Vec::new()) })
+        .reads([E2eTag::UsersList])
 }
 
 #[tokio::main]
@@ -175,12 +187,9 @@ async fn main() {
         .register("get", wide_id)
         .procedure(
             "write",
-            Procedure::builder::<AppError>().mutation_with_invalidation(
-                |_, id: WideId, changes| async move {
-                    changes.invalidate(wide_id, id).unwrap();
-                    Ok(id)
-                },
-            ),
+            Procedure::builder::<AppError>()
+                .mutation(|_, id: WideId| async move { Ok(id) })
+                .writes([E2eTag::Wide]),
         );
 
     let users = Router::<Ctx>::new()
@@ -188,10 +197,10 @@ async fn main() {
         .register("list", list)
         .procedure(
             "create",
-            Procedure::builder::<AppError>().mutation_with_invalidation(
-                |_, input: CreateInput, changes| async move {
-                    changes.invalidate(user, 7).unwrap();
-                    changes.invalidate_all(list).unwrap();
+            Procedure::builder::<AppError>().mutation_with_deps(
+                |_, input: CreateInput, deps| async move {
+                    deps.write(E2eTag::User(7));
+                    deps.write(E2eTag::UsersList);
                     if input.name.is_empty() {
                         return Err(AppError::EmptyName);
                     }

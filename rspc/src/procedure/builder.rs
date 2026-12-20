@@ -97,7 +97,7 @@ where
     where
         BaseOutput: ResolverOutput<E, Cardinality = crate::Single>,
     {
-        self.finish(ProcedureKind::Query, false, false, move |ctx, input, _| {
+        self.finish(ProcedureKind::Query, false, move |ctx, input, _| {
             handler(ctx, input)
         })
     }
@@ -110,12 +110,9 @@ where
     where
         BaseOutput: ResolverOutput<E, Cardinality = crate::Single>,
     {
-        self.finish(
-            ProcedureKind::Query,
-            false,
-            true,
-            move |ctx, input, meta| handler(ctx, input, meta.deps_or_detached()),
-        )
+        self.finish(ProcedureKind::Query, true, move |ctx, input, meta| {
+            handler(ctx, input, meta.deps_or_detached())
+        })
     }
 
     pub fn mutation<F: Future<Output = Result<O, E>> + Send + 'static>(
@@ -125,12 +122,9 @@ where
     where
         BaseOutput: ResolverOutput<E, Cardinality = crate::Single>,
     {
-        self.finish(
-            ProcedureKind::Mutation,
-            false,
-            false,
-            move |ctx, input, _| handler(ctx, input),
-        )
+        self.finish(ProcedureKind::Mutation, false, move |ctx, input, _| {
+            handler(ctx, input)
+        })
     }
 
     /// Build a mutation that receives a request-scoped freshness [`crate::Deps`] collector.
@@ -141,35 +135,14 @@ where
     where
         BaseOutput: ResolverOutput<E, Cardinality = crate::Single>,
     {
-        self.finish(
-            ProcedureKind::Mutation,
-            false,
-            true,
-            move |ctx, input, meta| handler(ctx, input, meta.deps_or_detached()),
-        )
-    }
-
-    /// Give this mutation a request-local invalidator. Only successful mutations
-    /// return hints. Do not include secrets in exact inputs sent to the caller.
-    pub fn mutation_with_invalidation<F: Future<Output = Result<O, E>> + Send + 'static>(
-        self,
-        handler: impl Fn(C, I, crate::Invalidator) -> F + Send + Sync + 'static,
-    ) -> crate::Mutation<BaseCtx, BaseInput, BaseOutput::T, E>
-    where
-        BaseOutput: ResolverOutput<E, Cardinality = crate::Single>,
-    {
-        self.finish(
-            ProcedureKind::Mutation,
-            true,
-            false,
-            move |ctx, input, meta| handler(ctx, input, crate::Invalidator::new(meta)),
-        )
+        self.finish(ProcedureKind::Mutation, true, move |ctx, input, meta| {
+            handler(ctx, input, meta.deps_or_detached())
+        })
     }
 
     fn finish<K, F: Future<Output = Result<O, E>> + Send + 'static>(
         self,
         kind: ProcedureKind,
-        invalidates: bool,
         has_deps: bool,
         handler: impl Fn(C, I, ProcedureMeta) -> F + Send + Sync + 'static,
     ) -> Procedure<BaseCtx, BaseInput, BaseOutput::T, E, K>
@@ -178,7 +151,6 @@ where
     {
         let mut erased = (self.build)(kind, LayerMeta::default(), super::call_handler(handler));
         erased.policy = self.policy;
-        erased.invalidates = invalidates;
         erased.freshness.has_deps = has_deps;
         Procedure {
             erased,
@@ -206,11 +178,8 @@ where
     where
         BaseOutput: ResolverOutput<E, Cardinality = crate::Many>,
     {
-        self.finish(
-            ProcedureKind::Subscription,
-            false,
-            false,
-            move |ctx, input, _| handler(ctx, input).map(|r| r.map(crate::Stream)),
-        )
+        self.finish(ProcedureKind::Subscription, false, move |ctx, input, _| {
+            handler(ctx, input).map(|r| r.map(crate::Stream))
+        })
     }
 }

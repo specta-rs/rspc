@@ -21,7 +21,6 @@ import {
   type AttachChangeFeedOptions,
   type ChangeFeedHandle,
   type ChangeFeedSnapshot,
-  hintPredicate,
   invalidateMatchedQueries,
   namespaceQueryPredicate,
   type QueryOwner,
@@ -1106,7 +1105,6 @@ async function runScopeEffects(
   effects: readonly ScopeEffect[],
   opts?: {
     exclude?: Query | undefined;
-    hintMatch?: ((q: Query) => boolean) | undefined;
     beforeInvalidate?: (matches: (q: Query) => boolean, applied: Set<Query>) => void;
   },
 ): Promise<void> {
@@ -1124,7 +1122,7 @@ async function runScopeEffects(
     } else if (cls === "resync") {
       if (query.getObserversCount() === 0) toDropInactive.push(query);
       else toInvalidate.add(query);
-    } else if (cls === "invalidate" || opts?.hintMatch?.(query)) {
+    } else if (cls === "invalidate") {
       toInvalidate.add(query);
     }
   }
@@ -1248,15 +1246,12 @@ export async function executeMutation(
       }
       throw error;
     }
-    const { data, invalidations, refreshed, change } = attempt.value;
-    if (!invalidations.length && !change) return data;
+    const { data, refreshed, change } = attempt.value;
+    if (!change) return data;
     if (!tracked) writes.generation++;
     try {
-      const effects = change
-        ? collectMutationChangeEffects(store, runtime, baseKey, change, localOrigin)
-        : [];
+      const effects = collectMutationChangeEffects(store, runtime, baseKey, change, localOrigin);
       await runScopeEffects(client, store, runtime, baseKey, effects, {
-        hintMatch: invalidations.length ? hintPredicate(baseKey, ids, invalidations) : undefined,
         beforeInvalidate: (matches, applied) => {
           // A pass that must resync the scope lost events; no inline slot can be trusted fresh.
           if (effects.some((e) => e.kind === "resync-all")) return;

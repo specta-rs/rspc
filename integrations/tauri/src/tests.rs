@@ -4,7 +4,9 @@ use axum::{
     body::{Body, to_bytes},
     http::Request as HttpRequest,
 };
-use rspc::{Fault, Procedure, Router, TestCaller, TestError, middleware::Layer, mutation};
+use rspc::{
+    Fault, Procedure, Router, Tag, TestCaller, TestError, middleware::Layer, mutation, query,
+};
 use serde_json::{Value, json};
 use std::sync::mpsc;
 use tauri::test::mock_app;
@@ -38,6 +40,11 @@ async fn private_stream(
     Ok(futures_util::stream::iter([private_failure(), Ok(8)]))
 }
 
+#[derive(Tag)]
+enum TauriTag {
+    Item,
+}
+
 async fn get(_: ()) -> Result<u32, String> {
     Ok(7)
 }
@@ -48,7 +55,7 @@ async fn write(_: ()) -> Result<(), String> {
 #[test]
 fn same_router_over_axum_tauri_and_test_caller() {
     let (procedures, _) = Router::<()>::new()
-        .query("get", get)
+        .procedure("get", query(get).reads([TauriTag::Item]))
         .query("private", private)
         .procedure(
             "privateMiddleware",
@@ -61,7 +68,7 @@ fn same_router_over_axum_tauri_and_test_caller() {
                 .with(Layer::map(|_, ()| async { Err(Private) })),
         )
         .subscription("privateStream", private_stream)
-        .procedure("write", mutation(write).invalidates_all(get))
+        .procedure("write", mutation(write).writes([TauriTag::Item]))
         .procedure(
             "badInput",
             Procedure::builder::<String>().subscription(|_, _: u32| async {
@@ -159,8 +166,8 @@ fn same_router_over_axum_tauri_and_test_caller() {
     );
     assert_eq!(ipc("write", "query")[0]["envelope"]["code"], "BadInput");
     assert_eq!(
-        ipc("write", "mutation")[0]["envelope"]["invalidations"],
-        json!([{"path":["get"]}])
+        ipc("write", "mutation")[0]["envelope"]["change"],
+        json!({"tags":["TauriTag/Item"]})
     );
     let internal = ipc("boom", "query");
     assert_eq!(
@@ -216,14 +223,8 @@ fn same_router_over_axum_tauri_and_test_caller() {
                 .await,
             Err(TestError::BadInput(_))
         ));
-        let (_, hints) = caller
-            .call_with_invalidations((), mutation(write).at(()), &[])
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(hints).unwrap(),
-            json!([{"path":["get"]}])
-        );
+        let res = caller.mutation_fresh((), write, ()).await.unwrap();
+        assert_eq!(res.change.unwrap().tags, ["TauriTag/Item"]);
         assert!(
             matches!(caller.query_by_key::<_,(),String>((),"deny",&()).await,Err(TestError::Middleware{status:422,error}) if error=="denied")
         );

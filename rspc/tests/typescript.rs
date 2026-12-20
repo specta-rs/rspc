@@ -1050,13 +1050,12 @@ fn single_flight_exports_resolved_paths_in_every_layout() {
         .procedure(
             "excludedWrite",
             Procedure::builder::<String>()
-                .mutation_with_invalidation(|_, _: (), _| async { Ok(()) })
+                .mutation_with_deps(|_, _: (), _| async { Ok(()) })
                 .single_flight(false),
         )
         .procedure(
             "write",
-            Procedure::builder::<String>()
-                .mutation_with_invalidation(|_, _: (), _| async { Ok(()) }),
+            Procedure::builder::<String>().mutation_with_deps(|_, _: (), _| async { Ok(()) }),
         );
     let (procedures, types) = Router::new()
         .single_flight(true)

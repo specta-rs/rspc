@@ -22,14 +22,12 @@ enum Inner {
 #[must_use = "`ProcedureStream` does nothing unless polled"]
 pub struct ProcedureStream {
     inner: Inner,
-    invalidations: Option<crate::Invalidations>,
     freshness: Option<StreamFreshness>,
 }
 
 impl From<ProcedureError> for ProcedureStream {
     fn from(err: ProcedureError) -> Self {
         Self {
-            invalidations: None,
             freshness: None,
             inner: Inner::Value(Some(err)),
         }
@@ -62,17 +60,6 @@ pub struct StreamFreshness {
 }
 
 impl ProcedureStream {
-    /// Attach the optional mutation-local queue to its response stream.
-    pub fn with_invalidations(mut self, changes: Option<crate::Invalidations>) -> Self {
-        self.invalidations = changes;
-        self
-    }
-
-    /// Take the queue before polling and inspect it only after a successful mutation.
-    pub fn take_invalidations(&mut self) -> Option<crate::Invalidations> {
-        self.invalidations.take()
-    }
-
     /// Attach request-scoped freshness metadata to this stream.
     pub fn with_freshness(mut self, freshness: Option<StreamFreshness>) -> Self {
         self.freshness = freshness;
@@ -157,7 +144,6 @@ impl ProcedureStream {
         T: Send + Sync + 'static,
     {
         Self {
-            invalidations: None,
             freshness: None,
             inner: Inner::Dyn(Box::pin(GenericDynReturnValue {
                 inner: s,
@@ -185,7 +171,6 @@ impl ProcedureStream {
         }
 
         Self {
-            invalidations: None,
             freshness: None,
             inner: Inner::Dyn(Box::pin(GenericDynReturnValue {
                 inner: Repr { inner: Some(f) },
@@ -226,7 +211,6 @@ impl ProcedureStream {
         setup: impl Future<Output = Result<ProcedureStream, ProcedureError>> + Send + 'static,
     ) -> Self {
         Self {
-            invalidations: None,
             freshness: None,
             inner: Inner::Setup(Box::pin(setup)),
         }

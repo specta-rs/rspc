@@ -1,6 +1,14 @@
 #![allow(clippy::unwrap_used)]
 
-use rspc::{Invalidator, Router, RouterBuildError, TestCaller, TestError, mutation, query};
+use rspc::{Deps, Router, RouterBuildError, Tag, TestCaller, TestError, mutation, query};
+
+#[derive(Tag)]
+enum RegTag {
+    Echo(u32),
+    List,
+    Find(u32),
+    Number,
+}
 
 #[derive(Clone, Copy)]
 struct Db(u32);
@@ -15,12 +23,13 @@ async fn echo(_: Db, n: u32) -> Result<u32, String> {
     Ok(n)
 }
 
-async fn touch(_: Db, n: u32, h: Invalidator) -> Result<(), String> {
-    h.invalidate(echo, n).map_err(|e| e.to_string())
+async fn touch(_: Db, n: u32, deps: Deps) -> Result<(), String> {
+    deps.write(RegTag::Echo(n));
+    Ok(())
 }
 
 #[test]
-fn invalidation_only_targets_the_query_when_one_function_has_both_roles() {
+fn query_and_mutation_refs_stay_distinct_when_one_function_has_both_roles() {
     let caller = TestCaller::new(
         Router::new()
             .query("read", echo)
@@ -32,11 +41,8 @@ fn invalidation_only_targets_the_query_when_one_function_has_both_roles() {
         let db = Db(0);
         assert_eq!(caller.call(db, query(echo).at(5)).await.unwrap(), 5);
         assert_eq!(caller.mutation(db, echo, 6).await.unwrap(), 6);
-        let (_, hints) = caller
-            .call_with_invalidations(db, mutation(touch).at(4), &[])
-            .await
-            .unwrap();
-        assert_eq!(hints[0].path, ["read"]);
+        let res = caller.mutation_fresh(db, touch, 4).await.unwrap();
+        assert_eq!(res.change.unwrap().tags, ["RegTag/Echo/4"]);
     });
 }
 
@@ -53,21 +59,7 @@ fn a_mutation_alone_cannot_satisfy_a_query_reference() {
             caller.call(Db(0), query(echo).at(5)).await,
             Err(TestError::NotFound(_))
         ));
-        let result = caller
-            .call_with_invalidations(Db(0), mutation(touch).at(4), &[])
-            .await;
-        assert!(
-            matches!(result, Err(TestError::Domain(message)) if message.contains("unregistered query registration::echo"))
-        );
     });
-    let result = Router::new()
-        .mutation("write", echo)
-        .procedure("touch", mutation(touch).invalidates_all(echo))
-        .build();
-    assert!(matches!(
-        result.unwrap_err().as_slice(),
-        [RouterBuildError::UnregisteredInvalidationTarget { .. }]
-    ));
 }
 
 #[test]
@@ -90,8 +82,9 @@ fn context_only_handlers_have_unit_input() {
     async fn clear(_: Db) -> Result<(), String> {
         Ok(())
     }
-    async fn reset(_: Db, h: Invalidator) -> Result<(), String> {
-        h.invalidate_all(list).map_err(|e| e.to_string())
+    async fn reset(_: Db, deps: Deps) -> Result<(), String> {
+        deps.write(RegTag::List);
+        Ok(())
     }
     async fn changes(
         db: Db,
@@ -110,20 +103,21 @@ fn context_only_handlers_have_unit_input() {
         assert_eq!(caller.subscription(db, changes, ()).await.unwrap(), vec![5]);
         assert!(
             caller
-                .call_with_invalidations(db, mutation(clear).at(()), &[])
+                .mutation_fresh(db, clear, ())
                 .await
                 .unwrap()
-                .1
-                .is_empty()
+                .change
+                .is_none()
         );
         assert_eq!(
             caller
-                .call_with_invalidations(db, mutation(reset).at(()), &[])
+                .mutation_fresh(db, reset, ())
                 .await
                 .unwrap()
-                .1[0]
-                .path,
-            ["list"]
+                .change
+                .unwrap()
+                .tags,
+            ["RegTag/List"]
         );
     });
 }
@@ -166,8 +160,9 @@ fn registration_records_the_call_site() {
 fn configured_handlers_keep_their_identity_through_layers_and_nesting() {
     use rspc::middleware::Layer;
 
-    async fn save(_: u32, id: u32, changes: Invalidator) -> Result<(), String> {
-        changes.invalidate(Db::find, id).map_err(|e| e.to_string())
+    async fn save(_: u32, id: u32, deps: Deps) -> Result<(), String> {
+        deps.write(RegTag::Find(id));
+        Ok(())
     }
 
     let positive = Layer::validate(|id: &u32| {
@@ -203,19 +198,13 @@ fn configured_handlers_keep_their_identity_through_layers_and_nesting() {
         assert!(
             matches!(caller.query(4, Db::find, 0).await, Err(TestError::Middleware { error, .. }) if error == "invalid id")
         );
-        let (_, hints) = caller
-            .call_with_invalidations(4, mutation(save).at(3), &[])
-            .await
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(hints).unwrap(),
-            serde_json::json!([{"path":["items","find"],"input":3}])
-        );
+        let res = caller.mutation_fresh(4, save, 3).await.unwrap();
+        assert_eq!(res.change.unwrap().tags, ["RegTag/Find/3"]);
     });
 }
 
 #[test]
-fn generic_instances_and_static_hints_resolve_independently() {
+fn generic_instances_and_static_writes_resolve_independently() {
     async fn first<T>(_: (), n: T) -> Result<T, String> {
         Ok(n)
     }
@@ -224,25 +213,28 @@ fn generic_instances_and_static_hints_resolve_independently() {
     }
     let caller = TestCaller::new(
         Router::new()
-            .query("number", first::<u32>)
+            .procedure("number", query(first::<u32>).reads([RegTag::Number]))
             .query("text", first::<String>)
             .procedure(
                 "save",
                 mutation(save)
-                    .invalidates_all(first::<u32>)
+                    .writes([RegTag::Number])
                     .single_flight(true)
                     .max_concurrent_mutations(Some(2)),
             ),
     )
     .unwrap();
     futures_executor::block_on(async {
-        let (_, hints) = caller
-            .call_with_invalidations((), mutation(save).at(()), &[])
-            .await
-            .unwrap();
-        assert_eq!(hints.len(), 1);
-        assert_eq!(hints[0].path, ["number"]);
-        assert!(hints[0].input.is_none());
+        assert_eq!(caller.query((), first::<u32>, 9).await.unwrap(), 9);
+        assert_eq!(
+            caller
+                .query((), first::<String>, "hi".into())
+                .await
+                .unwrap(),
+            "hi"
+        );
+        let res = caller.mutation_fresh((), save, ()).await.unwrap();
+        assert_eq!(res.change.unwrap().tags, ["RegTag/Number"]);
     });
 }
 
@@ -280,7 +272,7 @@ fn handler_bindings_match_the_builder() {
         .procedure("echo", Procedure::builder::<String>().query(echo))
         .procedure(
             "touch",
-            Procedure::builder::<String>().mutation_with_invalidation(touch),
+            Procedure::builder::<String>().mutation_with_deps(touch),
         )
         .procedure(
             "events",

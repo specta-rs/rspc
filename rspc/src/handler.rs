@@ -1,8 +1,8 @@
 //! A route fixes the kind of an ordinary Rust function. Only mounting the
 //! route needs a Send future. A reference never constructs the future.
 use crate::{
-    Call, Deps, ErasedProcedure, Failure, Invalidator, Procedure, ProcedureExt, ProcedureKind,
-    ProcedureMeta, ProcedureRef, ResolverInput, ResolverOutput, Router, Single, State, Unary,
+    Call, Deps, ErasedProcedure, Failure, Procedure, ProcedureExt, ProcedureKind, ProcedureMeta,
+    ProcedureRef, ResolverInput, ResolverOutput, Router, Single, State, Unary,
     middleware::{CallHandler, IntoMiddleware, LayerMeta},
     procedure::ErasedFreshness,
     reference::{MutationKind, QueryKind, SubscriptionKind},
@@ -52,26 +52,23 @@ pub trait Shape<M> {}
 impl<H: Fn() -> F, F> Shape<()> for H {}
 impl<C, H: Fn(C) -> F, F> Shape<(C,)> for H {}
 impl<C, I, H: Fn(C, I) -> F, F> Shape<(C, I)> for H {}
-impl<C, I, H: Fn(C, I, Invalidator) -> F, F> Shape<(C, I, Invalidator)> for H {}
 impl<C, I, H: Fn(C, I, Deps) -> F, F> Shape<(C, I, Deps)> for H {}
-impl<C, I, H: Fn(C, I, Deps, Invalidator) -> F, F> Shape<(C, I, Deps, Invalidator)> for H {}
 
 #[diagnostic::on_unimplemented(
     message = "expected an async rspc handler",
-    note = "take context first and optional input second; queries/mutations may take Deps and mutations may take a final Invalidator"
+    note = "take context first and optional input second; queries and mutations may take a final Deps"
 )]
 pub trait Handler<K, M>: 'static {
     type Context: Send + 'static;
     type Input: ResolverInput;
     type Result: Reply<K>;
     type Fut: Future<Output = Self::Result>;
-    const HINTS: bool = false;
     const HAS_DEPS: bool = false;
     fn invoke(&self, c: Self::Context, i: Self::Input, meta: ProcedureMeta) -> Self::Fut;
 }
 
 macro_rules! impl_handler {
-    ($(bound = $k_bound:ident;)? marker = ($($marker:ty),+); input = $input:ty; hints = $hints:expr; deps = $deps:expr; | $self_:ident, $c:ident, $i:ident, $meta:ident | $body:expr) => {
+    ($(bound = $k_bound:ident;)? marker = ($($marker:ty),+); input = $input:ty; deps = $deps:expr; | $self_:ident, $c:ident, $i:ident, $meta:ident | $body:expr) => {
         impl<K $(: $k_bound)?, C: Send + 'static, H: Fn($($marker),+) -> F + 'static, F: Future>
             Handler<K, ($($marker),+,)> for H
         where
@@ -81,7 +78,6 @@ macro_rules! impl_handler {
             type Input = $input;
             type Result = F::Output;
             type Fut = F;
-            const HINTS: bool = $hints;
             const HAS_DEPS: bool = $deps;
             fn invoke(&self, $c: C, $i: $input, $meta: ProcedureMeta) -> F {
                 let $self_ = self;
@@ -91,11 +87,11 @@ macro_rules! impl_handler {
     };
 }
 
-impl_handler!(marker = (C); input = (); hints = false; deps = false; |f, c, _i, _m| f(c));
-impl_handler!(bound = Unary; marker = (C, Deps); input = (); hints = false; deps = true; |f, c, _i, m| f(c, m.deps_or_detached()));
+impl_handler!(marker = (C); input = (); deps = false; |f, c, _i, _m| f(c));
+impl_handler!(bound = Unary; marker = (C, Deps); input = (); deps = true; |f, c, _i, m| f(c, m.deps_or_detached()));
 
 macro_rules! impl_handler_with_input {
-    (kind = $k:ty; $(gen_k = $gk:ident $(: $kb:ident)?;)? marker = ($($marker:ty),+); hints = $hints:expr; deps = $deps:expr; | $f:ident, $c:ident, $i:ident, $m:ident | $body:expr) => {
+    (kind = $k:ty; $(gen_k = $gk:ident $(: $kb:ident)?;)? marker = ($($marker:ty),+); deps = $deps:expr; | $f:ident, $c:ident, $i:ident, $m:ident | $body:expr) => {
         impl<$($gk $(: $kb)?,)? C: Send + 'static, I: ResolverInput, H: Fn($($marker),+) -> F + 'static, F: Future>
             Handler<$k, ($($marker),+)> for H
         where
@@ -105,7 +101,6 @@ macro_rules! impl_handler_with_input {
             type Input = I;
             type Result = F::Output;
             type Fut = F;
-            const HINTS: bool = $hints;
             const HAS_DEPS: bool = $deps;
             fn invoke(&self, $c: C, $i: I, $m: ProcedureMeta) -> F {
                 let $f = self;
@@ -115,33 +110,8 @@ macro_rules! impl_handler_with_input {
     };
 }
 
-macro_rules! impl_mutation_unit_handler {
-    (marker = ($($marker:ty),+); hints = $hints:expr; deps = $deps:expr; | $f:ident, $c:ident, $m:ident | $body:expr) => {
-        impl<C: Send + 'static, H: Fn($($marker),+) -> F + 'static, F: Future>
-            Handler<MutationKind, ($($marker),+)> for H
-        where
-            F::Output: Reply<MutationKind>,
-        {
-            type Context = C;
-            type Input = ();
-            type Result = F::Output;
-            type Fut = F;
-            const HINTS: bool = $hints;
-            const HAS_DEPS: bool = $deps;
-            fn invoke(&self, $c: C, _: (), $m: ProcedureMeta) -> F {
-                let $f = self;
-                $body
-            }
-        }
-    };
-}
-
-impl_handler_with_input!(kind = K; gen_k = K; marker = (C, I); hints = false; deps = false; |f, c, i, _m| f(c, i));
-impl_handler_with_input!(kind = K; gen_k = K: Unary; marker = (C, I, Deps); hints = false; deps = true; |f, c, i, m| f(c, i, m.deps_or_detached()));
-impl_mutation_unit_handler!(marker = (C, Invalidator); hints = true; deps = false; |f, c, m| f(c, Invalidator::new(m)));
-impl_handler_with_input!(kind = MutationKind; marker = (C, I, Invalidator); hints = true; deps = false; |f, c, i, m| f(c, i, Invalidator::new(m)));
-impl_mutation_unit_handler!(marker = (C, Deps, Invalidator); hints = true; deps = true; |f, c, m| { let d = m.deps_or_detached(); f(c, d, Invalidator::new(m)) });
-impl_handler_with_input!(kind = MutationKind; marker = (C, I, Deps, Invalidator); hints = true; deps = true; |f, c, i, m| { let d = m.deps_or_detached(); f(c, i, d, Invalidator::new(m)) });
+impl_handler_with_input!(kind = K; gen_k = K; marker = (C, I); deps = false; |f, c, i, _m| f(c, i));
+impl_handler_with_input!(kind = K; gen_k = K: Unary; marker = (C, I, Deps); deps = true; |f, c, i, m| f(c, i, m.deps_or_detached()));
 
 type Output<K, H, M> = <<H as Handler<K, M>>::Result as Reply<K>>::Output;
 type ErrOf<K, H, M> = <<H as Handler<K, M>>::Result as Reply<K>>::Error;
@@ -171,24 +141,19 @@ type Wrap<K, H, M, C> = Box<
 /// let call = query(get).at(42);
 /// ```
 ///
-/// Only mutations can request an invalidator.
+/// Subscriptions cannot take `Deps`.
 /// ```compile_fail
-/// async fn edit(_: (), changes: rspc::Invalidator) -> Result<(), String> { Ok(()) }
-/// let _ = rspc::Router::new().query("edit", edit);
+/// use futures_util::{stream, Stream};
+/// async fn events(_: (), _: rspc::Deps) -> Result<impl Stream<Item = Result<u32, String>>, String> {
+///     Ok(stream::iter([Ok(1)]))
+/// }
+/// let _ = rspc::Router::new().subscription("events", events);
 /// ```
 ///
 /// Subscriptions must return a stream.
 /// ```compile_fail
 /// async fn get(_: ()) -> Result<u32, String> { Ok(1) }
 /// let _ = rspc::Router::new().subscription("get", get);
-/// ```
-///
-/// A typed mutation cannot be used as a query.
-/// ```compile_fail
-/// async fn save(_: (), id: u32) -> Result<(), String> { Ok(()) }
-/// fn check(changes: rspc::Invalidator) {
-///     let _ = changes.invalidate(rspc::mutation(save), 1);
-/// }
 /// ```
 ///
 /// Queries cannot return a stream, even a one-item stream.
@@ -214,7 +179,6 @@ pub struct Route<K, H: Handler<K, M>, M, C = <H as Handler<K, M>>::Context> {
     wrap: Wrap<K, H, M, C>,
     policy: rspc_procedure::ProcedurePolicy,
     freshness: ErasedFreshness,
-    families: Vec<(TypeId, &'static str, Location<'static>)>,
 }
 
 impl<K: 'static, H: Handler<K, M>, M, C: 'static> Route<K, H, M, C> {
@@ -252,7 +216,6 @@ impl<K: 'static, H: Handler<K, M>, M, C: 'static> Route<K, H, M, C> {
             }),
             policy: self.policy,
             freshness: self.freshness,
-            families: self.families,
         }
     }
 
@@ -298,15 +261,6 @@ impl<H: Handler<QueryKind, M>, M, C: 'static> Route<QueryKind, H, M, C> {
 impl<H: Handler<MutationKind, M>, M, C: 'static> Route<MutationKind, H, M, C> {
     crate::procedure::impl_mutation_freshness_methods!(freshness);
 
-    /// Declare a query to invalidate on success. Checked by [Router::compile].
-    #[track_caller]
-    pub fn invalidates_all<Q: ProcedureTarget<QueryKind, N>, N>(mut self, query: Q) -> Self {
-        let target = query.into_ref();
-        self.families
-            .push((target.id, target.name, *Location::caller()));
-        self
-    }
-
     /// Override supervision after a disconnect.
     pub fn supervise_mutations(mut self, enabled: bool) -> Self {
         self.policy.supervise_mutations = Some(enabled);
@@ -340,8 +294,6 @@ where
         erased.policy = route.policy;
         erased.freshness = route.freshness;
         erased.freshness.has_deps |= H::HAS_DEPS;
-        erased.invalidates = H::HINTS || !route.families.is_empty();
-        erased.families = route.families;
         // Captures and coerced fn pointers can share a type across different
         // values. They can still be mounted anonymously and called by path.
         if std::mem::size_of::<H>() == 0 {
@@ -357,7 +309,6 @@ fn route<K, H: Handler<K, M>, M>(handler: H) -> Route<K, H, M> {
         wrap: Box::new(|_, next| next),
         policy: Default::default(),
         freshness: ErasedFreshness::default(),
-        families: Vec::new(),
     }
 }
 
@@ -392,7 +343,7 @@ where
         self.procedure(key, query(handler))
     }
 
-    /// Mount an async mutation with context and optional input. Only mutations may take an invalidator. See [Route].
+    /// Mount an async mutation with context and optional input. See [Route].
     #[track_caller]
     pub fn mutation<H, M>(self, key: impl Into<Cow<'static, str>>, handler: H) -> Self
     where

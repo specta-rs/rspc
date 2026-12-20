@@ -2,7 +2,13 @@
 
 use std::time::Duration;
 
-use rspc::{Invalidator, Router, TestCaller, TestError, middleware::Layer, mutation, query};
+use rspc::{Deps, Router, Tag, TestCaller, TestError, middleware::Layer, mutation, query};
+
+#[derive(Tag)]
+enum MwTag {
+    Item(u32),
+    Named,
+}
 
 struct Request(bool);
 struct User(u32);
@@ -38,8 +44,8 @@ async fn read(ctx: User, id: u32) -> Result<u32, String> {
     Ok(ctx.0 + id)
 }
 
-async fn update(ctx: User, id: u32, changes: Invalidator) -> Result<u32, String> {
-    changes.invalidate(read, id).map_err(|e| e.to_string())?;
+async fn update(ctx: User, id: u32, deps: Deps) -> Result<u32, String> {
+    deps.write(MwTag::Item(id));
     Ok(ctx.0)
 }
 
@@ -96,12 +102,12 @@ fn router_functions_keep_order_policies_and_typed_references() {
                 .unwrap(),
             [6]
         );
-        let (value, hints) = caller
-            .call_with_invalidations(Request(true), mutation(update).at(5), &[])
+        let res = caller
+            .mutation_fresh(Request(true), update, 5)
             .await
             .unwrap();
-        assert_eq!(value, 7);
-        assert_eq!(hints[0].path, ["items", "read"]);
+        assert_eq!(res.data, 7);
+        assert_eq!(res.change.unwrap().tags, ["MwTag/Item/5"]);
         assert_eq!(
             caller.query(Request(true), read_current, ()).await.unwrap(),
             7
@@ -129,17 +135,14 @@ fn same_context_layer_wraps_every_registration_once() {
         .then(counted)
         .register("named", named)
         .query("echo", echo)
-        .procedure("write", mutation(echo).invalidates_all(named));
+        .procedure("write", mutation(echo).writes([MwTag::Named]));
     let caller = TestCaller::new(group).unwrap();
     futures_executor::block_on(async {
         assert_eq!(caller.query(1, named, ()).await.unwrap(), 2);
         assert_eq!(caller.query(1, echo, ()).await.unwrap(), 2);
-        let (value, hints) = caller
-            .call_with_invalidations(1, mutation(echo).at(()), &[])
-            .await
-            .unwrap();
-        assert_eq!(value, 2);
-        assert_eq!(hints[0].path, ["named"]);
+        let res = caller.mutation_fresh(1, echo, ()).await.unwrap();
+        assert_eq!(res.data, 2);
+        assert_eq!(res.change.unwrap().tags, ["MwTag/Named"]);
     });
 }
 

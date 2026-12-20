@@ -62,18 +62,11 @@ pub(crate) struct BoundFreshness {
     pub(crate) unversioned: bool,
 }
 
-pub(crate) type BindHandler<C> = Box<
-    dyn FnOnce(
-        ProcedureMeta,
-        Option<Vec<rspc_procedure::Invalidation>>,
-        Option<BoundFreshness>,
-    ) -> Handler<C>,
->;
+pub(crate) type BindHandler<C> =
+    Box<dyn FnOnce(ProcedureMeta, Option<BoundFreshness>) -> Handler<C>>;
 
 pub struct ErasedProcedure<TCtx> {
     pub(crate) factory: Option<(std::any::TypeId, Location<'static>)>,
-    pub(crate) invalidates: bool,
-    pub(crate) families: Vec<(std::any::TypeId, &'static str, Location<'static>)>,
     pub(crate) setup: Vec<super::SetupHook>,
     pub(crate) location: Location<'static>,
     pub(crate) kind: ProcedureKind,
@@ -100,8 +93,6 @@ impl<C: Send + 'static> ErasedProcedure<C> {
         setup.extend(self.setup);
         ErasedProcedure {
             factory: self.factory,
-            invalidates: self.invalidates,
-            families: self.families,
             setup,
             location: self.location,
             kind: self.kind,
@@ -110,8 +101,8 @@ impl<C: Send + 'static> ErasedProcedure<C> {
             context_headers: self.context_headers,
             middleware_errors: self.middleware_errors,
             signature: self.signature,
-            bind: Box::new(move |meta, changes, freshness| {
-                let handler = (self.bind)(meta, changes, freshness);
+            bind: Box::new(move |meta, freshness| {
+                let handler = (self.bind)(meta, freshness);
                 Arc::new(move |ctx, input, parsed, scope| {
                     handler(ctx.wrap(layer.clone()), input, parsed, scope)
                 })

@@ -10,7 +10,7 @@ use std::{
 
 use futures_executor::block_on;
 use rspc::{
-    Deps, Freshness, Invalidator, Router, Tag, TestCaller,
+    Deps, Freshness, Router, Tag, TestCaller,
     freshness::{ChangeEvent, ChangeLog, ChangeLogError, InMemoryChangeLog, ReplayResult},
     mutation, query,
     testing::QueryFreshResult,
@@ -260,11 +260,6 @@ fn test_caller_verify_invalidation_catches_missed_excess_and_honors_explicit_hin
         s.value.store(v, Ordering::SeqCst);
         Ok(())
     }
-    async fn hinted_write(s: Store, v: u32, inv: Invalidator) -> Result<(), String> {
-        s.value.store(v, Ordering::SeqCst);
-        inv.invalidate_all(read_val).unwrap();
-        Ok(())
-    }
 
     let router = Router::<Store>::new()
         .freshness(Freshness::in_memory())
@@ -273,8 +268,7 @@ fn test_caller_verify_invalidation_catches_missed_excess_and_honors_explicit_hin
         .procedure(
             "taggedWrite",
             mutation(tagged_write).writes([AppTag::Todos(TodoTag::All)]),
-        )
-        .mutation("hintedWrite", hinted_write);
+        );
 
     let caller = TestCaller::new(router).unwrap();
     let store = Store {
@@ -282,7 +276,7 @@ fn test_caller_verify_invalidation_catches_missed_excess_and_honors_explicit_hin
     };
 
     block_on(async {
-        // Missed invalidation: output changed (1 -> 2), no tag or hint emitted.
+        // Missed invalidation: output changed (1 -> 2), no tag emitted.
         let report = caller
             .verify_invalidation(
                 store.clone(),
@@ -315,17 +309,6 @@ fn test_caller_verify_invalidation_catches_missed_excess_and_honors_explicit_hin
             .await
             .unwrap();
         assert!(excess.is_excess() && !excess.is_missed());
-
-        // Covered by explicit `Invalidator` hint: output changed (3 -> 4), hint matched.
-        let hinted = caller
-            .verify_invalidation(
-                store.clone(),
-                query(read_val).at(()),
-                mutation(hinted_write).at(4),
-            )
-            .await
-            .unwrap();
-        assert!(hinted.changed && hinted.invalidated && !hinted.is_missed());
     });
 }
 

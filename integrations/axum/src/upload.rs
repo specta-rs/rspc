@@ -137,7 +137,7 @@ where
                 .ok_or_else(http::unavailable_response)?;
             let ctx = authenticate(parts.headers).await.map_err(rejected)?;
             let mut output = receive(body, boundary, &config, |meta| begin(ctx, meta)).await?;
-            let mut encoder = Encoder::unary(Some(DEFAULT_RESPONSE_LIMIT), None);
+            let mut encoder = Encoder::unary(Some(DEFAULT_RESPONSE_LIMIT));
             let frame = encoder
                 .on_next(Some(Ok(DynOutput::new_serialize(&mut output))))
                 .or_else(|| encoder.on_next(None))

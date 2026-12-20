@@ -11,6 +11,7 @@ import {
   httpTransport,
   isRspcError,
   type ProcedureCodecs,
+  reportCallbackError,
   RspcDomainError,
   RspcError,
   RspcFrameworkError,
@@ -1433,35 +1434,16 @@ describe("ContextHeader & RspcMiddlewareError (CTX-06, CTX-07, ENV-01)", () => {
   });
 });
 
-async function expectMalformedHintIgnored(hint: unknown) {
-  const transport = httpTransport({
-    url: "/rspc",
-    fetch: async () =>
-      jsonResponse({
-        type: "ok",
-        data: 42,
-        invalidations: [hint, { path: ["items"] }],
-      }),
-  });
-  await expect(transport.mutation(["save"], null)).resolves.toEqual({
-    data: 42,
-    invalidations: [{ path: ["items"] }],
-    refreshed: [],
-  });
-}
-
-it("reports malformed hints without rejecting the write", async () => {
+it("reports callback errors without throwing even when error reporting itself throws", () => {
   const report = vi.fn();
   vi.stubGlobal("reportError", report);
   try {
-    await expectMalformedHintIgnored({ path: [] });
+    reportCallbackError(new Error("boom"));
     expect(report).toHaveBeenCalledOnce();
   } finally {
     vi.unstubAllGlobals();
   }
-});
 
-it("keeps a confirmed write when error reporting itself throws", async () => {
   const fail = () => {
     throw new Error("reporting failed");
   };
@@ -1469,7 +1451,7 @@ it("keeps a confirmed write when error reporting itself throws", async () => {
   try {
     for (const reporter of [fail, undefined]) {
       vi.stubGlobal("reportError", reporter);
-      await expectMalformedHintIgnored(null);
+      expect(() => reportCallbackError(new Error("boom"))).not.toThrow();
     }
     expect(log).toHaveBeenCalled();
   } finally {
@@ -1489,8 +1471,8 @@ describe("single-flight mutations", () => {
         return jsonResponse({
           type: "ok",
           data: { id: 1, name: "Ada" },
-          invalidations: [{ path: ["version"] }],
-          refreshed: [{ index, data: "v2" }],
+          change: { tags: ["Version"] },
+          refreshed: [{ index, data: "v2", fresh: { etag: "v2", tags: ["Version"] } }],
         });
       },
     });
@@ -1561,10 +1543,10 @@ describe("single-flight mutations", () => {
         return jsonResponse({
           type: "ok",
           data: { id: 1, name: "Ada" },
-          invalidations: [{ path: ["users", "get"], input: { id: 1 } }, { path: ["version"] }],
+          change: { tags: ["Users/1", "Version"] },
           refreshed: [
-            { index: 1, data: null },
-            { index: 0, data: "v2" },
+            { index: 1, data: null, fresh: { etag: "u1", tags: ["Users/1"] } },
+            { index: 0, data: "v2", fresh: { etag: "v2", tags: ["Version"] } },
           ],
         });
       },
@@ -1581,21 +1563,21 @@ describe("single-flight mutations", () => {
     expect(result.data).toEqual({ id: 1, name: "Ada" });
   });
 
-  it("ignores malformed, duplicate and unhinted results without losing good slots", async () => {
+  it("ignores malformed, duplicate and unmatched results without losing good slots", async () => {
     const client = testClient({
       fetch: async () =>
         jsonResponse({
           type: "ok",
           data: { id: 1, name: "Ada" },
-          invalidations: [{ path: ["version"] }, { path: ["users", "get"], input: { id: 1 } }],
+          change: { tags: ["Version", "Users/1"] },
           refreshed: [
             null,
-            { index: 0, data: "stale" },
+            { index: 0, data: "stale", fresh: { etag: "v1", tags: ["Version"] } },
             { index: 0 },
             { index: "1", data: "invalid" },
-            { index: 1, data: null },
-            { index: 2, data: {} },
-            { index: 3, data: "missing hint" },
+            { index: 1, data: null, fresh: { etag: "u1", tags: ["Users/1"] } },
+            { index: 2, data: {}, fresh: { etag: "u2", tags: ["Users/2"] } },
+            { index: 3, data: "missing tag" },
             { index: 4, data: "out of range" },
           ],
         }),
@@ -1609,7 +1591,7 @@ describe("single-flight mutations", () => {
       ],
     });
     expect(result.refreshed).toStrictEqual([undefined, null, undefined, undefined]);
-    expect(result.invalidations).toHaveLength(2);
+    expect(result.change?.tags).toEqual(["Version", "Users/1"]);
   });
 
   it("rejects a copied descriptor whose path no longer matches its output type", () => {
@@ -1874,7 +1856,6 @@ describe("typed write outcomes", () => {
     const data = { ...input, id: 1 };
     const mutation = vi.fn(async () => ({
       data,
-      invalidations: [],
       refreshed: [],
     }));
     const client = createClient<TestProcedures>({
@@ -1915,17 +1896,17 @@ describe("typed write outcomes", () => {
     });
   });
 
-  it("keeps a confirmed write and hints when optional reads fail or return duplicate slots", async () => {
+  it("keeps a confirmed write and change metadata when optional reads fail or return duplicate slots", async () => {
     const data = { ...input, id: 1 };
-    const invalidations = [{ path: ["version"] }, { path: ["users", "get"] }];
+    const change = { tags: ["Version", "Users"], evict: [] };
     const fetch = vi.fn(async () =>
       jsonResponse({
         type: "ok",
         data,
-        invalidations,
+        change,
         refreshed: [
-          { index: 0, data: "old" },
-          { index: 0, data: "new" },
+          { index: 0, data: "old", fresh: { etag: "v1", tags: ["Version"] } },
+          { index: 0, data: "new", fresh: { etag: "v2", tags: ["Version"] } },
         ],
       }),
     );
@@ -1940,7 +1921,7 @@ describe("typed write outcomes", () => {
     >();
     expect(outcome.result).toStrictEqual({
       data,
-      invalidations,
+      change,
       refreshed: [undefined, undefined],
     });
     expect(fetch).toHaveBeenCalledOnce();
@@ -2012,8 +1993,10 @@ describe("generated operation manifest", () => {
         return jsonResponse({
           type: "ok",
           data: null,
-          invalidations: [{ path }],
-          refreshed: [{ index: 0, data: response }],
+          change: { tags: ["ManifestTag/Tree"] },
+          refreshed: [
+            { index: 0, data: response, fresh: { etag: "tree-1", tags: ["ManifestTag/Tree"] } },
+          ],
         });
       },
     });
@@ -2034,7 +2017,7 @@ describe("generated operation manifest", () => {
     });
     expect(saved.refreshed).toEqual([response]);
     expect(clientRuntime(client).operation?.(["todos", "save"], "mutation")).toMatchObject({
-      invalidatesAll: [path],
+      invalidates: true,
     });
     expect(clientRuntime(client).singleFlight).toEqual({
       queries: [path],
@@ -2266,16 +2249,16 @@ describe("procedure codecs", () => {
   it("keeps ordinary strings and valid slots when another slot fails to decode", async () => {
     const date = "2030-01-01T00:00:00Z";
     const client = make(async (_, init) => {
-      const { input, refresh } = JSON.parse(String(init?.body));
+      const { input } = JSON.parse(String(init?.body));
       expect(input).toBe("42");
       return jsonResponse({
         type: "ok",
         data: date,
-        invalidations: refresh,
+        change: { tags: ["Item"] },
         refreshed: [
-          { index: 0, data: "-1" },
-          { index: 1, data: "42" },
-          { index: 2, data: "42" },
+          { index: 0, data: "-1", fresh: { etag: "e0", tags: ["Item"] } },
+          { index: 1, data: "42", fresh: { etag: "e1", tags: ["Item"] } },
+          { index: 2, data: "42", fresh: { etag: "e2", tags: ["Item"] } },
         ],
       });
     });

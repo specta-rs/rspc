@@ -39,6 +39,14 @@ On the [Rust server](examples/invalidation/src/main.rs), the `Todo` struct defin
 the response. Nesting the routes under `"todos"` gives you `client.todos`.
 
 ```rust
+#[derive(rspc::Tag)]
+enum TodoTag {
+    #[tag(all)]
+    All,
+    Id(u32),
+    Bucket(bool),
+}
+
 #[derive(Clone, serde::Serialize, specta::Type)]
 struct Todo {
     id: u32,
@@ -46,9 +54,10 @@ struct Todo {
 }
 
 let todos = Router::new()
-    .query("get", get)
-    .query("list", list)
-    .procedure("complete", rspc::mutation(complete).invalidates_all(list));
+    .single_flight(true)
+    .query("get", get_todo)
+    .procedure("count", rspc::query(count).reads([TodoTag::All]))
+    .mutation("complete", complete);
 
 let router = Router::new().nest("todos", todos);
 ```
@@ -157,72 +166,85 @@ it uses the full URL printed by the server. It adds TanStack Query for caching.
 </details>
 
 <details>
-<summary><strong>How does the UI know what to refresh?</strong></summary>
+<summary><strong>How does the UI stay fresh?</strong></summary>
 
-Completing a todo changes its detail view and moves it between two lists.
-Even an empty completed list is now out of date. The router declares
-`.invalidates_all(list)` for every successful completion. The handler
-takes a final `changes: rspc::Invalidator` argument to identify the
-specific todo that changed.
+Queries and mutations declare data dependencies with typed `#[derive(rspc::Tag)]`
+enums — either statically on the route (`.reads(...)`, `.writes(...)`,
+`.evicts(...)`) or dynamically in a handler via a trailing `deps: rspc::Deps`
+argument. Tag matching is hierarchical, so `TodoTag::All` (`#[tag(all)]`)
+matches any `TodoTag::Id(id)` or `TodoTag::Bucket(done)`.
 
 ```rust
-changes.invalidate(get, id).map_err(|e| e.to_string())?;
+async fn get_todo(ctx: Ctx, id: u32, deps: rspc::Deps) -> Result<Todo, String> {
+    deps.read(TodoTag::Id(id));
+    // ...
+}
+
+async fn complete(ctx: Ctx, id: u32, deps: rspc::Deps) -> Result<Todo, String> {
+    // ... update todo ...
+    deps.write_all([TodoTag::Id(id), TodoTag::Bucket(false), TodoTag::Bucket(true)]);
+    Ok(todo)
+}
 ```
 
-| Target                        | What happens in the [todo example](examples/invalidation)               |
-| ----------------------------- | ----------------------------------------------------------------------- |
-| `changes.invalidate(get, id)` | The response includes the active detail for todo 1. Todo 2 stays fresh. |
-| `.invalidates_all(list)`      | Both inactive lists become stale. Each refreshes on its next read.      |
+| Declaration                          | What happens in the [todo example](examples/invalidation)                                               |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------- |
+| `deps.write(TodoTag::Id(id))`        | Active detail for todo `id` updates inline in 1 RTT; other todos stay fresh.                            |
+| `deps.write(TodoTag::Bucket(false))` | Paginated open list refreshes inline (preserving unchanged pages by ETag); total count skips re-render. |
+| `.evicts([AppTag::Notice])`          | Evicts cached entries immediately on mounted and inactive observers without inline refresh.             |
 
-The [TanStack Query adapter](packages/tanstack-query/README.md#mutation-invalidation)
-applies these hints automatically. To include active queries in the same
-HTTP response, enable `.single_flight(true)` on the Rust router and opt in
-on the adapter. The generated `rpc` metadata alone leaves this off.
+Tags work statelessly out of the box with zero extra server infrastructure. Add
+`Router::freshness(Freshness::with_changelog(changelog).scope(...))` and mount
+`rspc_axum::ChangeFeed` at `/_changes` to layer live cross-client SSE sync,
+ETag validation (`unchanged: true`), and transactional revision watermarks on
+top without changing your handlers.
+
+Opt into automatic freshness reconciliation (and optional single-flight reads)
+on the [TanStack Query adapter](packages/tanstack-query/README.md#mutation-invalidation):
 
 ```ts
-import { freshness } from "@rspc/tanstack-query/freshness";
+import { createClient, httpTransport } from "@rspc/client";
+import { changeFeed } from "@rspc/client/sse";
+import { createTanstackQueryUtils } from "@rspc/tanstack-query";
+import { attachChangeFeed, freshness } from "@rspc/tanstack-query/freshness";
 
 import { rpc, type Procedures } from "./bindings";
 
-const client = createClient<Procedures>({ transport: httpTransport({ url: "/rspc" }), ...rpc });
+const client = createClient<Procedures>({
+  ...rpc,
+  transport: httpTransport({ url: "/rspc", changeFeed: changeFeed() }),
+});
 const api = createTanstackQueryUtils(client, {
   freshness: freshness({ singleFlight: { maxReads: 6 } }),
 });
+
+// Optional: stream live cross-client updates from `/_changes` into your QueryClient.
+const feed = attachChangeFeed(queryClient, api);
 ```
 
-Use `freshness({ singleFlight: true })` to accept server defaults. In Axum, configure
-`Endpoint::single_flight` with `rspc_axum::SingleFlight`. Clients can send
-fewer inputs with `maxCandidates`, request fewer matching reads with
-`maxReads` or shorten the read deadline with `timeoutMs`. Remaining matches
-still refetch. See the [limits and examples](packages/tanstack-query/README.md#single-flight-mutations).
+Use `freshness({ singleFlight: true })` to accept server defaults, or
+`freshness()` for tag-driven invalidation without inline reads. In Axum,
+configure `Endpoint::single_flight` with `rspc_axum::SingleFlight`. Remaining
+matches that do not fit the inline budget still refetch automatically. See
+[single-flight mutations](docs/single-flight-mutations.md) and
+[advanced cache patterns](docs/advanced-cache-patterns.md) (including
+create → navigate and optimistic UI with `pending()`).
 
-A plain client opts in per call through `.execute()` with `refresh`. The usual
-`.mutate()` returns the declared output alone.
+A plain client can opt in per call through `.execute()` with `refresh`. The
+usual `.mutate()` returns the declared output alone.
 
 ```ts
-const { data, invalidations, refreshed } = await client.todos.complete.execute(1, {
-  refresh: [client.todos.get.at(1), client.todos.list.at(false)],
+const { data, change, refreshed } = await client.todos.complete.execute(1, {
+  refresh: [client.todos.get.at(1)],
   maxReads: 1,
 });
-// refreshed[0] is Todo | undefined. Missing results fall back to the hints.
+// refreshed[0] is Todo | undefined. Missing results fall back to `change`.
 ```
 
-Enable this only where the write commits before returning and each query
-authorizes its own read. Axum extracts a cloneable context once per request
-and gives each read a [fresh clone](docs/execution-0.5.md#authentication).
-[Protocol v3](PROTOCOL.md) keeps the HTTP v2 wire format, including wrapped
-POST inputs. Upgrade the Tauri plugin and `@rspc/tauri` together for v3.
-
-Rust checks the type of `id` against the input of `get`. The router checks
-static targets at build time. For conditional hints, `changes.invalidate`
-and `changes.invalidate_all` return a `Result` because a target might be
-unregistered. An exact hint also requires a serializable input. The example
-handles these errors before changing the todo.
-
-Only successful mutations send hints. An exact hint includes the serialized
-input in the response. Keep secrets out of it. Prefer whole-query invalidation
-for paginated data or when the input's serialized form can differ from what
-the client sent.
+Enable single-flight only where the write commits before returning and each
+query authorizes its own read. Axum extracts a cloneable context once per
+request and gives each read a [fresh clone](docs/execution-0.5.md#authentication).
+Only committed mutations emit `change` metadata.
 
 </details>
 
@@ -282,17 +304,18 @@ Use `err.kind` and the original typed `err.error` for application logic.
 
 ## Explore
 
-| I want to…                                             | Start here                                                                                     |
-| ------------------------------------------------------ | ---------------------------------------------------------------------------------------------- |
-| Build a UI with React, Vue, Solid or Svelte            | [TanStack Query](packages/tanstack-query/README.md)                                            |
-| Stream updates over Server-Sent Events                 | [Subscriptions](packages/tanstack-query/README.md#streamed-subscriptions-streamedqueryoptions) |
-| Resume an SSE subscription from the last applied event | [Cursor recovery example](examples/cursor-recovery)                                            |
-| Render on the server                                   | [Next.js App Router](examples/nextjs)                                                          |
-| Fetch posts and authors in one request                 | [Dependent reads](examples/dependent-reads)                                                    |
-| Authenticate requests                                  | [Clerk](examples/auth-clerk) or [WorkOS](examples/auth-workos)                                 |
-| Protect a subrouter or validate inputs                 | [Middleware and migration](rspc/middleware.md)                                                 |
-| Test procedures without a server                       | [TestCaller examples](rspc/tests/references.rs)                                                |
-| Understand HTTP, SSE and Tauri IPC                     | [Protocol](PROTOCOL.md)                                                                        |
+| I want to…                                               | Start here                                                                                                      |
+| -------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| Build a UI with React, Vue, Solid or Svelte              | [TanStack Query](packages/tanstack-query/README.md)                                                             |
+| Tune single-flight, create → navigate, and optimistic UI | [Single-flight](docs/single-flight-mutations.md) and [Advanced cache patterns](docs/advanced-cache-patterns.md) |
+| Stream updates over Server-Sent Events                   | [Subscriptions](packages/tanstack-query/README.md#streamed-subscriptions-streamedqueryoptions)                  |
+| Resume an SSE subscription from the last applied event   | [Cursor recovery example](examples/cursor-recovery)                                                             |
+| Render on the server                                     | [Next.js App Router](examples/nextjs)                                                                           |
+| Fetch posts and authors in one request                   | [Dependent reads](examples/dependent-reads)                                                                     |
+| Authenticate requests                                    | [Clerk](examples/auth-clerk) or [WorkOS](examples/auth-workos)                                                  |
+| Protect a subrouter or validate inputs                   | [Middleware and migration](rspc/middleware.md)                                                                  |
+| Test procedures without a server                         | [TestCaller examples](rspc/tests/references.rs)                                                                 |
+| Understand HTTP, SSE and Tauri IPC                       | [Protocol](PROTOCOL.md)                                                                                         |
 
 <details>
 <summary><strong>Where does the code live?</strong></summary>

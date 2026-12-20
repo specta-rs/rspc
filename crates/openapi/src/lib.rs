@@ -190,13 +190,26 @@ fn failure(codes: &[&str]) -> Value {
 fn responses(info: &ProcedureInfo, schemas: &mut SchemaConverter<'_>) -> Value {
     let mut ok = envelope("ok", "data", schemas.schema(&info.output));
     if info.kind == ProcedureKind::Mutation {
-        ok["properties"]["invalidations"] = json!({"type": "array", "items": {
-            "type": "object", "required": ["path"],
-            "properties": {"path": {"type": "array", "items": {"type": "string"}}, "input": {}}
-        }});
+        ok["properties"]["change"] = json!({
+            "type": "object",
+            "required": ["tags", "evict"],
+            "properties": {
+                "scope": {"type": "string"},
+                "from": {"type": "string"},
+                "rev": {"type": "string"},
+                "tags": {"type": "array", "items": {"type": "string"}},
+                "evict": {"type": "array", "items": {"type": "string"}}
+            }
+        });
         ok["properties"]["refreshed"] = json!({"type": "array", "items": {
-            "type": "object", "required": ["index", "data"],
-            "properties": {"index": {"type": "integer", "minimum": 0}, "data": {}}
+            "type": "object", "required": ["index"],
+            "properties": {
+                "index": {"type": "integer", "minimum": 0},
+                "data": {},
+                "unchanged": {"type": "boolean"},
+                "fresh": {"type": "object"},
+                "pages": {"type": "array"}
+            }
         }});
     }
     let domain = schemas.schema(&info.error);

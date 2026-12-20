@@ -21,7 +21,7 @@ pub use request::{
     BodyReader, Candidate, CandidateAction, HeadDecision, HeaderMapLookup, MAX_REFRESH_CANDIDATES,
     Post, RSPC_ETAG_HEADER, allowed_methods, classify_candidate, evaluate_head,
     extract_validator_etag, lookup_procedure, lookup_procedure_with_key, matching_candidates,
-    matching_candidates_with_freshness, normalize_prefix, parse_query_param, procedure_path,
+    normalize_prefix, parse_query_param, procedure_path,
 };
 pub use response::{
     DEFAULT_REFRESH_OUTPUT_LIMIT, InfinitePageRefresh, JSON_CACHE_CONTROL, JSON_CONTENT_TYPE,

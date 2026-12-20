@@ -9,7 +9,6 @@ import type {
   ChangeEvent,
   HeadersRecord,
   InfiniteRefreshPage,
-  Invalidation,
   MutationResult,
   QueryFreshness,
   QueryResult,
@@ -72,7 +71,6 @@ export type Success = {
   type: "ok";
   data?: unknown;
   unchanged?: boolean | undefined;
-  invalidations?: unknown;
   refreshed?: unknown;
   fresh?: unknown;
   change?: unknown;
@@ -129,7 +127,6 @@ export function decodeEnvelope(
         type: "ok",
         ...(hasData ? { data: record.data } : {}),
         ...(unchanged ? { unchanged: true } : {}),
-        invalidations: record.invalidations,
         refreshed: record.refreshed,
         fresh: record.fresh,
         change: record.change,
@@ -177,16 +174,6 @@ export function decodeEnvelope(
         status,
       });
   }
-}
-
-function isInvalidation(hint: unknown): hint is Invalidation {
-  if (!hint || typeof hint !== "object" || !("path" in hint)) return false;
-  const { path } = hint;
-  return (
-    Array.isArray(path) &&
-    path.length > 0 &&
-    path.every((segment) => typeof segment === "string" && segment.length > 0)
-  );
 }
 
 // Compare parsed JSON without depending on object member order.
@@ -291,11 +278,10 @@ type OfferDecision = "evict" | "refresh" | "ignore";
 
 function classifyOffer(
   offer: Offer,
-  invalidations: readonly Invalidation[],
   change: ChangeEvent | undefined,
   slotFresh: QueryFreshness | undefined,
 ): OfferDecision {
-  // Eviction ALWAYS dominates both explicit invalidation hints and freshness write tags.
+  // Eviction ALWAYS dominates freshness write tags.
   if (change !== undefined && change.evict.length > 0) {
     if (
       (offer.tags !== undefined && tagsHit(offer.tags, change.evict)) ||
@@ -303,14 +289,6 @@ function classifyOffer(
     ) {
       return "evict";
     }
-  }
-  const matchedByHint = invalidations.some(
-    (h) =>
-      equalJson(h.path, offer.path) &&
-      (!Object.hasOwn(h, "input") || equalJson(h.input, offer.input)),
-  );
-  if (matchedByHint) {
-    return "refresh";
   }
   if (change !== undefined && change.tags.length > 0) {
     if (
@@ -324,11 +302,6 @@ function classifyOffer(
 }
 
 export function mutationResult(envelope: Success, offers?: Offer[]): MutationResult {
-  const hints = envelope.invalidations;
-  const invalidations = Array.isArray(hints) ? hints.filter(isInvalidation) : [];
-  if (hints !== undefined && (!Array.isArray(hints) || invalidations.length !== hints.length)) {
-    reportCallbackError(new RspcTransportError("invalid rspc invalidation hints"));
-  }
   const change = parseChangeEvent(envelope.change);
   const refreshed: RefreshedEntry[] = [];
   if (offers?.length && Array.isArray(envelope.refreshed)) {
@@ -356,7 +329,7 @@ export function mutationResult(envelope: Success, offers?: Offer[]): MutationRes
     for (const [index, parsed] of results) {
       const offer = offers[index];
       if (!offer || parsed === "invalid") continue;
-      if (classifyOffer(offer, invalidations, change, parsed.fresh) !== "refresh") continue;
+      if (classifyOffer(offer, change, parsed.fresh) !== "refresh") continue;
       for (const slot of offer.slots) {
         refreshed.push({ index: slot, ...parsed });
       }
@@ -364,7 +337,6 @@ export function mutationResult(envelope: Success, offers?: Offer[]): MutationRes
   }
   return {
     data: envelope.data,
-    invalidations,
     refreshed,
     ...(change ? { change } : {}),
   };

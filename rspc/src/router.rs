@@ -16,7 +16,7 @@ use rspc_procedure::{
 };
 
 use crate::{
-    Invalidation, ProcedureKind, ProcedureMeta, State, Types,
+    ProcedureKind, ProcedureMeta, State, Types,
     freshness::Freshness,
     handler::Shape,
     middleware::RouterLayer,
@@ -421,7 +421,6 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
                 let target = crate::reference::Target {
                     location,
                     key: full_key.clone(),
-                    path: key.iter().map(ToString::to_string).collect(),
                 };
                 if let Some(previous) = targets.insert(id, target) {
                     self.errors.push(RouterBuildError::DuplicateFactory {
@@ -440,19 +439,6 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
                 });
             } else {
                 seen_flat.insert(full_key, proc.location);
-            }
-        }
-
-        for (path, procedure) in &self.procedures {
-            for &(id, target, location) in &procedure.families {
-                if !targets.contains_key(&id) {
-                    self.errors
-                        .push(RouterBuildError::UnregisteredInvalidationTarget {
-                            path: path.clone(),
-                            target,
-                            location,
-                        });
-                }
             }
         }
 
@@ -485,7 +471,7 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
             let freshness_enabled = p.kind != ProcedureKind::Subscription
                 && (freshness_runtime.is_some() || p.freshness.is_configured());
             router_freshness_enabled |= freshness_enabled;
-            let effective_invalidates = p.invalidates || p.freshness.has_writes();
+            let effective_invalidates = p.freshness.has_writes();
             let mut policy = p.policy;
             if !(p.kind == ProcedureKind::Query
                 || (p.kind == ProcedureKind::Mutation
@@ -545,11 +531,6 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
             let ty = ProcedureType {
                 single_flight: policy.single_flight == Some(true),
                 invalidates: effective_invalidates,
-                invalidates_all: p
-                    .families
-                    .iter()
-                    .map(|(id, _, _)| targets[id].path.clone())
-                    .collect(),
                 freshness_reads: wire_reads.clone(),
                 paginated,
                 cursor: resolved_cursor,
@@ -603,15 +584,6 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
                 policy,
                 setup: p.setup,
                 context_headers: p.context_headers,
-                invalidations: p.invalidates.then(|| {
-                    p.families
-                        .into_iter()
-                        .map(|(id, _, _)| Invalidation {
-                            path: targets[&id].path.clone(),
-                            input: None,
-                        })
-                        .collect()
-                }),
                 bound_freshness,
                 proc_freshness,
                 bind: p.bind,
@@ -656,7 +628,6 @@ struct PlannedProcedure<TCtx> {
     policy: ProcedurePolicy,
     setup: Vec<SetupHook>,
     context_headers: Vec<RegisteredContextHeader>,
-    invalidations: Option<Vec<Invalidation>>,
     bound_freshness: Option<BoundFreshness>,
     proc_freshness: ProcedureFreshness<TCtx>,
     bind: BindHandler<TCtx>,
@@ -718,7 +689,7 @@ impl<TCtx> RouterPlan<TCtx> {
             .into_iter()
             .map(|p| {
                 let meta = ProcedureMeta::new(p.key.clone(), p.kind, state.clone());
-                let handler = (p.bind)(meta, p.invalidations, p.bound_freshness);
+                let handler = (p.bind)(meta, p.bound_freshness);
                 let procedure = rspc_procedure::Procedure::new_with_context_and_scope(
                     p.kind,
                     p.context_headers,
@@ -883,12 +854,6 @@ pub enum RouterBuildError {
         registered: Location<'static>,
         location: Location<'static>,
     },
-    /// A mutation declares a query that was never registered in this router.
-    UnregisteredInvalidationTarget {
-        path: Vec<Cow<'static, str>>,
-        target: &'static str,
-        location: Location<'static>,
-    },
     /// A named procedure must have exactly one path in a built router.
     DuplicateFactory {
         path: Vec<Cow<'static, str>>,
@@ -938,7 +903,6 @@ impl RouterBuildError {
     fn with_prefix(mut self, prefix: Cow<'static, str>) -> Self {
         let path = match &mut self {
             Self::LateLayer { path, .. }
-            | Self::UnregisteredInvalidationTarget { path, .. }
             | Self::DuplicateFactory { path, .. }
             | Self::DuplicateProcedureKey { path, .. }
             | Self::InvalidProcedureKey { path, .. }
@@ -962,15 +926,6 @@ impl fmt::Debug for RouterBuildError {
             } => write!(
                 f,
                 "Router::then at {location} would skip '{}' (registered at {registered}). Call .then(...) before registering procedures or wrap the group with .with(...).",
-                path.join(".")
-            ),
-            Self::UnregisteredInvalidationTarget {
-                path,
-                target,
-                location,
-            } => write!(
-                f,
-                "Mutation '{}' invalidates unregistered query {target} at {location}. Use Router::query for a handler or Router::register for a factory.",
                 path.join(".")
             ),
             Self::DuplicateFactory {

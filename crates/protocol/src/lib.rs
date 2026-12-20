@@ -1,12 +1,11 @@
 //! rspc protocol v3. Drivers supply input, time, cancellation and I/O.
 //! An encoder consumes one procedure at a time. Only the envelope crosses
-//! the wire. Drivers keep private diagnostics and a local copy of confirmed hints.
+//! the wire. Drivers keep private diagnostics and confirmed freshness metadata.
 #![forbid(unsafe_code)]
 
 use rspc_procedure::{
-    ConcurrencyLimit, ConcurrencyLimiter, ConcurrencyPermit, DynOutput, Invalidation,
-    Invalidations, ProcedureError, ProcedureKind, ProcedurePolicy, ProcedureStream,
-    StreamFreshness,
+    ConcurrencyLimit, ConcurrencyLimiter, ConcurrencyPermit, DynOutput, ProcedureError,
+    ProcedureKind, ProcedurePolicy, ProcedureStream, StreamFreshness,
     freshness::{
         ChangeEvent, ChangeLog, CollectedDeps, DEFAULT_CHANGE_BYTE_BUDGET, DEFAULT_MAX_TAGS, Deps,
         FreshnessRuntime, QueryFreshness, Revision, WILDCARD_TAG, collapse_change_to_budget,
@@ -66,8 +65,6 @@ pub struct Frame {
     pub outcome: Outcome,
     /// A complete tagged JSON envelope, without transport framing.
     pub json: String,
-    /// Local copies for optional post-write work. Empty on every failure.
-    pub invalidations: Vec<Invalidation>,
     /// Freshness metadata emitted for a confirmed query success.
     pub fresh: Option<QueryFreshness>,
     /// Change metadata emitted for a confirmed mutation success.
@@ -102,7 +99,6 @@ impl Frame {
         Self {
             outcome,
             json: json.into(),
-            invalidations: Vec::new(),
             fresh: None,
             change: None,
             unchanged: false,
@@ -265,7 +261,6 @@ impl Frame {
 
     fn success(
         out: DynOutput<'_>,
-        invalidations: Vec<Invalidation>,
         freshness_ctx: Option<UnaryFreshness>,
         limit: Option<usize>,
     ) -> Self {
@@ -276,15 +271,10 @@ impl Frame {
             let envelope = OkEnvelope {
                 kind: "ok",
                 data,
-                invalidations: &invalidations,
                 fresh: None,
                 change: None,
             };
-            let mut frame = Self::encode(Outcome::Ok, "procedure output", &envelope, limit);
-            if frame.outcome == Outcome::Ok {
-                frame.invalidations = invalidations;
-            }
-            return frame;
+            return Self::encode(Outcome::Ok, "procedure output", &envelope, limit);
         };
 
         let max_tags = fctx
@@ -342,7 +332,6 @@ impl Frame {
                 let envelope = OkEnvelope {
                     kind: "ok",
                     data: raw_data,
-                    invalidations: &invalidations,
                     fresh: Some(&fresh),
                     change: None,
                 };
@@ -362,14 +351,10 @@ impl Frame {
                 let envelope = OkEnvelope {
                     kind: "ok",
                     data: raw_data,
-                    invalidations: &invalidations,
                     fresh: None,
                     change: None,
                 };
                 let mut frame = Self::encode(Outcome::Ok, "procedure output", &envelope, limit);
-                if frame.outcome == Outcome::Ok {
-                    frame.invalidations = invalidations;
-                }
                 attach_mutation_freshness(&mut frame, collected, fctx.stream.runtime, scope);
                 frame
             }
@@ -380,7 +365,6 @@ impl Frame {
                 let envelope = OkEnvelope {
                     kind: "ok",
                     data: raw_data,
-                    invalidations: &[],
                     fresh: None,
                     change: None,
                 };
@@ -556,23 +540,22 @@ pub struct Encoder {
 
 #[derive(Debug)]
 enum State {
-    Unary(Option<Invalidations>, Option<Box<UnaryFreshness>>),
+    Unary(Option<Box<UnaryFreshness>>),
     Confirm(Box<Frame>),
     Streaming,
     Finished,
 }
 
 impl Encoder {
-    pub fn unary(limit: Option<usize>, hints: Option<Invalidations>) -> Self {
+    pub fn unary(limit: Option<usize>) -> Self {
         Self {
-            state: State::Unary(hints, None),
+            state: State::Unary(None),
             limit,
         }
     }
 
     pub fn unary_with_freshness(
         limit: Option<usize>,
-        hints: Option<Invalidations>,
         kind: ProcedureKind,
         freshness: Option<StreamFreshness>,
         expected_etag: Option<String>,
@@ -585,7 +568,7 @@ impl Encoder {
             })
         });
         Self {
-            state: State::Unary(hints, fctx),
+            state: State::Unary(fctx),
             limit,
         }
     }
@@ -625,7 +608,7 @@ impl Encoder {
                 }
                 frame
             }
-            (State::Unary(_, freshness), None) => {
+            (State::Unary(freshness), None) => {
                 let mut frame = Frame::internal("query or mutation yielded zero items");
                 if let Some(ev) = freshness.and_then(|f| f.stream.deps.committed_change()) {
                     frame.attach_change(ev, None);
@@ -636,7 +619,7 @@ impl Encoder {
             (State::Streaming, Some(Err(e @ ProcedureError::Deserialize(_)))) => {
                 Frame::internal(format_procedure_error(&e))
             }
-            (State::Unary(_, freshness), Some(Err(err))) => {
+            (State::Unary(freshness), Some(Err(err))) => {
                 let mut frame = Frame::error(err, self.limit);
                 if let Some(ev) = freshness.and_then(|f| f.stream.deps.committed_change()) {
                     frame.attach_change(ev, None);
@@ -644,13 +627,8 @@ impl Encoder {
                 frame
             }
             (_, Some(Err(err))) => Frame::error(err, self.limit),
-            (State::Unary(hints, freshness), Some(Ok(out))) => {
-                let frame = Frame::success(
-                    out,
-                    hints.map(|h| h.take()).unwrap_or_default(),
-                    freshness.map(|f| *f),
-                    self.limit,
-                );
+            (State::Unary(freshness), Some(Ok(out))) => {
+                let frame = Frame::success(out, freshness.map(|f| *f), self.limit);
                 if frame.outcome == Outcome::Ok {
                     self.state = State::Confirm(Box::new(frame));
                     return None;
@@ -658,7 +636,7 @@ impl Encoder {
                 frame
             }
             (State::Streaming, Some(Ok(out))) => {
-                let frame = Frame::success(out, Vec::new(), None, self.limit);
+                let frame = Frame::success(out, None, self.limit);
                 if frame.outcome == Outcome::Ok {
                     self.state = State::Streaming;
                 }
@@ -693,15 +671,9 @@ impl Call {
             .flatten();
         let encoder = match kind {
             ProcedureKind::Subscription => Encoder::subscription(limit),
-            ProcedureKind::Mutation => Encoder::unary_with_freshness(
-                limit,
-                stream.take_invalidations(),
-                kind,
-                freshness,
-                None,
-            ),
+            ProcedureKind::Mutation => Encoder::unary_with_freshness(limit, kind, freshness, None),
             ProcedureKind::Query => {
-                Encoder::unary_with_freshness(limit, None, kind, freshness, expected_etag)
+                Encoder::unary_with_freshness(limit, kind, freshness, expected_etag)
             }
         };
         Self {
@@ -848,8 +820,6 @@ struct OkEnvelope<'a, T: Serialize> {
     #[serde(rename = "type")]
     kind: &'static str,
     data: T,
-    #[serde(skip_serializing_if = "<[Invalidation]>::is_empty")]
-    invalidations: &'a [Invalidation],
     #[serde(skip_serializing_if = "Option::is_none")]
     fresh: Option<&'a QueryFreshness>,
     #[serde(skip_serializing_if = "Option::is_none")]

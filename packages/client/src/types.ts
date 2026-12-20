@@ -123,12 +123,6 @@ export interface RefreshedEntry<T = unknown> {
   readonly pages?: readonly InfiniteRefreshPage<T>[] | undefined;
 }
 
-/** An absent input selects every input. An explicit null selects only the unit input. */
-export interface Invalidation {
-  readonly path: readonly string[];
-  readonly input?: unknown;
-}
-
 export interface RefreshRequest {
   readonly path: readonly string[];
   readonly input: unknown;
@@ -155,7 +149,6 @@ export interface MutationCallOptions extends CallOptions, SingleFlightOptions {
 
 export interface MutationResult<T = unknown> {
   readonly data: T;
-  readonly invalidations: readonly Invalidation[];
   readonly refreshed: readonly RefreshedEntry[];
   readonly change?: ChangeEvent | undefined;
 }

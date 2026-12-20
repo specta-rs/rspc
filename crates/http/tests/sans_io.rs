@@ -985,15 +985,25 @@ fn ctx_03_04_05_and_middleware_error_sans_io() {
 }
 
 #[test]
-fn mutation_hints_include_explicit_null_and_obey_the_final_envelope_limit() {
+fn mutation_change_survives_data_envelope_limit() {
+    use rspc_procedure::{ProcedureKind, StreamFreshness, freshness::Deps};
+
     let collect = |limit| {
-        let queue = rspc_procedure::Invalidations::default();
-        let mut collector =
-            UnaryCollector::with_response_limit(limit).with_invalidations(Some(queue.clone()));
-        queue.push(rspc_procedure::Invalidation {
-            path: vec!["me".into(), "profile".into()],
-            input: Some(Value::Null),
-        });
+        let deps = Deps::new();
+        rspc_procedure::freshness::__private::push_static_write(&deps, "Me/Profile".into());
+        let fresh = StreamFreshness {
+            deps,
+            runtime: None,
+            scope: None,
+            rev: None,
+            unversioned: false,
+            max_age: None,
+        };
+        let mut collector = UnaryCollector::with_response_limit(limit).with_freshness(
+            ProcedureKind::Mutation,
+            Some(fresh),
+            None,
+        );
         let mut data = "updated";
         let result = collector.on_next(Some(Ok(DynOutput::new_serialize(&mut data))));
         let result = if matches!(result, UnaryStep::PollEnd) {
@@ -1009,20 +1019,25 @@ fn mutation_hints_include_explicit_null_and_obey_the_final_envelope_limit() {
     let response = collect(None);
     assert_eq!(
         parse_json(&response),
-        json!({"type":"ok","data":"updated","invalidations":[{"path":["me","profile"],"input":null}]})
+        json!({"type":"ok","data":"updated","change":{"tags":["Me/Profile"]}})
     );
-    let size = response.body().len();
-    assert_eq!(collect(Some(size)).status(), StatusCode::OK);
-    let exceeded = collect(Some(size - 1));
+    // LIM-02 bounds the procedure data envelope; bounded `change` metadata is exempt so
+    // committed writes stay visible to clients even when data hits the response limit.
+    let base_len = br#"{"type":"ok","data":"updated"}"#.len();
+    assert_eq!(collect(Some(base_len)).status(), StatusCode::OK);
+    let exceeded = collect(Some(base_len - 1));
     assert_eq!(exceeded.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(parse_json(&exceeded).get("invalidations").is_none());
+    assert_eq!(
+        parse_json(&exceeded)["change"],
+        json!({"tags":["Me/Profile"]})
+    );
 }
 
 #[test]
 fn sfm_04_reserves_base_bytes_and_counts_only_complete_entries() {
     use rspc_http::{DEFAULT_REFRESH_OUTPUT_LIMIT, RefreshBudget};
 
-    let base = br#"{"type":"ok","data":1,"invalidations":[{"path":["q"]}]}"#;
+    let base = br#"{"type":"ok","data":1,"change":{"tags":["T/Q"]}}"#;
     let read = Response::new(br#"{"type":"ok","data":null}"#.to_vec());
     let mut response = Response::new(base.to_vec());
     let mut budget = RefreshBudget::new(base.len(), None, DEFAULT_REFRESH_OUTPUT_LIMIT);
@@ -1055,9 +1070,16 @@ fn sfm_04_reserves_base_bytes_and_counts_only_complete_entries() {
 }
 
 #[test]
-fn sfm_02_matching_preserves_exact_input_shapes() {
-    use rspc_procedure::{Invalidation, ProcedurePolicy};
+fn sfm_02_matching_deduplicates_exact_input_shapes() {
+    use rspc_procedure::{ProcedurePolicy, freshness::ChangeEvent};
     let mut procedures = sample_procedures();
+    procedures.insert(
+        "list".into(),
+        Procedure::new(ProcedureKind::Query, |_, _| noop_stream()).with_policy(ProcedurePolicy {
+            single_flight: Some(true),
+            ..Default::default()
+        }),
+    );
     procedures.insert(
         "write".into(),
         Procedure::new(ProcedureKind::Mutation, |_, _| noop_stream()).with_policy(
@@ -1079,82 +1101,59 @@ fn sfm_02_matching_preserves_exact_input_shapes() {
     };
     body.push(
         br#"{"input":null,"refresh":[
-        {"path":["list"],"input":{"limit":null,"done":false}},
-        {"path":["list"],"input":{"done":false}},
-        {"path":["list"],"input":{"done":false,"limit":null}}
+        {"path":["list"],"input":{"limit":null,"done":false},"tags":["T/List"]},
+        {"path":["list"],"input":{"done":false},"tags":["T/List"]},
+        {"path":["list"],"input":{"done":false,"limit":null},"tags":["T/List"]}
     ]}"#,
     )
     .unwrap();
     let post = body.finish().unwrap();
-    let matches = |input| {
-        rspc_http::matching_candidates(
-            &post.candidates,
-            &[Invalidation {
-                path: vec!["list".into()],
-                input,
-            }],
-        )
-        .map(|c| c.index)
-        .collect::<Vec<_>>()
+    let change = ChangeEvent {
+        scope: None,
+        from: None,
+        rev: None,
+        tags: vec!["T/List".into()],
+        evict: vec![],
     };
-    assert_eq!(matches(Some(json!({"done":false,"limit":null}))), [0]);
-    assert_eq!(matches(None), [0, 1]);
+    let matched: Vec<_> =
+        rspc_http::matching_candidates(&post.candidates, Some(&change), &procedures)
+            .map(|c| c.index)
+            .collect();
+    assert_eq!(matched, [0, 1]);
 }
 
 #[test]
-fn freshness_unary_collector_order_and_exact_sfm_tag_classification() {
+fn freshness_unary_collector_headers_and_exact_sfm_tag_classification() {
     use rspc_http::{CandidateAction, classify_candidate};
     use rspc_procedure::{
-        Invalidations, ProcedureKind, ProcedurePolicy, StreamFreshness,
+        ProcedureKind, ProcedurePolicy, StreamFreshness,
         freshness::{ChangeEvent, Deps, QueryFreshness},
     };
 
-    // UnaryCollector: `with_freshness` and `with_invalidations` produce identical envelopes & headers
-    // regardless of call order, and ETag + Cache-Control headers are preserved!
-    let make_collector = |fresh_first: bool| {
-        let queue = Invalidations::default();
-        queue.push(rspc_procedure::Invalidation {
-            path: vec!["todos".into(), "list".into()],
-            input: None,
-        });
-        let fresh = StreamFreshness {
-            deps: Deps::default(),
-            runtime: None,
-            scope: Some("tenant:acme".into()),
-            rev: Some("ep1:4".into()),
-            unversioned: false,
-            max_age: Some(std::time::Duration::from_secs(15)),
-        };
-        let mut c = UnaryCollector::new();
-        c = if fresh_first {
-            c.with_freshness(ProcedureKind::Query, Some(fresh), None)
-                .with_invalidations(Some(queue))
-        } else {
-            c.with_invalidations(Some(queue)).with_freshness(
-                ProcedureKind::Query,
-                Some(fresh),
-                None,
-            )
-        };
-        let mut data = json!({ "ok": true });
-        assert!(matches!(
-            c.on_next(Some(Ok(DynOutput::new_serialize(&mut data)))),
-            UnaryStep::PollEnd
-        ));
-        let UnaryStep::Respond {
-            response, fresh, ..
-        } = c.on_next(None)
-        else {
-            panic!("expected Respond");
-        };
-        (response, fresh)
+    let fresh = StreamFreshness {
+        deps: Deps::default(),
+        runtime: None,
+        scope: Some("tenant:acme".into()),
+        rev: Some("ep1:4".into()),
+        unversioned: false,
+        max_age: Some(std::time::Duration::from_secs(15)),
+    };
+    let mut c = UnaryCollector::new().with_freshness(ProcedureKind::Query, Some(fresh), None);
+    let mut data = json!({ "ok": true });
+    assert!(matches!(
+        c.on_next(Some(Ok(DynOutput::new_serialize(&mut data)))),
+        UnaryStep::PollEnd
+    ));
+    let UnaryStep::Respond {
+        response: resp_a,
+        fresh: fresh_a,
+        ..
+    } = c.on_next(None)
+    else {
+        panic!("expected Respond");
     };
 
-    let (resp_a, fresh_a) = make_collector(true);
-    let (resp_b, fresh_b) = make_collector(false);
-    assert_eq!(resp_a.body(), resp_b.body());
     let fresh_meta: QueryFreshness = *fresh_a.expect("fresh metadata should be returned");
-    assert_eq!(fresh_meta, *fresh_b.expect("fresh metadata should match"));
     assert_eq!(
         resp_a.headers()[header::ETAG].to_str().unwrap(),
         format!("\"{}\"", fresh_meta.etag)
@@ -1201,11 +1200,11 @@ fn freshness_unary_collector_order_and_exact_sfm_tag_classification() {
         evict: vec![],
     };
     assert_eq!(
-        classify_candidate(untagged, &[], Some(&change), &procedures),
+        classify_candidate(untagged, Some(&change), &procedures),
         CandidateAction::Ignore
     );
     assert_eq!(
-        classify_candidate(other_tagged, &[], Some(&change), &procedures),
+        classify_candidate(other_tagged, Some(&change), &procedures),
         CandidateAction::Ignore
     );
     // Wildcard `"*"` mutation tag matches tagged candidates.
@@ -1214,7 +1213,7 @@ fn freshness_unary_collector_order_and_exact_sfm_tag_classification() {
         ..change.clone()
     };
     assert_eq!(
-        classify_candidate(other_tagged, &[], Some(&wildcard_change), &procedures),
+        classify_candidate(other_tagged, Some(&wildcard_change), &procedures),
         CandidateAction::Refresh
     );
 }
