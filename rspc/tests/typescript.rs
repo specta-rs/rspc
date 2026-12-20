@@ -1030,6 +1030,204 @@ fn bigint_export_behaviors_and_system_time_and_date_wrappers() {
     );
 }
 
+/// Stands in for `rust_decimal::Decimal` serialized as a JSON number: always finite.
+struct Decimal(i64);
+
+impl Serialize for Decimal {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_f64(self.0 as f64 / 100.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Decimal {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        f64::deserialize(deserializer).map(|value| Self((value * 100.0).round() as i64))
+    }
+}
+
+#[derive(Deserialize, Serialize, Type)]
+struct FloatPayload {
+    ratio: f32,
+    price: f64,
+    #[specta(type = f64)]
+    total: Decimal,
+    maybe: Option<f64>,
+    samples: Vec<f32>,
+    point: (f64, f64),
+    by_name: std::collections::HashMap<String, f64>,
+}
+
+fn float_types() -> Types {
+    Router::<()>::new()
+        .procedure(
+            "payload",
+            Procedure::builder::<AppError>()
+                .mutation(|_, input: FloatPayload| async move { Ok(input) }),
+        )
+        .procedure(
+            "scale",
+            Procedure::builder::<AppError>().query(|_, input: f64| async move { Ok(input as f32) }),
+        )
+        .procedure(
+            "series",
+            Procedure::builder::<AppError>()
+                .query(|_, input: Vec<f64>| async move { Ok(input.first().copied()) }),
+        )
+        .build()
+        .expect("router should build")
+        .1
+}
+
+#[test]
+fn floats_export_as_nullable_numbers_by_default() {
+    let ts = Typescript::default()
+        .export(&float_types())
+        .expect("floats should export");
+
+    for field in [
+        "ratio: number | null,",
+        "price: number | null,",
+        "total: number | null,",
+        "maybe: number | null,",
+        "samples: (number | null)[],",
+        "point: [number | null, number | null],",
+        "by_name: { [key in string]: number | null },",
+    ] {
+        assert!(ts.contains(field), "missing `{field}` in:\n{ts}");
+    }
+    assert!(
+        ts.contains(
+            r#"scale: { kind: "query", input: number | null, output: number | null, error: AppError }"#
+        ),
+        "{ts}"
+    );
+    assert!(
+        ts.contains(
+            r#"series: { kind: "query", input: (number | null)[], output: number | null, error: AppError }"#
+        ),
+        "{ts}"
+    );
+}
+
+#[test]
+fn lossless_floats_export_as_numbers_in_types_and_signatures() {
+    let types = float_types();
+    let default = Typescript::default()
+        .export(&types)
+        .expect("floats should export");
+    let ts = Typescript::default()
+        .enable_lossless_floats()
+        .export(&types)
+        .expect("lossless floats should export");
+
+    for field in [
+        "ratio: number,",
+        "price: number,",
+        "total: number,",
+        // `Option<f64>` is nullable on the wire regardless of the float policy.
+        "maybe: number | null,",
+        "samples: number[],",
+        "point: [number, number],",
+        "by_name: { [key in string]: number },",
+    ] {
+        assert!(ts.contains(field), "missing `{field}` in:\n{ts}");
+    }
+    assert!(
+        ts.contains(r#"scale: { kind: "query", input: number, output: number, error: AppError }"#),
+        "{ts}"
+    );
+    assert!(
+        ts.contains(
+            r#"series: { kind: "query", input: number[], output: number | null, error: AppError }"#
+        ),
+        "{ts}"
+    );
+    // `maybe` in each direction of `FloatPayload` and the `Option<f64>` output of `series`.
+    assert_eq!(
+        ts.matches("number | null").count(),
+        3,
+        "only the `Option<f64>` positions stay nullable:\n{ts}"
+    );
+
+    // Only the generated types change: the wire contract is the same.
+    let contract_hash = |ts: &str| {
+        ts.lines()
+            .find(|line| line.starts_with("export const contractHash"))
+            .map(str::to_owned)
+            .expect("bindings should export a contract hash")
+    };
+    assert_eq!(contract_hash(&ts), contract_hash(&default));
+
+    // The policy composes with the wide-integer policy and with a caller-supplied format.
+    let (_, wide) = Router::<()>::new()
+        .procedure(
+            "wide",
+            Procedure::builder::<AppError>().query(|_, input: (u64, f64)| async move { Ok(input) }),
+        )
+        .build()
+        .expect("router should build");
+    let both = Typescript::default()
+        .bigint(rspc::BigIntExportBehavior::String)
+        .enable_lossless_floats()
+        .export(&wide)
+        .expect("both number policies should apply");
+    assert!(
+        both.contains("input: [string, number], output: [string, number]"),
+        "{both}"
+    );
+    let custom_format = Typescript::default()
+        .enable_lossless_floats()
+        .export_with_format(&types, specta_serde::Format)
+        .expect("a caller-supplied format should export");
+    assert!(custom_format.contains("price: number,"), "{custom_format}");
+    assert!(
+        custom_format.contains("input: number, output: number"),
+        "{custom_format}"
+    );
+}
+
+#[test]
+fn lossless_floats_apply_to_source_map_and_manifest_exports() {
+    let types = float_types();
+    let exporter = Typescript::default().enable_lossless_floats();
+
+    let dir = std::env::temp_dir().join(format!("rspc_ts_floats_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("bindings.ts");
+    exporter
+        .clone()
+        .enable_source_maps()
+        .export_to(&path, &types)
+        .expect("source map export should succeed");
+    let bindings = std::fs::read_to_string(&path).expect("bindings should exist");
+    let d_ts = std::fs::read_to_string(dir.join("bindings_t.d.ts")).expect("d.ts should exist");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(bindings.contains("price: number,"), "{bindings}");
+    assert!(
+        d_ts.contains("input: number, output: number"),
+        "procedure signatures should use the float policy:\n{d_ts}"
+    );
+
+    let manifest = types.operation_manifest().expect("manifest should build");
+    let with_manifest = exporter
+        .export_manifest(&manifest)
+        .expect("manifest export should succeed");
+    assert!(with_manifest.contains("price: number,"), "{with_manifest}");
+    assert!(
+        with_manifest.contains("input: number, output: number"),
+        "{with_manifest}"
+    );
+}
+
+#[test]
+fn non_finite_floats_are_null_on_the_wire_and_rejected_as_input() {
+    // Why the default is `number | null`, and what `enable_lossless_floats` asks you to rule out.
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(serde_json::to_string(&value).unwrap(), "null");
+    }
+    assert!(serde_json::from_str::<f64>("null").is_err());
+}
+
 #[test]
 fn single_flight_exports_resolved_paths_in_every_layout() {
     let child = Router::<()>::new()
