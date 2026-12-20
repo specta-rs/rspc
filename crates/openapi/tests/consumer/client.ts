@@ -5,17 +5,22 @@ import type { paths } from "./schema.js";
 type Post = paths["/api/rpc/users.get"]["post"];
 // @ts-expect-error The tenant header is required.
 const missingHeader: Post["parameters"] = {};
-// @ts-expect-error Request nodes use the deserialize name at every depth.
 const wrongInput: Post["requestBody"]["content"]["application/json"] = {
+  // @ts-expect-error Request nodes use the deserialize name at every depth.
   input: { request: "root", children: [{ result: "child" }] },
 };
-export const typeChecks = [missingHeader, wrongInput];
+type Write = paths["/api/rpc/write%20%3F"]["post"];
+type Change = NonNullable<Write["responses"][200]["content"]["application/json"]["change"]>;
+const receipts: Change[] = [{ tags: ["users"] }, { evict: ["users"] }];
+// @ts-expect-error A receipt always has at least one set of tags.
+const emptyReceipt: Change = {};
+export const typeChecks = [missingHeader, wrongInput, receipts, emptyReceipt];
 
 export async function test(baseUrl: string) {
   const client = createClient<paths>({ baseUrl });
-  const post = (tenant: string, request: string) =>
+  const post = (tenant: string, request: string, etag?: string) =>
     client.POST("/api/rpc/users.get", {
-      params: { header: { "x-tenant-id": tenant } },
+      params: { header: { "x-tenant-id": tenant, "x-rspc-etag": etag } },
       body: { input: { request, children: [{ request: "child" }] } },
     });
 
@@ -26,11 +31,28 @@ export async function test(baseUrl: string) {
       query: { input: JSON.stringify({ request: "a+b c" }) },
     },
   });
-  if (read.data?.data.result !== "a+b c") throw new Error("invalid GET decoding");
+  if (!read.data || !("data" in read.data) || read.data.data.result !== "a+b c") {
+    throw new Error("invalid GET decoding");
+  }
 
   const ok = await post("ok", "root");
-  if (ok.data?.type !== "ok" || ok.data.data.children[0].result !== "child") {
+  if (
+    ok.data?.type !== "ok" ||
+    !("data" in ok.data) ||
+    ok.data.data.children[0].result !== "child" ||
+    !ok.data.fresh
+  ) {
     throw new Error("recursive response did not match");
+  }
+  const cached = await post("ok", "root", ok.data.fresh.etag);
+  if (
+    !cached.data ||
+    !("unchanged" in cached.data) ||
+    cached.data.unchanged !== true ||
+    cached.data.fresh.etag !== ok.data.fresh.etag ||
+    "data" in cached.data
+  ) {
+    throw new Error("expected an unchanged query response");
   }
   const domain = await post("ok", "missing");
   if (

@@ -33,6 +33,8 @@ pub struct ProcedureInfo {
     pub middleware_errors: Vec<DataType>,
     /// Whether this query or invalidating mutation is eligible for inline refresh.
     pub single_flight: bool,
+    /// Whether this procedure can emit freshness metadata or a change receipt.
+    pub freshness_enabled: bool,
     /// Whether this mutation declares freshness writes/evictions (or takes [`crate::Deps`]).
     pub invalidates: bool,
     /// Static freshness read tags declared on this query.
@@ -82,6 +84,7 @@ impl Types {
                 path: path.iter().map(|s| (*s).to_owned()).collect(),
                 key: Cow::Owned(path.join(".")),
                 single_flight: ty.single_flight,
+                freshness_enabled: ty.freshness_enabled,
                 invalidates: ty.invalidates,
                 freshness_reads: ty.freshness_reads.clone(),
                 paginated: ty.paginated,

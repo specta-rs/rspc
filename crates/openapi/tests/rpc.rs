@@ -6,13 +6,16 @@ use axum::{
     body::{Body, to_bytes},
     http::Request,
 };
-use rspc::{ContextHeader, ContextHeaderError, ProcedureError, ResolverError, Router};
+use rspc::{ContextHeader, ContextHeaderError, Freshness, ProcedureError, ResolverError, Router};
 use rspc_axum::Endpoint;
 use rspc_openapi::export;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use specta::Type;
 use tower::ServiceExt;
+
+#[path = "rpc/freshness.rs"]
+mod freshness;
 
 #[derive(Type, Serialize, Deserialize)]
 struct Node {
@@ -89,6 +92,7 @@ const PATH: &str = "/api/rpc/users.get";
 
 fn fixture() -> (axum::Router, Value) {
     let (procedures, types) = Router::new()
+        .freshness(Freshness::stateless())
         .nest("users", Router::new().then(check).query("get", get))
         .mutation("write ?", |_: ()| async { Ok::<_, Infallible>(()) })
         .build()
@@ -105,11 +109,63 @@ fn validator(doc: &Value, schema: &Value) -> jsonschema::Validator {
     .unwrap()
 }
 
-async fn call(app: &axum::Router, request: Request<Body>, status: u16) -> Value {
+fn parameter<'a>(operation: &'a Value, name: &str) -> &'a Value {
+    operation["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == name)
+        .unwrap()
+}
+
+fn request_validator(doc: &Value, post: &Value) -> jsonschema::Validator {
+    validator(
+        doc,
+        &post["requestBody"]["content"]["application/json"]["schema"],
+    )
+}
+
+fn response_validator(doc: &Value, operation: &Value, status: u16) -> jsonschema::Validator {
+    let responses = &operation["responses"];
+    let response = responses
+        .get(status.to_string())
+        .unwrap_or(&responses[format!("{}XX", status / 100)]);
+    validator(doc, &response["content"]["application/json"]["schema"])
+}
+
+async fn call(app: &axum::Router, doc: &Value, request: Request<Body>, status: u16) -> Value {
+    let path = &doc["paths"][request.uri().path()];
+    let operation = &path[request.method().as_str().to_ascii_lowercase()];
+    if request.method() == "GET" {
+        let param = parameter(operation, "input");
+        let raw = rspc_http::parse_query_param(request.uri().query(), "input");
+        if raw.is_none() {
+            assert_eq!(param["required"], false);
+        }
+        let input = serde_json::from_str(raw.as_deref().unwrap_or("null")).unwrap();
+        validator(doc, &param["content"]["application/json"]["schema"])
+            .validate(&input)
+            .unwrap();
+    }
     let res = app.clone().oneshot(request).await.unwrap();
     assert_eq!(res.status(), status);
     assert_eq!(res.headers()["content-type"], "application/json");
-    serde_json::from_slice(&to_bytes(res.into_body(), 8192).await.unwrap()).unwrap()
+    let (parts, body) = res.into_parts();
+    let reply: Value = serde_json::from_slice(&to_bytes(body, 8192).await.unwrap()).unwrap();
+    response_validator(doc, operation, status)
+        .validate(&reply)
+        .unwrap();
+    if let Some(etag) = reply["fresh"]["etag"].as_str() {
+        let header = parts.headers["etag"].to_str().unwrap();
+        assert_eq!(header, format!("\"{etag}\""));
+        validator(
+            doc,
+            &operation["responses"]["200"]["headers"]["ETag"]["schema"],
+        )
+        .validate(&json!(header))
+        .unwrap();
+    }
+    reply
 }
 
 #[tokio::test]
@@ -119,10 +175,7 @@ async fn post_envelopes_validate_against_the_effective_status_schema() {
     let post = &doc["paths"][PATH]["post"];
     assert_eq!(post["parameters"][0]["name"], Tenant::HEADER);
     assert_eq!(post["parameters"][0]["required"], true);
-    let request = validator(
-        &doc,
-        &post["requestBody"]["content"]["application/json"]["schema"],
-    );
+    let request = request_validator(&doc, post);
     let valid = json!({"input": {"request":"root","children":[{"request":"child"}]}});
     let bare = valid["input"].clone();
     assert!(request.is_valid(&valid));
@@ -150,20 +203,16 @@ async fn post_envelopes_validate_against_the_effective_status_schema() {
         if !tenant.is_empty() {
             req = req.header(Tenant::HEADER, tenant);
         }
+        assert_eq!(request.is_valid(body), code != "BadInput");
         let value = call(
             &app,
+            &doc,
             req.body(Body::from(body.to_string())).unwrap(),
             status,
         )
         .await;
         assert_eq!(value["type"], tag);
-        let responses = &post["responses"];
-        let key = status.to_string();
-        let response = responses
-            .get(&key)
-            .unwrap_or(&responses[format!("{}XX", status / 100)]);
-        let schema = validator(&doc, &response["content"]["application/json"]["schema"]);
-        schema.validate(&value).unwrap();
+        let schema = response_validator(&doc, post, status);
         assert!(!schema.is_valid(&json!({"type":tag})));
         if tag == "ok" {
             assert_eq!(value["data"]["children"][0]["result"], "child");
@@ -182,9 +231,9 @@ async fn query_json_and_encoded_mutation_path_match_the_mount() {
     let (app, doc) = fixture();
     let path = &doc["paths"][PATH];
     assert_ne!(path["get"]["operationId"], path["post"]["operationId"]);
-    let param = &path["get"]["parameters"][1];
+    let param = parameter(&path["get"], "input");
     assert_eq!(param["in"], "query");
-    assert_eq!(param["name"], "input");
+    assert_eq!(param["required"], true);
     assert_eq!(
         param["content"]["application/json"]["schema"],
         path["post"]["requestBody"]["content"]["application/json"]["schema"]["properties"]["input"]
@@ -193,16 +242,13 @@ async fn query_json_and_encoded_mutation_path_match_the_mount() {
         .header(Tenant::HEADER, "ok")
         .body(Body::empty())
         .unwrap();
-    assert_eq!(call(&app, get, 200).await["data"]["result"], "a+b c");
+    assert_eq!(call(&app, &doc, get, 200).await["data"]["result"], "a+b c");
 
     let write = "/api/rpc/write%20%3F";
     let mutation = &doc["paths"][write];
     assert!(mutation.get("get").is_none());
     assert!(mutation["post"]["responses"].get("422").is_none());
-    let schema = validator(
-        &doc,
-        &mutation["post"]["requestBody"]["content"]["application/json"]["schema"],
-    );
+    let schema = request_validator(&doc, &mutation["post"]);
     assert!(schema.is_valid(&json!({"input":null})));
     assert!(!schema.is_valid(&json!({"input":null, "maxReads":1})));
     let post = Request::post(write)
@@ -210,7 +256,7 @@ async fn query_json_and_encoded_mutation_path_match_the_mount() {
         .body(Body::from(r#"{"input":null}"#))
         .unwrap();
     assert_eq!(
-        call(&app, post, 200).await,
+        call(&app, &doc, post, 200).await,
         json!({"type":"ok","data":null})
     );
 }
@@ -242,24 +288,56 @@ async fn optional_authorization_and_literal_percent_keys() {
         "Authorization"
     );
     let app = Endpoint::new(procedures, |()| ()).mount("/");
+    request_validator(&doc, post)
+        .validate(&json!({"input": null}))
+        .unwrap();
     let req = Request::post("/100%25")
         .header("content-type", "application/json")
         .body(Body::from(r#"{"input":null}"#))
         .unwrap();
-    assert_eq!(call(&app, req, 200).await["data"], false);
+    assert_eq!(call(&app, &doc, req, 200).await["data"], false);
 }
 
 #[test]
-fn rejects_unsupported_routes_and_shapes() {
+fn omits_subscriptions() {
     let (_, types) = Router::new()
         .subscription("events", |_: ()| async {
             Ok::<_, String>(futures_util::stream::empty::<Result<(), String>>())
         })
         .build()
         .unwrap();
-    let err = export(&types, "/", "Test", "1").unwrap_err().to_string();
-    assert!(err.contains("events") && err.contains("SSE"), "{err}");
+    let doc = export(&types, "/", "Test", "1").unwrap();
+    assert_eq!(doc["paths"], json!({}));
+}
 
+#[tokio::test]
+async fn conditional_results_only_apply_to_queries_with_freshness() {
+    let (procedures, types) = Router::new()
+        .query("plain", |_: (), n: Option<u32>| async move {
+            Ok::<_, String>(n)
+        })
+        .query("tracked", |_: (), _: rspc::Deps| async {
+            Ok::<_, String>(())
+        })
+        .build()
+        .unwrap();
+    let doc = export(&types, "/", "Test", "1").unwrap();
+    let app = Endpoint::new(procedures, |()| ()).mount("/");
+    let plain = &doc["paths"]["/plain"]["get"];
+    assert_eq!(parameter(plain, "input")["required"], false);
+    let req = Request::get("/plain").body(Body::empty()).unwrap();
+    let reply = call(&app, &doc, req, 200).await;
+    assert_eq!(reply, json!({"type": "ok", "data": null}));
+    let schema = response_validator(&doc, plain, 200);
+    let cached = json!({"type": "ok", "unchanged": true, "fresh": {"etag": "cached"}});
+    assert!(!schema.is_valid(&cached));
+    response_validator(&doc, &doc["paths"]["/tracked"]["get"], 200)
+        .validate(&cached)
+        .unwrap();
+}
+
+#[test]
+fn rejects_unsupported_routes_and_shapes() {
     let (_, types) = Router::new()
         .query("map", |_: (), _: BTreeMap<u32, String>| async {
             Ok::<_, String>(())
