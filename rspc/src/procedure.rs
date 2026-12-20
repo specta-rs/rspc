@@ -52,6 +52,7 @@ pub(crate) type SetupHook = Box<dyn FnOnce(&mut State, ProcedureMeta)>;
 #[derive(Clone)]
 pub(crate) struct ProcedureType {
     pub(crate) single_flight: bool,
+    pub(crate) freshness_enabled: bool,
     pub(crate) invalidates: bool,
     pub(crate) freshness_reads: Vec<String>,
     pub(crate) paginated: bool,

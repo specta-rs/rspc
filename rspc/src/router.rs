@@ -530,6 +530,7 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
 
             let ty = ProcedureType {
                 single_flight: policy.single_flight == Some(true),
+                freshness_enabled,
                 invalidates: effective_invalidates,
                 freshness_reads: wire_reads.clone(),
                 paginated,

@@ -5,7 +5,9 @@ use std::fmt;
 
 use rspc::{ProcedureInfo, ProcedureKind, Types};
 use rspc_http::{
-    JSON_CONTENT_TYPE, allowed_methods, http::Method, normalize_prefix, procedure_path,
+    JSON_CONTENT_TYPE, MAX_REFRESH_CANDIDATES, RSPC_ETAG_HEADER, SSE_CACHE_CONTROL,
+    SSE_CONTENT_TYPE, SSE_PRIVATE_CACHE_CONTROL, SSE_X_ACCEL_BUFFERING, allowed_methods,
+    http::Method, normalize_prefix, procedure_path,
 };
 use rspc_json_schema::SchemaConverter;
 use serde_json::{Value, json};
@@ -22,10 +24,12 @@ impl fmt::Display for ExportError {
 
 impl std::error::Error for ExportError {}
 
-/// Describe the RPC routes mounted at `prefix` using the [`Types`] returned by
+/// Describe the RPC routes mounted at `prefix` in OpenAPI 3.2.0 using the [`Types`] returned by
 /// [`rspc::Router::build`]. This does no I/O and registers no routes.
 ///
-/// Returns an error for subscriptions, unsupported schemas and non-literal prefixes.
+/// Subscriptions use `text/event-stream` with an `itemSchema` for each event and
+/// a `contentSchema` for the JSON in its `data` string. Setup errors return JSON.
+/// Returns an error for unsupported schemas and non-literal prefixes.
 /// Inputs follow Serde deserialization. All results and errors follow serialization.
 pub fn export(
     types: &Types,
@@ -34,36 +38,26 @@ pub fn export(
     version: &str,
 ) -> Result<Value, ExportError> {
     let prefix = normalize_prefix(prefix);
-    if !prefix.is_empty()
-        && prefix[1..].split('/').any(|part| {
-            matches!(part, "" | "." | "..")
-                || !part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
-        })
-    {
-        return Err(ExportError(format!(
-            "unsupported HTTP mount prefix {prefix:?}"
-        )));
+    for part in prefix.split('/').skip(1) {
+        if matches!(part, "." | "..") || !valid_name(part, b"-._~") {
+            return Err(ExportError(format!(
+                "unsupported HTTP mount prefix {prefix:?}"
+            )));
+        }
     }
     let wire = types
         .serde_wire_types()
         .map_err(|e| ExportError(format!("Serde wire types: {e}")))?;
     let mut schemas = SchemaConverter::new(wire.specta_types(), true, "#/components/schemas/");
     let mut doc = json!({
-        "openapi": "3.1.0", "info": {"title": title, "version": version},
+        "openapi": "3.2.0", "info": {"title": title, "version": version},
         "paths": {}, "components": {}
     });
 
     for info in wire.procedures() {
-        if info.kind == ProcedureKind::Subscription {
-            return Err(ExportError(format!(
-                "{}: SSE subscriptions are unsupported",
-                info.key
-            )));
-        }
         let input = schemas.schema(&info.input);
-        let responses = responses(&info, &mut schemas);
+        let conditional = info.kind == ProcedureKind::Query && info.freshness_enabled;
+        let responses = responses(&info, &mut schemas, conditional);
         if let Some(reason) = schemas.unsupported() {
             return Err(ExportError(format!(
                 "{}: unsupported schema: {reason}",
@@ -89,6 +83,13 @@ pub fn export(
                 }));
             }
         }
+        if conditional {
+            headers.push(json!({
+                "in": "header", "name": RSPC_ETAG_HEADER, "required": false,
+                "description": "Send the cached fresh.etag to allow an unchanged response.",
+                "schema": {"type": "string"}
+            }));
+        }
 
         let path = procedure_path(&prefix, &info.key);
         // Some generators parse operation IDs as URI fragments. Escape the encoded
@@ -107,12 +108,12 @@ pub fn export(
             match *method {
                 Method::POST => {
                     let body = post_body(&input, info.kind);
-                    operation["requestBody"] = json!({"required": true, "content": content(body)});
+                    operation["requestBody"] = json!({"required": true, "content": content(&body)});
                 }
                 Method::GET => params.push(json!({
-                    "in": "query", "name": "input", "required": true,
-                    "description": "One URL-encoded JSON value. Use null for unit.",
-                    "content": content(input.clone())
+                    "in": "query", "name": "input", "required": !accepts_null(&input),
+                    "description": "One URL-encoded JSON value. Missing or empty input defaults to null.",
+                    "content": content(&input)
                 })),
                 _ => {
                     return Err(ExportError(format!(
@@ -127,39 +128,60 @@ pub fn export(
     }
 
     let defs = schemas.into_defs();
-    for name in defs.keys() {
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
-        {
-            return Err(ExportError(format!(
-                "invalid OpenAPI component name {name:?}"
-            )));
-        }
+    if let Some(name) = defs.keys().find(|name| !valid_name(name, b"-._")) {
+        return Err(ExportError(format!(
+            "invalid OpenAPI component name {name:?}"
+        )));
     }
     doc["components"]["schemas"] = json!(defs);
     Ok(doc)
 }
 
-fn content(schema: Value) -> Value {
+fn valid_name(name: &str, punctuation: &[u8]) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || punctuation.contains(&b))
+}
+
+fn content(schema: &Value) -> Value {
     json!({ (JSON_CONTENT_TYPE): {"schema": schema} })
 }
 
+// Unit and Option<T> lower to a null schema and a union with null respectively.
+fn accepts_null(input: &Value) -> bool {
+    input["type"] == "null"
+        || input["anyOf"]
+            .as_array()
+            .is_some_and(|variants| variants.iter().any(accepts_null))
+}
+
+fn object(required: &[&str], properties: Value) -> Value {
+    let mut schema = json!({"type": "object", "additionalProperties": false, "required": required});
+    schema["properties"] = properties;
+    schema
+}
+
+fn unsigned() -> Value {
+    json!({"type": "integer", "minimum": 0, "maximum": u64::MAX})
+}
+
 fn post_body(input: &Value, kind: ProcedureKind) -> Value {
-    let mut body = json!({
-        "type": "object", "required": ["input"], "properties": {"input": input},
-        "additionalProperties": false
-    });
+    let mut body = object(&["input"], json!({"input": input}));
     if kind == ProcedureKind::Mutation {
         // The parser accepts offers even when no follow-up reads are enabled.
-        body["properties"]["refresh"] = json!({"type": "array", "items": {
-            "type": "object", "required": ["path", "input"], "additionalProperties": false,
-            "properties": {"path": {"type": "array", "minItems": 1,
-                "items": {"type": "string", "minLength": 1}}, "input": {}}
-        }});
+        let offer = json!({
+            "path": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+            "input": {},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "etag": {"type": ["string", "null"]},
+            "pages": {"type": ["integer", "null"], "minimum": 1, "maximum": usize::MAX},
+            "etags": {"type": "array", "items": {"type": ["string", "null"]}}
+        });
+        body["properties"]["refresh"] =
+            json!({"type": "array", "items": object(&["path", "input"], offer)});
         for limit in ["maxReads", "timeoutMs"] {
-            body["properties"][limit] = json!({"type": "integer", "minimum": 0});
+            body["properties"][limit] = unsigned();
             body["dependentRequired"][limit] = json!(["refresh"]);
         }
     }
@@ -167,59 +189,114 @@ fn post_body(input: &Value, kind: ProcedureKind) -> Value {
 }
 
 fn response(description: &str, schema: Value) -> Value {
-    json!({"description": description, "content": content(schema)})
-}
-
-fn envelope(tag: &str, field: &str, value: Value) -> Value {
-    json!({
-        "type": "object", "required": ["type", field],
-        "properties": {"type": {"const": tag}, (field): value}
-    })
+    json!({"description": description, "content": content(&schema)})
 }
 
 fn failure(codes: &[&str]) -> Value {
+    let properties = json!({
+        "type": {"const": "failure"}, "code": {"type": "string", "enum": codes},
+        "message": {"type": "string"}
+    });
+    object(&["type", "code", "message"], properties)
+}
+
+fn tags() -> Value {
+    json!({"type": "array", "minItems": 1, "items": {"type": "string"}})
+}
+
+fn fresh() -> Value {
+    let properties = json!({
+        "scope": {"type": "string"}, "rev": {"type": "string"},
+        "tags": tags(), "etag": {"type": "string"}, "maxAgeMs": unsigned()
+    });
+    object(&["etag"], properties)
+}
+
+fn change() -> Value {
+    // At least one list is nonempty. Include both properties in each branch for generators.
+    let fields = json!({
+        "scope": {"type": "string"}, "from": {"type": "string"}, "rev": {"type": "string"},
+        "tags": tags(), "evict": tags()
+    });
+    json!({"anyOf": [object(&["tags"], fields.clone()), object(&["evict"], fields)]})
+}
+
+fn refreshed() -> Value {
+    let page = |field: &str, value: Value| {
+        let fields = json!({"etag": {"type": "string"}, (field): value});
+        object(&["etag", field], fields)
+    };
+    let unchanged = json!({"const": true});
+    let pages = json!({
+        "type": "array", "minItems": 1,
+        "items": {"oneOf": [page("data", json!({})), page("unchanged", unchanged.clone())]}
+    });
+    let index = json!({"type": "integer", "minimum": 0, "maximum": MAX_REFRESH_CANDIDATES - 1});
+    let entry = |field: &str, value: Value| {
+        let fields = json!({"index": index, "fresh": fresh(), (field): value});
+        object(&["index", field], fields)
+    };
     json!({
-        "type": "object", "required": ["type", "code", "message"],
-        "properties": {
-            "type": {"const": "failure"}, "code": {"type": "string", "enum": codes},
-            "message": {"type": "string"}
-        }
+        "type": "array", "minItems": 1, "maxItems": MAX_REFRESH_CANDIDATES,
+        "items": {"oneOf": [
+            entry("data", json!({})), entry("unchanged", unchanged), entry("pages", pages)
+        ]}
     })
 }
 
-fn responses(info: &ProcedureInfo, schemas: &mut SchemaConverter<'_>) -> Value {
+fn subscription_response(ok: Value, typed_errors: &[Value]) -> Value {
+    let done = object(&["type"], json!({"type": {"const": "done"}}));
+    // SSE-06: timeouts and request failures can only occur before the stream opens.
+    let mut frames = vec![ok, done, failure(&["Internal", "Unavailable"])];
+    frames.extend_from_slice(typed_errors);
+    // OAS 3.2 §4.14.4 describes parsed events. SSE-02 restricts rspc to data-only events.
+    let properties = json!({"data": {
+        "type": "string", "contentMediaType": JSON_CONTENT_TYPE, "contentSchema": {"oneOf": frames}
+    }});
+    json!({
+        "description": "Zero or more ok events followed by done or a terminal error.",
+        "headers": {
+            "Cache-Control": {
+                "required": true,
+                "schema": {"type": "string", "enum": [SSE_CACHE_CONTROL, SSE_PRIVATE_CACHE_CONTROL]}
+            },
+            "X-Accel-Buffering": {"required": true, "schema": {"const": SSE_X_ACCEL_BUFFERING}}
+        },
+        "content": {(SSE_CONTENT_TYPE): {"itemSchema": object(&["data"], properties)}}
+    })
+}
+
+fn responses(info: &ProcedureInfo, schemas: &mut SchemaConverter<'_>, conditional: bool) -> Value {
+    // A committed write can carry its receipt even when the call subsequently fails.
+    let receipt = (info.kind == ProcedureKind::Mutation && info.freshness_enabled).then(change);
+    let with_change = |mut schema: Value| {
+        if let Some(receipt) = &receipt {
+            schema["properties"]["change"] = receipt.clone();
+        }
+        schema
+    };
+    let envelope = |tag: &str, field: &str, value: Value| {
+        let properties = json!({"type": {"const": tag}, (field): value});
+        with_change(object(&["type", field], properties))
+    };
     let mut ok = envelope("ok", "data", schemas.schema(&info.output));
-    if info.kind == ProcedureKind::Mutation {
-        ok["properties"]["change"] = json!({
-            "type": "object",
-            "required": ["tags", "evict"],
-            "properties": {
-                "scope": {"type": "string"},
-                "from": {"type": "string"},
-                "rev": {"type": "string"},
-                "tags": {"type": "array", "items": {"type": "string"}},
-                "evict": {"type": "array", "items": {"type": "string"}}
-            }
+    if conditional {
+        ok["properties"]["fresh"] = fresh();
+        let unchanged = json!({
+            "type": {"const": "ok"}, "unchanged": {"const": true}, "fresh": fresh()
         });
-        ok["properties"]["refreshed"] = json!({"type": "array", "items": {
-            "type": "object", "required": ["index"],
-            "properties": {
-                "index": {"type": "integer", "minimum": 0},
-                "data": {},
-                "unchanged": {"type": "boolean"},
-                "fresh": {"type": "object"},
-                "pages": {"type": "array"}
-            }
-        }});
+        ok = json!({"oneOf": [ok, object(&["type", "unchanged", "fresh"], unchanged)]});
+    } else if info.kind == ProcedureKind::Mutation && info.single_flight {
+        ok["properties"]["refreshed"] = refreshed();
+        ok["dependentRequired"]["refreshed"] = json!(["change"]);
     }
+
     let domain = schemas.schema(&info.error);
-    // Status comes from the middleware value. An explicit response overrides 4XX,
-    // so 422 must repeat every dynamic alternative that can land there.
-    let mut dynamic = Vec::new();
+    let mut typed_errors = Vec::new();
     if let Some(errors) = schemas.alternatives(&info.middleware_errors) {
-        dynamic.push(envelope("middleware_error", "error", errors));
+        typed_errors.push(envelope("middleware_error", "error", errors));
     }
-    let mut client = dynamic.clone();
+    let mut client = typed_errors.clone();
     client.push(failure(&[
         "BadInput",
         "NotFound",
@@ -228,19 +305,34 @@ fn responses(info: &ProcedureInfo, schemas: &mut SchemaConverter<'_>) -> Value {
         "UnsupportedMediaType",
         "ContextHeader",
     ]));
+    let has_domain_error = domain != false;
+    if has_domain_error {
+        typed_errors.push(envelope("error", "error", domain));
+    }
+    let success = if info.kind == ProcedureKind::Subscription {
+        subscription_response(ok, &typed_errors)
+    } else {
+        response("Success", ok)
+    };
     let mut result = json!({
-        "200": response("Success", ok),
+        "200": success,
         "4XX": response("Request or middleware error", json!({"oneOf": client})),
-        "5XX": response("Server failure", failure(&["Internal", "Timeout", "Unavailable"]))
+        "5XX": response("Server failure", with_change(failure(&["Internal", "Timeout", "Unavailable"])))
     });
-    if domain != false {
-        dynamic.push(envelope("error", "error", domain));
+    if conditional {
+        result["200"]["headers"]["ETag"] = json!({
+            "description": "Quoted fresh.etag when freshness is enabled on this query.",
+            "schema": {"type": "string"}
+        });
+    }
+    // An explicit 422 overrides 4XX, so repeat all the errors that can land there.
+    if has_domain_error {
         if !info.context_headers.is_empty() {
-            dynamic.push(failure(&["ContextHeader"]));
+            typed_errors.push(failure(&["ContextHeader"]));
         }
         result["422"] = response(
             "Domain, middleware or context error",
-            json!({"oneOf": dynamic}),
+            json!({"oneOf": typed_errors}),
         );
     }
     result

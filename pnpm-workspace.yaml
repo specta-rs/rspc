@@ -1,4 +1,5 @@
 packages:
+  - crates/openapi/tests/consumer
   - packages/*
   - examples/astro
   - examples/cursor-recovery

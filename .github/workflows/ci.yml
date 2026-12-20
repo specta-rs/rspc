@@ -125,7 +125,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile --filter . --filter @rspc/client... --filter @rspc/tauri... --filter @rspc/tanstack-query... --filter @rspc/examples-invalidation... --filter @rspc/examples-cursor-recovery... --filter @rspc/examples-dependent-reads...
+        run: pnpm install --frozen-lockfile --filter . --filter ./crates/openapi/tests/consumer --filter @rspc/client... --filter @rspc/tauri... --filter @rspc/tanstack-query... --filter @rspc/examples-invalidation... --filter @rspc/examples-cursor-recovery... --filter @rspc/examples-dependent-reads...
+
+      - name: Generate and run the OpenAPI TypeScript consumer against Axum
+        run: cargo test -p rspc-openapi --test rpc -- --include-ignored
 
       - name: Build & typecheck TypeScript packages
         run: |
