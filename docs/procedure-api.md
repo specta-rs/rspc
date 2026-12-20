@@ -39,7 +39,49 @@ The context comes first. Omit the input for a unit request, as in
 Queries and mutations may take a trailing `Deps` parameter to record dynamic
 freshness tags (`deps.read(...)` on queries, `deps.write(...)` /
 `deps.evict(...)` on mutations). Queries and mutations return `Result<T, E>`.
-A subscription returns `Result<impl Stream<Item = Result<T, E>>, E>`.
+A subscription returns `Result<impl Stream<Item = Result<T, E>>, E>`, or opts
+into resumability by taking a trailing `LastEventId` and returning
+`Result<impl Stream<Item = Result<Tracked<T>, E>>, E>`.
+
+### Resumable subscriptions
+
+Applications own replay storage, retention, and cursor expiry. A resumable
+subscription takes a trailing `LastEventId` extractor and yields `Tracked<T>`
+items (`Tracked::new(id, value)` for durable replayable items,
+`Tracked::untracked(value)` for ephemeral items like typing indicators):
+
+```rust
+use rspc::{LastEventId, Router, Tracked};
+
+async fn feed(
+    db: Db,
+    room: RoomId,
+    last: LastEventId,
+) -> Result<impl Stream<Item = Result<Tracked<FeedEvent>, FeedError>>, FeedError> {
+    let after = match last.parse::<u64>() {
+        Ok(None) => None,
+        Ok(Some(seq)) if db.retains(room, seq) => Some(seq),
+        _ => return Err(FeedError::CursorExpired),
+    };
+    Ok(db.stream_feed(room, after))
+}
+
+let router = Router::new().subscription("chat.feed", feed);
+```
+
+- Use `Procedure::builder().subscription_with_last_event_id(|ctx, input, last| ...)`
+  when building routes explicitly. Middleware can read the validated cursor via
+  `ProcedureMeta::last_event_id()`.
+- Event IDs are opaque ASCII tokens (`1–1,024` bytes of `[A-Za-z0-9._~:+/=-]`).
+  Exported bindings mark the route `resumable: true` while keeping `output: T`
+  unwrapped on the wire (`id:` in SSE, `eventId` in Tauri IPC).
+- In Rust tests, use `subscription(feed).at(room).last_event_id(seq)` with
+  `TestCaller::collect` or `TestCaller::subscribe` to assert `Vec<Tracked<T>>`.
+- In TypeScript, `lastEventId` and `onEventId` are type-gated to resumable
+  subscriptions. `@rspc/tanstack-query` hooks (`useSubscription` /
+  `createSubscription`) automatically send the last committed event ID on
+  reconnect, and custom `reconnect` policies can return
+  `{ delay: 0, lastEventId: null }` to recover from a `422` domain expiry error.
 
 When callers need different fields, return a named struct for each view.
 The [project example](../examples/projections) shows how to reuse a summary

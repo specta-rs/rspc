@@ -490,7 +490,7 @@ async function executeSchedule(
           if (closed) return;
           try {
             const bytes = encoder.encode(text);
-            // Exercise real `eventsource-parser` across mid-frame chunk splits!
+            // Exercise the real SSE parser across mid-frame chunk splits!
             if (splitChunkToggle && bytes.length > 12) {
               const mid = Math.floor(bytes.length / 2);
               ctrl.enqueue(bytes.subarray(0, mid));

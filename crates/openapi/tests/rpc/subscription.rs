@@ -31,23 +31,55 @@ impl Api {
     pub(super) fn validate_stream(&self, response: &Value, bytes: &[u8]) -> Value {
         assert!(response["content"].get("application/json").is_none());
         let item = &response["content"]["text/event-stream"]["itemSchema"];
-        let data = &item["properties"]["data"];
-        assert_eq!(data["contentMediaType"], "application/json");
         let event_schema = self.validator(item);
-        let frame_schema = self.validator(&data["contentSchema"]);
+        let (tracked_frame, untracked_frame) = if let Some(variants) = item["oneOf"].as_array() {
+            assert_eq!(
+                variants[0]["properties"]["data"]["contentMediaType"],
+                "application/json"
+            );
+            assert_eq!(
+                variants[1]["properties"]["data"]["contentMediaType"],
+                "application/json"
+            );
+            (
+                Some(self.validator(&variants[0]["properties"]["data"]["contentSchema"])),
+                self.validator(&variants[1]["properties"]["data"]["contentSchema"]),
+            )
+        } else {
+            let data = &item["properties"]["data"];
+            assert_eq!(data["contentMediaType"], "application/json");
+            (None, self.validator(&data["contentSchema"]))
+        };
         let wire = std::str::from_utf8(bytes).unwrap();
         assert!(wire.ends_with("\n\n"));
         let mut frames = Vec::new();
         for block in wire.split_terminator("\n\n") {
-            // SSE-02 emits exactly one data line per event. Keepalive comments aren't events.
-            let mut lines = block.lines().filter(|line| !line.starts_with(':'));
-            let Some(line) = lines.next() else { continue };
-            let payload = line.strip_prefix("data: ").unwrap();
-            assert!(lines.next().is_none());
-            event_schema.validate(&json!({"data": payload})).unwrap();
+            let mut id = None;
+            let mut payload = None;
+            for line in block.lines().filter(|line| !line.starts_with(':')) {
+                if let Some(v) = line.strip_prefix("id: ") {
+                    assert!(id.replace(v).is_none());
+                } else {
+                    assert!(
+                        payload
+                            .replace(line.strip_prefix("data: ").unwrap())
+                            .is_none()
+                    );
+                }
+            }
+            let Some(payload) = payload else { continue };
+            let event = match id {
+                Some(v) => json!({"id": v, "data": payload}),
+                None => json!({"data": payload}),
+            };
+            event_schema.validate(&event).unwrap();
             // Draft 2020-12 treats contentSchema as an annotation. Check decoded JSON explicitly.
             let frame = serde_json::from_str(payload).unwrap();
-            frame_schema.validate(&frame).unwrap();
+            if id.is_some() {
+                tracked_frame.as_ref().unwrap().validate(&frame).unwrap();
+            } else {
+                untracked_frame.validate(&frame).unwrap();
+            }
             frames.push(frame);
         }
         Value::Array(frames)
@@ -139,4 +171,59 @@ fn event_and_frame_schemas_distinguish_stream_and_setup_payloads() {
     ] {
         assert!(!frame.is_valid(&invalid), "{invalid}");
     }
+}
+
+#[tokio::test]
+async fn resumable_subscription_exports_last_event_id_and_tracked_item_schema() {
+    use axum::http::Request;
+    use rspc::{LastEventId, Router, Tracked};
+
+    async fn feed(
+        _: (),
+        last: LastEventId,
+    ) -> Result<impl Stream<Item = Result<Tracked<String>, Domain>>, Domain> {
+        let items = match last.get() {
+            None => vec![
+                Ok(Tracked::new("1", "one".into())),
+                Ok(Tracked::untracked("ephemeral".into())),
+            ],
+            Some("1") => vec![Ok(Tracked::new("2", "two".into()))],
+            Some(_) => return Err(Domain::Missing),
+        };
+        Ok(stream::iter(items))
+    }
+
+    let api = Api::mount(
+        Router::new().subscription("chat.feed", feed),
+        "/rspc",
+        "Chat",
+    );
+    let op = &api.doc["paths"]["/rspc/chat.feed"];
+    for method in ["get", "post"] {
+        let header = parameter(&op[method], "Last-Event-ID");
+        assert_eq!(header["in"], "header");
+        assert_eq!(header["required"], false);
+        assert_eq!(header["schema"]["maxLength"], rspc::MAX_EVENT_ID_BYTES);
+    }
+
+    // Live GET (fresh + resumed with Last-Event-ID) validates headers, itemSchema & contentSchema.
+    assert_eq!(
+        api.get(Request::get("/rspc/chat.feed"), 200).await,
+        json!([{"type":"ok","data":"one"}, {"type":"ok","data":"ephemeral"}, {"type":"done"}])
+    );
+    assert_eq!(
+        api.get(
+            Request::get("/rspc/chat.feed").header("Last-Event-ID", "1"),
+            200
+        )
+        .await,
+        json!([{"type":"ok","data":"two"}, {"type":"done"}])
+    );
+
+    let item = &op["get"]["responses"]["200"]["content"]["text/event-stream"]["itemSchema"];
+    let event_validator = api.validator(item);
+    let tracked_frame = api.validator(&item["oneOf"][0]["properties"]["data"]["contentSchema"]);
+    assert!(!event_validator.is_valid(&json!({"id": "bad id", "data": "{}"})));
+    assert!(!event_validator.is_valid(&json!({"id": "", "data": "{}"})));
+    assert!(!tracked_frame.is_valid(&json!({"type": "done"})));
 }

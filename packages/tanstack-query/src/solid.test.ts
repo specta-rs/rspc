@@ -194,6 +194,67 @@ describe("createSubscription", () => {
     expect(seen).toEqual(["a20", "a21"]);
     dispose();
   });
+
+  it("resumes without reconnect loops when storing onEventId in a Solid signal and resets cursor on input switch", async () => {
+    type ResumableSolid = {
+      feed: { kind: "subscription"; input: string; output: string; error: never; resumable: true };
+    };
+    const seen: { room: string; lastEventId: string | null }[] = [];
+    const utils = createTanstackQueryUtils(
+      createClient<ResumableSolid>({
+        transport: httpTransport({
+          url: "http://test/rspc",
+          subscriptions: subscriptions(),
+          fetch: async (url, init) => {
+            const room = JSON.parse(new URL(url).searchParams.get("input")!) as string;
+            const lastEventId = new Headers(init?.headers).get("Last-Event-ID");
+            seen.push({ room, lastEventId });
+            // Room "a" resumes at seq 2 after "a1". Only the very first stream drops mid-stream.
+            const seq = lastEventId === "a1" ? 2 : 1;
+            const item = `id: ${room}${seq}\ndata: {"type":"ok","data":"${room}-${seq}"}\n\n`;
+            return new Response(item + (seen.length === 1 ? "" : 'data: {"type":"done"}\n\n'), {
+              headers: { "Content-Type": "text/event-stream" },
+            });
+          },
+        }),
+      }),
+    );
+
+    const [room, setRoom] = createSignal("a");
+    const [cursor, setCursor] = createSignal<string | undefined>(undefined);
+    const received: string[] = [];
+
+    const { sub, dispose } = createRoot((disposeRoot) => ({
+      dispose: disposeRoot,
+      sub: createSubscription(utils.feed, () => ({
+        input: room(),
+        lastEventId: cursor(),
+        onData: (v) => received.push(v),
+        onEventId: (id) => setCursor(id),
+        reconnect: (_, err) => (err ? 5 : false),
+      })),
+    }));
+
+    try {
+      await waitFor(() => sub.status === "complete" && sub.data === "a-2");
+      expect(received).toEqual(["a-1", "a-2"]);
+      expect(cursor()).toBe("a2");
+      // Updating `cursor` signal via `onEventId` must NOT cause extra fetches!
+      expect(seen).toEqual([
+        { room: "a", lastEventId: null },
+        { room: "a", lastEventId: "a1" },
+      ]);
+
+      // Switching input room clears `cursor` (caller resets external seed when switching room)
+      // and opens a fresh identity with no stale cursor carried over.
+      setCursor(undefined);
+      setRoom("b");
+      await waitFor(() => sub.status === "complete" && sub.data === "b-1");
+      expect(seen.at(-1)).toEqual({ room: "b", lastEventId: null });
+    } finally {
+      dispose();
+    }
+  });
 });
 
 it("tracks a bound procedure accessor by root and ID, reading the latest provider on reconnect", async () => {

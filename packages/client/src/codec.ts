@@ -156,6 +156,9 @@ export function subscribe(
       }
       opts?.onData?.(value);
     },
+    onEventId(id) {
+      if (!failed) opts?.onEventId?.(id);
+    },
     onError(error) {
       if (!failed) opts?.onError?.(decodeError(codec, error));
     },

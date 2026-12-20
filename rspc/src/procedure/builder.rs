@@ -183,3 +183,33 @@ where
         })
     }
 }
+
+impl<BaseCtx, C, E, BaseInput, I, BaseOutput, T, S>
+    ProcedureBuilder<E, BaseCtx, C, BaseInput, I, BaseOutput, crate::Stream<S>>
+where
+    E: Failure,
+    BaseCtx: 'static,
+    C: 'static,
+    I: 'static,
+    BaseInput: 'static,
+    T: 'static,
+    BaseOutput: 'static,
+    S: Stream<Item = Result<crate::Tracked<T>, E>> + 'static,
+{
+    /// Build a resumable subscription that receives the client's [`crate::LastEventId`].
+    pub fn subscription_with_last_event_id<F: Future<Output = Result<S, E>> + Send + 'static>(
+        self,
+        handler: impl Fn(C, I, crate::LastEventId) -> F + Send + Sync + 'static,
+    ) -> crate::Subscription<BaseCtx, BaseInput, BaseOutput::T, E>
+    where
+        BaseOutput: ResolverOutput<E, Cardinality = crate::Many>,
+    {
+        self.finish(
+            ProcedureKind::Subscription,
+            false,
+            move |ctx, input, meta| {
+                handler(ctx, input, meta.resume()).map(|r| r.map(crate::Stream))
+            },
+        )
+    }
+}

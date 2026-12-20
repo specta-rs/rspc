@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use rspc::{ProcedureInfo, ProcedureKind, Types};
+use rspc::{MAX_EVENT_ID_BYTES, ProcedureInfo, ProcedureKind, Types};
 use rspc_http::{
     JSON_CONTENT_TYPE, MAX_REFRESH_CANDIDATES, RSPC_ETAG_HEADER, SSE_CACHE_CONTROL,
     SSE_CONTENT_TYPE, SSE_PRIVATE_CACHE_CONTROL, SSE_X_ACCEL_BUFFERING, allowed_methods,
@@ -88,6 +88,13 @@ pub fn export(
                 "in": "header", "name": RSPC_ETAG_HEADER, "required": false,
                 "description": "Send the cached fresh.etag to allow an unchanged response.",
                 "schema": {"type": "string"}
+            }));
+        }
+        if info.resumable {
+            headers.push(json!({
+                "in": "header", "name": "Last-Event-ID", "required": false,
+                "description": "Resume after the last applied event ID.",
+                "schema": event_id_schema()
             }));
         }
 
@@ -244,15 +251,40 @@ fn refreshed() -> Value {
     })
 }
 
-fn subscription_response(ok: Value, typed_errors: &[Value]) -> Value {
+fn event_id_schema() -> Value {
+    json!({
+        "type": "string",
+        "minLength": 1,
+        "maxLength": MAX_EVENT_ID_BYTES,
+        "pattern": "^[A-Za-z0-9._~:+/=-]{1,1024}$"
+    })
+}
+
+fn subscription_response(ok: Value, typed_errors: &[Value], resumable: bool) -> Value {
     let done = object(&["type"], json!({"type": {"const": "done"}}));
     // SSE-06: timeouts and request failures can only occur before the stream opens.
-    let mut frames = vec![ok, done, failure(&["Internal", "Unavailable"])];
+    let mut frames = vec![ok.clone(), done, failure(&["Internal", "Unavailable"])];
     frames.extend_from_slice(typed_errors);
-    // OAS 3.2 §4.14.4 describes parsed events. SSE-02 restricts rspc to data-only events.
-    let properties = json!({"data": {
-        "type": "string", "contentMediaType": JSON_CONTENT_TYPE, "contentSchema": {"oneOf": frames}
-    }});
+    let data_field = |content_schema: Value| {
+        json!({
+            "type": "string", "contentMediaType": JSON_CONTENT_TYPE, "contentSchema": content_schema
+        })
+    };
+    // OAS 3.2 §4.14.4 describes parsed events. Ordinary streams are data-only; resumable streams
+    // also allow a validated `id` field on tracked `ok` events (`RESUME-04`).
+    let untracked = object(
+        &["data"],
+        json!({"data": data_field(json!({"oneOf": frames}))}),
+    );
+    let item_schema = if resumable {
+        let tracked = object(
+            &["data", "id"],
+            json!({"id": event_id_schema(), "data": data_field(ok)}),
+        );
+        json!({"oneOf": [tracked, untracked]})
+    } else {
+        untracked
+    };
     json!({
         "description": "Zero or more ok events followed by done or a terminal error.",
         "headers": {
@@ -262,7 +294,7 @@ fn subscription_response(ok: Value, typed_errors: &[Value]) -> Value {
             },
             "X-Accel-Buffering": {"required": true, "schema": {"const": SSE_X_ACCEL_BUFFERING}}
         },
-        "content": {(SSE_CONTENT_TYPE): {"itemSchema": object(&["data"], properties)}}
+        "content": {(SSE_CONTENT_TYPE): {"itemSchema": item_schema}}
     })
 }
 
@@ -310,7 +342,7 @@ fn responses(info: &ProcedureInfo, schemas: &mut SchemaConverter<'_>, conditiona
         typed_errors.push(envelope("error", "error", domain));
     }
     let success = if info.kind == ProcedureKind::Subscription {
-        subscription_response(ok, &typed_errors)
+        subscription_response(ok, &typed_errors, info.resumable)
     } else {
         response("Success", ok)
     };

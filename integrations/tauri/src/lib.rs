@@ -101,6 +101,7 @@ where
                 path,
                 input,
                 kind: requested,
+                last_event_id,
             } => {
                 let id = (window.label().to_owned(), channel.id());
                 let Some(procedure) = self.procedures.get(path.as_str()) else {
@@ -115,6 +116,23 @@ where
                 if requested != expected {
                     return CommandResult::failed(Frame::bad_input("wrong procedure kind"));
                 }
+                let mut headers = rspc_procedure::ParsedContextHeaders::default();
+                headers.last_event_id = match last_event_id {
+                    None => None,
+                    Some(serde_json::Value::String(_)) if !procedure.is_resumable() => {
+                        return CommandResult::failed(Frame::bad_input(
+                            "Last-Event-ID is only supported on resumable subscriptions",
+                        ));
+                    }
+                    Some(serde_json::Value::String(id))
+                        if rspc_procedure::is_valid_event_id(&id) =>
+                    {
+                        Some(id.into())
+                    }
+                    Some(_) => {
+                        return CommandResult::failed(Frame::bad_input("invalid Last-Event-ID"));
+                    }
+                };
                 if !procedure.context_headers().is_empty() {
                     return CommandResult::reject(
                         400,
@@ -155,17 +173,13 @@ where
                     None
                 };
                 let mut stream = match input {
-                    Some(i) => procedure.exec_with_freshness(
-                        ctx,
-                        i.as_ref(),
-                        rspc_procedure::ParsedContextHeaders::default(),
-                        pre_scope,
-                        pre_rev,
-                    ),
+                    Some(i) => {
+                        procedure.exec_with_freshness(ctx, i.as_ref(), headers, pre_scope, pre_rev)
+                    }
                     None => procedure.exec_with_freshness(
                         ctx,
                         serde_json::Value::Null,
-                        rspc_procedure::ParsedContextHeaders::default(),
+                        headers,
                         pre_scope,
                         pre_rev,
                     ),
@@ -173,7 +187,7 @@ where
                 if let Some(err) = stream.take_immediate_error() {
                     return CommandResult::failed(Frame::error(err, limit));
                 }
-                let mut call = Call::new(stream, kind, limit);
+                let mut call = Call::new(stream, kind, limit).resumable(procedure.is_resumable());
 
                 // Register before the task can send. A replaced task cannot
                 // remove its successor or deliver a stale supervised result.
@@ -304,6 +318,14 @@ where
         .build()
 }
 
+/// Keeps an explicit `null` distinguishable from an absent field.
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "method", content = "params", rename_all = "camelCase")]
 enum Request {
@@ -313,6 +335,13 @@ enum Request {
         path: String,
         kind: String,
         input: Option<Box<RawValue>>,
+        #[serde(
+            default,
+            rename = "lastEventId",
+            deserialize_with = "deserialize_present_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        last_event_id: Option<serde_json::Value>,
     },
     /// Abort a running task
     /// You must provide the ID of the Tauri channel provided when the task was started.
@@ -324,6 +353,8 @@ enum Request {
 #[derive(Serialize)]
 struct WireFrame {
     status: u16,
+    #[serde(rename = "eventId", skip_serializing_if = "Option::is_none")]
+    event_id: Option<String>,
     envelope: Box<RawValue>,
 }
 impl From<Frame> for WireFrame {
@@ -343,6 +374,7 @@ impl From<Frame> for WireFrame {
         };
         Self {
             status,
+            event_id: frame.event_id,
             envelope: RawValue::from_string(frame.json).unwrap_or_default(),
         }
     }
@@ -367,7 +399,11 @@ impl CommandResult {
         )
         .unwrap_or_default();
         Self::Failed {
-            frame: WireFrame { status, envelope },
+            frame: WireFrame {
+                status,
+                event_id: None,
+                envelope,
+            },
         }
     }
 }

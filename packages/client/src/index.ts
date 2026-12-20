@@ -38,6 +38,7 @@ import type {
   RefreshedEntry,
   RefreshRequest,
   RequiredTransport,
+  ResumeGated,
   RouterContextKeys,
   RuntimeFeatures,
   SingleFlight,
@@ -92,9 +93,12 @@ type UnaryResolver<P extends Procedure, B> = Resolver<
 type SubscriptionResolver<P extends Procedure, B> = Resolver<
   P,
   B,
-  Omit<
-    SubscriptionOptions<P["output"], P["error"], inferProcedureMiddlewareError<P>>,
-    "context" | "contextHeaders"
+  ResumeGated<
+    P,
+    Omit<
+      SubscriptionOptions<P["output"], P["error"], inferProcedureMiddlewareError<P>>,
+      "context" | "contextHeaders"
+    >
   >,
   Unsubscribable
 >;
@@ -153,7 +157,7 @@ export type ProcedureProxyMethods<P extends Procedure, B = unknown> = P["kind"] 
           iterate: Resolver<
             P,
             B,
-            Omit<IterateOptions, "context" | "contextHeaders">,
+            ResumeGated<P, Omit<IterateOptions, "context" | "contextHeaders">>,
             SubscriptionIterator<P["output"]>
           >;
         }

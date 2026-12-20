@@ -94,6 +94,9 @@ impl OperationManifest {
             if op.kind == ProcedureKind::Mutation {
                 descriptor["invalidates"] = op.invalidates.into();
             }
+            if op.kind == ProcedureKind::Subscription && op.resumable {
+                descriptor["resumable"] = true.into();
+            }
             if op.kind == ProcedureKind::Query {
                 if !op.freshness_reads.is_empty() {
                     descriptor["reads"] = json!(op.freshness_reads);
@@ -215,7 +218,7 @@ fn canonical_operation(path: &[String], op: &ProcedureType, types: &SpectaTypes)
         ])
     });
 
-    json!([
+    let mut canonical = json!([
         "op",
         path,
         kind_str(op.kind),
@@ -226,7 +229,14 @@ fn canonical_operation(path: &[String], op: &ProcedureType, types: &SpectaTypes)
         context,
         cursor,
         ctx.defs,
-    ])
+    ]);
+    // Appended only when set, so the hash of every non-resumable operation is unchanged.
+    if op.resumable
+        && let Value::Array(fields) = &mut canonical
+    {
+        fields.push("resumable".into());
+    }
+    canonical
 }
 
 struct TypeCanonicalizer<'a> {

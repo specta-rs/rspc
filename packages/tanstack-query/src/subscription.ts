@@ -54,10 +54,20 @@ export function stateForHash(
 }
 
 type StreamError = RspcError<unknown, unknown>;
-export type Reconnect<E> = false | ((attempt: number, error: E | null) => number | false);
+export type ReconnectResult =
+  | number
+  | false
+  | {
+      delay: number;
+      /** Override the resume event ID for the next attempt (`null` clears it to start fresh). */
+      lastEventId?: string | null | undefined;
+    };
+export type Reconnect<E> = false | ((attempt: number, error: E | null) => ReconnectResult);
 
 export type SubscribeOptions = Partial<SubscriptionObserver<unknown, unknown, unknown>> & {
   reconnect?: Reconnect<StreamError>;
+  lastEventId?: string | undefined;
+  onEventId?: ((id: string) => void) | undefined;
   input?: unknown;
   context?: unknown;
   [key: string]: unknown;
@@ -122,6 +132,8 @@ function defaultReconnect(attempt: number, error: StreamError | null) {
   return Math.round(delay * (1 + Math.random() * 0.2));
 }
 
+const HEALTHY_RESET_MS = 30_000;
+
 /**
  * Open a subscription and report each state change to `setState`.
  * `getOptions` is read on every event so callers can pass the latest callbacks
@@ -137,6 +149,9 @@ export function runSubscription(
   let attempt = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let sub: Unsubscribable | undefined;
+  // Resume cursor of this logical subscription: undefined until an event ID is committed (the
+  // caller's `lastEventId` seeds those attempts), null once a reconnect policy cleared it.
+  let cursor: string | null | undefined;
   let state: SubscriptionState<unknown, unknown> = CONNECTING_STATE;
   const update = (next: Partial<SubscriptionState<unknown, unknown>>) => {
     state = { ...state, ...next };
@@ -147,14 +162,20 @@ export function runSubscription(
     if (disposed) return;
     timer = undefined;
     // A hook owns cancellation. Keep its reconnect policy out of the transport.
-    const { signal: _signal, reconnect, ...options } = getOptions();
+    const { signal: _signal, reconnect, lastEventId: seed, ...options } = getOptions();
     // A new render may have disabled reconnects or switched keys before cleanup.
     if (attempt > 0 && (reconnect === false || (customRetry && !reconnect))) return;
     update({ status: "connecting", error: undefined });
     let ended = false;
+    let activeSince: number | undefined;
+    // An event ID is committed only when `onData` returned for its item.
+    let dataDelivered = true;
     function finish(error: StreamError | null) {
       if (disposed || ended) return;
       ended = true;
+      if (activeSince !== undefined && Date.now() - activeSince >= HEALTHY_RESET_MS) {
+        attempt = 0;
+      }
       if (error === null) {
         update({ status: "complete" });
         call(getOptions().onComplete);
@@ -164,26 +185,42 @@ export function runSubscription(
       }
       const { reconnect: latestReconnect } = getOptions();
       if (latestReconnect === false || disposed) return;
-      const delay = call(latestReconnect ?? defaultReconnect, attempt++, error);
-      if (disposed || typeof delay !== "number") return;
-      if (!Number.isFinite(delay) || delay < 0) return;
+      const decision = call(latestReconnect ?? defaultReconnect, attempt++, error);
+      if (disposed) return;
+      const { delay, lastEventId } =
+        typeof decision === "object" && decision !== null ? decision : { delay: decision };
+      if (typeof delay !== "number" || !Number.isFinite(delay) || delay < 0) return;
+      if (lastEventId !== undefined) cursor = lastEventId;
       timer = setTimeout(
         () => connect(latestReconnect !== undefined),
         Math.min(delay, 2_147_483_647),
       );
     }
+    const lastEventId = cursor === undefined ? seed : (cursor ?? undefined);
     const current = procedure.subscribe({
       ...options,
+      ...(lastEventId !== undefined ? { lastEventId } : {}),
       onStarted() {
         if (disposed || ended) return;
+        activeSince ??= Date.now();
         update({ status: "active" });
         call(getOptions().onStarted);
       },
       onData(value) {
         if (disposed || ended) return;
-        attempt = 0;
+        activeSince ??= Date.now();
+        dataDelivered = false;
         update({ status: "active", data: value });
-        call(getOptions().onData, value);
+        const onData = getOptions().onData;
+        call(() => {
+          onData?.(value);
+          dataDelivered = true;
+        });
+      },
+      onEventId(id) {
+        if (disposed || ended || !dataDelivered) return;
+        cursor = id;
+        call(getOptions().onEventId, id);
       },
       onError: finish,
       onComplete: () => finish(null),

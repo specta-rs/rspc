@@ -65,6 +65,9 @@ pub struct Frame {
     pub outcome: Outcome,
     /// A complete tagged JSON envelope, without transport framing.
     pub json: String,
+    /// Optional validated event ID for a tracked `Ok` subscription item (`PROTOCOL.md` RESUME-04).
+    /// Always `None` on untracked items, unary calls, and all terminal frames.
+    pub event_id: Option<String>,
     /// Freshness metadata emitted for a confirmed query success.
     pub fresh: Option<QueryFreshness>,
     /// Change metadata emitted for a confirmed mutation success.
@@ -99,6 +102,7 @@ impl Frame {
         Self {
             outcome,
             json: json.into(),
+            event_id: None,
             fresh: None,
             change: None,
             unchanged: false,
@@ -542,7 +546,7 @@ pub struct Encoder {
 enum State {
     Unary(Option<Box<UnaryFreshness>>),
     Confirm(Box<Frame>),
-    Streaming,
+    Streaming { resumable: bool },
     Finished,
 }
 
@@ -575,8 +579,21 @@ impl Encoder {
 
     pub fn subscription(limit: Option<usize>) -> Self {
         Self {
-            state: State::Streaming,
+            state: State::Streaming { resumable: false },
             limit,
+        }
+    }
+
+    /// Let tracked subscription items carry event IDs (`PROTOCOL.md` RESUME-04). Unary encoders
+    /// are unaffected.
+    pub fn resumable(mut self, resumable: bool) -> Self {
+        self.set_resumable(resumable);
+        self
+    }
+
+    fn set_resumable(&mut self, resumable: bool) {
+        if let State::Streaming { resumable: slot } = &mut self.state {
+            *slot = resumable;
         }
     }
 
@@ -615,8 +632,8 @@ impl Encoder {
                 }
                 frame
             }
-            (State::Streaming, None) => Frame::new(Outcome::Done, r#"{"type":"done"}"#),
-            (State::Streaming, Some(Err(e @ ProcedureError::Deserialize(_)))) => {
+            (State::Streaming { .. }, None) => Frame::new(Outcome::Done, r#"{"type":"done"}"#),
+            (State::Streaming { .. }, Some(Err(e @ ProcedureError::Deserialize(_)))) => {
                 Frame::internal(format_procedure_error(&e))
             }
             (State::Unary(freshness), Some(Err(err))) => {
@@ -628,6 +645,13 @@ impl Encoder {
             }
             (_, Some(Err(err))) => Frame::error(err, self.limit),
             (State::Unary(freshness), Some(Ok(out))) => {
+                if out.event_id().is_some() {
+                    let mut frame = Frame::internal("unary procedure emitted an event id");
+                    if let Some(ev) = freshness.and_then(|f| f.stream.deps.committed_change()) {
+                        frame.attach_change(ev, None);
+                    }
+                    return Some(frame);
+                }
                 let frame = Frame::success(out, freshness.map(|f| *f), self.limit);
                 if frame.outcome == Outcome::Ok {
                     self.state = State::Confirm(Box::new(frame));
@@ -635,10 +659,22 @@ impl Encoder {
                 }
                 frame
             }
-            (State::Streaming, Some(Ok(out))) => {
-                let frame = Frame::success(out, None, self.limit);
+            (State::Streaming { resumable }, Some(Ok(out))) => {
+                let event_id = match out.event_id() {
+                    Some(_) if !resumable => {
+                        return Some(Frame::internal(
+                            "non-resumable subscription emitted an event id",
+                        ));
+                    }
+                    Some(id) if !rspc_procedure::is_valid_event_id(id) => {
+                        return Some(Frame::internal("subscription emitted invalid event id"));
+                    }
+                    id => id.map(str::to_owned),
+                };
+                let mut frame = Frame::success(out, None, self.limit);
                 if frame.outcome == Outcome::Ok {
-                    self.state = State::Streaming;
+                    frame.event_id = event_id;
+                    self.state = State::Streaming { resumable };
                 }
                 frame
             }
@@ -682,6 +718,12 @@ impl Call {
             mutation_deps,
             report_drop_panic: None,
         }
+    }
+
+    /// Let tracked items of a subscription call carry event IDs (`PROTOCOL.md` RESUME-04).
+    pub fn resumable(mut self, resumable: bool) -> Self {
+        self.encoder.set_resumable(resumable);
+        self
     }
 
     /// Receive private diagnostics even when cancellation drops the future.

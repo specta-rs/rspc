@@ -1,8 +1,8 @@
 //! A route fixes the kind of an ordinary Rust function. Only mounting the
 //! route needs a Send future. A reference never constructs the future.
 use crate::{
-    Call, Deps, ErasedProcedure, Failure, Procedure, ProcedureExt, ProcedureKind, ProcedureMeta,
-    ProcedureRef, ResolverInput, ResolverOutput, Router, Single, State, Unary,
+    Call, Deps, ErasedProcedure, Failure, LastEventId, Procedure, ProcedureExt, ProcedureKind,
+    ProcedureMeta, ProcedureRef, ResolverInput, ResolverOutput, Router, Single, State, Unary,
     middleware::{CallHandler, IntoMiddleware, LayerMeta},
     procedure::ErasedFreshness,
     reference::{MutationKind, QueryKind, SubscriptionKind},
@@ -35,7 +35,8 @@ impl<K: Unary, E: Failure, O: ResolverOutput<E, Cardinality = Single>> Reply<K> 
 impl<E, O, S> Reply<SubscriptionKind> for Result<S, E>
 where
     E: Failure,
-    O: ResolverOutput<E, Cardinality = Single>,
+    O: ResolverOutput<E>,
+    <O as ResolverOutput<E>>::Cardinality: crate::procedure::StreamItem,
     S: Stream<Item = Result<O, E>> + Send + 'static,
 {
     type Error = E;
@@ -53,10 +54,11 @@ impl<H: Fn() -> F, F> Shape<()> for H {}
 impl<C, H: Fn(C) -> F, F> Shape<(C,)> for H {}
 impl<C, I, H: Fn(C, I) -> F, F> Shape<(C, I)> for H {}
 impl<C, I, H: Fn(C, I, Deps) -> F, F> Shape<(C, I, Deps)> for H {}
+impl<C, I, H: Fn(C, I, LastEventId) -> F, F> Shape<(C, I, LastEventId)> for H {}
 
 #[diagnostic::on_unimplemented(
     message = "expected an async rspc handler",
-    note = "take context first and optional input second; queries and mutations may take a final Deps"
+    note = "take context first and optional input second; queries and mutations may take a final Deps; resumable subscriptions yielding Tracked<T> may take a final LastEventId"
 )]
 pub trait Handler<K, M>: 'static {
     type Context: Send + 'static;
@@ -112,6 +114,42 @@ macro_rules! impl_handler_with_input {
 
 impl_handler_with_input!(kind = K; gen_k = K; marker = (C, I); deps = false; |f, c, i, _m| f(c, i));
 impl_handler_with_input!(kind = K; gen_k = K: Unary; marker = (C, I, Deps); deps = true; |f, c, i, m| f(c, i, m.deps_or_detached()));
+
+// A subscription handler that reads `LastEventId` must yield `Tracked<T>` items.
+impl<C, H, F, S, T, E> Handler<SubscriptionKind, (C, LastEventId)> for H
+where
+    C: Send + 'static,
+    H: Fn(C, LastEventId) -> F + 'static,
+    F: Future<Output = Result<S, E>>,
+    S: Stream<Item = Result<crate::Tracked<T>, E>>,
+    Result<S, E>: Reply<SubscriptionKind>,
+{
+    type Context = C;
+    type Input = ();
+    type Result = Result<S, E>;
+    type Fut = F;
+    fn invoke(&self, c: C, _i: (), m: ProcedureMeta) -> F {
+        self(c, m.resume())
+    }
+}
+
+impl<C, I, H, F, S, T, E> Handler<SubscriptionKind, (C, I, LastEventId)> for H
+where
+    C: Send + 'static,
+    I: ResolverInput,
+    H: Fn(C, I, LastEventId) -> F + 'static,
+    F: Future<Output = Result<S, E>>,
+    S: Stream<Item = Result<crate::Tracked<T>, E>>,
+    Result<S, E>: Reply<SubscriptionKind>,
+{
+    type Context = C;
+    type Input = I;
+    type Result = Result<S, E>;
+    type Fut = F;
+    fn invoke(&self, c: C, i: I, m: ProcedureMeta) -> F {
+        self(c, i, m.resume())
+    }
+}
 
 type Output<K, H, M> = <<H as Handler<K, M>>::Result as Reply<K>>::Output;
 type ErrOf<K, H, M> = <<H as Handler<K, M>>::Result as Reply<K>>::Error;

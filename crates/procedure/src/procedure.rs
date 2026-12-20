@@ -187,6 +187,7 @@ impl<TCtx> Clone for ProcedureFreshness<TCtx> {
 /// A single type-erased operation that the server can execute.
 pub struct Procedure<TCtx> {
     kind: ProcedureKind,
+    resumable: bool,
     policy: ProcedurePolicy,
     context_headers: Arc<[RegisteredContextHeader]>,
     canonical_path: Arc<[String]>,
@@ -232,6 +233,7 @@ impl<TCtx> Procedure<TCtx> {
     ) -> Self {
         Self {
             kind,
+            resumable: false,
             policy: ProcedurePolicy::default(),
             context_headers: Arc::from(context_headers),
             canonical_path: Arc::from([]),
@@ -244,6 +246,17 @@ impl<TCtx> Procedure<TCtx> {
 
     pub fn kind(&self) -> ProcedureKind {
         self.kind
+    }
+
+    /// Mark whether this subscription procedure supports resumable event IDs (`PROTOCOL.md` RESUME-01).
+    pub fn with_resumable(mut self, resumable: bool) -> Self {
+        self.resumable = resumable && self.kind == ProcedureKind::Subscription;
+        self
+    }
+
+    /// Whether this procedure is a resumable subscription.
+    pub fn is_resumable(&self) -> bool {
+        self.resumable
     }
 
     /// Attach the canonical segmented path (e.g. `["todos", "list"]`) for freshness and SFM matching.
@@ -433,6 +446,7 @@ impl<TCtx> Clone for Procedure<TCtx> {
     fn clone(&self) -> Self {
         Self {
             kind: self.kind,
+            resumable: self.resumable,
             policy: self.policy.clone(),
             context_headers: Arc::clone(&self.context_headers),
             canonical_path: Arc::clone(&self.canonical_path),

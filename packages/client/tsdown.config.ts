@@ -7,8 +7,4 @@ export default defineConfig({
   platform: "neutral",
   dts: true,
   sourcemap: true,
-  deps: {
-    // Bundle `eventsource-parser` so `@rspc/client` ships with zero runtime dependencies.
-    onlyBundle: ["eventsource-parser"],
-  },
 });

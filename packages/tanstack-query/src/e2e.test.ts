@@ -74,6 +74,51 @@ it("reconnects a truncated HTTP stream by default with fresh headers and stops o
   expect(values).toEqual([0, 1, 0, 1]);
 });
 
+it("auto-resumes a resumable subscription across real HTTP drops without loss or duplicates", async ({
+  onTestFinished,
+}) => {
+  const seenCursors: (string | null)[] = [];
+  const api = createTanstackQueryUtils(
+    createClient<E2eProcedures>({
+      transport: httpTransport({
+        url: server.url,
+        subscriptions: subscriptions(),
+        async fetch(url, init) {
+          seenCursors.push(new Headers(init?.headers).get("Last-Event-ID"));
+          const response = await fetch(url, init);
+          // Drop the first stream right before seq 2 (after seq 1 and the ephemeral item) and the
+          // second right after the last item, BEFORE `done`.
+          const cut = ["id: 2", 'data: {"type":"done"}'][seenCursors.length - 1];
+          if (cut === undefined) return response;
+          const text = await response.text();
+          return new Response(text.slice(0, text.lastIndexOf(cut)), { headers: response.headers });
+        },
+      }),
+    }),
+  );
+
+  const values: unknown[] = [];
+  const ids: string[] = [];
+  const done = Promise.withResolvers<void>();
+  const stop = runSubscription(
+    api.events.resumable as unknown as SubscribableUtils,
+    () => ({
+      input: 4,
+      onData: (v) => values.push(v),
+      onEventId: (id) => ids.push(id),
+      onComplete: done.resolve,
+      reconnect: (_, err) => (err ? 10 : false),
+    }),
+    () => {},
+  );
+  onTestFinished(stop);
+  await done.promise;
+
+  expect(seenCursors).toEqual([null, "1", "4"]);
+  expect(values).toEqual(["ev-1", "ephemeral", "ev-2", "ev-3", "ev-4"]);
+  expect(ids).toEqual(["1", "2", "3", "4"]);
+});
+
 describe("E2E: @rspc/tanstack-query + QueryClient against real rspc-axum server", () => {
   it("refetches the exact active tagged input on a committed write and preserves onSuccess", async () => {
     let reads = 0;

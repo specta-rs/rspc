@@ -42,7 +42,7 @@ export type OperationDescriptor = {
       readonly singleFlight?: boolean;
       readonly invalidates: boolean;
     }
-  | { readonly kind: "subscription" }
+  | { readonly kind: "subscription"; readonly resumable?: boolean }
 );
 
 export function compileManifest(manifest: OperationManifest<Procedures>) {

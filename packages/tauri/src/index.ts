@@ -17,7 +17,8 @@ import {
 import { Channel, invoke } from "@tauri-apps/api/core";
 
 const COMMAND = "plugin:rspc|handle_rpc";
-type WireResponse = { status: number; envelope: unknown };
+const EVENT_ID_RE = /^[A-Za-z0-9._~:+/=-]{1,1024}$/;
+type WireResponse = { status: number; eventId?: string; envelope: unknown };
 type StreamOptions = SubscriptionOptions<unknown, unknown, unknown>;
 type IpcCall =
   | {
@@ -37,10 +38,16 @@ async function invokeCommand(
   input: unknown,
   kind: ProcedureKind,
   channel: Channel<WireResponse>,
+  lastEventId?: string,
 ) {
   const req = {
     method: "requestV3",
-    params: { path, input: input ?? null, kind },
+    params: {
+      path,
+      input: input ?? null,
+      kind,
+      ...(lastEventId !== undefined ? { lastEventId } : {}),
+    },
   };
   return invoke(COMMAND, { req, channel });
 }
@@ -143,6 +150,20 @@ function dispatch(
   const handle = (raw: unknown) => {
     if (stopped) return;
     const response = parseResponse(raw, call.kind === "subscription");
+    const eventId = isRecord(raw) ? raw.eventId : undefined;
+    // RESUME-04: only an `ok` subscription frame may carry a (valid) event ID.
+    const tracked =
+      call.kind === "subscription" &&
+      !(response instanceof Error) &&
+      response.type === "ok" &&
+      typeof eventId === "string" &&
+      EVENT_ID_RE.test(eventId);
+    if (eventId !== undefined && !tracked) {
+      return fail(
+        new RspcTransportError("invalid rspc IPC frame eventId"),
+        call.kind === "subscription",
+      );
+    }
     if (response instanceof Error) {
       return fail(response, call.kind === "subscription" && response instanceof RspcTransportError);
     }
@@ -162,6 +183,8 @@ function dispatch(
     } else {
       const onData = call.opts?.onData;
       if (onData) notify(() => onData(response.data));
+      const onEventId = call.opts?.onEventId;
+      if (!stopped && tracked && onEventId) notify(() => onEventId(eventId));
     }
   };
 
@@ -173,7 +196,13 @@ function dispatch(
     queue.push(raw);
   };
   signal?.addEventListener("abort", onAbort, { once: true });
-  invokeCommand(path, input, call.kind, channel).then(
+  invokeCommand(
+    path,
+    input,
+    call.kind,
+    channel,
+    call.kind === "subscription" ? call.opts?.lastEventId : undefined,
+  ).then(
     (raw) => {
       invoked = true;
       // Wait for registration so an early abort finds its task.
@@ -227,13 +256,17 @@ function executeMutation(
 function executeSubscription(path: string, input: unknown, opts?: StreamOptions): Unsubscribable {
   // CLIENT-07: an already-aborted signal receives no callbacks.
   if (opts?.signal?.aborted) return { unsubscribe() {} };
-  const unsupported = unsupportedOptions(opts);
-  if (unsupported) {
+  const localError =
+    unsupportedOptions(opts) ??
+    (opts?.lastEventId !== undefined && !EVENT_ID_RE.test(opts.lastEventId)
+      ? new RspcFrameworkError("BadInput", "invalid Last-Event-ID", 0)
+      : undefined);
+  if (localError) {
     let cancelled = false;
     queueMicrotask(() => {
       if (cancelled || opts?.signal?.aborted) return;
       try {
-        opts?.onError?.(unsupported);
+        opts?.onError?.(localError);
       } catch (err) {
         reportCallbackError(err);
       }

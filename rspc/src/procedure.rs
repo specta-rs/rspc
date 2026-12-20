@@ -11,7 +11,7 @@ pub use erased::ErasedProcedure;
 pub(crate) use erased::{BindHandler, BoundFreshness, ErasedFreshness};
 pub use meta::ProcedureMeta;
 pub use resolver_input::ResolverInput;
-pub use resolver_output::{Many, ResolverOutput, Single};
+pub use resolver_output::{Many, ResolverOutput, Single, StreamItem, TrackedItem};
 
 use std::{future::Future, marker::PhantomData, panic::Location, sync::Arc, time::Duration};
 
@@ -54,6 +54,7 @@ pub(crate) struct ProcedureType {
     pub(crate) single_flight: bool,
     pub(crate) freshness_enabled: bool,
     pub(crate) invalidates: bool,
+    pub(crate) resumable: bool,
     pub(crate) freshness_reads: Vec<String>,
     pub(crate) paginated: bool,
     pub(crate) cursor: Option<crate::ResolvedCursor>,
@@ -98,6 +99,7 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
             policy: ProcedurePolicy::default(),
             build: Box::new(move |kind, layers, handler| ErasedProcedure {
                 kind,
+                resumable: kind == ProcedureKind::Subscription && TOutput::TRACKED,
                 factory: None,
                 setup: layers.setup,
                 location,
@@ -113,12 +115,13 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                     )
                 },
                 bind: Box::new(move |meta, bound_freshness| {
-                    Arc::new(move |ctx, input, parsed_context_headers, scope| {
+                    Arc::new(move |ctx, input, mut parsed_context_headers, scope| {
                         let input = match TInput::from_input(input) {
                             Ok(input) => input,
                             Err(err) => return err.into(),
                         };
                         let mut call_meta = meta.clone();
+                        call_meta.last_event_id = parsed_context_headers.last_event_id.take();
                         let stream_freshness = bound_freshness.as_ref().and_then(|bf| {
                             if kind == ProcedureKind::Subscription {
                                 return None;

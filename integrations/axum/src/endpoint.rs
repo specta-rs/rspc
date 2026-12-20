@@ -29,10 +29,10 @@ use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use http_body_util::BodyExt;
 use rspc_http::{
     HeadDecision, HeaderMapLookup, InfinitePageRefresh, JSON_PRIVATE_CACHE_CONTROL, SseFramer,
-    apply_context_headers, apply_sse_headers, context_header_error_response, evaluate_head,
-    extract_validator_etag, format_panic, frame_response, internal_error_response,
-    lookup_procedure, lookup_procedure_with_key, matching_candidates, normalize_prefix,
-    unavailable_response,
+    apply_context_headers, apply_resumable_headers, apply_resumable_sse_headers, apply_sse_headers,
+    context_header_error_response, evaluate_head, extract_last_event_id, extract_validator_etag,
+    format_panic, frame_response, internal_error_response, lookup_procedure,
+    lookup_procedure_with_key, matching_candidates, normalize_prefix, unavailable_response,
 };
 use rspc_procedure::{
     CallEvent, CallObserver, CallOutcome, ConcurrencyLimiter, ContextHeaderFailure,
@@ -750,6 +750,18 @@ fn unavailable_for_method(method: &Method) -> Response<Body> {
     resp.map(Body::from)
 }
 
+/// CTX-05 / RESUME-03: keep non-SSE responses of context-bound or resumable procedures private.
+fn apply_private_headers<TCtx>(
+    headers: &mut axum::http::HeaderMap,
+    method: &Method,
+    procedure: &Procedure<TCtx>,
+) {
+    apply_context_headers(headers, method, procedure.context_headers());
+    if procedure.is_resumable() {
+        apply_resumable_headers(headers, method);
+    }
+}
+
 async fn handle_request<TCtx, TCtxFn, TCtxFnMarker, TState>(
     req: Request,
     state: TState,
@@ -769,7 +781,7 @@ where
         if let Some(matched) =
             lookup_procedure(&config.prefix, req.uri().path(), &config.procedures)
         {
-            apply_context_headers(resp.headers_mut(), req.method(), matched.context_headers());
+            apply_private_headers(resp.headers_mut(), req.method(), matched);
         }
         return resp;
     }
@@ -788,7 +800,7 @@ where
             if let Some(matched) =
                 lookup_procedure(&config.prefix, parts.uri.path(), &config.procedures)
             {
-                apply_context_headers(resp.headers_mut(), &method, matched.context_headers());
+                apply_private_headers(resp.headers_mut(), &method, matched);
             }
             return resp.map(Body::from);
         }
@@ -801,7 +813,7 @@ where
             body: mut reader,
         } => {
             let reject_body = |mut resp: Response<Vec<u8>>| {
-                apply_context_headers(resp.headers_mut(), &method, procedure.context_headers());
+                apply_private_headers(resp.headers_mut(), &method, procedure);
                 resp.map(Body::from)
             };
             while let Some(frame) = body.frame().await {
@@ -826,6 +838,15 @@ where
                 .single_flight
                 .for_request(post.max_reads, post.timeout_ms);
             (procedure, Cow::Owned(post.input), post.candidates, limits)
+        }
+    };
+
+    // ORD-01 step 5a / RESUME-03: validate Last-Event-ID before context headers or application code.
+    let last_event_id = match extract_last_event_id(&parts.headers, procedure.is_resumable()) {
+        Ok(id) => id,
+        Err(mut resp) => {
+            apply_private_headers(resp.headers_mut(), &method, procedure);
+            return resp.map(Body::from);
         }
     };
 
@@ -860,7 +881,12 @@ where
         &config,
         procedure,
         raw_json,
-        procedure.parse_context_header(&HeaderMapLookup(&parts.headers)),
+        procedure
+            .parse_context_header(&HeaderMapLookup(&parts.headers))
+            .map(|mut parsed| {
+                parsed.last_event_id = last_event_id;
+                parsed
+            }),
         || async {
             let headers = refresh.then(|| parts.headers.clone());
             let ctx = config.ctx_fn.exec(parts, &state).await?;
@@ -931,10 +957,16 @@ where
                 }
             }
 
-            apply_context_headers(response.headers_mut(), &method, procedure.context_headers());
+            apply_private_headers(response.headers_mut(), &method, procedure);
             response.map(Body::from)
         }
-        CallResponse::Subscription(response) => response,
+        CallResponse::Subscription(mut response) => {
+            // RESUME-03: resumable streams are private and vary on the resume position.
+            if procedure.is_resumable() {
+                apply_resumable_sse_headers(response.headers_mut(), &method);
+            }
+            response
+        }
         CallResponse::RefreshSkipped => unreachable!("primary calls have no refresh budget"),
     };
     attach_trace_id(response, trace_id, config.expose_trace_id_header)
@@ -1542,6 +1574,7 @@ where
             stream,
             config.keep_alive,
             effective_response_limit,
+            procedure.is_resumable(),
             config.shutdown.subscribe(),
             recorder,
         );
@@ -1664,6 +1697,7 @@ fn handle_subscription(
     stream: ProcedureStream,
     keep_alive: Duration,
     response_limit: Option<usize>,
+    resumable: bool,
     mut shutdown_rx: watch::Receiver<bool>,
     recorder: Option<CallRecorder>,
 ) -> Response<Body> {
@@ -1675,7 +1709,7 @@ fn handle_subscription(
     });
     let sse = Sse::new(SseEnvelopeStream {
         stream: Some(stream),
-        framer: SseFramer::with_frame_limit(response_limit),
+        framer: SseFramer::with_frame_limit(response_limit).resumable(resumable),
         shutdown_wait: Some(shutdown_wait),
         recorder,
     })
@@ -1766,7 +1800,11 @@ impl Stream for SseEnvelopeStream {
         } else if let Some(rec) = this.recorder.as_mut() {
             rec.items_emitted = rec.items_emitted.saturating_add(1);
         }
-        Poll::Ready(Some(Ok(Event::default().data(frame.data))))
+        let mut event = Event::default();
+        if let Some(id) = frame.event_id {
+            event = event.id(id);
+        }
+        Poll::Ready(Some(Ok(event.data(frame.data))))
     }
 }
 
@@ -2005,8 +2043,14 @@ mod tests {
             let _guard = held;
             std::future::pending::<Result<(), rspc::ProcedureError>>().await
         });
-        let response =
-            handle_subscription(stream, DEFAULT_KEEP_ALIVE, None, state.subscribe(), None);
+        let response = handle_subscription(
+            stream,
+            DEFAULT_KEEP_ALIVE,
+            None,
+            false,
+            state.subscribe(),
+            None,
+        );
         let body = response
             .into_body()
             .collect()

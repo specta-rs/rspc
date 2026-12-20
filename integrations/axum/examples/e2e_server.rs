@@ -14,8 +14,8 @@ use axum::http::request::Parts;
 use futures_core::Stream;
 use futures_util::stream;
 use rspc::{
-    ContextHeader, ContextHeaderError, Error, Procedure, ProcedureError, ResolverError, Router,
-    Tag, middleware::Layer,
+    ContextHeader, ContextHeaderError, Error, LastEventId, Procedure, ProcedureError,
+    ResolverError, Router, Tag, Tracked, middleware::Layer,
 };
 use rspc_axum::Endpoint;
 use serde::{Deserialize, Serialize};
@@ -81,6 +81,7 @@ impl Error for AuthError {
 enum AppError {
     EmptyName,
     MidStream { reason: String },
+    CursorExpired,
 }
 
 impl Error for AppError {
@@ -256,6 +257,26 @@ async fn main() {
                 let drops = Arc::clone(&sub_drops_read);
                 async move { Ok(drops.load(Ordering::SeqCst)) }
             }),
+        )
+        .procedure(
+            "resumable",
+            Procedure::builder::<AppError>().subscription_with_last_event_id(
+                |_, count: u32, last: LastEventId| async move {
+                    let start = match last.parse::<u32>() {
+                        Ok(None) => 0,
+                        Ok(Some(n)) if n <= 100 => n,
+                        _ => return Err(AppError::CursorExpired),
+                    };
+                    let mut items = Vec::new();
+                    for seq in (start + 1)..=count {
+                        items.push(Ok(Tracked::new(seq, format!("ev-{seq}"))));
+                        if seq == 1 {
+                            items.push(Ok(Tracked::untracked("ephemeral".to_owned())));
+                        }
+                    }
+                    Ok(stream::iter(items))
+                },
+            ),
         );
 
     let auth_layer = || {

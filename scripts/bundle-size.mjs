@@ -18,7 +18,7 @@ const EXTERNAL = [
   "react/jsx-runtime",
   "solid-js",
 ];
-const NO_SSE = ["eventsource-parser", "packages/client/dist/sse.js"];
+const NO_SSE = ["packages/client/dist/sse.js", "sse-parser"];
 const NO_FRESHNESS = [
   ...NO_SSE,
   "packages/tanstack-query/dist/freshness.js",
@@ -106,7 +106,7 @@ const checkDist = (pkg, allowed, re, label, expectCount) => {
     failures.push(`Expected ${label} in ${expectCount} chunk, found ${found}`);
   }
 };
-checkDist("client", "sse.js", /eventsource-parser|createParser/, "SSE parser code");
+checkDist("client", "sse.js", /createSseParser/, "SSE parser code", 1);
 checkDist(
   "tanstack-query",
   "freshness.js",

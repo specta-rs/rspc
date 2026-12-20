@@ -264,9 +264,6 @@ importers:
       '@types/node':
         specifier: ^26.6.12
         version: 26.6.12
-      eventsource-parser:
-        specifier: ^4.1.3
-        version: 4.1.3
       tsdown:
         specifier: ^0.23.10
         version: 0.23.10(typescript@7.1.1-rc)
@@ -2360,10 +2357,6 @@ packages:
 
   estree-walker@3.0.3:
     resolution: {integrity: sha512-7RUKfXgSMMkzt6ZuXmqapOurLGPPfgj6l9uRZ7lRGolvk0y2yocc35LdcxKC5PQZdn2DMqioAQ2NoWcrTKmm6g==}
-
-  eventsource-parser@4.1.3:
-    resolution: {integrity: sha512-jZVIVilXZfAx6H20ZKKEj5dabbpD9ETmMj3uHsjMmgBzBHB6tsHrmdWB4mAiy3amtN6MOoVkfXRQu4wf1n88Rw==}
-    engines: {node: '>=22.12'}
 
   expect-type@1.4.0:
     resolution: {integrity: sha512-KfYbmpRm0VbLjEvVa9yGwCi9GI34xvi7A/HXYWQO65CSD2u3MczUJSuwXKFIxlGsgBQizV9q5J9NHj4VG0n+pA==}
@@ -5073,8 +5066,6 @@ snapshots:
   estree-walker@3.0.3:
     dependencies:
       '@types/estree': 1.0.11
-
-  eventsource-parser@4.1.3: {}
 
   expect-type@1.4.0: {}
 

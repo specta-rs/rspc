@@ -64,6 +64,15 @@ impl<K, I, O, E> Clone for ProcedureRef<K, I, O, E> {
 pub struct Call<K, I, O, E> {
     pub procedure: ProcedureRef<K, I, O, E>,
     pub input: I,
+    pub(crate) last_event_id: Option<String>,
+}
+
+impl<I, O, E> Call<SubscriptionKind, I, O, E> {
+    /// Resume after this event ID, as a reconnecting client would via `Last-Event-ID`.
+    pub fn last_event_id(mut self, id: impl ToString) -> Self {
+        self.last_event_id = Some(id.to_string());
+        self
+    }
 }
 
 impl<K, I, O, E> ProcedureRef<K, I, O, E> {
@@ -87,6 +96,7 @@ impl<K, I, O, E> ProcedureRef<K, I, O, E> {
         Call {
             procedure: self,
             input,
+            last_event_id: None,
         }
     }
 }

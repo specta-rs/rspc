@@ -37,6 +37,8 @@ pub struct ProcedureInfo {
     pub freshness_enabled: bool,
     /// Whether this mutation declares freshness writes/evictions (or takes [`crate::Deps`]).
     pub invalidates: bool,
+    /// Whether this subscription yields [`crate::Tracked`] items and accepts `Last-Event-ID`.
+    pub resumable: bool,
     /// Static freshness read tags declared on this query.
     pub freshness_reads: Vec<String>,
     /// Whether this query declares a server-side cursor stepper for 1-RTT infinite SFM.
@@ -86,6 +88,7 @@ impl Types {
                 single_flight: ty.single_flight,
                 freshness_enabled: ty.freshness_enabled,
                 invalidates: ty.invalidates,
+                resumable: ty.resumable,
                 freshness_reads: ty.freshness_reads.clone(),
                 paginated: ty.paginated,
                 cursor: ty.cursor.clone(),

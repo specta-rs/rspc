@@ -251,7 +251,7 @@ describe("freshness architecture & protocol invariants", () => {
         "stream.ts",
         "types.ts",
       ],
-      /from\s+["']eventsource-parser["']|from\s+["']\.\/sse["']/,
+      /from\s+["']eventsource-parser["']|from\s+["']\.\/sse(?:-parser)?["']/,
       "Unary client files must never import SSE",
     );
     check(

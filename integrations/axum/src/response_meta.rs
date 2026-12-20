@@ -163,6 +163,7 @@ fn application_header(name: &str) -> Result<HeaderName, ResponseMetaError> {
             | "pragma"
             | "age"
             | "etag"
+            | "last-event-id"
             | "last-modified"
             | "cdn-cache-control"
             | "surrogate-control"

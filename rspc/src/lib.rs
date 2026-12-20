@@ -25,6 +25,7 @@ mod languages;
 mod manifest;
 mod procedure;
 mod reference;
+mod resume;
 mod router;
 mod serde_format;
 mod stream;
@@ -42,21 +43,23 @@ pub use languages::*;
 pub use manifest::OperationManifest;
 pub use procedure::{
     ErasedProcedure, Many, Procedure, ProcedureBuilder, ProcedureMeta, ResolverInput,
-    ResolverOutput, Single,
+    ResolverOutput, Single, StreamItem, TrackedItem,
 };
 pub use reference::{
     Call, Mutation, MutationKind, ProcedureExt, ProcedureRef, Query, QueryKind, Subscription,
     SubscriptionKind, Unary,
 };
+pub use resume::{LastEventId, Tracked};
 pub use router::{LayeredRouter, Router, RouterBuildError, RouterPlan};
 pub use stream::Stream;
-pub use testing::{TestCaller, TestError, TestSubscription};
+pub use testing::{TestCaller, TestError, TestItem, TestSubscription};
 pub use types::{ProcedureInfo, Types};
 
 // We only re-export types that are useful for a general user.
 pub use rspc_procedure::{
-    CallEvent, CallObserver, CallOutcome, ContextHeaderSpec, DynInput, ProcedureError,
-    ProcedureKind, ProcedureStream, Procedures, ResolverError, State,
+    CallEvent, CallObserver, CallOutcome, ContextHeaderSpec, DynInput, MAX_EVENT_ID_BYTES,
+    ProcedureError, ProcedureKind, ProcedureStream, Procedures, ResolverError, State,
+    is_valid_event_id,
 };
 
 // TODO: Potentially remove these once Axum stuff is sorted.

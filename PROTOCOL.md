@@ -25,34 +25,47 @@ in RFC 2119. Each rule has a stable identifier.
   most one terminal outcome. Normal exhaustion emits `done`. The first error or
   failure terminates the stream; the server MUST NOT emit `done` after it.
   Cancellation MAY stop delivery before a terminal outcome. The driver MUST
-  drop the producer on termination or cancellation, subject to CANCEL-01.
+  drop the producer on termination or cancellation, subject to CANCEL-01. A
+  resumable subscription (Section 6.1) MAY attach a validated opaque event ID to
+  any `ok` item; untracked items and terminal outcomes MUST NOT carry an event
+  ID.
 - **CORE-04** Envelope size (LIM-02) is measured as the UTF-8 byte length of
   the serialized JSON envelope—including `refreshed`, `fresh`, and `unchanged`—
   before adding transport framing, and applies to every emitted value and typed
   error. Mutation `change` metadata is independently bounded via tag collapsing
   (FRESH-03) and exempt from LIM-02 so committed invalidation receipts are never
-  lost when a response hits the byte limit. A catchable application panic or
-  serialization failure produces a fixed `Internal` envelope; diagnostics remain
-  local. A panic while dropping a producer MUST NOT replace an already-decided
-  result.
+  lost when a response hits the byte limit. Resumable subscription event IDs are
+  independently bounded to 1–1,024 ASCII bytes (RESUME-02) and exempt from
+  LIM-02. A catchable application panic, serialization failure, invalid emitted
+  event ID, or event ID emitted on a non-resumable or unary call produces a
+  fixed `Internal` envelope (without an event ID); diagnostics remain local. A
+  panic while dropping a producer MUST NOT replace an already-decided result.
 
 ### Tauri IPC
 
 - **IPC-01** Clients invoke `plugin:rspc|handle_rpc` with a fresh channel and
   `req` shaped like `{"method":"requestV3","params":{"path":"users.get","kind":"query","input":7}}`.
-  Unknown request methods MUST be rejected before dispatch. A mismatched kind
-  MUST fail with `BadInput`. Procedures that declare HTTP context headers MUST
-  fail with `ContextHeader` before context construction. Clients MUST reject
-  per-call HTTP headers and context headers locally. IPC does not execute
-  inline single-flight refreshes; clients refetch from `change` metadata.
+  A resumable subscription MAY additionally include an optional string
+  `"lastEventId"` inside `params`. Unknown request methods MUST be rejected
+  before dispatch. A mismatched kind MUST fail with `BadInput`. Before context
+  header checks, admission, and context construction, an explicit `null`,
+  non-string, invalid (RESUME-02), or disallowed `lastEventId` (on a query,
+  mutation, or non-resumable subscription) MUST fail with `400 BadInput`.
+  Procedures that declare HTTP context headers MUST fail with `ContextHeader`
+  before context construction. Clients MUST reject per-call HTTP headers and
+  context headers locally, and MUST reject invalid `lastEventId` locally with
+  `BadInput` (status `0`). IPC does not execute inline single-flight refreshes;
+  clients refetch from `change` metadata.
 - **IPC-02** The command returns `{"type":"started"}` or
   `{"type":"failed","frame":...}`. A failed start sends no channel messages.
   Each channel frame has the shape
-  `{"status":200,"envelope":{"type":"ok","data":7}}`. The per-frame `status`
-  follows RES-01, with `200` for `done`. Clients MUST buffer subscription
-  frames arriving before the start acknowledgement (default cap: 1,024 frames).
-  On buffer overflow, the client reports a local `transport` error and sends
-  one abort once registration succeeds.
+  `{"status":200,"envelope":{"type":"ok","data":7}}`, with an optional
+  top-level `"eventId":"..."` on tracked `ok` frames of a resumable subscription
+  (omitted on untracked items, terminal frames, and unary responses). The
+  per-frame `status` follows RES-01, with `200` for `done`. Clients MUST buffer
+  subscription frames arriving before the start acknowledgement (default cap:
+  1,024 frames). On buffer overflow, the client reports a local `transport`
+  error and sends one abort once registration succeeds.
 - **IPC-03** To cancel a call, clients send
   `{"method":"abort","params":<channel id>}`, which is acknowledged with
   `{"type":"aborted"}`. Channel IDs are scoped to the window; destroying a
@@ -64,15 +77,18 @@ in RFC 2119. Each rule has a stable identifier.
 The in-process test profile (`TestCaller`) passes context directly and accepts
 explicit header pairs without HTTP framing or network I/O. It decodes output
 values and domain errors into Rust types, surfaces middleware errors
-separately, enforces declared limits, and retains local diagnostics for
-assertions. Dropping a unary call future drops the call; detached supervision
-and inline single-flight refreshes do not run.
+separately, enforces declared limits and `Last-Event-ID` validation (RESUME-02,
+RESUME-03), and retains local diagnostics for assertions. Dropping a unary call
+future drops the call; detached supervision and inline single-flight refreshes
+do not run.
 
-Subscriptions validate procedure registration and input on creation and begin
+Subscriptions validate procedure registration, `Last-Event-ID` (via
+`.last_event_id(...)` or explicit headers), and input on creation and begin
 async setup on the first poll. Polling drives the stream on demand, yielding
-`Some(Ok(item))`, at most one terminal `Some(Err(error))`, and fused `None`
-thereafter. Dropping a pending read leaves the subscription open; dropping the
-subscription handle cancels the producer.
+`Some(Ok(item))` (decodable as either `Tracked<T>` or plain `T`), at most one
+terminal `Some(Err(error))`, and fused `None` thereafter. Dropping a pending
+read leaves the subscription open; dropping the subscription handle cancels the
+producer.
 
 ## HTTP and SSE
 
@@ -201,14 +217,17 @@ These terms have fixed meanings throughout this document:
   | `Unavailable`          | `503`       | `service unavailable`                   |
 
 - **ENV-05** The `BadInput` message is human-readable diagnostic text derived
-  only from the request input and deserializer error. Its exact text is not part
-  of the wire contract.
+  only from request input framing, `Last-Event-ID` validation (never echoing the
+  raw header value), and deserializer errors. Its exact text is not part of the
+  wire contract.
 - **ENV-06** `Internal` applies to these failures:
   - A context build failure.
   - A panic in application code or a context header parser.
   - A context header parser error or middleware error with status `>= 500`.
   - A failure to serialize a value, domain error, or middleware error.
   - A serialized response or SSE frame exceeding the response limit (LIM-02).
+  - An invalid emitted event ID (RESUME-02) or an event ID emitted by a
+    non-resumable or unary procedure (RESUME-04).
   - A violation of unary cardinality (RES-02).
   - Any other failure that is not a domain error, middleware error,
     `ContextHeader`, or `BadInput`.
@@ -224,11 +243,11 @@ These terms have fixed meanings throughout this document:
 
 - **RES-01** For a query or mutation, the server sends one JSON response with
   `Content-Type: application/json`, `Cache-Control: no-store` (or
-  `Cache-Control: private, no-store` per RES-04, CTX-05, SFM-04, or scoped
-  FRESH-01), and one envelope in the body. The HTTP status is `200` for `ok`,
-  `422` for `error`, `400`–`499` (default `422`) for `middleware_error`, and
-  the ENV-04 status for `failure`. The server MUST finish serializing the full
-  body before sending the status.
+  `Cache-Control: private, no-store` per RES-04, CTX-05, RESUME-03, SFM-04, or
+  scoped FRESH-01), and one envelope in the body. The HTTP status is `200` for
+  `ok`, `422` for `error`, `400`–`499` (default `422`) for `middleware_error`,
+  and the ENV-04 status for `failure`. The server MUST finish serializing the
+  full body before sending the status.
 - **RES-02** A query or mutation produces a single result, not a stream:
   - If the first item is a domain error or middleware error, the server sends
     the error response immediately and drops the procedure.
@@ -358,24 +377,30 @@ fresh query data in the same response.
   failure returns JSON (RES-03). On success, the server commits status `200`
   with `Content-Type: text/event-stream` and `X-Accel-Buffering: no` before
   polling the first item, using `Cache-Control: no-cache, no-transform` (or
-  `Cache-Control: private, no-store, no-transform` when setting a cookie). Once
-  open, the HTTP status stays `200`.
-- **SSE-02** Each frame is `data: <envelope>\n\n`, with the JSON envelope on a
-  single line. The server MUST NOT emit `event:`, `id:`, or `retry:` fields;
-  the envelope `type` field alone identifies the frame kind.
+  `Cache-Control: private, no-store, no-transform` when setting a cookie or
+  serving a resumable subscription; resumable `GET` streams also include
+  `Vary: Last-Event-ID` per RESUME-03). Once open, the HTTP status stays `200`.
+- **SSE-02** Each ordinary subscription frame is `data: <envelope>\n\n`, with
+  the JSON envelope on a single line. Ordinary subscriptions MUST NOT emit
+  `event:`, `id:`, or `retry:` fields; the envelope `type` field alone
+  identifies the frame kind. Resumable subscriptions (Section 6.1) MAY precede
+  an `ok` frame's `data:` line with one `id: <event-id>\n` line per RESUME-04,
+  and MUST NOT emit `event:`, `retry:`, or `id:` on untracked items or terminal
+  frames.
 - **SSE-03** A stream contains zero or more `ok` frames followed by one
   terminal frame (`done`, `error`, `middleware_error`, or `failure`).
 - **SSE-04** The server emits `done` when the procedure stream ends normally.
 - **SSE-05** The first domain error or middleware error is terminal. The server
   emits the `error` or `middleware_error` frame, drops the procedure, and MUST
   NOT emit `done` after it. This includes an error on the first item.
-- **SSE-06** A panic, serialization failure, middleware error with status
-  `>= 500`, oversized frame (LIM-02), or any other non-domain error after the
-  stream opens is terminal: the server emits a `failure` frame with code
-  `Internal` and drops the procedure. On graceful shutdown (LIM-04), the server
-  emits a terminal `failure` frame with code `Unavailable` and drops the
-  procedure. The server MUST NOT emit `done` after a `failure` frame. Only
-  `Internal` and `Unavailable` can occur inside a stream.
+- **SSE-06** A panic, serialization failure, invalid or disallowed emitted event
+  ID (RESUME-04), middleware error with status `>= 500`, oversized frame
+  (LIM-02), or any other non-domain error after the stream opens is terminal:
+  the server emits a `failure` frame with code `Internal` (without an `id:`
+  field) and drops the procedure. On graceful shutdown (LIM-04), the server
+  emits a terminal `failure` frame with code `Unavailable` (without an `id:`
+  field) and drops the procedure. The server MUST NOT emit `done` after a
+  `failure` frame. Only `Internal` and `Unavailable` can occur inside a stream.
 - **SSE-07** After sending the terminal frame, the server closes the response
   body and sends no further bytes.
 - **SSE-08** A response body that ends without a terminal frame is an
@@ -384,27 +409,86 @@ fresh query data in the same response.
   opening SSE, the server sends the comment `: keepalive\n\n` after each idle
   interval. Comments do not affect stream state.
 
+### 6.1 Resumable procedure subscriptions
+
+A subscription procedure MAY opt into resumability by accepting `LastEventId`
+and yielding `Tracked<T>` items. Applications own replay storage, retention,
+ordering, and cursor-expiry semantics; `rspc` defines only the typed wire
+contract and cursor transport.
+
+- **RESUME-01** Resumability is opt-in per subscription procedure. Exported
+  TypeScript bindings and operation manifests record `resumable: true` on
+  resumable subscriptions while keeping `output` as the underlying item type
+  `T` (never wrapping the JSON payload in `{ id, data }`). Toggling resumability
+  changes `contractHash`.
+- **RESUME-02** Every wire event ID (outgoing `Last-Event-ID` / `lastEventId`
+  and emitted `id:` / `eventId`) MUST be 1–1,024 UTF-8 bytes consisting solely
+  of ASCII characters `[A-Za-z0-9._~:+/=-]`. Whitespace, commas, CR, LF, NUL,
+  and non-ASCII bytes are forbidden. Neither client nor server trims or
+  normalizes event IDs. Event ID size is bounded independently of LIM-02.
+- **RESUME-03** On HTTP (`GET` and `POST`), clients supply the resume cursor in
+  a single `Last-Event-ID` request header. At ORD-01 step 5a (after input
+  framing and before `ContextHeader`, admission, and context construction), the
+  server MUST reject duplicate `Last-Event-ID` headers, values failing
+  RESUME-02, or any `Last-Event-ID` header sent to a query, mutation, or
+  non-resumable subscription with `400 BadInput` without echoing the raw value.
+  Resumable procedures MUST set `Cache-Control: private, no-store` on non-SSE
+  responses, `Cache-Control: private, no-store, no-transform` on open SSE
+  responses, and include `Last-Event-ID` in `Vary` on `GET`. `last-event-id` is
+  reserved in both `ContextHeader` (CTX-01) and `ResponseMeta` (RES-04).
+- **RESUME-04** On HTTP SSE, a tracked `ok` item emits
+  `id: <event-id>\ndata: <envelope>\n\n`; untracked items and all terminal
+  frames (`done`, `error`, `middleware_error`, `failure`) omit `id:`. On Tauri
+  IPC, tracked `ok` frames carry top-level `"eventId": "<event-id>"`; untracked
+  items, terminal frames, and unary frames omit it. An emitted event ID failing
+  RESUME-02 or emitted by a non-resumable or unary procedure MUST fail with a
+  fixed `Internal` envelope (with no event ID) and drop the producer.
+- **RESUME-05** Clients MUST validate outgoing `lastEventId` locally against
+  RESUME-02, rejecting invalid values with a local `BadInput` framework error
+  (status `0`) without dispatching a request. HTTP clients MUST strip any manual
+  `Last-Event-ID` header from transport or per-call `headers` before setting the
+  authoritative `lastEventId` option. Clients MUST reject incoming frames with
+  empty, whitespace-padded, malformed, oversized, duplicate `id:`, ID-only,
+  non-string, terminal, or unary event IDs as a non-reconnectable `transport`
+  error without advancing the cursor. Untracked items MUST NOT inherit a prior
+  event ID, and duplicate or replayed event IDs MUST be delivered in arrival
+  order without automatic deduplication. Clients MUST invoke `onEventId` and
+  advance stored cursors ONLY after frame parsing, codec decoding, and `onData`
+  complete without throwing while the stream remains open.
+- **RESUME-06** Expired or unknown cursors have no framework failure code:
+  applications either reject during setup with a typed domain error (HTTP `422`
+  before SSE opens) or emit an in-band application reset item with a fresh
+  event ID. Raw clients do not auto-reconnect (CLIENT-10). Higher-level hooks
+  (such as `@rspc/tanstack-query`) automatically send the last committed event
+  ID on reconnect for the same logical subscription identity, allow custom
+  reconnect policies to override or clear the cursor (`{ delay, lastEventId }`,
+  with `null` clearing even a stale seed), reset tracked cursors when
+  subscription identity changes, and reset exponential reconnect backoff only
+  after an active connection remains healthy for a stability window (30 seconds)
+  rather than on each emitted item.
+
 ## 7. Order of checks
 
 - **ORD-01** For procedure calls, the server runs these checks in order and
   returns the first failure:
 
-  | Step | Check                                  | Failure                                     |
-  | ---- | -------------------------------------- | ------------------------------------------- |
-  | 1    | Path matches a key (HTTP-01)           | `404 NotFound`                              |
-  | 2    | Method permitted for the kind          | `405 MethodNotAllowed`                      |
-  | 3    | `POST` content type (IN-03)            | `415 UnsupportedMediaType`                  |
-  | 4    | `POST` body size (IN-05)               | `413 PayloadTooLarge`                       |
-  | 5    | Input is one JSON value (IN-02, IN-06) | `400 BadInput`                              |
-  | 6    | Context headers valid (CTX-03)         | `400`–`499 ContextHeader` or `500 Internal` |
-  | 7    | Context build succeeds                 | `500 Internal`                              |
-  | 8    | Input deserializes (IN-07)             | `400 BadInput`                              |
-  | 9    | Execute procedure or set up stream     | RES-01 to RES-03 or Sec. 6                  |
+  | Step | Check                                         | Failure                                     |
+  | ---- | --------------------------------------------- | ------------------------------------------- |
+  | 1    | Path matches a key (HTTP-01)                  | `404 NotFound`                              |
+  | 2    | Method permitted for the kind                 | `405 MethodNotAllowed`                      |
+  | 3    | `POST` content type (IN-03)                   | `415 UnsupportedMediaType`                  |
+  | 4    | `POST` body size (IN-05)                      | `413 PayloadTooLarge`                       |
+  | 5    | Input is one JSON value (IN-02, IN-06)        | `400 BadInput`                              |
+  | 5a   | `Last-Event-ID` valid and allowed (RESUME-03) | `400 BadInput`                              |
+  | 6    | Context headers valid (CTX-03)                | `400`–`499 ContextHeader` or `500 Internal` |
+  | 7    | Context build succeeds                        | `500 Internal`                              |
+  | 8    | Input deserializes (IN-07)                    | `400 BadInput`                              |
+  | 9    | Execute procedure or set up stream            | RES-01 to RES-03 or Sec. 6                  |
 
   During graceful shutdown, new requests are rejected immediately with
   `503 Unavailable` before step 1 (LIM-04).
 
-- **ORD-02** Steps 1 to 5 MUST NOT execute application code. Step 6 runs only
+- **ORD-02** Steps 1 to 5a MUST NOT execute application code. Step 6 runs only
   pure context header parsers and executes before mutation concurrency limits
   and the context function.
 - **ORD-03** A panic in application code or a context header parser MUST NOT
@@ -529,14 +613,16 @@ fresh query data in the same response.
   error (closing the connection per CANCEL-01), and ignores any bytes after a
   terminal frame.
 - **CLIENT-09** On procedure subscriptions (Section 6), the client ignores SSE
-  comments and `event`, `id`, and `retry` fields. (Change-feed streams in
-  Section 11.4 use `event` and `id`.)
+  comments and `event` and `retry` fields. It parses and validates SSE `id:`
+  fields per RESUME-04 and RESUME-05. (Change-feed streams in Section 11.4 use
+  `event` and `id`.)
 - **CLIENT-10** For unary procedures and procedure subscriptions, the raw
   client MUST NOT automatically retry or reconnect. Higher-level callers such
-  as UI hooks MAY start a new subscription after disconnect; each attempt is
-  independent, re-resolves its request metadata, and implies no replay or
-  deduplication. (The change-feed client in Section 11.4 auto-reconnects with
-  cursor replay unless disabled.)
+  as UI hooks MAY reconnect after disconnect, re-resolving request metadata on
+  each attempt. For ordinary subscriptions, each attempt implies no replay or
+  deduplication; for resumable subscriptions (Section 6.1), hooks send the last
+  committed event ID per RESUME-06. (The change-feed client in Section 11.4
+  auto-reconnects with cursor replay unless disabled.)
 - **CLIENT-11** The client MUST be safe during server-side rendering: it holds
   no module-level mutable state, touches no globals at import time, and MUST
   NOT rely on `window`, `document`, or `EventSource`. Callers MAY supply a
@@ -733,9 +819,10 @@ The protocol excludes the following features:
 - **NG-01** WebSockets.
 - **NG-02** Independent batch or multiplexed requests (SFM reads depend on one
   mutation).
-- **NG-03** `Last-Event-ID`, resumable streams, and automatic reconnect on
-  procedure subscriptions (Section 11.4 defines an optional resumable
-  change-feed SSE stream separately).
+- **NG-03** Server-managed replay storage, event buffering, automatic
+  deduplication, and raw-client automatic reconnect on procedure subscriptions
+  (applications own replay logs for resumable subscriptions in Section 6.1, and
+  Section 11.4 defines an optional resumable change-feed SSE stream separately).
 - **NG-04** Multipart requests and binary responses on the RPC endpoint.
   Standalone [uploads](docs/http-upload.md) and
   [downloads](docs/downloads.md) use separate HTTP routes and bindings.
@@ -771,6 +858,15 @@ GET /rspc/chat.messages
 data: {"type":"ok","data":"hello"}
 
 : keepalive
+
+data: {"type":"done"}
+
+GET /rspc/chat.feed   Last-Event-ID: 41
+200  text/event-stream   Cache-Control: private, no-store, no-transform   Vary: Last-Event-ID
+id: 42
+data: {"type":"ok","data":{"kind":"msg","text":"hi"}}
+
+data: {"type":"ok","data":{"kind":"typing","user":"ada"}}
 
 data: {"type":"done"}
 

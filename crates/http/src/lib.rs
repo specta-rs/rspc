@@ -20,20 +20,21 @@ pub use http;
 pub use request::{
     BodyReader, Candidate, CandidateAction, HeadDecision, HeaderMapLookup, MAX_REFRESH_CANDIDATES,
     Post, RSPC_ETAG_HEADER, allowed_methods, classify_candidate, evaluate_head,
-    extract_validator_etag, lookup_procedure, lookup_procedure_with_key, matching_candidates,
-    normalize_prefix, parse_query_param, procedure_path,
+    extract_last_event_id, extract_validator_etag, lookup_procedure, lookup_procedure_with_key,
+    matching_candidates, normalize_prefix, parse_query_param, procedure_path,
 };
 pub use response::{
     DEFAULT_REFRESH_OUTPUT_LIMIT, InfinitePageRefresh, JSON_CACHE_CONTROL, JSON_CONTENT_TYPE,
     JSON_PRIVATE_CACHE_CONTROL, RefreshBudget, UnaryCollector, UnaryStep, apply_context_headers,
-    bad_input_response, context_header_error_response, format_panic, format_procedure_error,
-    frame_response, internal_error_response, method_not_allowed_response, not_found_response,
-    payload_too_large_response, timeout_response, unavailable_response,
+    apply_resumable_headers, bad_input_response, context_header_error_response, format_panic,
+    format_procedure_error, frame_response, internal_error_response, method_not_allowed_response,
+    not_found_response, payload_too_large_response, timeout_response, unavailable_response,
     unsupported_media_type_response,
 };
 pub use sse::{
     SSE_CACHE_CONTROL, SSE_CONTENT_TYPE, SSE_KEEPALIVE_COMMENT, SSE_PRIVATE_CACHE_CONTROL,
-    SSE_X_ACCEL_BUFFERING, SseFrame, SseFramer, apply_private_sse_headers, apply_sse_headers,
+    SSE_X_ACCEL_BUFFERING, SseFrame, SseFramer, apply_private_sse_headers,
+    apply_resumable_sse_headers, apply_sse_headers,
 };
 
 /// Default maximum POST request body size: 2 MiB (`PROTOCOL.md` IN-05).

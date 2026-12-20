@@ -10,6 +10,7 @@ use crate::ProcedureError;
 /// TODO
 pub struct DynOutput<'a> {
     inner: Repr<'a>,
+    event_id: Option<&'a str>,
     pub(crate) type_name: &'static str,
 }
 
@@ -25,6 +26,7 @@ impl<'a> DynOutput<'a> {
     pub(crate) fn new_value<T: Send + 'static>(value: &'a mut T) -> Self {
         Self {
             inner: Repr::Value(value),
+            event_id: None,
             type_name: type_name::<T>(),
         }
     }
@@ -32,8 +34,20 @@ impl<'a> DynOutput<'a> {
     pub fn new_serialize<T: Serialize + Send + Sync>(value: &'a mut T) -> Self {
         Self {
             inner: Repr::Serialize(value),
+            event_id: None,
             type_name: type_name::<T>(),
         }
+    }
+
+    /// Attach the optional event ID of a tracked subscription item.
+    pub fn with_event_id(mut self, event_id: Option<&'a str>) -> Self {
+        self.event_id = event_id;
+        self
+    }
+
+    /// Optional event ID associated with a tracked subscription output.
+    pub fn event_id(&self) -> Option<&'a str> {
+        self.event_id
     }
 
     /// TODO

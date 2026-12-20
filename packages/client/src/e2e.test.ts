@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import {
   type AppError,
@@ -401,5 +401,54 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
       status: 401,
       error: { code: "Expired" },
     });
+  });
+
+  it("streams resumable SSE subscriptions over GET/POST with Last-Event-ID replay, untracked items, and 422 CursorExpired", async () => {
+    const client = createClient<E2eProcedures>({
+      transport: httpTransport({ url: server.url, subscriptions: subscriptions() }),
+    });
+    type Options = Parameters<typeof client.events.resumable.subscribe>[1];
+    /** Collect the stream until `done`. Rejects with the terminal error. */
+    const collect = (opts: Options = {}) =>
+      new Promise<{ data: string[]; ids: string[] }>((resolve, reject) => {
+        const data: string[] = [];
+        const ids: string[] = [];
+        client.events.resumable.subscribe(3, {
+          ...opts,
+          onData: (v) => data.push(v),
+          onEventId: (id) => ids.push(id),
+          onComplete: () => resolve({ data, ids }),
+          onError: reject,
+        });
+      });
+
+    // A fresh GET stream yields the tracked items plus the untracked ephemeral item.
+    expect(await collect()).toEqual({
+      data: ["ev-1", "ephemeral", "ev-2", "ev-3"],
+      ids: ["1", "2", "3"],
+    });
+    // Resuming over POST from cursor "1" replays only ev-2 and ev-3.
+    expect(await collect({ method: "POST", lastEventId: "1" })).toEqual({
+      data: ["ev-2", "ev-3"],
+      ids: ["2", "3"],
+    });
+
+    // An expired cursor returns a 422 domain error before SSE opens (onStarted never fires).
+    const onStarted = vi.fn();
+    const expiredErr = await collect({ lastEventId: "expired", onStarted }).catch((e) => e);
+    expect(isRspcError<AppError>(expiredErr)).toBe(true);
+    expect(expiredErr).toMatchObject({
+      kind: "domain",
+      status: 422,
+      error: { code: "CursorExpired" },
+    });
+    expect(onStarted).not.toHaveBeenCalled();
+
+    // Sending Last-Event-ID to a non-resumable subscription is rejected by server with 400 BadInput.
+    const rawResp = await fetch(`${server.url}/events.ticks?input=2`, {
+      headers: { "Last-Event-ID": "1" },
+    });
+    expect(rawResp.status).toBe(400);
+    expect(await rawResp.json()).toMatchObject({ type: "failure", code: "BadInput" });
   });
 });

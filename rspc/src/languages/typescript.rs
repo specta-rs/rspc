@@ -723,6 +723,10 @@ fn generate_bindings(
                         *out += " }";
                     }
 
+                    if procedure_type.resumable {
+                        *out += ", resumable: true";
+                    }
+
                     *out += " }";
                 }
             }
