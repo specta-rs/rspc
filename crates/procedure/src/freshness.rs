@@ -169,10 +169,7 @@ pub mod __private {
     }
 }
 
-/// Canonical escaped path builder for hierarchical [`Tag`] values.
-///
-/// A [`TagSegment`] implementation receives one and appends its segments with
-/// [`TagPath::push_segment`].
+/// Builds a hierarchical [`Tag`] from the raw values supplied by [`TagSegment`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TagPath {
     segments: Vec<String>,
@@ -183,9 +180,7 @@ impl TagPath {
         Self::default()
     }
 
-    /// Append one canonical segment, escaping `%` and `/` so user values can never forge separators.
-    ///
-    /// Pass the raw value. Escaping it yourself would escape it twice.
+    /// Append a raw value, escaping `%` and `/` exactly once to prevent forged separators.
     pub fn push_segment(&mut self, seg: impl AsRef<str>) {
         self.segments.push(escape_segment(seg.as_ref()));
     }
@@ -249,30 +244,15 @@ impl<T: Tag + ?Sized> Tag for &T {
 
 /// Valid payload field inside a `#[derive(Tag)]` enum variant.
 ///
-/// Implemented for strings, booleans, integers (including `NonZero*`), `char`, nested
-/// `#[derive(Tag)]` enums, and `&`, `Box`, `Rc` and `Arc` pointers to any of those. The `uuid`
-/// feature adds `uuid::Uuid`.
+/// Supports strings, booleans, integers (including `NonZero*`), `char`, derived tag enums,
+/// and `&`, `Box`, `Rc` or `Arc` around any segment. Enable `uuid` for `uuid::Uuid`.
+/// Floats lack a canonical spelling. Equal zeros print as `0` and `-0`, and `NaN != NaN`.
 ///
-/// Two kinds of type are left out on purpose:
-/// - Floats have no canonical text. `0.0` and `-0.0` are equal but print differently, and
-///   `NaN` is not equal to itself.
-/// - Structs get no implementation from a derive. Implement the trait by hand, as below.
-///
-/// # Implementing it for your own types
-///
-/// Implement this for ID newtypes so they can be used directly as tag fields. Either delegate
-/// to the wrapped value or call [`TagPath::push_segment`] once.
+/// For ID structs, implement this trait manually. Pass raw text to [`TagPath::push_segment`]
+/// or delegate to the wrapped value.
 ///
 /// ```
 /// use rspc_procedure::freshness::{TagPath, TagSegment};
-///
-/// struct Slug(String);
-///
-/// impl TagSegment for Slug {
-///     fn write_segment(&self, out: &mut TagPath) {
-///         out.push_segment(&self.0);
-///     }
-/// }
 ///
 /// struct OrderId(u64);
 ///
@@ -283,29 +263,19 @@ impl<T: Tag + ?Sized> Tag for &T {
 /// }
 /// ```
 ///
-/// Invalidation compares the encoded text, so an implementation must be:
-/// - **Canonical:** equal values write the same segment. Normalize case and formatting first.
-/// - **Injective:** different values write different segments, or a write to one entity also
-///   invalidates the other.
-/// - **Stable:** the same value writes the same segment in every process and release, because
-///   tags are stored in change logs and sent to clients.
-/// - **One segment per value**, unless you want a hierarchy: a shorter tag is a prefix of a
-///   longer one and matches everything below it.
+/// Invalidation compares encoded text. Normalize equal IDs to the same segment and
+/// keep distinct IDs distinct. Clients and change logs require stable encoding across
+/// processes and releases. Write one segment per ID unless you intend a hierarchy
+/// where a shorter prefix matches every descendant.
 pub trait TagSegment {
     /// Append this value's canonical segments to `out`.
     fn write_segment(&self, out: &mut TagPath);
 }
 
-impl<T: TagSegment + ?Sized> TagSegment for &T {
-    fn write_segment(&self, out: &mut TagPath) {
-        (**self).write_segment(out);
-    }
-}
-
 macro_rules! impl_pointer_segment {
-    ($($ptr:ident),* $(,)?) => {
+    ($($ptr:ty),*) => {
         $(
-            impl<T: TagSegment + ?Sized> TagSegment for $ptr<T> {
+            impl<T: TagSegment + ?Sized> TagSegment for $ptr {
                 fn write_segment(&self, out: &mut TagPath) {
                     (**self).write_segment(out);
                 }
@@ -314,7 +284,7 @@ macro_rules! impl_pointer_segment {
     };
 }
 
-impl_pointer_segment!(Box, Rc, Arc);
+impl_pointer_segment!(&T, Box<T>, Rc<T>, Arc<T>);
 
 impl TagSegment for str {
     fn write_segment(&self, out: &mut TagPath) {
@@ -347,8 +317,7 @@ impl TagSegment for char {
     }
 }
 
-/// Writes the lowercase hyphenated form, such as `67e55044-10b1-426f-9247-bb680e5fe0c8`.
-/// This is the text `Uuid`'s `Display` and JSON serialization produce.
+/// Uses the same lowercase hyphenated text as UUID display and JSON serialization.
 #[cfg(feature = "uuid")]
 #[cfg_attr(docsrs, doc(cfg(feature = "uuid")))]
 impl TagSegment for uuid::Uuid {
@@ -1994,30 +1963,29 @@ mod tests {
         assert!(!tag_matches("Todo/Project/A2/Rows/false", "Todo/Project/A"));
     }
 
-    fn segments(value: impl TagSegment) -> Vec<String> {
+    fn assert_segment(value: impl TagSegment, expected: &str) {
         let mut path = TagPath::new();
         value.write_segment(&mut path);
-        path.segments().to_vec()
+        assert_eq!(path.segments(), [expected]);
     }
 
     #[test]
     fn pointer_segments_encode_like_the_value_they_point_to() {
-        assert_eq!(segments(Box::new(7u32)), ["7"]);
-        assert_eq!(segments(Rc::new(true)), ["true"]);
-        assert_eq!(segments(Arc::new(String::from("a/b"))), ["a%2Fb"]);
-        // Unsized pointees are covered too.
-        assert_eq!(segments(Box::<str>::from("x")), ["x"]);
-        assert_eq!(segments(Rc::<str>::from("y")), ["y"]);
-        assert_eq!(segments(Arc::<str>::from("50%")), ["50%25"]);
-        // A reference to a pointer encodes the same way as the pointer.
+        assert_segment(Box::new(7u32), "7");
+        assert_segment(Rc::new(true), "true");
+        assert_segment(Arc::new(String::from("a/b")), "a%2Fb");
+        assert_segment(Box::<str>::from("x"), "x");
+        assert_segment(Rc::<str>::from("y"), "y");
+        assert_segment(Arc::<str>::from("50%"), "50%25");
         let shared = Arc::new(NonZeroU64::MAX);
-        assert_eq!(segments(&shared), [u64::MAX.to_string()]);
-        assert_eq!(segments(shared), [u64::MAX.to_string()]);
+        assert_segment(&shared, &u64::MAX.to_string());
+        assert_segment(shared, &u64::MAX.to_string());
     }
 
     #[cfg(feature = "uuid")]
     #[test]
     fn uuid_segments_are_lowercase_hyphenated_whatever_the_input_form() {
+        use uuid::Uuid;
         const CANONICAL: &str = "67e55044-10b1-426f-9247-bb680e5fe0c8";
         for input in [
             CANONICAL,
@@ -2026,17 +1994,14 @@ mod tests {
             "{67e55044-10b1-426f-9247-bb680e5fe0c8}",
             "urn:uuid:67e55044-10b1-426f-9247-bb680e5fe0c8",
         ] {
-            let id = uuid::Uuid::parse_str(input).unwrap();
-            assert_eq!(segments(id), [CANONICAL], "input {input}");
-            assert_eq!(segments(Box::new(id)), [CANONICAL]);
+            let id = Uuid::parse_str(input).unwrap();
+            assert_segment(id, CANONICAL);
+            assert_segment(Box::new(id), CANONICAL);
         }
-        assert_eq!(
-            segments(uuid::Uuid::nil()),
-            ["00000000-0000-0000-0000-000000000000"]
-        );
-        assert_eq!(
-            segments(uuid::Uuid::from_u128(u128::MAX)),
-            ["ffffffff-ffff-ffff-ffff-ffffffffffff"]
+        assert_segment(Uuid::nil(), "00000000-0000-0000-0000-000000000000");
+        assert_segment(
+            Uuid::from_u128(u128::MAX),
+            "ffffffff-ffff-ffff-ffff-ffffffffffff",
         );
     }
 

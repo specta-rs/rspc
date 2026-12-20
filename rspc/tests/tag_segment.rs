@@ -1,5 +1,5 @@
 //! `TagSegment` implemented downstream with only `rspc::freshness::{TagPath, TagSegment}`.
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::unwrap_used)]
 
 use std::{num::NonZeroU32, rc::Rc, sync::Arc};
 
@@ -9,8 +9,8 @@ use rspc::{
     freshness::{Tag, TagPath, TagSegment},
     mutation, query,
 };
+use rspc_procedure::freshness::{tag_matches, tags_hit};
 
-/// A string newtype that pushes its own segment.
 struct Slug(String);
 
 impl TagSegment for Slug {
@@ -19,8 +19,6 @@ impl TagSegment for Slug {
     }
 }
 
-/// An integer newtype that delegates to the wrapped value.
-#[derive(Clone, Copy)]
 struct OrderId(u64);
 
 impl TagSegment for OrderId {
@@ -50,55 +48,50 @@ enum Scoped<T> {
     Id(T),
 }
 
-fn key(tag: impl Tag) -> String {
-    tag.canonical_key()
-}
-
 #[test]
-fn downstream_newtypes_are_tag_fields() {
-    assert_eq!(key(ShopTag::All), "ShopTag");
-    assert_eq!(
-        key(ShopTag::Post(Slug("hello-world".into()))),
-        "ShopTag/Post/hello-world"
-    );
-    assert_eq!(key(ShopTag::Order(OrderId(42))), "ShopTag/Order/42");
-    assert_eq!(
-        key(ShopTag::Line {
-            order: OrderId(42),
-            sku: Slug("mug".into()),
-        }),
-        "ShopTag/Line/42/mug"
-    );
-    // A generic tag enum accepts the newtype through its `T: TagSegment` bound.
-    assert_eq!(key(Scoped::Id(OrderId(7))), "Scoped/Id/7");
+fn downstream_newtypes_and_pointers_are_tag_fields() {
+    use ShopTag::*;
+    let line = Line {
+        order: OrderId(42),
+        sku: Slug("mug".into()),
+    };
+    for (tag, expected) in [
+        (All, "ShopTag"),
+        (Post(Slug("hello-world".into())), "ShopTag/Post/hello-world"),
+        (Order(OrderId(42)), "ShopTag/Order/42"),
+        (line, "ShopTag/Line/42/mug"),
+        (Boxed(Box::new(Slug("x".into()))), "ShopTag/Boxed/x"),
+        (Shared(Arc::from("y")), "ShopTag/Shared/y"),
+        (Counted(Rc::new(OrderId(3))), "ShopTag/Counted/3"),
+        (Shelf(NonZeroU32::new(9).unwrap()), "ShopTag/Shelf/9"),
+    ] {
+        assert_eq!(tag.canonical_key(), expected);
+    }
+    assert_eq!(Scoped::Id(OrderId(7)).canonical_key(), "Scoped/Id/7");
 }
 
 #[test]
 fn downstream_segments_are_escaped_by_tag_path() {
-    // `push_segment` escapes for the implementation, so a value cannot forge a separator.
-    let forged = key(ShopTag::Post(Slug("a/b%c".into())));
+    let post = |slug: &str| ShopTag::Post(Slug(slug.into())).canonical_key();
+    let forged = post("a/b%c");
     assert_eq!(forged, "ShopTag/Post/a%2Fb%25c");
-    assert!(!rspc_procedure::freshness::tag_matches(
-        &forged,
-        &key(ShopTag::Post(Slug("a".into()))),
-    ));
+    assert!(!tag_matches(&forged, &post("a")));
 }
 
-#[test]
-fn pointer_and_non_zero_fields_encode_like_the_value() {
-    assert_eq!(
-        key(ShopTag::Boxed(Box::new(Slug("x".into())))),
-        "ShopTag/Boxed/x"
-    );
-    assert_eq!(key(ShopTag::Shared(Arc::from("y"))), "ShopTag/Shared/y");
-    assert_eq!(
-        key(ShopTag::Counted(Rc::new(OrderId(3)))),
-        "ShopTag/Counted/3"
-    );
-    assert_eq!(
-        key(ShopTag::Shelf(NonZeroU32::new(9).unwrap())),
-        "ShopTag/Shelf/9"
-    );
+// Both test routers echo the supplied ID and record a dynamic read and a static write.
+fn wire_tags<T: serde::Serialize + serde::de::DeserializeOwned>(
+    caller: &TestCaller<()>,
+    (query, id): (&str, T),
+    (mutation, input): (&str, T),
+) -> (Vec<String>, Vec<String>) {
+    let read =
+        block_on(caller.query_by_key_fresh::<_, T, String>((), query, &id, None, &[])).unwrap();
+    let write =
+        block_on(caller.mutation_by_key_fresh::<_, T, String>((), mutation, &input, &[])).unwrap();
+    (
+        read.fresh().unwrap().tags.clone(),
+        write.change.unwrap().tags,
+    )
 }
 
 #[test]
@@ -120,27 +113,14 @@ fn downstream_newtype_tags_reach_the_wire() {
         );
     let caller = TestCaller::new(router).unwrap();
 
-    let read =
-        block_on(caller.query_by_key_fresh::<_, u64, String>((), "order", &42u64, None, &[]))
-            .unwrap();
-    assert_eq!(read.fresh().unwrap().tags, ["ShopTag/Order/42"]);
+    let (read, writes) = wire_tags(&caller, ("order", 42u64), ("publish", 1));
+    assert_eq!(read, ["ShopTag/Order/42"]);
+    assert_eq!(writes, ["ShopTag/Post/news%2Ftoday"]);
 
-    let write = block_on(caller.mutation_by_key_fresh::<_, u64, String>((), "publish", &1u64, &[]))
-        .unwrap();
-    let change = write.change.unwrap();
-    assert_eq!(change.tags, ["ShopTag/Post/news%2Ftoday"]);
-
-    // The newtype write invalidates a query that reads the whole enum, and nothing narrower.
     let all =
         block_on(caller.query_by_key_fresh::<_, u64, String>((), "posts", &(), None, &[])).unwrap();
-    assert!(rspc_procedure::freshness::tags_hit(
-        &all.fresh().unwrap().tags,
-        &change.tags
-    ));
-    assert!(!rspc_procedure::freshness::tags_hit(
-        &read.fresh().unwrap().tags,
-        &change.tags
-    ));
+    assert!(tags_hit(&all.fresh().unwrap().tags, &writes));
+    assert!(!tags_hit(&read, &writes));
 }
 
 #[cfg(feature = "uuid")]
@@ -148,10 +128,9 @@ mod uuid_fields {
     use super::*;
     use uuid::Uuid;
 
-    const RAW: &str = "67E55044-10B1-426F-9247-BB680E5FE0C8";
+    const DEVICE: &str = "00000000-0000-0000-0000-000000000001";
     const CANONICAL: &str = "67e55044-10b1-426f-9247-bb680e5fe0c8";
 
-    /// A downstream ID newtype over `Uuid`.
     #[derive(Clone, Copy)]
     struct UserId(Uuid);
 
@@ -175,36 +154,28 @@ mod uuid_fields {
     }
 
     #[test]
-    fn derive_accepts_uuid_fields_directly() {
-        let id = Uuid::parse_str(RAW).unwrap();
-        assert_eq!(key(UserTag::Id(id)), format!("UserTag/Id/{CANONICAL}"));
-        assert_eq!(
-            key(UserTag::Shared(Arc::new(id))),
-            format!("UserTag/Shared/{CANONICAL}")
-        );
-        // The segment is the same text `Display` and JSON produce.
+    fn derive_accepts_uuids_and_uuid_newtypes() {
+        use UserTag::*;
+        let id = Uuid::parse_str("67E55044-10B1-426F-9247-BB680E5FE0C8").unwrap();
         assert_eq!(id.to_string(), CANONICAL);
-    }
-
-    #[test]
-    fn uuid_newtype_implements_tag_segment_without_private_paths() {
-        let user = UserId(Uuid::parse_str(RAW).unwrap());
+        let user = UserId(id);
         let device = Uuid::from_u128(1);
+        for (tag, field) in [
+            (Id(id), "Id"),
+            (Shared(Arc::new(id)), "Shared"),
+            (Profile(user), "Profile"),
+        ] {
+            assert_eq!(tag.canonical_key(), format!("UserTag/{field}/{CANONICAL}"));
+        }
         assert_eq!(
-            key(UserTag::Profile(user)),
-            format!("UserTag/Profile/{CANONICAL}")
+            Session { user, device }.canonical_key(),
+            format!("UserTag/Session/{CANONICAL}/{DEVICE}")
         );
-        assert_eq!(
-            key(UserTag::Session { user, device }),
-            format!("UserTag/Session/{CANONICAL}/00000000-0000-0000-0000-000000000001")
-        );
-        assert!(rspc_procedure::freshness::tag_matches(
-            &key(UserTag::All),
-            &key(UserTag::Profile(user)),
-        ));
-        assert!(!rspc_procedure::freshness::tag_matches(
-            &key(UserTag::Profile(user)),
-            &key(UserTag::Profile(UserId(device))),
+        let profile = Profile(user).canonical_key();
+        assert!(tag_matches(&All.canonical_key(), &profile));
+        assert!(!tag_matches(
+            &profile,
+            &Profile(UserId(device)).canonical_key()
         ));
     }
 
@@ -223,19 +194,8 @@ mod uuid_fields {
             );
         let caller = TestCaller::new(router).unwrap();
 
-        let read =
-            block_on(caller.query_by_key_fresh::<_, u32, String>((), "user", &1u32, None, &[]))
-                .unwrap();
-        assert_eq!(
-            read.fresh().unwrap().tags,
-            ["UserTag/Profile/00000000-0000-0000-0000-000000000001"]
-        );
-        let write =
-            block_on(caller.mutation_by_key_fresh::<_, u32, String>((), "rename", &1u32, &[]))
-                .unwrap();
-        assert_eq!(
-            write.change.unwrap().tags,
-            ["UserTag/Id/00000000-0000-0000-0000-000000000001"]
-        );
+        let (read, writes) = wire_tags(&caller, ("user", 1u32), ("rename", 1));
+        assert_eq!(read, [format!("UserTag/Profile/{DEVICE}")]);
+        assert_eq!(writes, [format!("UserTag/Id/{DEVICE}")]);
     }
 }

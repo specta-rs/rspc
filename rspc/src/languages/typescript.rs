@@ -121,30 +121,20 @@ impl Typescript {
 
     /// Export `f32` and `f64` as TypeScript `number` instead of `number | null`.
     ///
-    /// JSON cannot represent `NaN`, `Infinity` or `-Infinity`: `serde_json` writes each of
-    /// them as `null`, and JavaScript's `JSON.stringify` does the same. Specta therefore
-    /// exports every float as `number | null` by default, including a field annotated
-    /// `#[specta(type = f64)]`.
+    /// Only enable this if all floats crossing the wire are finite, for example when
+    /// validation or database constraints enforce it, or when a numeric
+    /// `rust_decimal::Decimal` uses `#[specta(type = f64)]`.
     ///
-    /// Calling this asserts that no non-finite float crosses the wire. That holds when:
+    /// Both `serde_json` and `JSON.stringify` encode `NaN` and either infinity as `null`.
+    /// A required float input then fails with `BadInput`. On output the client would
+    /// receive `null` where it expects a number. Keep the default or use `Option<f64>`
+    /// for such outputs. Options stay nullable even with this setting.
     ///
-    /// - the values cannot be non-finite, such as a `rust_decimal::Decimal` serialized as a
-    ///   JSON number with `#[specta(type = f64)]`, or
-    /// - every `f32` and `f64` the API returns is finite because the application guarantees
-    ///   it, for example through validation or database constraints.
-    ///
-    /// It is not safe when a handler can return `NaN` or an infinity: the client receives
-    /// `null` where its type says `number`. For those fields keep the default, or use
-    /// `Option<f64>`. In the other direction a `NaN` sent by the client arrives as `null`
-    /// and is rejected as `BadInput`, so a wrong assertion cannot corrupt an input.
-    ///
-    /// This only changes the generated types. `Option<f64>` stays `number | null`, and the
-    /// wire format and contract hash are the same with or without it. The name and the
-    /// rewrite match `specta_typescript::semantic::Configuration::enable_lossless_floats`.
+    /// Like `specta_typescript::semantic::Configuration::enable_lossless_floats`, this
+    /// changes only generated types. The wire format and contract hash stay the same.
     ///
     /// ```
-    /// let exporter = rspc::Typescript::default().enable_lossless_floats();
-    /// # let _ = exporter;
+    /// let _exporter = rspc::Typescript::default().enable_lossless_floats();
     /// ```
     pub fn enable_lossless_floats(mut self) -> Self {
         self.lossless_floats = true;
@@ -189,15 +179,7 @@ impl Typescript {
 
     /// Like [Self::export_manifest_to], returning the generated file as a string.
     pub fn export_manifest(&self, manifest: &OperationManifest) -> Result<String, ExportError> {
-        let contract_hash = manifest.contract_hash();
-        let freshness_enabled = manifest.freshness_enabled();
-        self.build_exporter(
-            self.procedures(&manifest.0),
-            contract_hash,
-            freshness_enabled,
-            Some(manifest.runtime()),
-        )
-        .export(manifest.specta_types(), self.format(Resolved))
+        self.export_inner(&manifest.0, Resolved, Some(manifest.runtime()))
     }
 
     pub fn export_with_format(
@@ -205,38 +187,39 @@ impl Typescript {
         types: &Types,
         format: impl Format,
     ) -> Result<String, ExportError> {
-        let contract_hash = crate::manifest::contract_hash_of(types);
-        let freshness_enabled = types.freshness_enabled;
-        self.build_exporter(
-            self.procedures(types),
-            contract_hash,
-            freshness_enabled,
-            None,
-        )
-        .export(&types.types, self.format(format))
+        self.export_inner(types, format, None)
     }
 
-    fn numbers(&self) -> NumberExport {
-        NumberExport {
-            bigint: self.bigint,
-            lossless_floats: self.lossless_floats,
-        }
+    fn export_inner(
+        &self,
+        types: &Types,
+        format: impl Format,
+        manifest: Option<serde_json::Value>,
+    ) -> Result<String, ExportError> {
+        let (procedures, format) = self.prepare_export(types, format);
+        self.build_exporter(procedures, types, manifest)
+            .export(&types.types, format)
     }
 
-    fn format<F: Format>(&self, inner: F) -> CustomFormatWithNumbers<F> {
-        CustomFormatWithNumbers {
+    fn prepare_export<F>(&self, types: &Types, inner: F) -> (ProcedureTree, NumberFormat<F>) {
+        let number = || Number::<()>::definition(&mut SpectaTypes::default());
+        let format = NumberFormat {
             inner,
-            numbers: self.numbers(),
-        }
-    }
-
-    fn procedures(&self, types: &Types) -> ProcedureTree {
+            bigint: match self.bigint {
+                BigIntExportBehavior::Fail => None,
+                BigIntExportBehavior::Number => Some(number()),
+                BigIntExportBehavior::String => Some(DataType::Primitive(Primitive::str)),
+                BigIntExportBehavior::BigInt => {
+                    Some(BigInt::<()>::definition(&mut SpectaTypes::default()))
+                }
+            },
+            float: self.lossless_floats.then(number),
+        };
         let mut tree = types.procedures.clone();
-        let numbers = self.numbers();
-        if !numbers.is_default() {
-            visit_signature_types(&mut tree, &mut |ty, _| numbers.rewrite(ty));
+        if format.enabled() {
+            visit_signature_types(&mut tree, &mut |ty, _| format.rewrite(ty));
         }
-        tree
+        (tree, format)
     }
 
     fn export_to_inner(
@@ -246,16 +229,14 @@ impl Typescript {
         format: impl Format,
         manifest: Option<serde_json::Value>,
     ) -> Result<(), ExportError> {
-        let format = self.format(format);
-        let contract_hash = crate::manifest::contract_hash_of(types);
-        let freshness_enabled = types.freshness_enabled;
-        let procedures = self.procedures(types);
+        let (procedures, format) = self.prepare_export(types, format);
         if !self.generate_source_maps {
-            let exporter =
-                self.build_exporter(procedures, contract_hash, freshness_enabled, manifest);
+            let exporter = self.build_exporter(procedures, types, manifest);
             return exporter.export_to(path, &types.types, format);
         }
 
+        let contract_hash = crate::manifest::contract_hash_of(types);
+        let freshness_enabled = types.freshness_enabled;
         // `Layout::Files` writes one file per module, so there is no single output file for
         // the sibling source map to describe. Reject the combination up front instead of
         // writing the bindings and then failing inside the exporter.
@@ -353,10 +334,11 @@ impl Typescript {
     fn build_exporter(
         &self,
         procedures: ProcedureTree,
-        contract_hash: String,
-        freshness_enabled: bool,
+        types: &Types,
         manifest: Option<serde_json::Value>,
     ) -> Exporter {
+        let contract_hash = crate::manifest::contract_hash_of(types);
+        let freshness_enabled = types.freshness_enabled;
         self.inner.clone().framework_runtime(move |mut fw| {
             let metadata =
                 RuntimeMetadata::collect(&procedures, contract_hash.clone(), freshness_enabled);
@@ -378,63 +360,44 @@ fn wire_types(types: &Types) -> Result<Types, ExportError> {
         .map_err(|err| ExportError::framework("unable to resolve Serde wire types", err))
 }
 
-/// How wide integers and floats are rewritten before `specta_typescript` renders them.
-#[derive(Clone, Copy)]
-struct NumberExport {
-    bigint: BigIntExportBehavior,
-    lossless_floats: bool,
+/// Apply the same numeric replacements to signatures and formatted declarations.
+struct NumberFormat<F> {
+    inner: F,
+    bigint: Option<DataType>,
+    float: Option<DataType>,
 }
 
-impl NumberExport {
-    /// No rewrite is configured, so types can be passed through untouched.
-    fn is_default(self) -> bool {
-        self.bigint == BigIntExportBehavior::Fail && !self.lossless_floats
+impl<F> NumberFormat<F> {
+    fn enabled(&self) -> bool {
+        self.bigint.is_some() || self.float.is_some()
     }
 
-    fn rewrite(self, dt: &mut DataType) {
-        let bigint = bigint_replacement(self.bigint);
-        let float = self.lossless_floats.then(number_type);
+    fn rewrite(&self, dt: &mut DataType) {
+        use Primitive::*;
         visit_datatype(dt, &mut |node| {
-            let DataType::Primitive(primitive) = &*node else {
-                return true;
-            };
-            let replacement = match primitive {
-                Primitive::i64
-                | Primitive::u64
-                | Primitive::i128
-                | Primitive::u128
-                | Primitive::isize
-                | Primitive::usize
-                | Primitive::f128 => &bigint,
-                Primitive::f16 | Primitive::f32 | Primitive::f64 => &float,
+            let replacement = match node {
+                DataType::Primitive(i64 | u64 | i128 | u128 | isize | usize | f128) => &self.bigint,
+                DataType::Primitive(f16 | f32 | f64) => &self.float,
                 _ => return true,
             };
-            if let Some(replacement) = replacement {
-                *node = replacement.clone();
+            if let Some(ty) = replacement {
+                *node = ty.clone();
             }
             false
         });
     }
 }
 
-/// Wraps a caller-supplied [`Format`] to apply [`NumberExport`] after formatting.
-struct CustomFormatWithNumbers<F> {
-    inner: F,
-    numbers: NumberExport,
-}
-
-impl<F: Format> Format for CustomFormatWithNumbers<F> {
+impl<F: Format> Format for NumberFormat<F> {
     fn map_types<'a>(
         &'a self,
         types: &'a SpectaTypes,
     ) -> Result<Cow<'a, SpectaTypes>, FormatError> {
-        let formatted = self.inner.map_types(types)?;
-        if self.numbers.is_default() {
-            return Ok(formatted);
+        let mut formatted = self.inner.map_types(types)?;
+        if self.enabled() {
+            visit_declarations(formatted.to_mut(), |ty| self.rewrite(ty));
         }
-        let mut owned = formatted.into_owned();
-        visit_declarations(&mut owned, |ty| self.numbers.rewrite(ty));
-        Ok(Cow::Owned(owned))
+        Ok(formatted)
     }
 
     fn map_types_formats_declarations(&self) -> bool {
@@ -446,13 +409,11 @@ impl<F: Format> Format for CustomFormatWithNumbers<F> {
         types: &'a SpectaTypes,
         dt: &'a DataType,
     ) -> Result<Cow<'a, DataType>, FormatError> {
-        let formatted = self.inner.map_type(types, dt)?;
-        if self.numbers.is_default() {
-            return Ok(formatted);
+        let mut formatted = self.inner.map_type(types, dt)?;
+        if self.enabled() {
+            self.rewrite(formatted.to_mut());
         }
-        let mut owned = formatted.into_owned();
-        self.numbers.rewrite(&mut owned);
-        Ok(Cow::Owned(owned))
+        Ok(formatted)
     }
 }
 
@@ -480,23 +441,6 @@ impl Format for Resolved {
         dt: &'a DataType,
     ) -> Result<Cow<'a, DataType>, FormatError> {
         Ok(Cow::Borrowed(dt))
-    }
-}
-
-/// The opaque type `specta_typescript` renders as a plain TypeScript `number`.
-fn number_type() -> DataType {
-    <Number<()> as Type>::definition(&mut SpectaTypes::default())
-}
-
-fn bigint_replacement(behavior: BigIntExportBehavior) -> Option<DataType> {
-    match behavior {
-        BigIntExportBehavior::Fail => None,
-        BigIntExportBehavior::Number => Some(number_type()),
-        BigIntExportBehavior::String => Some(DataType::Primitive(Primitive::str)),
-        BigIntExportBehavior::BigInt => {
-            let mut dummy = SpectaTypes::default();
-            Some(<BigInt<()> as Type>::definition(&mut dummy))
-        }
     }
 }
 

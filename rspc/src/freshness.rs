@@ -45,14 +45,11 @@
 //!     .procedure("edit", rspc::mutation(|_: ()| async { Ok::<_, String>(()) }).writes([AppTag::Todos(TodoTag::Id(7))]));
 //! ```
 //!
-//! # Tag fields and your own ID types
+//! # Custom tag fields
 //!
-//! A variant field must implement [`TagSegment`]. Strings, booleans, integers, `char`, nested
-//! tag enums and `&`, `Box`, `Rc` and `Arc` pointers to them already do. Enable the `uuid`
-//! feature of `rspc` to use `uuid::Uuid` fields.
+//! Each variant field must implement [`TagSegment`]. Enable `uuid` for `uuid::Uuid`.
+//! For your own IDs, delegate to the wrapped value or pass raw text to [`TagPath::push_segment`].
 //!
-//! Implement [`TagSegment`] for an ID newtype to use it as a field without unwrapping it at
-//! every call site. See the trait for the rules an implementation must follow.
 //! ```
 //! use rspc::freshness::{Tag, TagPath, TagSegment};
 //!
@@ -66,15 +63,13 @@
 //!
 //! #[derive(rspc::Tag)]
 //! enum PostTag {
-//!     #[tag(all)]
-//!     All,
 //!     Slug(Slug),
 //! }
 //!
 //! assert_eq!(PostTag::Slug(Slug("a/b".into())).canonical_key(), "PostTag/Slug/a%2Fb");
 //! ```
 //!
-//! Floats are not valid tag fields, because equal floats can print differently:
+//! Equal floats can print differently, so the derive rejects float fields.
 //! ```compile_fail
 //! #[derive(rspc::Tag)]
 //! enum PriceTag {

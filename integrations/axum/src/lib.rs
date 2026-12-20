@@ -34,18 +34,14 @@
 //!
 //! ## Tower layers around the endpoint
 //!
-//! The mounted prefix serves JSON responses and long-lived SSE responses: every
-//! subscription, and a [`ChangeFeed`] if you route one there. A layer that bounds or
-//! transforms response bodies applies to those streams too.
+//! Response layers wrap both JSON and long-lived SSE streams, including subscriptions
+//! and any [`ChangeFeed`] mounted under the same prefix.
 //!
 //! ### Timeouts
 //!
-//! Use the endpoint's own limits first. [`Endpoint::timeout`] ends a slow query or
-//! mutation with a typed `504 Timeout` failure, and
-//! [`Endpoint::subscription_setup_timeout`] bounds subscription setup. Neither
-//! applies to a stream once it is open.
-//!
-//! The `tower_http::timeout` layers differ in what they bound:
+//! Prefer [`Endpoint::timeout`] for typed `504 Timeout` failures on slow queries and
+//! mutations, and [`Endpoint::subscription_setup_timeout`] for subscription setup.
+//! Neither ends open streams. Configure `tower_http::timeout` layers accordingly.
 //!
 //! | Layer | Effect on rspc |
 //! | --- | --- |
@@ -70,25 +66,21 @@
 //!
 //! ### Compression
 //!
-//! `CompressionLayer::new()` is safe. Since tower-http 0.5.2 its default predicate
-//! skips `text/event-stream`. `compress_when` replaces that predicate, so a custom
-//! one must exclude SSE again:
+//! Since tower-http 0.5.2, `CompressionLayer::new()` skips `text/event-stream`.
+//! `compress_when` replaces that predicate, so exclude SSE explicitly.
 //!
 //! ```
 //! # use tower_http::compression::{CompressionLayer, predicate::{NotForContentType, Predicate, SizeAbove}};
 //! # let (procedures, _) = rspc::Router::<()>::new().build().unwrap();
 //! let compression = CompressionLayer::new().compress_when(
-//!     SizeAbove::new(1024) // Your own rule.
-//!         .and(NotForContentType::SSE), // Leave subscriptions and change feeds alone.
+//!     SizeAbove::new(1024).and(NotForContentType::SSE),
 //! );
 //! let app = rspc_axum::Endpoint::new(procedures, |()| ()).mount("/rspc").layer(compression);
 //! # let _: axum::Router = app;
 //! ```
 //!
-//! Without the exclusion, streams are compressed despite their
-//! `Cache-Control: no-transform`. With async-compression before 0.4.31 the encoder
-//! also holds frames back until its buffer fills, so subscribers receive nothing
-//! while events are sparse.
+//! Otherwise streams can be compressed despite `Cache-Control: no-transform`. Before
+//! async-compression 0.4.31, sparse events could stall until the encoder buffer filled.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)]
 #![cfg_attr(docsrs, feature(doc_cfg))]

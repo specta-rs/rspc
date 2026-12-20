@@ -5,6 +5,8 @@
     clippy::panic_in_result_fn
 )]
 
+mod support;
+
 use std::{
     future::Future,
     net::SocketAddr,
@@ -29,9 +31,10 @@ use rspc_procedure::Procedure as LowLevelProcedure;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use specta::Type;
+use support::{open, open_raw, serve};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
+    net::TcpStream,
     sync::Notify,
 };
 
@@ -191,18 +194,8 @@ impl RawResponse {
     }
 }
 
-async fn serve(app: axum::Router) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    addr
-}
-
 async fn request(addr: SocketAddr, line: &str) -> RawResponse {
-    let req = format!("{line} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    send_raw(addr, &req).await
+    read_response(open(addr, line, "").await).await
 }
 
 fn bearer_get(path: &str, user: &str) -> String {
@@ -221,25 +214,35 @@ async fn post_json(addr: SocketAddr, path: &str, body: &str) -> RawResponse {
 }
 
 async fn post_envelope(addr: SocketAddr, path: &str, body: &str) -> RawResponse {
-    post_with_headers(addr, path, body, "").await
+    read_response(open_post(addr, path, body).await).await
 }
 
 async fn post_with_headers(addr: SocketAddr, path: &str, body: &str, headers: &str) -> RawResponse {
+    read_response(open_post_with_headers(addr, path, body, headers).await).await
+}
+
+async fn open_post(addr: SocketAddr, path: &str, body: &str) -> TcpStream {
+    open_post_with_headers(addr, path, body, "").await
+}
+
+async fn open_post_with_headers(
+    addr: SocketAddr,
+    path: &str,
+    body: &str,
+    headers: &str,
+) -> TcpStream {
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
-    send_raw(addr, &req).await
-}
-
-async fn open_raw(addr: SocketAddr, request: &str) -> TcpStream {
-    let mut stream = TcpStream::connect(addr).await.unwrap();
-    stream.write_all(request.as_bytes()).await.unwrap();
-    stream
+    open_raw(addr, &req).await
 }
 
 async fn send_raw(addr: SocketAddr, request: &str) -> RawResponse {
-    let mut stream = open_raw(addr, request).await;
+    read_response(open_raw(addr, request).await).await
+}
+
+async fn read_response(mut stream: TcpStream) -> RawResponse {
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await.unwrap();
     parse_raw_http(&raw)
@@ -839,10 +842,7 @@ async fn sse_01_to_09_subscription_frames_headers_keepalive_and_terminal_errors(
     );
 
     // SSE-01: response head sent WITHOUT waiting for first item!
-    let mut tcp = TcpStream::connect(srv.addr).await.unwrap();
-    tcp.write_all(b"GET /rspc/sub.gated HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
+    let mut tcp = open(srv.addr, "GET /rspc/sub.gated", "").await;
     let mut buf = vec![0u8; 512];
     let n = tokio::time::timeout(Duration::from_millis(500), tcp.read(&mut buf))
         .await
@@ -887,10 +887,7 @@ async fn sse_01_to_09_subscription_frames_headers_keepalive_and_terminal_errors(
     );
 
     // SSE-09: idle stream receives `: keepalive\n\n`
-    let mut tcp = TcpStream::connect(srv.addr).await.unwrap();
-    tcp.write_all(b"GET /rspc/sub.idle HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
+    let mut tcp = open(srv.addr, "GET /rspc/sub.idle", "").await;
     let mut received = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     while tokio::time::Instant::now() < deadline {
@@ -918,12 +915,7 @@ async fn cancel_01_02_client_disconnect_drops_query_and_idle_subscription() {
 
     // CANCEL-01: disconnecting mid-query drops the procedure future
     {
-        let mut tcp = TcpStream::connect(srv.addr).await.unwrap();
-        tcp.write_all(
-            b"GET /rspc/query.slow HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await
-        .unwrap();
+        let _tcp = open(srv.addr, "GET /rspc/query.slow", "").await;
         tokio::time::sleep(Duration::from_millis(40)).await;
         // drop tcp immediately
     }
@@ -939,12 +931,7 @@ async fn cancel_01_02_client_disconnect_drops_query_and_idle_subscription() {
 
     // CANCEL-01 / CANCEL-02: disconnecting idle subscription drops it within keepalive interval
     {
-        let mut tcp = TcpStream::connect(srv.addr).await.unwrap();
-        tcp.write_all(
-            b"GET /rspc/sub.idle HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await
-        .unwrap();
+        let mut tcp = open(srv.addr, "GET /rspc/sub.idle", "").await;
         let mut buf = [0u8; 256];
         let _ = tcp.read(&mut buf).await.unwrap();
         // drop tcp immediately
@@ -961,12 +948,7 @@ async fn cancel_01_02_client_disconnect_drops_query_and_idle_subscription() {
 
     // CANCEL-01: disconnecting mid-mutation drops the procedure future
     {
-        let mut tcp = TcpStream::connect(srv.addr).await.unwrap();
-        tcp.write_all(
-            b"POST /rspc/mutation.slow HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"input\":null}",
-        )
-        .await
-        .unwrap();
+        let _tcp = open_post(srv.addr, "/rspc/mutation.slow", r#"{"input":null}"#).await;
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
 
@@ -1479,12 +1461,7 @@ async fn cancel_01_lim_03_supervised_mutations_finish_after_disconnect_and_enfor
 
     // Start mutation #1 and wait until it is executing, then abruptly disconnect the TCP client!
     {
-        let mut tcp = TcpStream::connect(addr).await.unwrap();
-        tcp.write_all(
-            b"POST /rspc/mutation.gated HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"input\":null}",
-        )
-        .await
-        .unwrap();
+        let _tcp = open_post(addr, "/rspc/mutation.gated", r#"{"input":null}"#).await;
         tokio::time::timeout(Duration::from_secs(2), started.notified())
             .await
             .expect("mutation should start");
@@ -1592,11 +1569,7 @@ async fn lim_04_graceful_shutdown_rejects_new_calls_ends_sse_and_drains_supervis
     assert!(!handle.is_shutting_down());
 
     // 1. Open an idle SSE subscription (30s keepalive -> proves shutdown wakes it immediately).
-    let mut sse_tcp = TcpStream::connect(addr).await.unwrap();
-    sse_tcp
-        .write_all(b"GET /rspc/sub.idle HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .await
-        .unwrap();
+    let mut sse_tcp = open(addr, "GET /rspc/sub.idle", "").await;
     let mut sse_buf = vec![0u8; 512];
     let head_n = tokio::time::timeout(Duration::from_secs(2), sse_tcp.read(&mut sse_buf))
         .await
@@ -1779,12 +1752,7 @@ async fn multi_level_precedence_endpoint_root_nested_merged_and_procedure() {
     // 1. Root `supervise_mutations(false)` overrides Endpoint `supervise_mutations(true)`:
     //    disconnecting mid-call drops `root_slow_mut` instead of supervising it.
     {
-        let mut tcp = TcpStream::connect(addr).await.unwrap();
-        tcp.write_all(
-            b"POST /rspc/root_slow_mut HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"input\":null}",
-        )
-        .await
-        .unwrap();
+        let _tcp = open_post(addr, "/rspc/root_slow_mut", r#"{"input":null}"#).await;
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -1797,12 +1765,7 @@ async fn multi_level_precedence_endpoint_root_nested_merged_and_procedure() {
     // 2. Nested `billing` router overrides root with `supervise_mutations(true)` and a shared
     //    concurrency cap of 1: start `billing.charge`, disconnect, confirm it stays alive!
     {
-        let mut tcp = TcpStream::connect(addr).await.unwrap();
-        tcp.write_all(
-            b"POST /rspc/billing.charge HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"input\":null}",
-        )
-        .await
-        .unwrap();
+        let _tcp = open_post(addr, "/rspc/billing.charge", r#"{"input":null}"#).await;
         tokio::time::timeout(Duration::from_secs(2), billing_started.notified())
             .await
             .expect("billing.charge should start");
@@ -1824,12 +1787,7 @@ async fn multi_level_precedence_endpoint_root_nested_merged_and_procedure() {
 
     // 5. `billing.preview` opted out of BOTH billing's cap and supervision: disconnecting drops it!
     {
-        let mut tcp = TcpStream::connect(addr).await.unwrap();
-        tcp.write_all(
-            b"POST /rspc/billing.preview HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{\"input\":null}",
-        )
-        .await
-        .unwrap();
+        let _tcp = open_post(addr, "/rspc/billing.preview", r#"{"input":null}"#).await;
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
@@ -2032,23 +1990,13 @@ async fn observer_and_trace_id_header_cover_all_outcomes_and_panicking_observer(
 
     // Cancelled query
     {
-        let mut tcp = TcpStream::connect(addr).await.unwrap();
-        tcp.write_all(
-            b"GET /rspc/cancel_me HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await
-        .unwrap();
+        let _tcp = open(addr, "GET /rspc/cancel_me", "").await;
         tokio::time::sleep(Duration::from_millis(30)).await;
     }
 
     // Cancelled SSE after 1 item emitted
     {
-        let mut tcp = TcpStream::connect(addr).await.unwrap();
-        tcp.write_all(
-            b"GET /rspc/sub_cancel HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-        )
-        .await
-        .unwrap();
+        let mut tcp = open(addr, "GET /rspc/sub_cancel", "").await;
         tokio::time::timeout(Duration::from_secs(2), sub_item_sent.notified())
             .await
             .unwrap();
@@ -2965,13 +2913,9 @@ mod response_metadata {
                 403
             }
         }
-        let reject =
-            Layer::<(), (), (), Forbidden>::map(|(), ()| async move { Err::<(), _>(Forbidden) });
-        let (procedures, _) = Router::<()>::new()
-            .query(
-                "domain",
-                |_: (), _: ()| async move { Err::<(), _>(Forbidden) },
-            )
+        let reject = Layer::<(), (), (), Forbidden>::map(|(), ()| async { Err(Forbidden) });
+        let (procedures, _) = Router::new()
+            .query("domain", |()| async { Err::<(), _>(Forbidden) })
             .procedure(
                 "middleware",
                 rspc::query(|()| async { Ok::<_, String>(()) }).with(reject),
@@ -2979,17 +2923,14 @@ mod response_metadata {
             .build()
             .unwrap();
         let addr = serve(Endpoint::new(procedures, |()| ()).mount("/rpc")).await;
-
-        // The same error type and `http_status`: a handler error is always 422.
-        let domain = request(addr, "GET /rpc/domain").await;
-        assert_eq!(domain.status, 422);
-        assert_eq!(domain.json(), json!({"type":"error","error":null}));
-        let middleware = request(addr, "GET /rpc/middleware").await;
-        assert_eq!(middleware.status, 403);
-        assert_eq!(
-            middleware.json(),
-            json!({"type":"middleware_error","error":null})
-        );
+        for (path, status, kind) in [
+            ("domain", 422, "error"),
+            ("middleware", 403, "middleware_error"),
+        ] {
+            let res = request(addr, &format!("GET /rpc/{path}")).await;
+            assert_eq!(res.status, status, "{path}");
+            assert_eq!(res.json(), json!({"type":kind,"error":null}), "{path}");
+        }
     }
 
     #[tokio::test]
