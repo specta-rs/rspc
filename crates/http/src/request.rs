@@ -1,4 +1,4 @@
-use std::borrow::Cow;
+use std::{borrow::Cow, sync::Arc};
 
 use http::{HeaderMap, Method, Response, header, request::Parts};
 use rspc_procedure::{HeaderLookup, HeaderLookupResult, Procedure, ProcedureKind, Procedures};
@@ -376,6 +376,19 @@ pub fn matching_candidates<'a, TCtx>(
             CandidateAction::Evict | CandidateAction::Ignore => None,
         }
     })
+}
+
+/// Extract and strictly validate the incoming `Last-Event-ID` header (`PROTOCOL.md` ORD-01 step 5a,
+/// RESUME-03).
+///
+/// Rejects duplicate, empty, invalid, oversized, or misplaced headers with `400 BadInput` using a
+/// fixed diagnostic that never echoes the header value.
+pub fn extract_last_event_id(
+    headers: &HeaderMap,
+    resumable: bool,
+) -> Result<Option<Arc<str>>, Response<Vec<u8>>> {
+    rspc_procedure::parse_last_event_id(&HeaderMapLookup(headers), resumable)
+        .map_err(bad_input_response)
 }
 
 /// Dedicated RPC ETag validator request header (`PROTOCOL.md` FRESH-02).

@@ -195,6 +195,29 @@ pub fn context_header_error_response(
     }
 }
 
+/// Merge `names` into `Vary`, keeping existing entries and skipping case-insensitive duplicates.
+pub(crate) fn append_vary<'a>(headers: &mut HeaderMap, names: impl IntoIterator<Item = &'a str>) {
+    let existing = headers
+        .get_all(header::VARY)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
+    let mut vary_names: Vec<String> = Vec::new();
+    for name in existing.chain(names.into_iter().map(str::to_owned)) {
+        if !vary_names.iter().any(|v| v.eq_ignore_ascii_case(&name)) {
+            vary_names.push(name);
+        }
+    }
+    if !vary_names.is_empty()
+        && let Ok(val) = HeaderValue::from_str(&vary_names.join(", "))
+    {
+        headers.insert(header::VARY, val);
+    }
+}
+
 /// Apply `Cache-Control: private, no-store` (and `Vary` on `GET`) to non-SSE responses of
 /// procedures that declare context header (`PROTOCOL.md` CTX-05).
 pub fn apply_context_headers(
@@ -210,22 +233,19 @@ pub fn apply_context_headers(
         HeaderValue::from_static(JSON_PRIVATE_CACHE_CONTROL),
     );
     if method == Method::GET {
-        let existing = headers
-            .get_all(header::VARY)
-            .iter()
-            .filter_map(|value| value.to_str().ok())
-            .flat_map(|value| value.split(','))
-            .map(str::trim)
-            .filter(|name| !name.is_empty());
-        let mut vary_names: Vec<&str> = Vec::new();
-        for name in existing.chain(contexts.iter().map(|ctx| ctx.spec.header)) {
-            if !vary_names.iter().any(|v| v.eq_ignore_ascii_case(name)) {
-                vary_names.push(name);
-            }
-        }
-        if let Ok(val) = HeaderValue::from_str(&vary_names.join(", ")) {
-            headers.insert(header::VARY, val);
-        }
+        append_vary(headers, contexts.iter().map(|ctx| ctx.spec.header));
+    }
+}
+
+/// Apply `Cache-Control: private, no-store` (and `Vary: Last-Event-ID` on `GET`) to non-SSE
+/// responses of resumable subscription procedures (`PROTOCOL.md` RESUME-03).
+pub fn apply_resumable_headers(headers: &mut HeaderMap, method: &Method) {
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(JSON_PRIVATE_CACHE_CONTROL),
+    );
+    if method == Method::GET {
+        append_vary(headers, ["Last-Event-ID"]);
     }
 }
 

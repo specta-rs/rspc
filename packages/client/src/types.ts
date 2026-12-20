@@ -26,7 +26,14 @@ export type Procedure = {
   context?: Record<string, ContextHeaderValue | null>;
   middlewareError?: unknown;
   cursor?: CursorDescriptor;
+  /** Present when a subscription yields `Tracked<T>` items and accepts `Last-Event-ID`. */
+  resumable?: true;
 };
+
+/** Allow `lastEventId` and `onEventId` in `Options` only on procedures declared resumable. */
+export type ResumeGated<P extends Procedure, Options> = P extends { resumable: true }
+  ? Options
+  : Omit<Options, "lastEventId" | "onEventId"> & { lastEventId?: never; onEventId?: never };
 
 export type Procedures = {
   [K in string]: Procedure | Procedures;
@@ -241,10 +248,26 @@ export interface SubscriptionObserver<TValue, TError, TMiddlewareError = never> 
   onComplete: () => void;
 }
 
-export interface SubscriptionOptions<TValue, TError, TMiddlewareError = never>
-  extends Partial<SubscriptionObserver<TValue, TError, TMiddlewareError>>, CallOptions {}
+/** Resume position for a subscription whose procedure yields tracked items. */
+export interface ResumeOptions {
+  /** Ask the server to resume after this event ID (`Last-Event-ID`). */
+  lastEventId?: string | undefined;
+}
 
-export interface IterateOptions extends CallOptions {
+export interface SubscriptionOptions<TValue, TError, TMiddlewareError = never>
+  extends
+    Partial<SubscriptionObserver<TValue, TError, TMiddlewareError>>,
+    CallOptions,
+    ResumeOptions {
+  /**
+   * Called with the validated event ID of a tracked item immediately after `onData` returns
+   * without throwing and while the stream remains open. Never called for untracked items,
+   * codec-rejected values, malformed frames, or terminal frames.
+   */
+  onEventId?: ((id: string) => void) | undefined;
+}
+
+export interface IterateOptions extends CallOptions, ResumeOptions {
   /** Maximum undelivered items from a push transport (default 1024). */
   capacity?: number | undefined;
 }

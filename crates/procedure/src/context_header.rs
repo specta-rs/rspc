@@ -127,6 +127,8 @@ impl fmt::Debug for RegisteredContextHeader {
 #[derive(Default)]
 pub struct ParsedContextHeaders {
     values: HashMap<&'static str, Box<dyn Any + Send>>,
+    /// Validated `Last-Event-ID` of a resumed subscription (`PROTOCOL.md` RESUME-03).
+    pub last_event_id: Option<Arc<str>>,
 }
 
 impl ParsedContextHeaders {

@@ -31,7 +31,7 @@ Serialize the returned `serde_json::Value` to a file or serve it yourself. Expor
 
 Setup errors use the same `application/json` responses as unary calls. Once setup succeeds, the server sends HTTP 200 with `text/event-stream`. Each stream contains zero or more `ok` items and ends with one `done`, `error`, `middleware_error` or `failure` frame. Only `Internal` and `Unavailable` can occur as in-stream failure codes. A disconnect before a terminal frame leaves the stream incomplete.
 
-The [OpenAPI 3.2.0 SSE rules](https://spec.openapis.org/oas/v3.2.0.html#special-considerations-for-server-sent-events) apply `itemSchema` to each parsed event. Ignore keepalive comments. rspc sends only the `data` field, a string with `contentMediaType: application/json`. Parse that string and validate the resulting envelope against `properties.data.contentSchema` separately. Draft 2020-12 validators treat that keyword as an annotation by default.
+The [OpenAPI 3.2.0 SSE rules](https://spec.openapis.org/oas/v3.2.0.html#special-considerations-for-server-sent-events) apply `itemSchema` to each parsed event. Ignore keepalive comments. Ordinary streams send only the `data` field, a string with `contentMediaType: application/json`; resumable subscriptions also accept an optional `Last-Event-ID` header and allow a validated `id` field on tracked `ok` events. Parse `data` and validate the resulting envelope against `contentSchema` separately. Draft 2020-12 validators treat that keyword as an annotation by default.
 
 ## Limits
 

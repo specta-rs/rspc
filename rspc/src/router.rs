@@ -532,6 +532,7 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
                 single_flight: policy.single_flight == Some(true),
                 freshness_enabled,
                 invalidates: effective_invalidates,
+                resumable: p.resumable,
                 freshness_reads: wire_reads.clone(),
                 paginated,
                 cursor: resolved_cursor,
@@ -582,6 +583,7 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
                 key: full_key,
                 canonical_path,
                 kind: p.kind,
+                resumable: p.resumable,
                 policy,
                 setup: p.setup,
                 context_headers: p.context_headers,
@@ -626,6 +628,7 @@ struct PlannedProcedure<TCtx> {
     key: Cow<'static, str>,
     canonical_path: Vec<String>,
     kind: ProcedureKind,
+    resumable: bool,
     policy: ProcedurePolicy,
     setup: Vec<SetupHook>,
     context_headers: Vec<RegisteredContextHeader>,
@@ -698,6 +701,7 @@ impl<TCtx> RouterPlan<TCtx> {
                         handler(crate::middleware::Root::Direct(ctx), input, parsed, scope)
                     },
                 )
+                .with_resumable(p.resumable)
                 .with_canonical_path(p.canonical_path)
                 .with_freshness(p.proc_freshness)
                 .with_policy(p.policy);

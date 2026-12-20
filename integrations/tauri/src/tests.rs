@@ -290,6 +290,7 @@ fn closing_one_window_drops_its_idle_stream() {
             path: "idle".into(),
             kind: "subscription".into(),
             input: None,
+            last_event_id: None,
         },
     );
     assert!(matches!(result, CommandResult::Started));
@@ -299,4 +300,106 @@ fn closing_one_window_drops_its_idle_stream() {
     handler.disconnect("main");
     done.recv_timeout(Duration::from_secs(5)).unwrap();
     assert!(handler.subscriptions().is_empty());
+}
+
+#[test]
+fn resumable_subscription_parity_and_last_event_id_validation() {
+    let (procedures, _) = Router::<()>::new()
+        .query("get", get)
+        .procedure(
+            "plain",
+            Procedure::builder::<String>()
+                .subscription(|_, _: ()| async { Ok(futures_util::stream::iter([Ok(1u32)])) }),
+        )
+        .procedure(
+            "feed",
+            Procedure::builder::<String>().subscription_with_last_event_id(
+                |_, _: (), last: rspc::LastEventId| async move {
+                    let start = last.parse::<u32>().unwrap_or(None).unwrap_or(0);
+                    let mut items = Vec::new();
+                    if start < 1 {
+                        items.push(Ok(rspc::Tracked::new(1u32, "a".to_owned())));
+                        items.push(Ok(rspc::Tracked::untracked("ephemeral".to_owned())));
+                    }
+                    if start < 2 {
+                        items.push(Ok(rspc::Tracked::new(2u32, "b".to_owned())));
+                    }
+                    Ok(futures_util::stream::iter(items))
+                },
+            ),
+        )
+        .build()
+        .unwrap();
+
+    let app = mock_app();
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let window = webview.as_ref().window();
+    let handler = Arc::new(RpcHandler::new(procedures, |_| (), 1));
+
+    // Run one `requestV3` IPC call and collect every frame it produces.
+    let request = |kind: &str, path: &str, last_event_id: Option<Value>| {
+        let mut params = json!({ "kind": kind, "path": path, "input": null });
+        if let Some(id) = last_event_id {
+            params["lastEventId"] = id;
+        }
+        let req = json!({ "method": "requestV3", "params": params });
+        let (tx, rx) = mpsc::channel();
+        let channel = Channel::new(move |body| {
+            tx.send(body.deserialize::<Value>().unwrap()).unwrap();
+            Ok(())
+        });
+        let req: Request = serde_json::from_value(req).unwrap();
+        match handler.clone().handle_rpc(window.clone(), channel, req) {
+            CommandResult::Started => {
+                let mut frames = Vec::new();
+                loop {
+                    match rx.recv_timeout(std::time::Duration::from_secs(5)) {
+                        Ok(frame) => frames.push(frame),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break frames,
+                        Err(err) => panic!("missing terminal frame: {err}"),
+                    }
+                }
+            }
+            CommandResult::Failed { frame } => vec![serde_json::to_value(frame).unwrap()],
+            CommandResult::Aborted => panic!("unexpected abort"),
+        }
+    };
+    let ok = |data: &str| json!({ "status": 200, "envelope": { "type": "ok", "data": data } });
+    let tracked = |data: &str, id: &str| json!({ "status": 200, "envelope": { "type": "ok", "data": data }, "eventId": id });
+    let done = json!({ "status": 200, "envelope": { "type": "done" } });
+
+    // A fresh resumable subscription emits `eventId` on tracked items only (never on untracked
+    // items or `done`); resuming with `lastEventId` replays only the subsequent items.
+    assert_eq!(
+        request("subscription", "feed", None),
+        [
+            tracked("a", "1"),
+            ok("ephemeral"),
+            tracked("b", "2"),
+            done.clone()
+        ]
+    );
+    assert_eq!(
+        request("subscription", "feed", Some(json!("1"))),
+        [tracked("b", "2"), done]
+    );
+
+    // Explicit `null`, non-string, invalid grammar, oversized, or non-resumable `lastEventId` -> 400 BadInput.
+    let too_long = "a".repeat(rspc_procedure::MAX_EVENT_ID_BYTES + 1);
+    for (kind, path, last_event_id) in [
+        ("subscription", "feed", Value::Null),
+        ("subscription", "feed", json!(123)),
+        ("subscription", "feed", json!("")),
+        ("subscription", "feed", json!("bad id")),
+        ("subscription", "feed", json!(too_long)),
+        ("subscription", "plain", json!("1")),
+        ("query", "get", json!("1")),
+    ] {
+        let frames = request(kind, path, Some(last_event_id));
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["status"], 400);
+        assert_eq!(frames[0]["envelope"]["code"], "BadInput");
+    }
 }

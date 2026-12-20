@@ -25,6 +25,7 @@ mod kind;
 mod logger;
 mod procedure;
 mod procedures;
+mod resume;
 mod state;
 mod stream;
 
@@ -44,5 +45,6 @@ pub use procedure::{
     ProcedurePolicy,
 };
 pub use procedures::Procedures;
+pub use resume::{MAX_EVENT_ID_BYTES, is_valid_event_id, parse_last_event_id};
 pub use state::State;
 pub use stream::{ProcedureStream, ProcedureStreamMap, StreamFreshness};

@@ -183,6 +183,32 @@ impl HeaderLookup for SliceHeaderLookup<'_> {
 
 impl<E: fmt::Debug> std::error::Error for TestError<E> {}
 
+mod item {
+    pub trait Sealed: Sized {
+        fn decode<E: serde::de::DeserializeOwned>(
+            frame: &rspc_protocol::Frame,
+        ) -> Result<Self, super::TestError<E>>;
+    }
+}
+
+/// A subscription item decoded by [`TestCaller`]: plain `T` or [`crate::Tracked<T>`] carrying the
+/// frame's optional event ID.
+pub trait TestItem: item::Sealed {}
+impl<T: item::Sealed> TestItem for T {}
+
+impl<T: DeserializeOwned> item::Sealed for T {
+    fn decode<E: DeserializeOwned>(frame: &Frame) -> Result<Self, TestError<E>> {
+        decode(frame)
+    }
+}
+
+impl<T: DeserializeOwned> item::Sealed for crate::Tracked<T> {
+    fn decode<E: DeserializeOwned>(frame: &Frame) -> Result<Self, TestError<E>> {
+        let id = frame.event_id.clone();
+        decode(frame).map(|data| crate::Tracked { id, data })
+    }
+}
+
 /// A subscription driven by the test. Dropping the handle cancels the call.
 #[must_use = "subscriptions only make progress when polled"]
 pub struct TestSubscription<O, E> {
@@ -198,7 +224,7 @@ impl<O, E> fmt::Debug for TestSubscription<O, E> {
     }
 }
 
-impl<O: DeserializeOwned, E: DeserializeOwned> Stream for TestSubscription<O, E> {
+impl<O: TestItem, E: DeserializeOwned> Stream for TestSubscription<O, E> {
     type Item = Result<O, TestError<E>>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -207,7 +233,7 @@ impl<O: DeserializeOwned, E: DeserializeOwned> Stream for TestSubscription<O, E>
         };
         let item = ready!(started.call.poll_next_frame(cx))
             .filter(|frame| frame.outcome != Outcome::Done)
-            .map(|frame| decode(&frame));
+            .map(|frame| O::decode(&frame));
         if !matches!(item, Some(Ok(_))) {
             // A local decoding failure can leave the producer open.
             self.started = None;
@@ -216,13 +242,13 @@ impl<O: DeserializeOwned, E: DeserializeOwned> Stream for TestSubscription<O, E>
     }
 }
 
-impl<O: DeserializeOwned, E: DeserializeOwned> FusedStream for TestSubscription<O, E> {
+impl<O: TestItem, E: DeserializeOwned> FusedStream for TestSubscription<O, E> {
     fn is_terminated(&self) -> bool {
         self.started.is_none()
     }
 }
 
-impl<O: DeserializeOwned, E: DeserializeOwned> TestSubscription<O, E> {
+impl<O: TestItem, E: DeserializeOwned> TestSubscription<O, E> {
     /// Read one item. After EOF or the first error, further reads return `None`.
     /// Dropping a pending read leaves the subscription open.
     #[allow(clippy::should_implement_trait, reason = "Forwards to StreamExt::next")]
@@ -544,7 +570,7 @@ impl<TCtx> TestCaller<TCtx> {
 
     /// Check registration, headers and input immediately. Async middleware and
     /// resolver setup run on the first [`TestSubscription::next`] call.
-    pub fn subscribe<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+    pub fn subscribe<I: Serialize, O: TestItem, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
         call: Call<SubscriptionKind, I, O, E>,
@@ -553,19 +579,24 @@ impl<TCtx> TestCaller<TCtx> {
     }
 
     /// Like [Self::subscribe], with explicit headers for the context pipeline.
-    pub fn subscribe_with_headers<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+    pub fn subscribe_with_headers<I: Serialize, O: TestItem, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
         call: Call<SubscriptionKind, I, O, E>,
         headers: &[(&str, &str)],
     ) -> Result<TestSubscription<O, E>, TestError<E>> {
         let key = self.registered_key(call.procedure)?;
-        self.start_subscription(ctx, key, &call.input, headers)
+        // `.last_event_id(..)` travels as the header a reconnecting client would send.
+        let mut headers = headers.to_vec();
+        if let Some(id) = &call.last_event_id {
+            headers.push(("last-event-id", id.as_str()));
+        }
+        self.start_subscription(ctx, key, &call.input, &headers)
     }
 
     /// Collect all items of a finite registered subscription.
     /// For an open-ended stream, use [Self::subscribe] and [TestSubscription::collect_up_to].
-    pub async fn collect<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+    pub async fn collect<I: Serialize, O: TestItem, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
         call: Call<SubscriptionKind, I, O, E>,
@@ -591,7 +622,7 @@ impl<TCtx> TestCaller<TCtx> {
     ) -> Result<Vec<T::Output>, TestError<T::Error>>
     where
         T::Input: Serialize,
-        T::Output: DeserializeOwned,
+        T::Output: TestItem,
         T::Error: DeserializeOwned,
     {
         self.collect(ctx, target.into_ref().at(input)).await
@@ -599,7 +630,7 @@ impl<TCtx> TestCaller<TCtx> {
 
     /// Execute a `subscription` procedure and collect every `ok` item until clean end-of-stream
     /// or the first terminal error.
-    pub async fn subscription_by_key<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+    pub async fn subscription_by_key<I: Serialize, O: TestItem, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
         key: &str,
@@ -609,11 +640,7 @@ impl<TCtx> TestCaller<TCtx> {
     }
 
     /// Execute a `subscription` procedure with explicit HTTP headers.
-    pub async fn subscription_with_headers<
-        I: Serialize,
-        O: DeserializeOwned,
-        E: DeserializeOwned,
-    >(
+    pub async fn subscription_with_headers<I: Serialize, O: TestItem, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
         key: &str,
@@ -625,7 +652,7 @@ impl<TCtx> TestCaller<TCtx> {
             .await
     }
 
-    fn start_subscription<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
+    fn start_subscription<I: Serialize, O: TestItem, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
         key: &str,
@@ -692,9 +719,7 @@ impl<TCtx> TestCaller<TCtx> {
             });
         }
 
-        let parsed_ctx = procedure
-            .parse_context_header(&SliceHeaderLookup(headers))
-            .map_err(map_context_header_failure)?;
+        let parsed_ctx = parse_headers(procedure, headers)?;
 
         let policy = procedure.policy();
         let permit = rspc_protocol::admit(expected_kind, policy, None)
@@ -758,9 +783,7 @@ impl<TCtx> TestCaller<TCtx> {
             });
         }
 
-        let parsed_ctx = procedure
-            .parse_context_header(&SliceHeaderLookup(headers))
-            .map_err(map_context_header_failure)?;
+        let parsed_ctx = parse_headers(procedure, headers)?;
 
         let policy = procedure.policy();
         let permit = rspc_protocol::admit(expected_kind, policy, None)
@@ -780,11 +803,27 @@ impl<TCtx> TestCaller<TCtx> {
             decode::<(), TError>(&Frame::error(err, limit))?;
         }
         Ok(Started {
-            call: ProtocolCall::new(stream, expected_kind, limit),
+            call: ProtocolCall::new(stream, expected_kind, limit)
+                .resumable(procedure.is_resumable()),
             timeout: policy.timeout.flatten(),
             _permit: permit,
         })
     }
+}
+
+/// Validate `Last-Event-ID` (`PROTOCOL.md` RESUME-03) and the declared context headers.
+fn parse_headers<TCtx, E>(
+    procedure: &rspc_procedure::Procedure<TCtx>,
+    headers: &[(&str, &str)],
+) -> Result<rspc_procedure::ParsedContextHeaders, TestError<E>> {
+    let lookup = SliceHeaderLookup(headers);
+    let last_event_id = rspc_procedure::parse_last_event_id(&lookup, procedure.is_resumable())
+        .map_err(|msg| TestError::BadInput(msg.to_owned()))?;
+    let mut parsed = procedure
+        .parse_context_header(&lookup)
+        .map_err(map_context_header_failure)?;
+    parsed.last_event_id = last_event_id;
+    Ok(parsed)
 }
 
 struct Started {

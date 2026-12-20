@@ -40,7 +40,10 @@ export const e2eContextHeaders = {
   tenant: "x-tenant-id",
 } as const;
 
-export type AppError = { code: "EmptyName" } | { code: "MidStream"; detail: { reason: string } };
+export type AppError =
+  | { code: "EmptyName" }
+  | { code: "MidStream"; detail: { reason: string } }
+  | { code: "CursorExpired" };
 
 type User = { id: number; name: string };
 type Route<Kind, Input, Output> = {
@@ -66,6 +69,7 @@ export type E2eProcedures = {
     panic: Route<"subscription", null, number>;
     idle: Route<"subscription", null, number>;
     droppedCount: Route<"query", null, number>;
+    resumable: Route<"subscription", number, string> & { resumable: true };
   };
 };
 

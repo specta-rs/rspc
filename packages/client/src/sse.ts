@@ -1,5 +1,3 @@
-import { createParser } from "eventsource-parser";
-
 import { type RspcError, RspcFrameworkError, RspcTransportError } from "./error";
 import {
   buildRequestUrl,
@@ -11,6 +9,13 @@ import {
   resolveHeadersAndContextOrAbort,
 } from "./http-kit";
 import { isEventStream, parseChangeEvent, reportCallbackError, splitBaseUrl } from "./protocol";
+import {
+  createSseParser,
+  EVENT_ID_RE,
+  type SseParseErrorCode,
+  type SseParser,
+  sseSlices,
+} from "./sse-parser";
 import type {
   ChangeFeedOptions,
   FeedTransportState,
@@ -27,26 +32,21 @@ const DEFAULT_MAX_SSE_BUFFER_SIZE = 16 * 1024 * 1024;
 const DEFAULT_RECONNECT_BASE_MS = 250;
 const DEFAULT_RECONNECT_MAX_MS = 30_000;
 
-export type { FeedTransportState, HttpChangeFeedOptions, HttpSubscriptionOptions };
-
-// Feed at most one line at a time so the parser can dispatch only one
-// event per slice. Cap partial lines before decoding an oversized chunk.
-function* sseSlices(bytes: Uint8Array | undefined) {
-  if (!bytes) {
-    yield undefined; // Flush pending UTF-8 at EOF.
-    return;
-  }
-  let offset = 0;
-  while (offset < bytes.length) {
-    const start = offset;
-    const limit = Math.min(start + 16 * 1024, bytes.length);
-    while (offset < limit) {
-      const byte = bytes[offset++];
-      if (byte === 10 || byte === 13) break;
-    }
-    yield bytes.subarray(start, offset);
-  }
+function sseParseError(
+  code: SseParseErrorCode,
+  status: number,
+  bufferMessage = "rspc SSE frame exceeded maximum buffer size",
+): RspcTransportError {
+  const message =
+    code === "buffer_exceeded"
+      ? bufferMessage
+      : code === "id_without_data"
+        ? "rspc SSE id without data"
+        : "rspc SSE frame contained invalid event id";
+  return new RspcTransportError(message, { status });
 }
+
+export type { FeedTransportState, HttpChangeFeedOptions, HttpSubscriptionOptions };
 
 /**
  * Enable SSE subscriptions (`.subscribe()` / `.iterate()`) on `httpTransport()`.
@@ -147,6 +147,10 @@ export function subscriptions(
           let fetchFn: FetchLike;
 
           try {
+            const lastEventId = callOpts?.lastEventId;
+            if (lastEventId !== undefined && !EVENT_ID_RE.test(lastEventId)) {
+              throw new RspcFrameworkError("BadInput", "invalid Last-Event-ID", 0);
+            }
             url = buildRequestUrl(kit.base, fullPath, method, input);
             body = method === "POST" ? postEnvelope(input) : undefined;
             headers = await resolveHeadersAndContextOrAbort(
@@ -155,6 +159,11 @@ export function subscriptions(
               method,
               controller.signal,
             );
+            // Only the validated `lastEventId` option may populate `Last-Event-ID`.
+            headers.delete("last-event-id");
+            if (lastEventId !== undefined) {
+              headers.set("Last-Event-ID", lastEventId);
+            }
             fetchFn = kit.getFetch();
           } catch (cause) {
             if (stopped) return;
@@ -238,27 +247,13 @@ export function subscriptions(
           }
 
           let decoder: TextDecoder;
-          let frame: string | undefined;
-          let parser: ReturnType<typeof createParser>;
+          let parser: SseParser;
           try {
             reader = response.body.getReader();
             decoder = new TextDecoder("utf-8", { fatal: true });
-            parser = createParser({
+            parser = createSseParser({
               maxBufferSize: maxSseBufferSize,
-              onEvent(event) {
-                // PROTOCOL.md CLIENT-09: ignore event/id/retry; only read data.
-                frame = event.data;
-              },
-              onError(err) {
-                // PROTOCOL.md CLIENT-09: ignore invalid-retry / unknown-field,
-                // but abort if the SSE buffer exceeds maxSseBufferSize.
-                if (err.type === "max-buffer-size-exceeded") {
-                  throw new RspcTransportError("rspc SSE frame exceeded maximum buffer size", {
-                    cause: err,
-                    status: response.status,
-                  });
-                }
-              },
+              strictId: true,
             });
           } catch (cause) {
             if (stopped) return;
@@ -308,39 +303,56 @@ export function subscriptions(
                 );
                 return;
               }
-              try {
-                parser.feed(decoded);
-              } catch (cause) {
-                fail(
-                  cause instanceof RspcTransportError
-                    ? cause
-                    : new RspcTransportError("rspc SSE parser failed", {
+              for (const step of parser.feed(decoded)) {
+                if (step.type === "error") {
+                  return fail(sseParseError(step.code, response.status));
+                }
+                const { data: frameData, id: eventId } = step.event;
+                const envelope = parseEnvelope(frameData, response.status, true);
+                const terminal =
+                  envelope instanceof Error
+                    ? !(envelope instanceof RspcTransportError)
+                    : envelope.type === "done";
+                if (terminal && eventId !== undefined) {
+                  return fail(
+                    new RspcTransportError("rspc terminal frame must not carry an event id", {
+                      status: response.status,
+                    }),
+                  );
+                }
+                if (envelope instanceof Error) return fail(envelope);
+                if (envelope.type === "done") {
+                  // CLIENT-08: ignore all trailing bytes, even invalid UTF-8.
+                  stop();
+                  invokeCallback(callOpts?.onComplete, false);
+                  return;
+                }
+                if (
+                  !invokeCallback(
+                    callOpts?.onData ? () => callOpts.onData!(envelope.data) : undefined,
+                    true,
+                  ) ||
+                  stopped
+                )
+                  return;
+                // RESUME-05: advance cursor only after onData succeeded and stream stays open.
+                if (eventId !== undefined && callOpts?.onEventId) {
+                  if (!invokeCallback(() => callOpts.onEventId!(eventId), true) || stopped) return;
+                }
+                if (callOpts?.waitForDemand) {
+                  try {
+                    await callOpts.waitForDemand();
+                  } catch (cause) {
+                    return fail(
+                      new RspcTransportError("rspc subscription demand failed", {
                         cause,
                         status: response.status,
                       }),
-                );
-                return;
+                    );
+                  }
+                }
+                if (stopped) return;
               }
-              if (frame === undefined) continue;
-              const envelope = parseEnvelope(frame, response.status, true);
-              frame = undefined;
-              if (envelope instanceof Error) return fail(envelope);
-              if (envelope.type === "done") {
-                // CLIENT-08: ignore all trailing bytes, even invalid UTF-8.
-                stop();
-                invokeCallback(callOpts?.onComplete, false);
-                return;
-              }
-              if (
-                !invokeCallback(
-                  callOpts?.onData ? () => callOpts.onData!(envelope.data) : undefined,
-                  true,
-                ) ||
-                stopped
-              )
-                return;
-              if (callOpts?.waitForDemand) await callOpts.waitForDemand();
-              if (stopped) return;
             }
             if (readResult.done) {
               // PROTOCOL.md SSE-08 / CLIENT-04: EOF without terminal frame is truncation.
@@ -440,9 +452,9 @@ export function changeFeed(
 
 /**
  * Connect to a scoped SSE freshness change feed (conventionally `GET {url}/_changes`).
- * Uses `fetch` + `ReadableStream` + `eventsource-parser`, automatically resolves headers
- * and bound `ContextHeader` providers on every attempt, sends `Last-Event-ID` on reconnect,
- * and emits `"ready"`, `"change"`, and `"resync"` events.
+ * Uses `fetch` + `ReadableStream`, automatically resolves headers and bound `ContextHeader`
+ * providers on every attempt, sends `Last-Event-ID` on reconnect, and emits `"ready"`,
+ * `"change"`, and `"resync"` events.
  */
 export function connectChangeFeed(options: ChangeFeedOptions): Unsubscribable {
   if (options.signal?.aborted) return { unsubscribe() {} };
@@ -608,16 +620,24 @@ export function connectChangeFeed(options: ChangeFeedOptions): Unsubscribable {
           authRetried = false;
           reader = response.body.getReader();
           const decoder = new TextDecoder("utf-8", { fatal: true });
-          const parser = createParser({
-            maxBufferSize: maxSseBufferSize,
-            onEvent(sse) {
+          const parser = createSseParser({ maxBufferSize: maxSseBufferSize });
+          const handleSteps = (decoded: string) => {
+            for (const step of parser.feed(decoded)) {
               if (stopped) return;
+              if (step.type === "error") {
+                throw sseParseError(
+                  step.code,
+                  response.status,
+                  "rspc freshness feed SSE buffer exceeded limit",
+                );
+              }
+              const sse = step.event;
               let parsed: unknown;
               try {
                 parsed = JSON.parse(sse.data);
               } catch {
                 // Do not advance `lastEventId` on malformed frames.
-                return;
+                continue;
               }
               const kind = sse.event ?? "change";
               if (kind === "ready" || kind === "resync") {
@@ -639,23 +659,15 @@ export function connectChangeFeed(options: ChangeFeedOptions): Unsubscribable {
                   invoke(options.onEvent, { type: "change", event });
                 }
               }
-            },
-            onError(err) {
-              if (err.type === "max-buffer-size-exceeded") {
-                throw new RspcTransportError("rspc freshness feed SSE buffer exceeded limit", {
-                  cause: err,
-                  status: response.status,
-                });
-              }
-            },
-          });
+            }
+          };
           // oxlint-disable-next-line eslint/no-unmodified-loop-condition -- mutated asynchronously by unsubscribe()/cancelReader()
           while (!stopped && reader) {
             const { done, value } = await reader.read();
             if (stopped) return;
-            if (value) parser.feed(decoder.decode(value, { stream: true }));
+            if (value) handleSteps(decoder.decode(value, { stream: true }));
             if (done) {
-              parser.feed(decoder.decode(undefined, { stream: false }));
+              handleSteps(decoder.decode(undefined, { stream: false }));
               break;
             }
           }

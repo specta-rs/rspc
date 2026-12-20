@@ -1,5 +1,5 @@
 import { createClient, RspcFrameworkError } from "@rspc/client";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { invokeMock, channels, MockChannel } = vi.hoisted(() => {
   const createdChannels: ChannelMock[] = [];
@@ -283,4 +283,108 @@ it("bounds frames before startup and aborts once registration succeeds", async (
   await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(2));
   expect(invokeMock.mock.calls[1]?.[1].req.method).toBe("abort");
   expect(events).toEqual(["error"]);
+});
+
+describe("tauriTransport resumable subscriptions", () => {
+  const frame = (envelope: unknown, eventId?: unknown, status = 200) =>
+    eventId === undefined ? { status, envelope } : { status, eventId, envelope };
+  const ok = (data: unknown, eventId?: unknown) => frame({ type: "ok", data }, eventId);
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("forwards lastEventId and fires onEventId strictly after onData only for tracked items", async () => {
+    const log: string[] = [];
+    tauriTransport().subscription(["feed"], "room-1", {
+      lastEventId: "seq-10",
+      onStarted: () => log.push("started"),
+      onData: (v) => log.push(`data:${String(v)}`),
+      onEventId: (id) => log.push(`id:${id}`),
+      onComplete: () => log.push("complete"),
+      onError: (err) => log.push(`error:${String(err)}`),
+    });
+
+    expect(invokeMock.mock.calls[0]?.[1].req).toEqual({
+      method: "requestV3",
+      params: { path: "feed", input: "room-1", kind: "subscription", lastEventId: "seq-10" },
+    });
+
+    const ch = channels[0];
+    ch.onmessage(ok("a", "seq-11"));
+    ch.onmessage(ok("ephemeral"));
+    ch.onmessage(ok("b", "seq-12"));
+    ch.onmessage(frame({ type: "done" }));
+
+    await vi.waitFor(() => expect(log).toContain("complete"));
+    expect(log).toEqual([
+      "started",
+      "data:a",
+      "id:seq-11",
+      "data:ephemeral",
+      "data:b",
+      "id:seq-12",
+      "complete",
+    ]);
+  });
+
+  it("rejects invalid outgoing lastEventId locally with BadInput without invoking Tauri", async () => {
+    for (const bad of ["", "has space", "a,b", "a\nb", "x".repeat(1025)]) {
+      const onError = vi.fn();
+      tauriTransport().subscription(["feed"], null, { lastEventId: bad, onError });
+      await Promise.resolve();
+      expect(onError).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: "framework", code: "BadInput", status: 0 }),
+      );
+    }
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it("fails non-reconnectably and cancels on malformed or disallowed incoming eventId without calling onEventId", async () => {
+    const badFrames = [
+      ...["", "a b", "a\0b", "x".repeat(1025), 42, null].map((eventId) => ok(1, eventId)),
+      frame({ type: "done" }, "1"),
+      frame({ type: "error", error: "x" }, "1", 422),
+      frame({ type: "failure", code: "Unavailable", message: "down" }, "1", 503),
+    ];
+
+    for (const bad of badFrames) {
+      invokeMock.mockClear();
+      channels.length = 0;
+      const onEventId = vi.fn();
+      const errors: unknown[] = [];
+      tauriTransport().subscription(["feed"], null, {
+        onEventId,
+        onError: (err) => errors.push(err),
+      });
+      await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(1));
+      channels[0].onmessage(bad);
+      await vi.waitFor(() => expect(errors).toHaveLength(1));
+      expect(errors[0]).toMatchObject({ kind: "transport", reconnectable: false });
+      expect(onEventId).not.toHaveBeenCalled();
+      expect(invokeMock).toHaveBeenCalledTimes(2);
+      expect(invokeMock.mock.calls[1]?.[1].req.method).toBe("abort");
+    }
+
+    // Unary query carrying eventId must also reject with transport error.
+    invokeMock.mockClear();
+    channels.length = 0;
+    const p = tauriTransport().query(["get"], null);
+    channels[0].onmessage(ok(7, "1"));
+    await expect(p).rejects.toMatchObject({ kind: "transport", reconnectable: false });
+  });
+
+  it("never calls onEventId when onData throws", async () => {
+    const reportError = vi.fn();
+    vi.stubGlobal("reportError", reportError);
+    const onEventId = vi.fn();
+    tauriTransport().subscription(["feed"], null, {
+      onData: () => {
+        throw new Error("boom");
+      },
+      onEventId,
+    });
+    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(1));
+    channels[0].onmessage(ok(1, "seq-1"));
+    await vi.waitFor(() => expect(reportError.mock.calls).toEqual([[new Error("boom")]]));
+    expect(onEventId).not.toHaveBeenCalled();
+    expect(invokeMock.mock.calls[1]?.[1].req.method).toBe("abort");
+  });
 });

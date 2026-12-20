@@ -175,12 +175,14 @@ describe("subscription reconnect", () => {
     }
   });
 
-  it("jitters exponential backoff up to 30 seconds, resets on data and honors opt-out", () => {
+  it("jitters exponential backoff up to 30 seconds, resists 1-item flapping storms, resets only after 30s healthy uptime, and honors opt-out", () => {
     const random = vi.spyOn(Math, "random").mockReturnValue(0.5);
     const { calls, options, stop } = open();
     for (const delay of [1100, 2200, 4400, 8800, 17600, 27500, 27500]) {
       const count = calls.length;
       calls.at(-1)!.onStarted!();
+      // Even emitting 1 item right before dropping must NOT reset backoff (prevents flapping storm).
+      calls.at(-1)!.onData!(count);
       calls.at(-1)!.onError!(offline);
       vi.advanceTimersByTime(delay - 1);
       expect(calls).toHaveLength(count);
@@ -188,9 +190,13 @@ describe("subscription reconnect", () => {
       expect(calls).toHaveLength(count + 1);
     }
     random.mockReturnValue(0);
+    // Staying healthy for >= 30s resets backoff to attempt 0 (1000ms base delay).
     calls.at(-1)!.onData!(5);
+    vi.advanceTimersByTime(30_000);
     calls.at(-1)!.onError!(offline);
-    vi.advanceTimersByTime(1000);
+    vi.advanceTimersByTime(999);
+    expect(calls).toHaveLength(8);
+    vi.advanceTimersByTime(1);
     expect(calls).toHaveLength(9);
     calls.at(-1)!.onError!(offline);
     options.reconnect = false;
@@ -204,7 +210,7 @@ describe("subscription reconnect", () => {
     disabled.stop();
   });
 
-  it("reopens with fresh options, resets backoff on data and cancels pending retries", () => {
+  it("reopens with fresh options, resets backoff after 30s healthy uptime, and cancels pending retries", () => {
     const reconnect = vi.fn(() => 10);
     const { calls, states, options, stop } = open({ reconnect });
     calls[0].onError!(offline);
@@ -222,6 +228,8 @@ describe("subscription reconnect", () => {
     vi.advanceTimersByTime(10);
     calls[2].onData!(42);
     calls[0].onData!(1);
+    // Stay healthy for 30s so attempt resets to 0 before completion.
+    vi.advanceTimersByTime(30_000);
     calls[2].onComplete!();
     expect(states.at(-1)).toMatchObject({ status: "complete", data: 42 });
     expect(reconnect.mock.calls).toEqual([
@@ -479,5 +487,244 @@ describe("types", () => {
       () => useSubscription(utils.version, {}),
     ];
     expect(checks).toHaveLength(5);
+  });
+});
+
+describe("resumable subscriptions & deterministic fault injection", () => {
+  type ResumeError = { code: "CursorExpired" } | { code: "Boom" };
+  type Feed<Extra = unknown> = Extra & {
+    kind: "subscription";
+    input: string;
+    output: string;
+    error: ResumeError;
+  };
+  type ResumableProcs = { feed: Feed<{ resumable: true }>; plain: Feed };
+
+  const DONE = 'data: {"type":"done"}\n\n';
+  const KEEPALIVE = ": keepalive\n\n";
+  const item = (id: string | null, data: string) =>
+    `${id === null ? "" : `id: ${id}\n`}data: {"type":"ok","data":"${data}"}\n\n`;
+  const sse = (body: string) =>
+    new Response(body, { headers: { "Content-Type": "text/event-stream" } });
+  const json = (status: number, body: unknown) =>
+    new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+  function makeResumableUtils(fetch: FetchLike) {
+    return createTanstackQueryUtils(
+      createClient<ResumableProcs>({
+        transport: httpTransport({
+          url: "http://test/rspc",
+          fetch,
+          subscriptions: subscriptions(),
+        }),
+      }),
+    );
+  }
+
+  /**
+   * Run `feed` against scripted responses with a 10 ms retry-on-error policy, recording the
+   * `Last-Event-ID` of every attempt and everything the subscription reports.
+   */
+  function runFeed(
+    respond: (lastEventId: string | null, attempt: number) => Response,
+    options: SubscribeOptions = {},
+  ) {
+    const log = {
+      seen: [] as (string | null)[],
+      items: [] as unknown[],
+      ids: [] as string[],
+      errors: [] as unknown[],
+      completed: false,
+      stop: () => {},
+    };
+    const utils = makeResumableUtils(async (_url, init) => {
+      const lastEventId = new Headers(init?.headers).get("Last-Event-ID");
+      log.seen.push(lastEventId);
+      return respond(lastEventId, log.seen.length);
+    });
+    log.stop = runSubscription(
+      utils.feed as unknown as SubscribableUtils,
+      () => ({
+        input: "room",
+        onData: (value) => log.items.push(value),
+        onEventId: (id) => log.ids.push(id),
+        onError: (error) => log.errors.push(error),
+        onComplete: () => {
+          log.completed = true;
+        },
+        reconnect: (_, error) => (error ? 10 : false),
+        ...options,
+      }),
+      () => {},
+    );
+    return log;
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("gates lastEventId/onEventId by resumable: true and excludes them from subscriptionHash", () => {
+    const utils = makeResumableUtils(async () => sse(DONE));
+    const proc = utils.feed as unknown as SubscribableUtils;
+    expect(subscriptionHash(proc, { input: "a" })).toBe(
+      subscriptionHash(proc, { input: "a", lastEventId: "1", onEventId() {} }),
+    );
+    expect(subscriptionHash(proc, { input: "a", lastEventId: "1" })).toBe(
+      subscriptionHash(proc, { input: "a", lastEventId: "2" }),
+    );
+    const checks = [
+      () => useSubscription(utils.feed, { input: "a", lastEventId: "1", onEventId: () => {} }),
+      () => utils.feed.subscribe({ input: "a", lastEventId: "1", onEventId: () => {} }),
+      // @ts-expect-error non-resumable useSubscription rejects lastEventId
+      () => useSubscription(utils.plain, { input: "a", lastEventId: "1" }),
+      // @ts-expect-error non-resumable useSubscription rejects onEventId
+      () => useSubscription(utils.plain, { input: "a", onEventId: () => {} }),
+      // @ts-expect-error non-resumable subscribe rejects lastEventId
+      () => utils.plain.subscribe({ input: "a", lastEventId: "1" }),
+    ];
+    expect(checks).toHaveLength(5);
+  });
+
+  it("resumes mid-stream drops, pre-first-item drops, and drops right before done without loss or duplicates", async () => {
+    const attempts = [
+      // Drop before the first item: the retry must keep the initial seed.
+      KEEPALIVE,
+      // Seq 1 plus an ephemeral untracked item, then a mid-stream drop.
+      item("1", "ev-1") + item(null, "typing"),
+      // Seq 2 and a duplicate opaque id "3", then a drop right before done.
+      item("2", "ev-2") + item("3", "ev-3a") + item("3", "ev-3b"),
+      // Resuming from "3" yields only done.
+      DONE,
+    ];
+    const feed = runFeed((_, attempt) => sse(attempts[attempt - 1]), { lastEventId: "0" });
+    await vi.advanceTimersByTimeAsync(100);
+    feed.stop();
+
+    expect(feed.completed).toBe(true);
+    expect(feed.seen).toEqual(["0", "0", "1", "3"]);
+    expect(feed.items).toEqual(["ev-1", "typing", "ev-2", "ev-3a", "ev-3b"]);
+    expect(feed.ids).toEqual(["1", "2", "3", "3"]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("handles expired cursor 422 cleanly by default and supports explicit { delay, lastEventId: null } recovery", async () => {
+    const respond = (lastEventId: string | null, attempt: number) => {
+      if (lastEventId === "expired") {
+        return json(422, { type: "error", error: { code: "CursorExpired" } });
+      }
+      // Drop once right after the reset: the cleared cursor must NOT regress to the stale seed.
+      return sse(attempt === 2 ? KEEPALIVE : item("fresh-1", "snapshot") + DONE);
+    };
+
+    // 1. The default reconnect policy stops on 422 CursorExpired without retrying.
+    const byDefault = runFeed(respond, { lastEventId: "expired", reconnect: undefined });
+    await vi.advanceTimersByTimeAsync(5000);
+    byDefault.stop();
+    expect(byDefault.seen).toEqual(["expired"]);
+    expect(byDefault.errors).toMatchObject([{ kind: "domain", error: { code: "CursorExpired" } }]);
+
+    // 2. An explicit override clears the cursor (`lastEventId: null`), even across a later drop.
+    const recovered = runFeed(respond, {
+      lastEventId: "expired",
+      reconnect: (_attempt, err) => {
+        if (err?.kind === "domain" && (err.error as ResumeError).code === "CursorExpired") {
+          return { delay: 10, lastEventId: null };
+        }
+        return err?.kind === "transport" && err.reconnectable ? 10 : false;
+      },
+    });
+    await vi.advanceTimersByTimeAsync(100);
+    recovered.stop();
+
+    expect(recovered.completed).toBe(true);
+    expect(recovered.seen).toEqual(["expired", null, null]);
+    expect(recovered.items).toEqual(["snapshot"]);
+    expect(recovered.ids).toEqual(["fresh-1"]);
+  });
+
+  it("does not poison cursor on malformed SSE id or throwing onData, and stops cleanly on dispose during backoff", async () => {
+    const reportError = vi.fn();
+    vi.stubGlobal("reportError", reportError);
+
+    // 1. A throwing onData must NOT advance the cursor for that item, while the stream stays open.
+    const throwing = runFeed(
+      (_, attempt) =>
+        sse(attempt === 1 ? item("1", "ok-1") + item("2", "fail-2") : item("2", "ok-2") + DONE),
+      {
+        onData(value) {
+          if (value === "fail-2") throw new Error("render boom");
+        },
+      },
+    );
+    await vi.advanceTimersByTimeAsync(50);
+    throwing.stop();
+    // The cursor stayed at "1" (NOT "2") after item 2's onData threw, so the retry replayed from "1".
+    expect(throwing.seen).toEqual([null, "1"]);
+    expect(throwing.ids).toEqual(["1", "2"]);
+    expect(reportError.mock.calls).toEqual([[new Error("render boom")]]);
+
+    // 2. A malformed SSE id stops non-reconnectably without advancing the cursor or retrying.
+    const malformed = runFeed(() => sse(item("good-1", "a") + item("bad id", "b")), {
+      reconnect: undefined,
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+    malformed.stop();
+    expect(malformed.seen).toEqual([null]);
+    expect(malformed.ids).toEqual(["good-1"]);
+    expect(malformed.errors).toMatchObject([{ kind: "transport", reconnectable: false }]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("converges with zero loss across deterministic seeded multi-fault schedules", async () => {
+    // Deterministic xorshift32 PRNG.
+    let seed = 0x5eed1234;
+    const nextRand = () => {
+      seed ^= seed << 13;
+      seed ^= seed >>> 17;
+      seed ^= seed << 5;
+      return (seed >>> 0) / 0x100000000;
+    };
+
+    const TOTAL = 12;
+    const expected = Array.from({ length: TOTAL }, (_, i) => `ev-${i + 1}`);
+    for (let trial = 0; trial < 40; trial++) {
+      const feed = runFeed(
+        (lastEventId) => {
+          const start = lastEventId ? Number(lastEventId) : 0;
+          const r = nextRand();
+          // 503 Unavailable failure before the stream.
+          if (r < 0.15) return json(503, { type: "failure", code: "Unavailable", message: "busy" });
+          // Drop before emitting any item.
+          if (r < 0.25) return sse(KEEPALIVE);
+          const remaining = TOTAL - start;
+          if (remaining <= 0) return sse(DONE);
+          const take = Math.max(1, Math.floor(nextRand() * remaining) + 1);
+          let wire = "";
+          for (let seq = start + 1; seq <= start + take; seq++) {
+            wire += item(String(seq), `ev-${seq}`);
+            if (nextRand() < 0.3) wire += item(null, "ephemeral");
+          }
+          // Either drop before done or finish cleanly.
+          if (start + take === TOTAL && nextRand() > 0.4) wire += DONE;
+          return sse(wire);
+        },
+        { input: `trial-${trial}`, reconnect: (_, err) => (err ? 5 : false) },
+      );
+      await vi.advanceTimersByTimeAsync(2000);
+      feed.stop();
+
+      expect(feed.completed, `trial ${trial}`).toBe(true);
+      expect(
+        feed.items.filter((value) => value !== "ephemeral"),
+        `trial ${trial}`,
+      ).toEqual(expected);
+      expect(feed.ids.at(-1), `trial ${trial}`).toBe(String(TOTAL));
+      expect(vi.getTimerCount()).toBe(0);
+    }
   });
 });

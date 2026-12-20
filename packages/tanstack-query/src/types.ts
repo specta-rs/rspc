@@ -5,6 +5,7 @@ import type {
   inferProcedureMiddlewareError,
   Procedure,
   Procedures,
+  ResumeGated,
   RspcError,
   SubscriptionOptions,
   Unsubscribable,
@@ -653,9 +654,12 @@ interface SubscriptionUtils<P extends Procedure, B = unknown> extends ProcedureT
     ...args: CallArgs<
       P,
       B,
-      | (Omit<
-          SubscriptionOptions<P["output"], P["error"], ProcMiddlewareError<P>>,
-          "context" | "contextHeaders"
+      | (ResumeGated<
+          P,
+          Omit<
+            SubscriptionOptions<P["output"], P["error"], ProcMiddlewareError<P>>,
+            "context" | "contextHeaders"
+          >
         > &
           CallFields<P, B>)
       | SkipToken
@@ -724,16 +728,20 @@ export type inferError<T extends AnyProcedureUtils> = T["~types"]["error"];
 export type SubscribeArgs<P extends Procedure, B = unknown> = CallArgs<
   P,
   B,
-  | (Omit<
-      SubscriptionOptions<P["output"], P["error"], ProcMiddlewareError<P>>,
-      "context" | "contextHeaders" | "signal"
+  | (ResumeGated<
+      P,
+      Omit<
+        SubscriptionOptions<P["output"], P["error"], ProcMiddlewareError<P>>,
+        "context" | "contextHeaders" | "signal"
+      >
     > &
       CallFields<P, B> & {
         /**
          * By default retry connection loss and Unavailable with jittered backoff.
          * Set false to disable, or supply a policy for errors and clean completion (null).
-         * Return a delay in ms or false to stop. Attempts start at zero and
-         * reset on data. Each retry opens a new stream without replay.
+         * Return a delay in ms, `{ delay, lastEventId }`, or false to stop. Attempts start at
+         * zero and reset after a healthy connection stays open for 30 seconds. Resumable
+         * subscriptions automatically send the last committed event ID on reconnect.
          */
         reconnect?: Reconnect<ProcedureTypes<P>["error"]>;
       })

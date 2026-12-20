@@ -48,6 +48,16 @@ fn serialize_item<T: Serialize + Send + Sync>(
     DynOutput::new_serialize(value)
 }
 
+fn serialize_tracked_item<T: Serialize + Send + Sync>(
+    slot: &mut Option<Result<(Option<String>, T), ProcedureError>>,
+) -> DynOutput<'_> {
+    // GenericDynReturnValue::value handles errors before calling this.
+    let Some(Ok((id, value))) = slot else {
+        unreachable!()
+    };
+    DynOutput::new_serialize(value).with_event_id(id.as_deref())
+}
+
 /// Metadata carried on a [`ProcedureStream`] for freshness encoding after a unary call succeeds.
 #[derive(Debug, Clone)]
 pub struct StreamFreshness {
@@ -89,6 +99,15 @@ impl ProcedureStream {
         T: Serialize + Send + Sync + 'static,
     {
         Self::wrap_stream(s, serialize_item)
+    }
+
+    /// Wrap a stream of tracked serializable items carrying optional event IDs.
+    pub fn from_tracked_stream<T, S>(s: S) -> Self
+    where
+        S: Stream<Item = Result<(Option<String>, T), ProcedureError>> + Send + 'static,
+        T: Serialize + Send + Sync + 'static,
+    {
+        Self::wrap_stream(s, serialize_tracked_item)
     }
 
     /// Wrap a future yielding one serializable item.

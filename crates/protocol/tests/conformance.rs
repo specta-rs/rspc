@@ -116,3 +116,87 @@ fn private_status_suppresses_payload_and_retains_source_in_every_encoder() {
         }
     }
 }
+
+fn resumable(limit: Option<usize>) -> Encoder {
+    Encoder::subscription(limit).resumable(true)
+}
+
+/// Feed one `ok` item carrying `event_id` and return its frame.
+fn emit(encoder: &mut Encoder, event_id: Option<&str>) -> Frame {
+    let mut value = 1u32;
+    let item = DynOutput::new_serialize(&mut value).with_event_id(event_id);
+    encoder.on_next(Some(Ok(item))).unwrap()
+}
+
+#[test]
+fn resumable_subscription_tracks_valid_ids_and_omits_untracked_or_terminal_ids() {
+    let mut encoder = resumable(None);
+    // An untracked item never inherits an earlier ID; duplicate or replayed IDs pass through.
+    for id in [Some("seq-1"), None, Some("seq-1")] {
+        let frame = emit(&mut encoder, id);
+        assert_eq!(
+            (frame.outcome, frame.event_id.as_deref()),
+            (Outcome::Ok, id)
+        );
+    }
+
+    // Terminal done, shutdown and error frames never carry an event ID.
+    let done = encoder.on_next(None).unwrap();
+    assert_eq!((done.outcome, done.event_id), (Outcome::Done, None));
+    assert!(encoder.is_finished());
+    assert_eq!(resumable(None).shutdown().unwrap().event_id, None);
+    assert_eq!(
+        resumable(None).on_next(Some(item())).unwrap().event_id,
+        None
+    );
+}
+
+#[test]
+fn resumable_encoder_rejects_invalid_or_disallowed_event_ids_with_fixed_internal() {
+    let too_long = "a".repeat(rspc_procedure::MAX_EVENT_ID_BYTES + 1);
+    for bad_id in [
+        "",
+        "has space",
+        "has\ttab",
+        "has\rcr",
+        "has\nlf",
+        "has\0nul",
+        "has,comma",
+        "semi;colon",
+        "utf8-é",
+        too_long.as_str(),
+    ] {
+        let mut encoder = resumable(None);
+        let frame = emit(&mut encoder, Some(bad_id));
+        assert_eq!(frame.outcome, Outcome::Internal, "bad id {bad_id:?}");
+        assert_eq!(frame.event_id, None);
+        assert_eq!(frame.json, Frame::internal("").json);
+        assert!(frame.log_error.is_some());
+        assert!(encoder.is_finished());
+        // No subsequent done or item after terminal Internal.
+        assert!(encoder.on_next(None).is_none());
+    }
+
+    // A non-resumable subscription or a unary call emitting a valid event ID fails the same way.
+    for mut encoder in [Encoder::subscription(None), Encoder::unary(None)] {
+        let frame = emit(&mut encoder, Some("ok-1"));
+        assert_eq!((frame.outcome, frame.event_id), (Outcome::Internal, None));
+        assert!(encoder.is_finished());
+    }
+}
+
+#[test]
+fn resumable_event_id_is_independent_of_lim_02_envelope_limit() {
+    let max_id = "k".repeat(rspc_procedure::MAX_EVENT_ID_BYTES);
+    let exact_json = r#"{"type":"ok","data":1}"#;
+    let frame = emit(&mut resumable(Some(exact_json.len())), Some(&max_id));
+    assert_eq!(frame.outcome, Outcome::Ok);
+    assert_eq!(frame.json, exact_json);
+    assert_eq!(frame.event_id.as_deref(), Some(max_id.as_str()));
+
+    // One byte over LIM-02 fails with Internal and strips the event ID.
+    let mut over = resumable(Some(exact_json.len() - 1));
+    let frame = emit(&mut over, Some("seq-1"));
+    assert_eq!((frame.outcome, frame.event_id), (Outcome::Internal, None));
+    assert!(over.is_finished());
+}

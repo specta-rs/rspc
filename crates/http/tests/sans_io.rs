@@ -1217,3 +1217,102 @@ fn freshness_unary_collector_headers_and_exact_sfm_tag_classification() {
         CandidateAction::Refresh
     );
 }
+
+#[test]
+fn resume_01_to_06_headers_validation_and_sse_framing() {
+    use rspc_http::{
+        SSE_PRIVATE_CACHE_CONTROL, apply_resumable_headers, apply_resumable_sse_headers,
+        extract_last_event_id,
+    };
+
+    fn headers(values: &[&[u8]]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for value in values {
+            map.append("Last-Event-ID", HeaderValue::from_bytes(value).unwrap());
+        }
+        map
+    }
+
+    // An absent header is allowed on any procedure; a valid one only on a resumable procedure.
+    assert_eq!(extract_last_event_id(&headers(&[]), false).unwrap(), None);
+    assert_eq!(extract_last_event_id(&headers(&[]), true).unwrap(), None);
+    let valid: &[u8] = b"tenant_1:seq-42/a.b~c+d=e";
+    assert_eq!(
+        extract_last_event_id(&headers(&[valid]), true)
+            .unwrap()
+            .as_deref()
+            .map(str::as_bytes),
+        Some(valid)
+    );
+
+    // Misplaced, duplicate, malformed, oversized and non-UTF-8 headers are `400 BadInput`.
+    let too_long = "x".repeat(rspc_procedure::MAX_EVENT_ID_BYTES + 1);
+    let rejected: [(&[&[u8]], bool); 9] = [
+        (&[valid], false),
+        (&[b"1", b"2"], true),
+        (&[b""], true),
+        (&[b" 1"], true),
+        (&[b"1 "], true),
+        (&[b"1,2"], true),
+        (&[b"a;b"], true),
+        (&[too_long.as_bytes()], true),
+        (&[&[0xff]], true),
+    ];
+    for (values, resumable) in rejected {
+        let resp = extract_last_event_id(&headers(values), resumable).unwrap_err();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{values:?}");
+        assert_eq!(parse_json(&resp)["code"], "BadInput");
+        // The fixed diagnostic never echoes the header value.
+        let body = String::from_utf8_lossy(resp.body());
+        for value in values.iter().filter(|value| value.len() > 1) {
+            assert!(!body.contains(&*String::from_utf8_lossy(value)));
+        }
+    }
+
+    // Resumable JSON and SSE responses are private, and vary on `Last-Event-ID` for `GET` only.
+    for (method, vary) in [(Method::GET, Some("Last-Event-ID")), (Method::POST, None)] {
+        let mut json = HeaderMap::new();
+        apply_resumable_headers(&mut json, &method);
+        assert_eq!(json[header::CACHE_CONTROL], JSON_PRIVATE_CACHE_CONTROL);
+        let mut sse = HeaderMap::new();
+        apply_sse_headers(&mut sse);
+        apply_resumable_sse_headers(&mut sse, &method);
+        assert_eq!(sse[header::CACHE_CONTROL], SSE_PRIVATE_CACHE_CONTROL);
+        for map in [json, sse] {
+            assert_eq!(map.get(header::VARY).map(|v| v.to_str().unwrap()), vary);
+        }
+    }
+    let mut merged = HeaderMap::new();
+    merged.insert(header::VARY, HeaderValue::from_static("authorization"));
+    apply_resumable_headers(&mut merged, &Method::GET);
+    assert_eq!(merged[header::VARY], "authorization, Last-Event-ID");
+
+    fn wire(framer: &mut SseFramer, event_id: Option<&str>) -> String {
+        let mut value = 10u32;
+        let item = DynOutput::new_serialize(&mut value).with_event_id(event_id);
+        String::from_utf8(framer.on_next(Some(Ok(item))).unwrap().into_sse_bytes()).unwrap()
+    }
+    let new_framer = || SseFramer::with_frame_limit(Some(DEFAULT_RESPONSE_LIMIT)).resumable(true);
+
+    // `id:` precedes `data:` for tracked items and is omitted for untracked items and `done`.
+    let mut framer = new_framer();
+    assert_eq!(
+        wire(&mut framer, Some("ev-1")),
+        "id: ev-1\ndata: {\"type\":\"ok\",\"data\":10}\n\n"
+    );
+    assert_eq!(
+        wire(&mut framer, None),
+        "data: {\"type\":\"ok\",\"data\":10}\n\n"
+    );
+    assert_eq!(
+        String::from_utf8(framer.on_next(None).unwrap().into_sse_bytes()).unwrap(),
+        "data: {\"type\":\"done\"}\n\n"
+    );
+
+    // An invalid emitted event ID becomes a terminal Internal frame without an `id:` line.
+    let mut bad_framer = new_framer();
+    let bad_wire = wire(&mut bad_framer, Some("bad\nid"));
+    assert!(!bad_wire.contains("id:"));
+    assert!(bad_wire.contains(r#""code":"Internal""#));
+    assert!(bad_framer.on_next(None).is_none());
+}
