@@ -44,6 +44,43 @@
 //!     .procedure("list", rspc::query(|_: ()| async { Ok::<_, String>(()) }).reads([AppTag::Todos(TodoTag::All)]))
 //!     .procedure("edit", rspc::mutation(|_: ()| async { Ok::<_, String>(()) }).writes([AppTag::Todos(TodoTag::Id(7))]));
 //! ```
+//!
+//! # Tag fields and your own ID types
+//!
+//! A variant field must implement [`TagSegment`]. Strings, booleans, integers, `char`, nested
+//! tag enums and `&`, `Box`, `Rc` and `Arc` pointers to them already do. Enable the `uuid`
+//! feature of `rspc` to use `uuid::Uuid` fields.
+//!
+//! Implement [`TagSegment`] for an ID newtype to use it as a field without unwrapping it at
+//! every call site. See the trait for the rules an implementation must follow.
+//! ```
+//! use rspc::freshness::{Tag, TagPath, TagSegment};
+//!
+//! struct Slug(String);
+//!
+//! impl TagSegment for Slug {
+//!     fn write_segment(&self, out: &mut TagPath) {
+//!         out.push_segment(&self.0);
+//!     }
+//! }
+//!
+//! #[derive(rspc::Tag)]
+//! enum PostTag {
+//!     #[tag(all)]
+//!     All,
+//!     Slug(Slug),
+//! }
+//!
+//! assert_eq!(PostTag::Slug(Slug("a/b".into())).canonical_key(), "PostTag/Slug/a%2Fb");
+//! ```
+//!
+//! Floats are not valid tag fields, because equal floats can print differently:
+//! ```compile_fail
+//! #[derive(rspc::Tag)]
+//! enum PriceTag {
+//!     Above(f64),
+//! }
+//! ```
 
 use std::{convert::Infallible, time::Duration};
 
@@ -57,7 +94,7 @@ pub use rspc_procedure::freshness::{
     BoxFuture, ChangeEvent, ChangeListener, ChangeLog, ChangeLogError, DEFAULT_CHANGE_BYTE_BUDGET,
     DEFAULT_MAX_TAGS, FreshnessScope, InMemoryChangeLog, InvalidFreshnessScope, MAX_REVISION_SEQ,
     PreparedChange, QueryFreshness, ReplayResult, Revision, SharedChangeLog, SubscriptionGuard,
-    Tag, TagSegment, conformance,
+    Tag, TagPath, TagSegment, conformance,
 };
 
 /// Wire shape of a [`ChangeEvent`] delivered inside [`ChangeFeedEvent::Change`].
