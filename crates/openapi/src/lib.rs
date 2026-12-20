@@ -38,17 +38,12 @@ pub fn export(
     version: &str,
 ) -> Result<Value, ExportError> {
     let prefix = normalize_prefix(prefix);
-    if !prefix.is_empty()
-        && prefix[1..].split('/').any(|part| {
-            matches!(part, "" | "." | "..")
-                || !part
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
-        })
-    {
-        return Err(ExportError(format!(
-            "unsupported HTTP mount prefix {prefix:?}"
-        )));
+    for part in prefix.split('/').skip(1) {
+        if matches!(part, "." | "..") || !valid_name(part, b"-._~") {
+            return Err(ExportError(format!(
+                "unsupported HTTP mount prefix {prefix:?}"
+            )));
+        }
     }
     let wire = types
         .serde_wire_types()
@@ -113,12 +108,12 @@ pub fn export(
             match *method {
                 Method::POST => {
                     let body = post_body(&input, info.kind);
-                    operation["requestBody"] = json!({"required": true, "content": content(body)});
+                    operation["requestBody"] = json!({"required": true, "content": content(&body)});
                 }
                 Method::GET => params.push(json!({
                     "in": "query", "name": "input", "required": !accepts_null(&input),
                     "description": "One URL-encoded JSON value. Missing or empty input defaults to null.",
-                    "content": content(input.clone())
+                    "content": content(&input)
                 })),
                 _ => {
                     return Err(ExportError(format!(
@@ -133,22 +128,23 @@ pub fn export(
     }
 
     let defs = schemas.into_defs();
-    for name in defs.keys() {
-        if name.is_empty()
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
-        {
-            return Err(ExportError(format!(
-                "invalid OpenAPI component name {name:?}"
-            )));
-        }
+    if let Some(name) = defs.keys().find(|name| !valid_name(name, b"-._")) {
+        return Err(ExportError(format!(
+            "invalid OpenAPI component name {name:?}"
+        )));
     }
     doc["components"]["schemas"] = json!(defs);
     Ok(doc)
 }
 
-fn content(schema: Value) -> Value {
+fn valid_name(name: &str, punctuation: &[u8]) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || punctuation.contains(&b))
+}
+
+fn content(schema: &Value) -> Value {
     json!({ (JSON_CONTENT_TYPE): {"schema": schema} })
 }
 
@@ -160,29 +156,30 @@ fn accepts_null(input: &Value) -> bool {
             .is_some_and(|variants| variants.iter().any(accepts_null))
 }
 
+fn object(required: &[&str], properties: Value) -> Value {
+    let mut schema = json!({"type": "object", "additionalProperties": false, "required": required});
+    schema["properties"] = properties;
+    schema
+}
+
 fn unsigned() -> Value {
     json!({"type": "integer", "minimum": 0, "maximum": u64::MAX})
 }
 
 fn post_body(input: &Value, kind: ProcedureKind) -> Value {
-    let mut body = json!({
-        "type": "object", "required": ["input"], "properties": {"input": input},
-        "additionalProperties": false
-    });
+    let mut body = object(&["input"], json!({"input": input}));
     if kind == ProcedureKind::Mutation {
         // The parser accepts offers even when no follow-up reads are enabled.
-        body["properties"]["refresh"] = json!({"type": "array", "items": {
-            "type": "object", "required": ["path", "input"], "additionalProperties": false,
-            "properties": {
-                "path": {"type": "array", "minItems": 1,
-                    "items": {"type": "string", "minLength": 1}},
-                "input": {},
-                "tags": {"type": "array", "items": {"type": "string"}},
-                "etag": {"type": ["string", "null"]},
-                "pages": {"type": ["integer", "null"], "minimum": 1, "maximum": usize::MAX},
-                "etags": {"type": "array", "items": {"type": ["string", "null"]}}
-            }
-        }});
+        let offer = json!({
+            "path": {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}},
+            "input": {},
+            "tags": {"type": "array", "items": {"type": "string"}},
+            "etag": {"type": ["string", "null"]},
+            "pages": {"type": ["integer", "null"], "minimum": 1, "maximum": usize::MAX},
+            "etags": {"type": "array", "items": {"type": ["string", "null"]}}
+        });
+        body["properties"]["refresh"] =
+            json!({"type": "array", "items": object(&["path", "input"], offer)});
         for limit in ["maxReads", "timeoutMs"] {
             body["properties"][limit] = unsigned();
             body["dependentRequired"][limit] = json!(["refresh"]);
@@ -192,24 +189,15 @@ fn post_body(input: &Value, kind: ProcedureKind) -> Value {
 }
 
 fn response(description: &str, schema: Value) -> Value {
-    json!({"description": description, "content": content(schema)})
-}
-
-fn envelope(tag: &str, field: &str, value: Value) -> Value {
-    json!({
-        "type": "object", "required": ["type", field], "additionalProperties": false,
-        "properties": {"type": {"const": tag}, (field): value}
-    })
+    json!({"description": description, "content": content(&schema)})
 }
 
 fn failure(codes: &[&str]) -> Value {
-    json!({
-        "type": "object", "required": ["type", "code", "message"], "additionalProperties": false,
-        "properties": {
-            "type": {"const": "failure"}, "code": {"type": "string", "enum": codes},
-            "message": {"type": "string"}
-        }
-    })
+    let properties = json!({
+        "type": {"const": "failure"}, "code": {"type": "string", "enum": codes},
+        "message": {"type": "string"}
+    });
+    object(&["type", "code", "message"], properties)
 }
 
 fn tags() -> Value {
@@ -217,74 +205,54 @@ fn tags() -> Value {
 }
 
 fn fresh() -> Value {
-    json!({
-        "type": "object", "required": ["etag"], "additionalProperties": false,
-        "properties": {
-            "scope": {"type": "string"}, "rev": {"type": "string"},
-            "tags": tags(), "etag": {"type": "string"}, "maxAgeMs": unsigned()
-        }
-    })
+    let properties = json!({
+        "scope": {"type": "string"}, "rev": {"type": "string"},
+        "tags": tags(), "etag": {"type": "string"}, "maxAgeMs": unsigned()
+    });
+    object(&["etag"], properties)
 }
 
 fn change() -> Value {
-    // Frame::attach_change omits empty receipts. Serde omits each empty list independently.
-    // Keep the properties in each branch so generators can type both alternatives.
-    let receipt = |required: &str| {
-        json!({
-            "type": "object", "additionalProperties": false, "required": [required],
-            "properties": {
-                "scope": {"type": "string"}, "from": {"type": "string"}, "rev": {"type": "string"},
-                "tags": tags(), "evict": tags()
-            }
-        })
-    };
-    json!({"anyOf": [receipt("tags"), receipt("evict")]})
+    // At least one list is nonempty. Include both properties in each branch for generators.
+    let fields = json!({
+        "scope": {"type": "string"}, "from": {"type": "string"}, "rev": {"type": "string"},
+        "tags": tags(), "evict": tags()
+    });
+    json!({"anyOf": [object(&["tags"], fields.clone()), object(&["evict"], fields)]})
 }
 
 fn refreshed() -> Value {
     let page = |field: &str, value: Value| {
-        json!({
-            "type": "object", "required": ["etag", field], "additionalProperties": false,
-            "properties": {"etag": {"type": "string"}, (field): value}
-        })
+        let fields = json!({"etag": {"type": "string"}, (field): value});
+        object(&["etag", field], fields)
     };
+    let unchanged = json!({"const": true});
     let pages = json!({
         "type": "array", "minItems": 1,
-        "items": {"oneOf": [page("data", json!({})), page("unchanged", json!({"const": true}))]}
+        "items": {"oneOf": [page("data", json!({})), page("unchanged", unchanged.clone())]}
     });
+    let index = json!({"type": "integer", "minimum": 0, "maximum": MAX_REFRESH_CANDIDATES - 1});
     let entry = |field: &str, value: Value| {
-        json!({
-            "type": "object", "required": ["index", field], "additionalProperties": false,
-            "properties": {
-                "index": {"type": "integer", "minimum": 0, "maximum": MAX_REFRESH_CANDIDATES - 1},
-                "fresh": fresh(), (field): value
-            }
-        })
+        let fields = json!({"index": index, "fresh": fresh(), (field): value});
+        object(&["index", field], fields)
     };
     json!({
         "type": "array", "minItems": 1, "maxItems": MAX_REFRESH_CANDIDATES,
         "items": {"oneOf": [
-            entry("data", json!({})), entry("unchanged", json!({"const": true})), entry("pages", pages)
+            entry("data", json!({})), entry("unchanged", unchanged), entry("pages", pages)
         ]}
     })
 }
 
 fn subscription_response(ok: Value, typed_errors: &[Value]) -> Value {
-    let done = json!({
-        "type": "object", "required": ["type"], "additionalProperties": false,
-        "properties": {"type": {"const": "done"}}
-    });
+    let done = object(&["type"], json!({"type": {"const": "done"}}));
     // SSE-06: timeouts and request failures can only occur before the stream opens.
     let mut frames = vec![ok, done, failure(&["Internal", "Unavailable"])];
     frames.extend_from_slice(typed_errors);
     // OAS 3.2 §4.14.4 describes parsed events. SSE-02 restricts rspc to data-only events.
-    let event = json!({
-        "type": "object", "required": ["data"], "additionalProperties": false,
-        "properties": {"data": {
-            "type": "string", "contentMediaType": JSON_CONTENT_TYPE,
-            "contentSchema": {"oneOf": frames}
-        }}
-    });
+    let properties = json!({"data": {
+        "type": "string", "contentMediaType": JSON_CONTENT_TYPE, "contentSchema": {"oneOf": frames}
+    }});
     json!({
         "description": "Zero or more ok events followed by done or a terminal error.",
         "headers": {
@@ -294,34 +262,39 @@ fn subscription_response(ok: Value, typed_errors: &[Value]) -> Value {
             },
             "X-Accel-Buffering": {"required": true, "schema": {"const": SSE_X_ACCEL_BUFFERING}}
         },
-        "content": {(SSE_CONTENT_TYPE): {"itemSchema": event}}
+        "content": {(SSE_CONTENT_TYPE): {"itemSchema": object(&["data"], properties)}}
     })
 }
 
 fn responses(info: &ProcedureInfo, schemas: &mut SchemaConverter<'_>, conditional: bool) -> Value {
     // A committed write can carry its receipt even when the call subsequently fails.
+    let receipt = (info.kind == ProcedureKind::Mutation && info.freshness_enabled).then(change);
     let with_change = |mut schema: Value| {
-        if info.kind == ProcedureKind::Mutation && info.freshness_enabled {
-            schema["properties"]["change"] = change();
+        if let Some(receipt) = &receipt {
+            schema["properties"]["change"] = receipt.clone();
         }
         schema
     };
-    let mut ok = with_change(envelope("ok", "data", schemas.schema(&info.output)));
+    let envelope = |tag: &str, field: &str, value: Value| {
+        let properties = json!({"type": {"const": tag}, (field): value});
+        with_change(object(&["type", field], properties))
+    };
+    let mut ok = envelope("ok", "data", schemas.schema(&info.output));
     if conditional {
         ok["properties"]["fresh"] = fresh();
         let unchanged = json!({
-            "type": "object", "required": ["type", "unchanged", "fresh"], "additionalProperties": false,
-            "properties": {"type": {"const": "ok"}, "unchanged": {"const": true}, "fresh": fresh()}
+            "type": {"const": "ok"}, "unchanged": {"const": true}, "fresh": fresh()
         });
-        ok = json!({"oneOf": [ok, unchanged]});
+        ok = json!({"oneOf": [ok, object(&["type", "unchanged", "fresh"], unchanged)]});
     } else if info.kind == ProcedureKind::Mutation && info.single_flight {
         ok["properties"]["refreshed"] = refreshed();
         ok["dependentRequired"]["refreshed"] = json!(["change"]);
     }
+
     let domain = schemas.schema(&info.error);
     let mut typed_errors = Vec::new();
     if let Some(errors) = schemas.alternatives(&info.middleware_errors) {
-        typed_errors.push(with_change(envelope("middleware_error", "error", errors)));
+        typed_errors.push(envelope("middleware_error", "error", errors));
     }
     let mut client = typed_errors.clone();
     client.push(failure(&[
@@ -334,7 +307,7 @@ fn responses(info: &ProcedureInfo, schemas: &mut SchemaConverter<'_>, conditiona
     ]));
     let has_domain_error = domain != false;
     if has_domain_error {
-        typed_errors.push(with_change(envelope("error", "error", domain)));
+        typed_errors.push(envelope("error", "error", domain));
     }
     let success = if info.kind == ProcedureKind::Subscription {
         subscription_response(ok, &typed_errors)

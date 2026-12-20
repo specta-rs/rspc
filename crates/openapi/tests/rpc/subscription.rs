@@ -1,13 +1,8 @@
-use axum::{
-    body::{Body, to_bytes},
-    http::Request,
-    response::Response,
-};
 use futures_util::{Stream, stream};
 use rspc::ContextHeader;
 use serde_json::{Value, json};
 
-use super::{Domain, Node, Tenant, call, fixture, parameter, request_validator, validator};
+use super::{Api, Domain, Node, Tenant, fixture, node_body, node_get, parameter};
 
 const PATH: &str = "/api/rpc/users.events";
 
@@ -18,185 +13,122 @@ pub(super) async fn events(
     let second = match node.value.as_str() {
         "setup" => return Err(Domain::Missing),
         "stream" => Err(Domain::Missing),
-        mode => Ok(Node {
-            value: if mode == "oversize" {
-                "x".repeat(1024)
-            } else {
-                "second".into()
-            },
-            children: vec![],
-        }),
-    };
+        "oversize" => Ok("x".repeat(1024)),
+        _ => Ok("second".into()),
+    }
+    .map(|value| Node {
+        value,
+        children: vec![],
+    });
     Ok(stream::iter([Ok(node), second]))
 }
 
-pub(super) async fn validate_stream(doc: &Value, response: &Value, res: Response) -> Value {
-    assert!(response["content"].get("application/json").is_none());
-    for name in ["Cache-Control", "X-Accel-Buffering"] {
-        validator(doc, &response["headers"][name]["schema"])
-            .validate(&json!(res.headers()[name].to_str().unwrap()))
-            .unwrap();
-    }
-    let item = &response["content"]["text/event-stream"]["itemSchema"];
-    let data = &item["properties"]["data"];
-    assert_eq!(data["contentMediaType"], "application/json");
-    let event_schema = validator(doc, item);
-    let frame_schema = validator(doc, &data["contentSchema"]);
-    let bytes = to_bytes(res.into_body(), 8192).await.unwrap();
-    let wire = std::str::from_utf8(&bytes).unwrap();
-    assert!(wire.ends_with("\n\n"));
-    let mut frames = Vec::new();
-    for block in wire.split_terminator("\n\n") {
-        // SSE-02 emits exactly one data line per event. Keepalive comments aren't events.
-        let mut lines = block.lines().filter(|line| !line.starts_with(':'));
-        let Some(line) = lines.next() else { continue };
-        let payload = line.strip_prefix("data: ").unwrap();
-        assert!(lines.next().is_none());
-        event_schema.validate(&json!({"data": payload})).unwrap();
-        // Draft 2020-12 treats contentSchema as an annotation. Check decoded JSON explicitly.
-        let frame = serde_json::from_str(payload).unwrap();
-        frame_schema.validate(&frame).unwrap();
-        frames.push(frame);
-    }
-    Value::Array(frames)
+fn missing() -> Value {
+    json!({"type":"error","error":{"code":"Missing"}})
 }
 
-fn post(tenant: &str, body: &Value) -> Request<Body> {
-    let mut req = Request::post(PATH).header("content-type", "application/json");
-    if !tenant.is_empty() {
-        req = req.header(Tenant::HEADER, tenant);
+impl Api {
+    pub(super) fn validate_stream(&self, response: &Value, bytes: &[u8]) -> Value {
+        assert!(response["content"].get("application/json").is_none());
+        let item = &response["content"]["text/event-stream"]["itemSchema"];
+        let data = &item["properties"]["data"];
+        assert_eq!(data["contentMediaType"], "application/json");
+        let event_schema = self.validator(item);
+        let frame_schema = self.validator(&data["contentSchema"]);
+        let wire = std::str::from_utf8(bytes).unwrap();
+        assert!(wire.ends_with("\n\n"));
+        let mut frames = Vec::new();
+        for block in wire.split_terminator("\n\n") {
+            // SSE-02 emits exactly one data line per event. Keepalive comments aren't events.
+            let mut lines = block.lines().filter(|line| !line.starts_with(':'));
+            let Some(line) = lines.next() else { continue };
+            let payload = line.strip_prefix("data: ").unwrap();
+            assert!(lines.next().is_none());
+            event_schema.validate(&json!({"data": payload})).unwrap();
+            // Draft 2020-12 treats contentSchema as an annotation. Check decoded JSON explicitly.
+            let frame = serde_json::from_str(payload).unwrap();
+            frame_schema.validate(&frame).unwrap();
+            frames.push(frame);
+        }
+        Value::Array(frames)
     }
-    req.body(Body::from(body.to_string())).unwrap()
 }
 
 #[tokio::test]
 async fn get_and_post_stream_typed_items_then_one_terminal_frame() {
-    let (app, doc) = fixture();
-    let path = &doc["paths"][PATH];
+    let api = fixture();
+    let path = &api.doc["paths"][PATH];
     let get = &path["get"];
     assert_eq!(get["responses"], path["post"]["responses"]);
     assert_eq!(parameter(get, "input")["required"], true);
     for method in ["get", "post"] {
         let params = &path[method];
         assert_eq!(parameter(params, Tenant::HEADER)["required"], true);
-        assert!(
-            !params["parameters"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p["name"] == "x-rspc-etag")
-        );
+        let parameters = params["parameters"].as_array().unwrap();
+        assert!(!parameters.iter().any(|p| p["name"] == "x-rspc-etag"));
     }
-    let req = Request::get(format!("{PATH}?input=%7B%22request%22%3A%22first%22%7D"))
-        .header(Tenant::HEADER, "ok")
-        .body(Body::empty())
-        .unwrap();
     let expected = json!([
         {"type":"ok", "data":{"result":"first", "children":[]}},
         {"type":"ok", "data":{"result":"second", "children":[]}},
         {"type":"done"}
     ]);
-    assert_eq!(call(&app, &doc, req, 200).await, expected);
-
-    let schema = request_validator(&doc, &path["post"]);
-    for mode in ["first", "stream", "oversize"] {
-        let body = json!({"input": {"request": mode}});
-        schema.validate(&body).unwrap();
-        let frames = call(&app, &doc, post("ok", &body), 200).await;
-        if mode == "first" {
-            assert_eq!(frames, expected);
+    assert_eq!(api.get(node_get(PATH, "first"), 200).await, expected);
+    let first = api.post(PATH, "ok", &node_body("first"), 200).await;
+    assert_eq!(first, expected);
+    for mode in ["stream", "oversize"] {
+        let frames = api.post(PATH, "ok", &node_body(mode), 200).await;
+        assert_eq!(frames.as_array().unwrap().len(), 2);
+        assert_eq!(frames[0]["data"]["result"], mode);
+        if mode == "stream" {
+            assert_eq!(frames[1], missing());
         } else {
-            assert_eq!(frames.as_array().unwrap().len(), 2);
-            assert_eq!(frames[0]["data"]["result"], mode);
-            if mode == "stream" {
-                assert_eq!(
-                    frames[1],
-                    json!({"type":"error","error":{"code":"Missing"}})
-                );
-            } else {
-                assert_eq!(frames[1]["type"], "failure");
-                assert_eq!(frames[1]["code"], "Internal");
-            }
+            assert_eq!(frames[1]["type"], "failure");
+            assert_eq!(frames[1]["code"], "Internal");
         }
     }
 }
 
 #[tokio::test]
 async fn setup_errors_are_json_before_the_stream_opens() {
-    let (app, doc) = fixture();
-    let request = request_validator(&doc, &doc["paths"][PATH]["post"]);
-    let valid = json!({"input":{"request":"first"}});
-    let get = Request::get(format!("{PATH}?input=%7B%22request%22%3A%22setup%22%7D"))
-        .header(Tenant::HEADER, "ok")
-        .body(Body::empty())
-        .unwrap();
-    assert_eq!(
-        call(&app, &doc, get, 422).await,
-        json!({"type":"error","error":{"code":"Missing"}})
-    );
-    for (tenant, body, status, kind, code) in [
-        ("ok", json!({"input":null}), 400, "failure", "BadInput"),
-        ("", valid.clone(), 401, "failure", "ContextHeader"),
-        ("denied", valid.clone(), 403, "middleware_error", "Denied"),
-        ("invalid", valid.clone(), 422, "failure", "ContextHeader"),
-        (
-            "suspended",
-            valid.clone(),
-            422,
-            "middleware_error",
-            "Suspended",
-        ),
-        (
-            "ok",
-            json!({"input":{"request":"setup"}}),
-            422,
-            "error",
-            "Missing",
-        ),
-        ("internal", valid, 500, "failure", "Internal"),
-    ] {
-        assert_eq!(request.is_valid(&body), status != 400);
-        let reply = call(&app, &doc, post(tenant, &body), status).await;
-        assert_eq!(reply["type"], kind);
-        let error = if kind == "failure" {
-            &reply
-        } else {
-            &reply["error"]
-        };
-        assert_eq!(error["code"], code);
-    }
+    let api = fixture();
+    let reply = api.get(node_get(PATH, "setup"), 422).await;
+    assert_eq!(reply, missing());
+    api.check_errors(PATH, &node_body("first"), &json!({"input":null}), "setup")
+        .await;
 }
 
 #[test]
 fn event_and_frame_schemas_distinguish_stream_and_setup_payloads() {
-    let (_, doc) = fixture();
-    let operation = &doc["paths"][PATH]["post"];
-    let request = request_validator(&doc, operation);
+    let api = fixture();
+    let operation = &api.doc["paths"][PATH]["post"];
+    let request = api.request(PATH);
     for (name, value) in [
         ("refresh", json!([])),
         ("maxReads", json!(1)),
         ("timeoutMs", json!(1)),
     ] {
-        assert!(!request.is_valid(&json!({"input": {"request": "first"}, (name): value})));
+        let mut body = node_body("first");
+        body[name] = value;
+        assert!(!request.is_valid(&body), "{body}");
     }
     let item = &operation["responses"]["200"]["content"]["text/event-stream"]["itemSchema"];
-    let event = validator(&doc, item);
-    assert!(!event.is_valid(&json!({})));
-    assert!(!event.is_valid(&json!({"data": {"type":"done"}})));
-    for (field, value) in [
-        ("id", json!("1")),
-        ("event", json!("message")),
-        ("retry", json!(1)),
+    let event = api.validator(item);
+    for invalid in [
+        json!({}),
+        json!({"data": {"type":"done"}}),
+        json!({"data": "{}", "id": "1"}),
+        json!({"data": "{}", "event": "message"}),
+        json!({"data": "{}", "retry": 1}),
     ] {
-        assert!(!event.is_valid(&json!({"data": "{}", (field): value})));
+        assert!(!event.is_valid(&invalid), "{invalid}");
     }
-    let frame = validator(&doc, &item["properties"]["data"]["contentSchema"]);
-    frame
-        .validate(&json!({"type":"middleware_error","error":{"code":"Denied"}}))
-        .unwrap();
-    frame
-        .validate(&json!({"type":"failure","code":"Unavailable","message":"shutting down"}))
-        .unwrap();
+    let frame = api.validator(&item["properties"]["data"]["contentSchema"]);
+    for valid in [
+        json!({"type":"middleware_error","error":{"code":"Denied"}}),
+        json!({"type":"failure","code":"Unavailable","message":"shutting down"}),
+    ] {
+        frame.validate(&valid).unwrap();
+    }
     for invalid in [
         json!({"type":"ok","data":{"request":"wrong","children":[]}}),
         json!({"type":"done","data":null}),

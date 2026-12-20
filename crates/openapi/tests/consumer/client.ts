@@ -16,6 +16,10 @@ const receipts: Change[] = [{ tags: ["users"] }, { evict: ["users"] }];
 const emptyReceipt: Change = {};
 export const typeChecks = [missingHeader, wrongInput, receipts, emptyReceipt];
 
+function assert(condition: unknown, message: string): asserts condition {
+  if (!condition) throw new Error(message);
+}
+
 export async function test(baseUrl: string) {
   const client = createClient<paths>({ baseUrl });
   const post = (tenant: string, request: string, etag?: string) =>
@@ -25,62 +29,41 @@ export async function test(baseUrl: string) {
     });
 
   // This generator exposes JSON query content as a string.
-  const read = await client.GET("/api/rpc/users.get", {
+  const { data: read } = await client.GET("/api/rpc/users.get", {
     params: {
       header: { "x-tenant-id": "ok" },
       query: { input: JSON.stringify({ request: "a+b c" }) },
     },
   });
-  if (!read.data || !("data" in read.data) || read.data.data.result !== "a+b c") {
-    throw new Error("invalid GET decoding");
-  }
+  assert(read && "data" in read && read.data.result === "a+b c", "invalid GET decoding");
 
-  const ok = await post("ok", "root");
-  if (
-    ok.data?.type !== "ok" ||
-    !("data" in ok.data) ||
-    ok.data.data.children[0].result !== "child" ||
-    !ok.data.fresh
-  ) {
-    throw new Error("recursive response did not match");
-  }
-  const cached = await post("ok", "root", ok.data.fresh.etag);
-  if (
-    !cached.data ||
-    !("unchanged" in cached.data) ||
-    cached.data.unchanged !== true ||
-    cached.data.fresh.etag !== ok.data.fresh.etag ||
-    "data" in cached.data
-  ) {
-    throw new Error("expected an unchanged query response");
-  }
+  const { data: ok } = await post("ok", "root");
+  assert(ok?.type === "ok" && "data" in ok && ok.fresh, "missing query result or freshness");
+  assert(ok.data.children[0].result === "child", "recursive response did not match");
+  const { data: cached } = await post("ok", "root", ok.fresh.etag);
+  assert(cached && "unchanged" in cached && cached.unchanged === true, "expected unchanged");
+  assert(cached.fresh.etag === ok.fresh.etag && !("data" in cached), "invalid cached result");
+
   const domain = await post("ok", "missing");
-  if (
-    domain.response.status !== 422 ||
-    domain.error?.type !== "error" ||
-    domain.error.error.code !== "Missing"
-  ) {
-    throw new Error("unexpected domain response");
-  }
+  assert(domain.response.status === 422 && domain.error?.type === "error", "expected domain error");
+  assert(domain.error.error.code === "Missing", "unexpected domain error");
   const denied = await post("suspended", "root");
-  if (
-    denied.response.status !== 422 ||
-    denied.error?.type !== "middleware_error" ||
-    denied.error.error.code !== "Suspended"
-  ) {
-    throw new Error("unexpected middleware response");
-  }
+  assert(
+    denied.response.status === 422 && denied.error?.type === "middleware_error",
+    "expected middleware error",
+  );
+  assert(denied.error.error.code === "Suspended", "unexpected middleware error");
 
   const events = await client.POST("/api/rpc/users.events", {
     params: { header: { "x-tenant-id": "ok" } },
     body: { input: { request: "first" } },
     parseAs: "stream",
   });
-  if (!events.data || events.response.headers.get("content-type") !== "text/event-stream") {
-    throw new Error("expected an event stream");
-  }
+  assert(
+    events.data && events.response.headers.get("content-type") === "text/event-stream",
+    "expected an event stream",
+  );
   const wire = await new Response(events.data).text();
-  if (!wire.includes('"result":"first"') || !wire.endsWith('data: {"type":"done"}\n\n')) {
-    throw new Error("unexpected subscription frames");
-  }
+  assert(wire.includes('"result":"first"'), "missing subscription item");
+  assert(wire.endsWith('data: {"type":"done"}\n\n'), "missing terminal frame");
 }
