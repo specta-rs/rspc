@@ -107,7 +107,8 @@ impl Api {
 async fn unit_get_and_conditional_query_on_a_mixed_router() {
     let api = Api::new();
     let paths = &api.doc["paths"];
-    assert!(paths.get("/rpc/events").is_none());
+    let events = &paths["/rpc/events"]["get"]["responses"]["200"]["content"];
+    assert!(events["text/event-stream"]["itemSchema"].is_object());
     let get = &paths["/rpc/count"]["get"];
     assert_eq!(
         parameter(&paths["/rpc/page"]["get"], "input")["required"],

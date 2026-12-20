@@ -5,8 +5,9 @@ use std::fmt;
 
 use rspc::{ProcedureInfo, ProcedureKind, Types};
 use rspc_http::{
-    JSON_CONTENT_TYPE, MAX_REFRESH_CANDIDATES, RSPC_ETAG_HEADER, allowed_methods, http::Method,
-    normalize_prefix, procedure_path,
+    JSON_CONTENT_TYPE, MAX_REFRESH_CANDIDATES, RSPC_ETAG_HEADER, SSE_CACHE_CONTROL,
+    SSE_CONTENT_TYPE, SSE_PRIVATE_CACHE_CONTROL, SSE_X_ACCEL_BUFFERING, allowed_methods,
+    http::Method, normalize_prefix, procedure_path,
 };
 use rspc_json_schema::SchemaConverter;
 use serde_json::{Value, json};
@@ -23,10 +24,12 @@ impl fmt::Display for ExportError {
 
 impl std::error::Error for ExportError {}
 
-/// Describe the RPC routes mounted at `prefix` using the [`Types`] returned by
+/// Describe the RPC routes mounted at `prefix` in OpenAPI 3.2.0 using the [`Types`] returned by
 /// [`rspc::Router::build`]. This does no I/O and registers no routes.
 ///
-/// Omits SSE subscriptions. Returns an error for unsupported schemas and non-literal prefixes.
+/// Subscriptions use `text/event-stream` with an `itemSchema` for each event and
+/// a `contentSchema` for the JSON in its `data` string. Setup errors return JSON.
+/// Returns an error for unsupported schemas and non-literal prefixes.
 /// Inputs follow Serde deserialization. All results and errors follow serialization.
 pub fn export(
     types: &Types,
@@ -52,14 +55,11 @@ pub fn export(
         .map_err(|e| ExportError(format!("Serde wire types: {e}")))?;
     let mut schemas = SchemaConverter::new(wire.specta_types(), true, "#/components/schemas/");
     let mut doc = json!({
-        "openapi": "3.1.0", "info": {"title": title, "version": version},
+        "openapi": "3.2.0", "info": {"title": title, "version": version},
         "paths": {}, "components": {}
     });
 
     for info in wire.procedures() {
-        if info.kind == ProcedureKind::Subscription {
-            continue;
-        }
         let input = schemas.schema(&info.input);
         let conditional = info.kind == ProcedureKind::Query && info.freshness_enabled;
         let responses = responses(&info, &mut schemas, conditional);
@@ -269,6 +269,35 @@ fn refreshed() -> Value {
     })
 }
 
+fn subscription_response(ok: Value, typed_errors: &[Value]) -> Value {
+    let done = json!({
+        "type": "object", "required": ["type"], "additionalProperties": false,
+        "properties": {"type": {"const": "done"}}
+    });
+    // SSE-06: timeouts and request failures can only occur before the stream opens.
+    let mut frames = vec![ok, done, failure(&["Internal", "Unavailable"])];
+    frames.extend_from_slice(typed_errors);
+    // OAS 3.2 §4.14.4 describes parsed events. SSE-02 restricts rspc to data-only events.
+    let event = json!({
+        "type": "object", "required": ["data"], "additionalProperties": false,
+        "properties": {"data": {
+            "type": "string", "contentMediaType": JSON_CONTENT_TYPE,
+            "contentSchema": {"oneOf": frames}
+        }}
+    });
+    json!({
+        "description": "Zero or more ok events followed by done or a terminal error.",
+        "headers": {
+            "Cache-Control": {
+                "required": true,
+                "schema": {"type": "string", "enum": [SSE_CACHE_CONTROL, SSE_PRIVATE_CACHE_CONTROL]}
+            },
+            "X-Accel-Buffering": {"required": true, "schema": {"const": SSE_X_ACCEL_BUFFERING}}
+        },
+        "content": {(SSE_CONTENT_TYPE): {"itemSchema": event}}
+    })
+}
+
 fn responses(info: &ProcedureInfo, schemas: &mut SchemaConverter<'_>, conditional: bool) -> Value {
     // A committed write can carry its receipt even when the call subsequently fails.
     let with_change = |mut schema: Value| {
@@ -290,13 +319,11 @@ fn responses(info: &ProcedureInfo, schemas: &mut SchemaConverter<'_>, conditiona
         ok["dependentRequired"]["refreshed"] = json!(["change"]);
     }
     let domain = schemas.schema(&info.error);
-    // Status comes from the middleware value. An explicit response overrides 4XX,
-    // so 422 must repeat every dynamic alternative that can land there.
-    let mut dynamic = Vec::new();
+    let mut typed_errors = Vec::new();
     if let Some(errors) = schemas.alternatives(&info.middleware_errors) {
-        dynamic.push(with_change(envelope("middleware_error", "error", errors)));
+        typed_errors.push(with_change(envelope("middleware_error", "error", errors)));
     }
-    let mut client = dynamic.clone();
+    let mut client = typed_errors.clone();
     client.push(failure(&[
         "BadInput",
         "NotFound",
@@ -305,8 +332,17 @@ fn responses(info: &ProcedureInfo, schemas: &mut SchemaConverter<'_>, conditiona
         "UnsupportedMediaType",
         "ContextHeader",
     ]));
+    let has_domain_error = domain != false;
+    if has_domain_error {
+        typed_errors.push(with_change(envelope("error", "error", domain)));
+    }
+    let success = if info.kind == ProcedureKind::Subscription {
+        subscription_response(ok, &typed_errors)
+    } else {
+        response("Success", ok)
+    };
     let mut result = json!({
-        "200": response("Success", ok),
+        "200": success,
         "4XX": response("Request or middleware error", json!({"oneOf": client})),
         "5XX": response("Server failure", with_change(failure(&["Internal", "Timeout", "Unavailable"])))
     });
@@ -316,14 +352,14 @@ fn responses(info: &ProcedureInfo, schemas: &mut SchemaConverter<'_>, conditiona
             "schema": {"type": "string"}
         });
     }
-    if domain != false {
-        dynamic.push(with_change(envelope("error", "error", domain)));
+    // An explicit 422 overrides 4XX, so repeat all the errors that can land there.
+    if has_domain_error {
         if !info.context_headers.is_empty() {
-            dynamic.push(failure(&["ContextHeader"]));
+            typed_errors.push(failure(&["ContextHeader"]));
         }
         result["422"] = response(
             "Domain, middleware or context error",
-            json!({"oneOf": dynamic}),
+            json!({"oneOf": typed_errors}),
         );
     }
     result

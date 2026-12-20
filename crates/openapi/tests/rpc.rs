@@ -16,6 +16,8 @@ use tower::ServiceExt;
 
 #[path = "rpc/freshness.rs"]
 mod freshness;
+#[path = "rpc/subscription.rs"]
+mod subscription;
 
 #[derive(Type, Serialize, Deserialize)]
 struct Node {
@@ -93,7 +95,13 @@ const PATH: &str = "/api/rpc/users.get";
 fn fixture() -> (axum::Router, Value) {
     let (procedures, types) = Router::new()
         .freshness(Freshness::stateless())
-        .nest("users", Router::new().then(check).query("get", get))
+        .nest(
+            "users",
+            Router::new().then(check).query("get", get).procedure(
+                "events",
+                rspc::subscription(subscription::events).response_limit(Some(512)),
+            ),
+        )
         .mutation("write ?", |_: ()| async { Ok::<_, Infallible>(()) })
         .build()
         .unwrap();
@@ -149,6 +157,10 @@ async fn call(app: &axum::Router, doc: &Value, request: Request<Body>, status: u
     }
     let res = app.clone().oneshot(request).await.unwrap();
     assert_eq!(res.status(), status);
+    if res.headers()["content-type"] == "text/event-stream" {
+        assert_eq!(status, 200);
+        return subscription::validate_stream(doc, &operation["responses"]["200"], res).await;
+    }
     assert_eq!(res.headers()["content-type"], "application/json");
     let (parts, body) = res.into_parts();
     let reply: Value = serde_json::from_slice(&to_bytes(body, 8192).await.unwrap()).unwrap();
@@ -171,7 +183,7 @@ async fn call(app: &axum::Router, doc: &Value, request: Request<Body>, status: u
 #[tokio::test]
 async fn post_envelopes_validate_against_the_effective_status_schema() {
     let (app, doc) = fixture();
-    assert_eq!(doc["openapi"], "3.1.0");
+    assert_eq!(doc["openapi"], "3.2.0");
     let post = &doc["paths"][PATH]["post"];
     assert_eq!(post["parameters"][0]["name"], Tenant::HEADER);
     assert_eq!(post["parameters"][0]["required"], true);
@@ -277,12 +289,21 @@ async fn optional_authorization_and_literal_percent_keys() {
             "100%",
             |auth: bool| async move { Ok::<_, Infallible>(auth) },
         )
+        .subscription("events", |_: bool| async {
+            Ok::<_, Infallible>(futures_util::stream::empty::<Result<(), Infallible>>())
+        })
         .build()
         .unwrap();
     let doc = export(&types, "/", "Test", "1").unwrap();
     let post = &doc["paths"]["/100%25"]["post"];
     assert_eq!(post["parameters"], json!([]));
     assert_eq!(post["security"], json!([{"Authorization":[]}, {}]));
+    for method in ["get", "post"] {
+        assert_eq!(
+            doc["paths"]["/events"][method]["security"],
+            post["security"]
+        );
+    }
     assert_eq!(
         doc["components"]["securitySchemes"]["Authorization"]["name"],
         "Authorization"
@@ -296,18 +317,25 @@ async fn optional_authorization_and_literal_percent_keys() {
         .body(Body::from(r#"{"input":null}"#))
         .unwrap();
     assert_eq!(call(&app, &doc, req, 200).await["data"], false);
+    let req = Request::get("/events").body(Body::empty()).unwrap();
+    assert_eq!(call(&app, &doc, req, 200).await, json!([{"type":"done"}]));
 }
 
 #[test]
-fn omits_subscriptions() {
+fn rejects_unsupported_subscription_items() {
     let (_, types) = Router::new()
         .subscription("events", |_: ()| async {
-            Ok::<_, String>(futures_util::stream::empty::<Result<(), String>>())
+            Ok::<_, String>(futures_util::stream::empty::<
+                Result<BTreeMap<u32, String>, String>,
+            >())
         })
         .build()
         .unwrap();
-    let doc = export(&types, "/", "Test", "1").unwrap();
-    assert_eq!(doc["paths"], json!({}));
+    let err = export(&types, "/", "Test", "1").unwrap_err().to_string();
+    assert!(
+        err.contains("events") && err.contains("non-string"),
+        "{err}"
+    );
 }
 
 #[tokio::test]

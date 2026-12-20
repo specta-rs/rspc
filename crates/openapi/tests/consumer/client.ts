@@ -70,4 +70,17 @@ export async function test(baseUrl: string) {
   ) {
     throw new Error("unexpected middleware response");
   }
+
+  const events = await client.POST("/api/rpc/users.events", {
+    params: { header: { "x-tenant-id": "ok" } },
+    body: { input: { request: "first" } },
+    parseAs: "stream",
+  });
+  if (!events.data || events.response.headers.get("content-type") !== "text/event-stream") {
+    throw new Error("expected an event stream");
+  }
+  const wire = await new Response(events.data).text();
+  if (!wire.includes('"result":"first"') || !wire.endsWith('data: {"type":"done"}\n\n')) {
+    throw new Error("unexpected subscription frames");
+  }
 }
