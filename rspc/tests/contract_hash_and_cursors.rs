@@ -2,9 +2,11 @@
 
 use std::time::Duration;
 
+#[cfg(feature = "typescript")]
+use rspc::Typescript;
 use rspc::{
     ContextHeader, Cursor, CursorInitial, Deps, Freshness, FreshnessScope, Procedures,
-    ResolvedCursor, Router, RouterBuildError, Tag, Types, Typescript, cursor, query,
+    ResolvedCursor, Router, RouterBuildError, Tag, Types, cursor, query,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -200,14 +202,17 @@ fn contract_hash_is_structural_name_free_doc_free_and_order_insensitive() {
     assert!(ha.starts_with("v1-") && ha.len() == 27 && ha == hb);
     assert_eq!(ma.canonical_contract(), mb.canonical_contract());
 
-    let ts_rpc = Typescript::default().export(&types_b).unwrap();
-    let ts_manifest = Typescript::default().export_manifest(&mb).unwrap();
-    let needle = format!("export const contractHash = \"{hb}\" as const;");
-    assert!(ts_rpc.contains(&needle) && ts_manifest.contains(&needle));
-    assert!(
-        ts_rpc.contains("features: { freshness: true }")
-            && ts_manifest.contains("\"freshness\":true")
-    );
+    #[cfg(feature = "typescript")]
+    {
+        let ts_rpc = Typescript::default().export(&types_b).unwrap();
+        let ts_manifest = Typescript::default().export_manifest(&mb).unwrap();
+        let needle = format!("export const contractHash = \"{hb}\" as const;");
+        assert!(ts_rpc.contains(&needle) && ts_manifest.contains(&needle));
+        assert!(
+            ts_rpc.contains("features: { freshness: true }")
+                && ts_manifest.contains("\"freshness\":true")
+        );
+    }
     assert!(!types_a.freshness_enabled() && types_b.freshness_enabled());
 }
 
@@ -307,11 +312,14 @@ fn cursor_macro_resolves_serde_renames_and_steps_without_reverse_traits() {
         .is_err()
     );
 
-    let ts = Typescript::default().export(&types).unwrap();
-    assert!(ts.contains(
-        r#"cursor: { field: "cursor", next: ["nextCursor"], initial: "null", nextOptional: false }"#
-    ));
-    assert!(ts.contains("cursors:") && !ts.contains("features: { freshness: true }"));
+    #[cfg(feature = "typescript")]
+    {
+        let ts = Typescript::default().export(&types).unwrap();
+        assert!(ts.contains(
+            r#"cursor: { field: "cursor", next: ["nextCursor"], initial: "null", nextOptional: false }"#
+        ));
+        assert!(ts.contains("cursors:") && !ts.contains("features: { freshness: true }"));
+    }
 }
 
 #[test]
