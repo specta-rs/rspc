@@ -7,10 +7,39 @@ use specta::Type;
 pub trait Error: Type + 'static {
     fn into_procedure_error(self) -> ProcedureError;
 
-    /// HTTP status code used when this error is returned from a typed middleware [`crate::middleware::Layer`].
+    /// HTTP status of the `middleware_error` response sent when a typed middleware
+    /// [`crate::middleware::Layer`] returns this error.
     ///
-    /// Defaults to `422` (`Unprocessable Entity`). Statuses in `400..=499` are sent as-is;
-    /// statuses `>= 500` are converted to `500 Internal` with no details leaked (`PROTOCOL.md` ENV-06).
+    /// Defaults to `422` (`Unprocessable Entity`). A status in `400..=499` is sent as-is and a
+    /// status below `400` is sent as `422`. A status of `500` or higher becomes a fixed
+    /// `500 Internal` failure with no details leaked (`PROTOCOL.md` ENV-06).
+    ///
+    /// A handler ignores this method. A domain error, returned from a procedure as `Err(e)` or
+    /// [`Fault::Public`], is always sent as HTTP `422` with a `type: "error"` envelope
+    /// (`PROTOCOL.md` RES-01), whatever this returns. Clients should branch on the typed error
+    /// payload, not on the HTTP status.
+    ///
+    /// ```
+    /// #[derive(serde::Serialize, specta::Type)]
+    /// enum AuthError {
+    ///     Expired,
+    ///     Forbidden,
+    /// }
+    ///
+    /// impl rspc::Error for AuthError {
+    ///     fn into_procedure_error(self) -> rspc::ProcedureError {
+    ///         rspc::ResolverError::from_value(self).into()
+    ///     }
+    ///
+    ///     // 401 or 403 when an auth middleware rejects the call. Still 422 from a handler.
+    ///     fn http_status(&self) -> u16 {
+    ///         match self {
+    ///             Self::Expired => 401,
+    ///             Self::Forbidden => 403,
+    ///         }
+    ///     }
+    /// }
+    /// ```
     fn http_status(&self) -> u16 {
         422
     }

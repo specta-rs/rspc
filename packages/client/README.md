@@ -76,3 +76,21 @@ An input encoder must produce the server's deserialization shape. Output
 and error decoders must accept the corresponding serialization shape and
 validate the data they receive. Other fields keep their generated types.
 For cache persistence see [wire codecs and hydration](../tanstack-query/README.md#wire-codecs-and-hydration).
+
+## Calling from a Next.js server
+
+Queries are `GET` requests. In Next.js 14 the App Router stores server `fetch`
+responses in its Data Cache by default and ignores the `Cache-Control: no-store`
+that rspc sends. Unless the route already renders dynamically, a Server
+Component keeps getting the first response. Next.js 15 and later no longer
+cache at request time, but a page prerendered at build time still contains the
+build-time response. Opt out in the transport you create on the server:
+
+```ts
+const transport = httpTransport({
+  url: "http://127.0.0.1:4000/rspc",
+  fetch: (input, init) => fetch(input, { ...init, cache: "no-store" }),
+});
+```
+
+Transports created in the browser are unaffected.

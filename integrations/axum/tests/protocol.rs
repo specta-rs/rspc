@@ -2954,6 +2954,45 @@ mod response_metadata {
     }
 
     #[tokio::test]
+    async fn res_01_http_status_applies_to_middleware_errors_only() {
+        #[derive(Debug, Serialize, Type)]
+        struct Forbidden;
+        impl Error for Forbidden {
+            fn into_procedure_error(self) -> ProcedureError {
+                ResolverError::from_value(self).into()
+            }
+            fn http_status(&self) -> u16 {
+                403
+            }
+        }
+        let reject =
+            Layer::<(), (), (), Forbidden>::map(|(), ()| async move { Err::<(), _>(Forbidden) });
+        let (procedures, _) = Router::<()>::new()
+            .query(
+                "domain",
+                |_: (), _: ()| async move { Err::<(), _>(Forbidden) },
+            )
+            .procedure(
+                "middleware",
+                rspc::query(|()| async { Ok::<_, String>(()) }).with(reject),
+            )
+            .build()
+            .unwrap();
+        let addr = serve(Endpoint::new(procedures, |()| ()).mount("/rpc")).await;
+
+        // The same error type and `http_status`: a handler error is always 422.
+        let domain = request(addr, "GET /rpc/domain").await;
+        assert_eq!(domain.status, 422);
+        assert_eq!(domain.json(), json!({"type":"error","error":null}));
+        let middleware = request(addr, "GET /rpc/middleware").await;
+        assert_eq!(middleware.status, 403);
+        assert_eq!(
+            middleware.json(),
+            json!({"type":"middleware_error","error":null})
+        );
+    }
+
+    #[tokio::test]
     async fn res_04_rolls_back_except_for_matching_middleware_rejection() {
         #[derive(Debug, Serialize, Type)]
         struct Expired;

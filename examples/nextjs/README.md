@@ -25,6 +25,8 @@ increment it, change accounts and switch back.
 - [server.ts](src/rspc/server.ts) reads `cookies()` before entering fetch
   or query callbacks. This lets Next handle dynamic rendering directly.
   React caches the clients per request. Only the demo selector is forwarded.
+  Its transport passes `cache: "no-store"`, because Next can otherwise store
+  a query's `GET` response in its Data Cache.
 - [The server page](app/rsc-prefetch/page.tsx) awaits `fetchQuery` so errors
   reach Next. It dehydrates the same key used by the browser.
 - [The layout](app/layout.tsx) remounts providers on account changes so

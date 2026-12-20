@@ -45,6 +45,7 @@ required-features = ["download"]
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.7.1", default-features = false, features = ["timeout", "compression-gzip"] }
 rspc = { path = "../../rspc" }
 serde = { workspace = true, features = ["derive", "std"] }
 specta = { workspace = true, features = ["derive"] }
