@@ -58,9 +58,9 @@ export function freshness(options?: FreshnessOptions): FreshnessEngine {
 }
 
 /** Attach a scoped live SSE freshness change feed (`GET {url}/_changes`) to a TanStack `QueryClient`. */
-export function attachChangeFeed<P extends Procedures, B = unknown>(
+export function attachChangeFeed<P extends Procedures, B = unknown, Sub extends boolean = boolean>(
   queryClient: QueryClient,
-  utils: TanstackQueryUtils<P, B>,
+  utils: TanstackQueryUtils<P, B, Sub>,
   options?: AttachChangeFeedOptions,
 ): ChangeFeedHandle {
   const raw = utils as unknown as {

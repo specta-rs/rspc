@@ -331,8 +331,12 @@ export type HasSubscriptions<P extends Procedures> =
       ? false
       : true;
 
-export type RequiredTransport<P extends Procedures> =
-  HasSubscriptions<P> extends true ? SubscriptionCapableTransport : Transport;
+declare const subscriptionsRequired: unique symbol;
+
+/** Branded compile-time error marker shown when calling subscription APIs on a unary-only client. */
+export type SubscriptionsRequired = {
+  readonly [subscriptionsRequired]: 'This transport does not support subscriptions. Configure `subscriptions: subscriptions()` from "@rspc/client/sse".';
+};
 
 export interface HttpTransportOptions<
   TSub extends HttpCapability<NonNullable<Transport["subscription"]>> | undefined =

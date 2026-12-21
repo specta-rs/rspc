@@ -77,9 +77,10 @@ export interface UseChangeFeedOptions {
 export interface RspcProviderProps<
   P extends Procedures,
   B = unknown,
+  Sub extends boolean = true,
 > extends CreateTanstackQueryUtilsOptions {
   /** The `@rspc/client` instance scoped to this React subtree. */
-  client: Client<P, B>;
+  client: Client<P, B, Sub>;
   /**
    * Automatically attach a live SSE freshness change feed for this subtree.
    * Requires `freshness={freshness()}` and `changeFeed: changeFeed()` on `httpTransport`.
@@ -89,18 +90,18 @@ export interface RspcProviderProps<
   children: ReactNode;
 }
 
-export interface RspcContext<P extends Procedures, B = unknown> {
+export interface RspcContext<P extends Procedures, B = unknown, Sub extends boolean = true> {
   /** React provider supplying `client` and its memoized TanStack Query utils to descendants. */
-  RspcProvider: (props: RspcProviderProps<P, B>) => ReactElement;
-  /** Read the memoized `TanstackQueryUtils<P, B>` from the nearest `<RspcProvider>`. */
-  useRspc: () => TanstackQueryUtils<P, B>;
-  /** Read the underlying `@rspc/client` `Client<P, B>` from the nearest `<RspcProvider>`. */
-  useRspcClient: () => Client<P, B>;
+  RspcProvider: (props: RspcProviderProps<P, B, Sub>) => ReactElement;
+  /** Read the memoized `TanstackQueryUtils<P, B, Sub>` from the nearest `<RspcProvider>`. */
+  useRspc: () => TanstackQueryUtils<P, B, Sub>;
+  /** Read the underlying `@rspc/client` `Client<P, B, Sub>` from the nearest `<RspcProvider>`. */
+  useRspcClient: () => Client<P, B, Sub>;
 }
 
-interface InternalRspcContextValue<P extends Procedures, B = unknown> {
-  client: Client<P, B>;
-  utils: TanstackQueryUtils<P, B>;
+interface InternalRspcContextValue<P extends Procedures, B = unknown, Sub extends boolean = true> {
+  client: Client<P, B, Sub>;
+  utils: TanstackQueryUtils<P, B, Sub>;
 }
 
 const getIdleSnapshot = () => IDLE_CHANGE_FEED_SNAPSHOT;
@@ -110,8 +111,8 @@ const subscribeIdle = () => () => {};
  * Subscribe to the scoped live SSE freshness change feed (`GET {url}/_changes`) for the
  * lifetime of a React component.
  */
-export function useChangeFeed<P extends Procedures, B = unknown>(
-  utils: TanstackQueryUtils<P, B>,
+export function useChangeFeed<P extends Procedures, B = unknown, Sub extends boolean = boolean>(
+  utils: TanstackQueryUtils<P, B, Sub>,
   options?: UseChangeFeedOptions,
 ): ChangeFeedState {
   const queryClient = useQueryClient(options?.queryClient);
@@ -191,11 +192,11 @@ export function useChangeFeed<P extends Procedures, B = unknown>(
   );
 }
 
-function RspcChangeFeedMount<P extends Procedures, B>({
+function RspcChangeFeedMount<P extends Procedures, B, Sub extends boolean>({
   utils,
   options,
 }: {
-  utils: TanstackQueryUtils<P, B>;
+  utils: TanstackQueryUtils<P, B, Sub>;
   options: UseChangeFeedOptions | undefined;
 }): null {
   useChangeFeed(utils, options);
@@ -209,8 +210,12 @@ function RspcChangeFeedMount<P extends Procedures, B>({
  * Each call creates an isolated React context with no module-level mutable state,
  * so concurrent SSR renders and multiple rspc routers can coexist safely.
  */
-export function createRspcContext<P extends Procedures, B = unknown>(): RspcContext<P, B> {
-  const Context = createContext<InternalRspcContextValue<P, B> | null>(null);
+export function createRspcContext<
+  P extends Procedures,
+  B = unknown,
+  Sub extends boolean = true,
+>(): RspcContext<P, B, Sub> {
+  const Context = createContext<InternalRspcContextValue<P, B, Sub> | null>(null);
   Context.displayName = "RspcContext";
 
   function RspcProvider({
@@ -219,10 +224,10 @@ export function createRspcContext<P extends Procedures, B = unknown>(): RspcCont
     freshness,
     changeFeed,
     children,
-  }: RspcProviderProps<P, B>): ReactElement {
+  }: RspcProviderProps<P, B, Sub>): ReactElement {
     const baseKeyHash = baseKey !== undefined ? hashKey(baseKey) : undefined;
     const freshnessKey = freshness && typeof freshness === "object" ? freshness.key : freshness;
-    const value = useMemo<InternalRspcContextValue<P, B>>(
+    const value = useMemo<InternalRspcContextValue<P, B, Sub>>(
       () => ({
         client,
         // oxlint-disable-next-line react/memo-dependencies -- baseKey and freshness are compared by stable value key
@@ -242,7 +247,7 @@ export function createRspcContext<P extends Procedures, B = unknown>(): RspcCont
       { value },
       mountFeed
         ? createElement(RspcChangeFeedMount, {
-            utils: value.utils as TanstackQueryUtils<Procedures>,
+            utils: value.utils as TanstackQueryUtils<Procedures, unknown, boolean>,
             options: feedOptions,
           })
         : null,
@@ -251,7 +256,7 @@ export function createRspcContext<P extends Procedures, B = unknown>(): RspcCont
   }
   RspcProvider.displayName = "RspcProvider";
 
-  function useRspc(): TanstackQueryUtils<P, B> {
+  function useRspc(): TanstackQueryUtils<P, B, Sub> {
     const ctx = useContext(Context);
     if (ctx === null) {
       throw new Error(
@@ -261,7 +266,7 @@ export function createRspcContext<P extends Procedures, B = unknown>(): RspcCont
     return ctx.utils;
   }
 
-  function useRspcClient(): Client<P, B> {
+  function useRspcClient(): Client<P, B, Sub> {
     const ctx = useContext(Context);
     if (ctx === null) {
       throw new Error(

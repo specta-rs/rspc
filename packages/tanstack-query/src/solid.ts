@@ -68,8 +68,8 @@ export interface CreateChangeFeedOptions {
 }
 
 /** Subscribe to the scoped live SSE freshness change feed for the owning Solid 2 scope. */
-export function createChangeFeed<P extends Procedures, B = unknown>(
-  utils: TanstackQueryUtils<P, B> | (() => TanstackQueryUtils<P, B>),
+export function createChangeFeed<P extends Procedures, B = unknown, Sub extends boolean = boolean>(
+  utils: TanstackQueryUtils<P, B, Sub> | (() => TanstackQueryUtils<P, B, Sub>),
   options: () => CreateChangeFeedOptions,
 ): ChangeFeedState {
   const resolved = createMemo(() => {

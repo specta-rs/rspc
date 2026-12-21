@@ -530,13 +530,16 @@ contract and cursor transport.
   fetches resolve providers again.
 - **CTX-07** If a context header `value()` callback throws or rejects on a
   unary call, the client rethrows that error unchanged (or the abort reason if
-  aborted). If `value()` resolves to a non-string or empty string, the client
-  MUST reject locally with `ContextHeader` (status `0`) without sending an HTTP
-  request and without echoing the value in the error message. A middleware
-  rejection during subscription setup carries its HTTP status (RES-03); a
-  later `middleware_error` frame retains the open stream's status `200`
-  (SSE-01). Clients SHOULD inspect `kind === "middleware"` and the typed error
-  payload.
+  aborted). If `value()` resolves to `null` or `undefined`, the client MUST
+  reject locally with `ContextHeader` (status `0`) without sending an HTTP
+  request when the called procedure declares that header as required, and MUST
+  omit the header otherwise. If `value()` resolves to an empty string or any
+  other non-string value, the client MUST reject locally with `ContextHeader`
+  (status `0`) without sending an HTTP request and without echoing the value in
+  the error message. A middleware rejection during subscription setup carries
+  its HTTP status (RES-03); a later `middleware_error` frame retains the open
+  stream's status `200` (SSE-01). Clients SHOULD inspect `kind === "middleware"`
+  and the typed error payload.
 
 ## 9. Cancellation, limits, and shutdown
 

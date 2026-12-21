@@ -180,6 +180,17 @@ export const RspcError = RspcErrorBase as unknown as abstract new (
 ) => RspcError<unknown, unknown>;
 
 /**
+ * `RspcError` thrown by a mutation adapter, stamped with write certainty:
+ * `"rejected"` when the procedure guaranteed never ran, or `"unknown"` when it may have committed.
+ */
+export type RspcMutationError<TError = unknown, TMiddlewareError = never> = RspcError<
+  TError,
+  TMiddlewareError
+> & {
+  readonly write: "rejected" | "unknown";
+};
+
+/**
  * Type guard that narrows `unknown` to `RspcError<TError, TMiddlewareError>`.
  * Uses a global symbol brand so it works across dual ESM/CJS module graphs.
  */
