@@ -6,6 +6,7 @@ import {
   extractContextIds,
   isRspcError,
   type Procedures,
+  type RspcMutationError,
   RspcTransportError,
   singleFlightEnabled,
   traverseClient,
@@ -21,9 +22,11 @@ import {
 import {
   assertConsistentRootMode,
   DEFAULT_BASE_KEY,
+  type ExecuteMutationParams,
   executePlainMutation,
   type FreshnessEngine,
   isFreshnessEngine,
+  type MutationAttempt,
   reconcileWatchers,
   UTILS_BASE_KEY,
   UTILS_ENGINE,
@@ -54,6 +57,7 @@ export type {
   ChangeFeedStatus,
   FreshnessEngine,
 } from "./engine";
+export type { RspcMutationError };
 export * from "./keys";
 export { type Pending, type PendingIntent, type PendingProcedure, pending } from "./pending";
 export type { PendingRule, PendingRules } from "./pending-view";
@@ -129,10 +133,12 @@ function hasOverrides({ method, headers }: RspcCallOptions) {
   return method !== undefined || (headers && Object.keys(headers).length > 0);
 }
 
+function samePath(a: readonly string[], b: readonly string[]) {
+  return a.length === b.length && a.every((part, i) => part === b[i]);
+}
+
 function includesPath(paths: readonly (readonly string[])[] | undefined, path: readonly string[]) {
-  return !!paths?.some(
-    (parts) => parts.length === path.length && parts.every((part, i) => part === path[i]),
-  );
+  return !!paths?.some((parts) => samePath(parts, path));
 }
 
 function readCursorPath(page: unknown, segments: readonly string[]): unknown {
@@ -243,10 +249,14 @@ function normalizeInfinite(
  * invalidation. For causal freshness, ETags, single-flight refreshes, or live
  * `/_changes` feeds, inject `freshness()` from `@rspc/tanstack-query/freshness`.
  */
-export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
-  client: Client<P, B>,
+export function createTanstackQueryUtils<
+  P extends Procedures,
+  B = unknown,
+  Sub extends boolean = true,
+>(
+  client: Client<P, B, Sub>,
   options?: CreateTanstackQueryUtilsOptions,
-): TanstackQueryUtils<P, B> {
+): TanstackQueryUtils<P, B, Sub> {
   const runtime = clientRuntime(client);
   const freshnessOpt = options?.freshness;
   const engine: FreshnessEngine | undefined = isFreshnessEngine(freshnessOpt)
@@ -284,9 +294,7 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
       maxInfinitePages !== undefined);
   const manifest = sfEnabled && singleFlightEnabled(limits) ? runtime.singleFlight : undefined;
   const freshnessQueryOf = (path: readonly string[]) =>
-    runtime.freshness?.queries.find(
-      (q) => q.path.length === path.length && q.path.every((part, i) => part === path[i]),
-    );
+    runtime.freshness?.queries.find((q) => samePath(q.path, path));
   const baseKey = [...(options?.baseKey ?? DEFAULT_BASE_KEY)];
 
   function prepareRead(
@@ -389,6 +397,7 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
       queryKey,
       request,
       call,
+      ids,
       inputFor,
       rest,
       refresh,
@@ -507,7 +516,7 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
         if (infinite && !hasCursor && (!arg || typeof arg !== "object")) {
           throw new Error(`infiniteQueryOptions at "${path.join(".")}" requires an options object`);
         }
-        const { queryKey, request, call, inputFor, rest, refresh, initial, freshnessMeta } =
+        const { queryKey, request, call, ids, inputFor, rest, refresh, initial, freshnessMeta } =
           prepareRead(path, infinite ? "infinite" : "query", opts, infinite);
         const queryFn = engine
           ? async ({ client: qClient, signal, pageParam, queryKey: own }: QueryFunctionContext) => {
@@ -542,7 +551,7 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
           engine.markQuery(queryFn, {
             runtime,
             queryHash: hashKey(queryKey),
-            context: call.context,
+            contextIds: ids,
             request,
             infinite,
             initialPageParam: initial,
@@ -574,7 +583,7 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
           method: rspc?.method,
           headers: copyHeaders(headers),
         };
-        const mode =
+        const mode: ExecuteMutationParams["mode"] =
           singleFlight !== false &&
           includesPath(manifest?.mutations, path) &&
           !hasOverrides(rspcOpts)
@@ -588,44 +597,49 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
           const owner =
             mutation?.mutationKey && mutationOwners.get(mutationMarker(mutation.mutationKey));
           if (mutation && !sameOwner(owner, issued)) {
-            throw new RspcTransportError(
-              "Cannot resume a mutation without its original rspc client, operation and headers",
+            throw Object.assign(
+              new RspcTransportError(
+                "Cannot resume a mutation without its original rspc client, operation and headers",
+              ),
+              { write: "rejected" as const },
             );
           }
+          const input = variables?.input;
+          let call: typeof rspcOpts & { context: ReturnType<typeof runtime.resolveContext> };
           try {
-            const input = variables?.input;
-            const context = runtime.resolveContext(path, variables?.context);
-            const call = { ...rspcOpts, context };
-            if (!mutation) return (await runtime.mutation(path, input, call)).data;
+            call = { ...rspcOpts, context: runtime.resolveContext(path, variables?.context) };
+          } catch (cause) {
+            throw Object.assign(new RspcTransportError("rspc call failed locally", { cause }), {
+              write: "rejected" as const,
+            });
+          }
+          let attempt: MutationAttempt;
+          if (!mutation) {
+            attempt = await runtime.tryMutation(path, input, call);
+          } else {
             // Pending views on this client stop projecting a write once their data reflects it.
-            const onAttempt = () =>
-              issued &&
-              reconcileWatchers.get(mutation.client)?.(mutation.client, issued.keyHash, variables);
-            if (engine) {
-              return await engine.executeMutation({
-                runtime,
-                client: mutation.client,
-                baseKey,
-                mode,
-                path,
-                input,
-                call,
-                onAttempt,
-              });
-            }
-            return await executePlainMutation(
+            const params = {
               runtime,
-              mutation.client,
+              client: mutation.client,
               baseKey,
+              mode,
               path,
               input,
               call,
-              mode !== "nonInvalidating",
-              onAttempt,
-            );
-          } catch (cause) {
-            adapterError(cause);
+              onAttempt: () =>
+                issued &&
+                reconcileWatchers.get(mutation.client)?.(
+                  mutation.client,
+                  issued.keyHash,
+                  variables,
+                ),
+            };
+            attempt = await (engine
+              ? engine.executeMutation(params)
+              : executePlainMutation(params));
           }
+          if (!attempt.ok) throw attempt.error;
+          return attempt.value.data;
         };
         if (issued) mutationOwners.set(mutationFn, issued);
         return { ...rest, mutationKey: key, mutationFn };
@@ -665,5 +679,5 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
     }
   }
 
-  return createProxy([]) as TanstackQueryUtils<P, B>;
+  return createProxy([]) as TanstackQueryUtils<P, B, Sub>;
 }

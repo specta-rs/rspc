@@ -1,7 +1,13 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
-import { createClient, type FetchLike, httpTransport, type RspcError } from "@rspc/client";
+import {
+  createClient,
+  type FetchLike,
+  httpTransport,
+  type RspcError,
+  type RspcMutationError,
+} from "@rspc/client";
 import {
   dehydrate,
   HydrationBoundary,
@@ -286,7 +292,7 @@ function useContextTypeChecks() {
 
   const m = useMutation(rspc.users.create.mutationOptions());
   expectTypeOf(m.data).toEqualTypeOf<User | undefined>();
-  expectTypeOf(m.error).toEqualTypeOf<RspcError<AppError> | null>();
+  expectTypeOf(m.error).toEqualTypeOf<RspcMutationError<AppError> | null>();
 
   expectTypeOf(client.me.query).returns.toEqualTypeOf<Promise<User>>();
 }

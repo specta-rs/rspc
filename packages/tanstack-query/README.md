@@ -87,8 +87,11 @@ view as `.execute()`.
 Use only nonsecret IDs. The application’s `tokenFor` must resolve a fresh token
 for the captured account and organization on every attempt and reject if that
 owner is no longer available. An ambient getter that silently follows a login
-switch can send a queued write as the wrong user. Reuse providers across views
-for automatic refresh. In React, memoize the view and use
+switch can send a queued write as the wrong user. Both TanStack Query cache
+keys and single-flight refresh compatibility match by canonical public `id`, so
+recreating `contextHeader(...)` closures across React renders keeps single-flight
+working, while distinct permission scopes must use distinct public `id`s (for
+example `"alice:admin"` vs `"alice:viewer"`). In React, memoize the view and use
 `createRspcContext<Procedures, typeof bindings>()` for a provider with those bindings.
 For SSR, derive a view and create a fresh `QueryClient` per request. Recreate
 providers locally with matching IDs to hydrate query data.
@@ -192,6 +195,12 @@ TanStack mutation context skips this integration.
 - The raw client preserves exceptions from context providers. The TanStack
   adapter wraps local unary failures in `RspcTransportError` with the original
   exception as `cause`. Cancellation and existing rspc errors pass through.
+- Failed calls through `mutationOptions()` reject with a fresh
+  `RspcMutationError` (`RspcError & { readonly write: "rejected" | "unknown" }`).
+  Check `err.write === "rejected"` in `retry` or `onError` to retry only writes
+  guaranteed never to have run on the server, while reconciling `"unknown"`
+  writes (such as timeouts, dropped sockets, or domain/500 errors) after SFM,
+  invalidation, eviction, and lost-ack recovery have run.
 
 ### Single-flight mutations
 
@@ -273,12 +282,15 @@ writes and edits made while waiting trigger ordinary invalidation. The
 adapter exempts mutations explicitly listed as non-invalidating by the
 generated bindings. Opting out of SFM alone grants no exemption.
 
-For authenticated queries, create the `contextHeader(...)` provider once
-per signed-in scope and share it between the query and the mutation, as
-in the [Clerk example](../../examples/auth-clerk/web/src/App.tsx).
-Two providers with the same account ID can have different permissions.
-If you construct them separately, TanStack refetches with the query's
-own provider. Matching explicit `null` values also work.
+For authenticated queries, single-flight compatibility follows the exact same
+canonical public `id` contract as TanStack Query cache keys (matching each
+declared context header key and its public `id`, including explicit `null` vs
+absent, on the same client root and `baseKey`). Recreating
+`contextHeader(key, { id, value })` in React (for example when Clerk returns a
+new `getToken` reference) never breaks single-flight refresh; distinct
+permission scopes must use distinct public `id`s (such as `"alice:admin"` vs
+`"alice:viewer"`), as in the [Clerk example](../../examples/auth-clerk/web/src/App.tsx).
+Matching explicit `null` values also work.
 
 Axum [clones the extracted root context](../../docs/execution-0.5.md#authentication) for each read. Each query
 runs its own middleware on the mutation request's headers. Disable the

@@ -58,8 +58,6 @@ import {
 
 export { isSameCacheValue };
 
-type Providers = CallOptions["context"];
-
 const DEFAULT_MAX_INFINITE_SFM_PAGES = 5;
 const REMOTE: ChangeOrigin = { kind: "remote" };
 const MAX_DEFERRED_EVENTS_PER_SCOPE = 128;
@@ -834,7 +832,7 @@ function eligible(
   query: Query,
   runtime: ClientRuntime,
   baseKey: readonly unknown[],
-  context: Providers,
+  ids: Ids | undefined,
 ): Owner | undefined {
   const current = ownerOf(query.options.queryFn);
   if (
@@ -847,13 +845,13 @@ function eligible(
     query.queryHash !== hashKey(query.queryKey)
   )
     return undefined;
+  // Match canonical public context IDs, like TanStack cache keys: every ID the query
+  // declares (an explicit `null` included, which absence does not match) must be equal.
   const belongs = (owner: Owner | undefined) =>
     owner?.runtime.root === runtime.root &&
     owner.queryHash === query.queryHash &&
     hashKey([...baseKey, ...owner.request.path]) === hashKey(query.queryKey.slice(0, -1)) &&
-    Object.entries(owner.context ?? {}).every(
-      ([k, p]) => p !== undefined && context && Object.hasOwn(context, k) && context[k] === p,
-    );
+    Object.entries(owner.contextIds ?? {}).every(([k, id]) => ids?.[k] === id);
   return belongs(current) && query.observers.every((o) => belongs(ownerOf(o.options.queryFn)))
     ? current
     : undefined;
@@ -871,7 +869,7 @@ function snapshot(
   store: FreshnessStore,
   runtime: ClientRuntime,
   baseKey: readonly unknown[],
-  context: Providers,
+  ids: Ids | undefined,
   maxCandidates?: number,
   maxInfinitePages = DEFAULT_MAX_INFINITE_SFM_PAGES,
 ): SnapshotEntry[] {
@@ -880,7 +878,7 @@ function snapshot(
       .getQueryCache()
       .getAll()
       .flatMap((query): SnapshotEntry[] => {
-        const owner = eligible(query, runtime, baseKey, context);
+        const owner = eligible(query, runtime, baseKey, ids);
         if (!owner) return [];
         const committed = store.getCommitted(query);
         const dynTags = committedTags(committed);
@@ -988,7 +986,7 @@ function applyRefreshedSlot(
   entry: SnapshotEntry,
   slot: RefreshedEntry,
   baseKey: readonly unknown[],
-  providers: Providers,
+  ids: Ids | undefined,
   matches: (query: Query) => boolean,
   mutationChange: ChangeEvent | undefined,
   dispatchEpochGen: number,
@@ -998,7 +996,7 @@ function applyRefreshedSlot(
     client.getQueryCache().get(query.queryHash) !== query ||
     query.state !== state ||
     !matches(query) ||
-    !eligible(query, runtime, baseKey, providers)
+    !eligible(query, runtime, baseKey, ids)
   ) {
     return false;
   }
@@ -1191,8 +1189,7 @@ export async function executeMutation(
   call?: CallOptions,
   onAttempt?: () => void,
 ) {
-  const providers = call?.context && { ...call.context };
-  const ids = extractContextIds(providers);
+  const ids = extractContextIds(call?.context);
   const writes = runtime.writes.get(client) ?? { generation: 0, active: 0 };
   runtime.writes.set(client, writes);
   const store = getFreshnessStore(client, runtime);
@@ -1213,7 +1210,7 @@ export async function executeMutation(
           store,
           runtime,
           baseKey,
-          providers,
+          ids,
           mode.maxCandidates,
           mode.maxInfinitePages ?? DEFAULT_MAX_INFINITE_SFM_PAGES,
         )
@@ -1223,7 +1220,7 @@ export async function executeMutation(
     const attempt = await runtime.tryMutation(path, input, opts);
     if (attempt.ok || attempt.change || attempt.unanswered) onAttempt?.();
     if (!attempt.ok) {
-      const { error, change, unanswered } = attempt;
+      const { change, unanswered } = attempt;
       try {
         if (change) {
           if (!tracked) writes.generation++;
@@ -1246,10 +1243,10 @@ export async function executeMutation(
       } catch (reconcileErr) {
         report(reconcileErr);
       }
-      throw error;
+      return attempt;
     }
-    const { data, refreshed, change } = attempt.value;
-    if (!change) return data;
+    const { refreshed, change } = attempt.value;
+    if (!change) return attempt;
     if (!tracked) writes.generation++;
     try {
       const effects = collectMutationChangeEffects(store, runtime, baseKey, change, localOrigin);
@@ -1269,7 +1266,7 @@ export async function executeMutation(
                   entry,
                   slot,
                   baseKey,
-                  providers,
+                  ids,
                   matches,
                   change,
                   dispatchEpochGen,
@@ -1286,7 +1283,7 @@ export async function executeMutation(
     } catch (err) {
       report(err);
     }
-    return data;
+    return attempt;
   } finally {
     if (tracked) {
       writes.active--;

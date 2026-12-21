@@ -5,6 +5,7 @@ import type {
   inferProcedureMiddlewareError,
   Procedure,
   Procedures,
+  SubscriptionCapableTransport,
   SubscriptionOptions,
   Transport,
   Unsubscribable,
@@ -113,8 +114,14 @@ export function decodeError(codec: Codec, error: Failure): Failure {
 
 type StreamOptions = SubscriptionOptions<unknown, unknown, unknown>;
 
-const MISSING_SUBSCRIPTIONS_MSG =
-  'This transport does not support subscriptions. Configure `subscriptions: subscriptions()` from "@rspc/client/sse".';
+export function requireSubscriptions(
+  transport: Transport,
+): asserts transport is SubscriptionCapableTransport {
+  if (transport.subscription) return;
+  throw new RspcTransportError(
+    'This transport does not support subscriptions. Configure `subscriptions: subscriptions()` from "@rspc/client/sse".',
+  );
+}
 
 export function subscribe(
   transport: Transport,
@@ -123,22 +130,7 @@ export function subscribe(
   opts: StreamOptions | undefined,
   codec: Codec,
 ): Unsubscribable {
-  if (!transport.subscription) {
-    let cancelled = false;
-    queueMicrotask(() => {
-      if (cancelled || opts?.signal?.aborted) return;
-      try {
-        opts?.onError?.(new RspcTransportError(MISSING_SUBSCRIPTIONS_MSG));
-      } catch (err) {
-        reportCallbackError(err);
-      }
-    });
-    return {
-      unsubscribe() {
-        cancelled = true;
-      },
-    };
-  }
+  requireSubscriptions(transport);
   if (!codec) return transport.subscription(path, input, opts);
   let failed = false;
   let sub: Unsubscribable | undefined = undefined;

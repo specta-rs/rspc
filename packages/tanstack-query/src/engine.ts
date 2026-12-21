@@ -105,7 +105,7 @@ export interface AttachChangeFeedOptions extends Omit<
 export interface QueryOwner {
   runtime: ClientRuntime;
   queryHash: string;
-  context: CallOptions["context"];
+  contextIds: Record<string, string | null> | undefined;
   request: RefreshRequest;
   infinite?: boolean | undefined;
   initialPageParam?: unknown;
@@ -147,6 +147,9 @@ export interface ExecuteMutationParams {
   onAttempt?: (() => void) | undefined;
 }
 
+/** Settled `ClientRuntime.tryMutation` result, returned after cache reconciliation. */
+export type MutationAttempt = Awaited<ReturnType<ClientRuntime["tryMutation"]>>;
+
 /**
  * Installed per `QueryClient` by its first pending view, which is then told when a mutation's
  * write attempt is over. Until then mutations skip the bookkeeping entirely.
@@ -167,7 +170,7 @@ export interface FreshnessEngine {
   readonly singleFlight: boolean | SingleFlightOptions | undefined;
   executeQuery(params: ExecuteQueryParams): Promise<unknown>;
   markQuery(fn: object, owner: QueryOwner): void;
-  executeMutation(params: ExecuteMutationParams): Promise<unknown>;
+  executeMutation(params: ExecuteMutationParams): Promise<MutationAttempt>;
   acquireChangeFeed(
     queryClient: QueryClient,
     runtime: ClientRuntime,
@@ -447,16 +450,16 @@ async function conservativeNamespaceReconcile(
  * If a mutation returns a server `change` envelope (for example under `freshness: false`
  * opt-out), falls back safely to conservative namespace invalidation/eviction without failing the write.
  */
-export async function executePlainMutation(
-  runtime: ClientRuntime,
-  client: QueryClient,
-  baseKey: readonly unknown[],
-  path: readonly string[],
-  input: unknown,
-  call: CallOptions | undefined,
-  invalidating = true,
-  onAttempt?: () => void,
-): Promise<unknown> {
+export async function executePlainMutation({
+  runtime,
+  client,
+  baseKey,
+  mode,
+  path,
+  input,
+  call,
+  onAttempt,
+}: ExecuteMutationParams): Promise<MutationAttempt> {
   const ids = extractContextIds(call?.context);
   const attempt = await runtime.tryMutation(path, input, call);
   if (attempt.ok || attempt.change || attempt.unanswered) onAttempt?.();
@@ -464,7 +467,7 @@ export async function executePlainMutation(
   try {
     if (change) {
       await conservativeNamespaceReconcile(client, baseKey, change.evict.length > 0);
-    } else if (!attempt.ok && invalidating && attempt.unanswered) {
+    } else if (!attempt.ok && mode !== "nonInvalidating" && attempt.unanswered) {
       await invalidateMatchedQueries(
         client,
         namespaceQueryPredicate(baseKey, ids),
@@ -475,6 +478,5 @@ export async function executePlainMutation(
   } catch (reconcileErr) {
     report(reconcileErr);
   }
-  if (!attempt.ok) throw attempt.error;
-  return attempt.value.data;
+  return attempt;
 }

@@ -26,6 +26,9 @@ export interface HttpKit {
 
 export type HttpCapability<T> = (kit: HttpKit) => T;
 
+/** Internal call option: context keys the procedure requires, so null/undefined values fail locally. */
+export const requiredContextKey = Symbol.for("@rspc/client.requiredContext");
+
 export class HeaderResolutionError {
   constructor(readonly cause: unknown) {}
 }
@@ -103,6 +106,7 @@ async function resolveHeadersAndContext(
   callHeaders: HeadersRecord | undefined,
   context: Record<string, ContextHeaderValue | null> | undefined,
   contextHeaders: Readonly<Record<string, string>> | undefined,
+  requiredContext: ReadonlySet<string> | undefined,
   method: "GET" | "POST",
   signal: AbortSignal | undefined,
 ): Promise<Headers> {
@@ -149,12 +153,22 @@ async function resolveHeadersAndContext(
 
   const contextValuePromises = contextEntries.map(async ({ key, headerName, entry }) => {
     const raw = await entry.value({ signal });
-    // PROTOCOL.md CTX-07: reject non-string or empty values locally without sending HTTP
-    // and without echoing the value in the error message.
+    // PROTOCOL.md CTX-07: null/undefined omits optional headers and fails locally for required ones;
+    // empty strings and other non-string values always reject locally without echoing the value.
+    if (raw === null || raw === undefined) {
+      if (requiredContext?.has(key)) {
+        throw new RspcFrameworkError(
+          "ContextHeader",
+          `required context header "${key}" resolved to ${String(raw)}`,
+          0,
+        );
+      }
+      return undefined;
+    }
     if (typeof raw !== "string" || raw.length === 0) {
       throw new RspcFrameworkError(
         "ContextHeader",
-        `context header "${key}" resolved to an empty value`,
+        `context header "${key}" resolved to an empty or invalid value`,
         0,
       );
     }
@@ -184,7 +198,9 @@ async function resolveHeadersAndContext(
     }
   }
 
-  for (const { key, headerName, value } of resolvedContextValues) {
+  for (const resolved of resolvedContextValues) {
+    if (!resolved) continue;
+    const { key, headerName, value } = resolved;
     try {
       headers.set(headerName, value);
     } catch {
@@ -225,7 +241,11 @@ export function throwIfAborted(signal: AbortSignal | undefined): void {
  */
 export async function resolveHeadersAndContextOrAbort(
   transportHeaders: HeadersInput | undefined,
-  opts: Pick<CallOptions, "headers" | "context" | "contextHeaders"> | undefined,
+  opts:
+    | (Pick<CallOptions, "headers" | "context" | "contextHeaders"> & {
+        [requiredContextKey]?: ReadonlySet<string> | undefined;
+      })
+    | undefined,
   method: "GET" | "POST",
   signal: AbortSignal | undefined,
 ): Promise<Headers> {
@@ -234,6 +254,7 @@ export async function resolveHeadersAndContextOrAbort(
     opts?.headers,
     opts?.context,
     opts?.contextHeaders,
+    opts?.[requiredContextKey],
     method,
     signal,
   );

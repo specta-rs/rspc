@@ -433,12 +433,12 @@ describe("freshness envelope decoding & httpTransport", () => {
     expect(failure.change).toEqual(rawChange);
   });
 
-  it("rejects missing subscriptions capability asynchronously and propagates withContext into changeFeed", async () => {
+  it("allows unary-only createClient on routers with subscriptions, gates subscribe/iterate at compile & runtime, and propagates withContext into changeFeed", async () => {
     const unary = httpTransport({ url: "http://example.test/rpc" });
     expect("subscription" in unary).toBe(false);
     expect("changeFeed" in unary).toBe(false);
 
-    // Runtime fallback when dynamic caller invokes subscribe/iterate without subscriptions capability.
+    // Unary-only client on a router containing subscriptions compiles cleanly without subscriptions().
     const { createClient, withContext, contextHeader, clientRuntime } = await import("./index");
     type SubRoutes = {
       ping: { kind: "subscription"; input: null; output: string; error: never };
@@ -451,16 +451,29 @@ describe("freshness envelope decoding & httpTransport", () => {
       };
     };
 
-    const subErr = await new Promise<unknown>((resolve) => {
-      const badClient = createClient<SubRoutes>({
-        // @ts-expect-error SubRoutes includes a subscription so unary transport is rejected at type level
-        transport: unary,
-        contextHeaders: { auth: "authorization" },
-      });
-      badClient.ping.subscribe(null, { onError: resolve });
+    const unaryClient = createClient<SubRoutes>({
+      transport: unary,
+      contextHeaders: { auth: "authorization" },
+      procedureContext: [[["get"], [["auth", true]]]],
     });
-    expect(subErr).toBeInstanceOf(RspcTransportError);
-    expect((subErr as Error).message).toContain("@rspc/client/sse");
+    const scopedUnary = withContext(unaryClient, { auth: contextHeader("auth", "alice") });
+    // Calling .subscribe() or .iterate() on a unary-only client is a compile-time AND runtime error.
+    expect(() =>
+      // @ts-expect-error unary transport lacks subscriptions capability
+      unaryClient.ping.subscribe(null, { onError() {} }),
+    ).toThrow(RspcTransportError);
+    expect(() =>
+      // @ts-expect-error unary transport lacks subscriptions capability
+      unaryClient.ping.subscribe(null),
+    ).toThrow(/@rspc\/client\/sse/);
+    expect(() =>
+      // @ts-expect-error unary transport lacks subscriptions capability
+      unaryClient.ping.iterate(null),
+    ).toThrow(/@rspc\/client\/sse/);
+    expect(() =>
+      // @ts-expect-error withContext preserves unary-only subscription restriction
+      scopedUnary.ping.subscribe(null),
+    ).toThrow(/@rspc\/client\/sse/);
 
     // Bound `withContext` headers are resolved on changeFeed connect attempts, and 401 retries once.
     let tokenCalls = 0;

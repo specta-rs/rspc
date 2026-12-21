@@ -10,6 +10,7 @@ import {
   type RspcError,
   RspcFrameworkError,
   RspcMiddlewareError,
+  type RspcMutationError,
   RspcTransportError,
   u64,
   withContext,
@@ -700,7 +701,7 @@ function useTypeChecks(
   const m1 = useMutation(rspc.users.create.mutationOptions());
   m1.mutate({ input: { name: "Ada" } });
   expectTypeOf(m1.data).toEqualTypeOf<User | undefined>();
-  expectTypeOf(m1.error).toEqualTypeOf<RspcError<AppError> | null>();
+  expectTypeOf(m1.error).toEqualTypeOf<RspcMutationError<AppError> | null>();
 
   const m2 = useMutation(rspc.users.reset.mutationOptions());
   m2.mutate();
@@ -1201,7 +1202,7 @@ function useCtxTypeChecks(
   // Mutations require { input, context } (and optional input for unit procedures)
   const mUpdate = useMutation(rspc.ctx.update.mutationOptions());
   mUpdate.mutate({ input: { name: "Ada" }, context: { auth } });
-  expectTypeOf(mUpdate.error).toEqualTypeOf<RspcError<AppError, AuthMwError> | null>();
+  expectTypeOf(mUpdate.error).toEqualTypeOf<RspcMutationError<AppError, AuthMwError> | null>();
 
   const mPing = useMutation(rspc.ctx.ping.mutationOptions());
   mPing.mutate({ context: { auth } });
@@ -1660,7 +1661,8 @@ describe("single-flight cache reconciliation", () => {
       });
       const request = { path: ["ctx", "feed"], input: original };
       expect(await posted.promise).toEqual({ input: null, refresh: [request] });
-      // Same public ID and cache key, different provider while the write is pending.
+      // Same public ID and cache key with a recreated provider (e.g. Clerk getToken re-render):
+      // SFM still applies inline in 1 RTT without issuing a redundant refetch.
       observer.setOptions(api.feed.queryOptions({ input: original, context }));
       response.resolve(
         jsonResponse({
@@ -1678,18 +1680,15 @@ describe("single-flight cache reconciliation", () => {
       );
       await pending;
       expect(getInput).toHaveBeenCalledOnce();
-      expect(reads).toEqual([
-        ["GET", "first", null, original],
-        ["GET", "second", null, original],
-      ]);
-      expect(cache.getQueryData(options.queryKey)?.items).toEqual(["second"]);
+      expect(reads).toEqual([["GET", "first", null, original]]);
+      expect(cache.getQueryData(options.queryKey)?.items).toEqual(["inline"]);
     } finally {
       stop();
       cache.clear();
     }
   });
 
-  it("uses provider identity, query ownership and opt-outs when offering reads", async () => {
+  it("matches SFM eligibility by canonical public context IDs, query ownership, and opt-outs", async () => {
     const offers: unknown[] = [];
     const transport = httpTransport({
       url: "/rpc",
@@ -1716,7 +1715,7 @@ describe("single-flight cache reconciliation", () => {
       freshness: freshness({ singleFlight: true }),
     });
     const cache = freshCache();
-    const makeAuth = () => contextHeader("auth", { id: "same", value: () => "token" });
+    const makeAuth = (id = "same") => contextHeader("auth", { id, value: () => `token:${id}` });
     const auth = makeAuth();
     const feed = { input: { cursor: null }, context: { auth } };
     const mount = async (options: ReturnType<typeof api.ctx.feed.queryOptions>) => {
@@ -1733,9 +1732,20 @@ describe("single-flight cache reconciliation", () => {
       ).mutate({ context: { auth: provider } });
     const stop = await mount(api.ctx.feed.queryOptions(feed));
     await ping();
-    await ping(makeAuth());
+    // Recreated provider with same public ID stays SFM-eligible.
+    await ping(makeAuth("same"));
+    // Distinct public ID (e.g. different user or permission scope) is excluded from SFM.
+    await ping(makeAuth("other"));
     await ping(auth, true);
     stop();
+    // Query with explicit `tenant: null` is NOT eligible when mutation omits `tenant`.
+    const stopProfile = new QueryObserver(
+      cache,
+      api.ctx.profile.queryOptions({ context: { auth, tenant: null } }),
+    ).subscribe(() => {});
+    await cache.fetchQuery(api.ctx.profile.queryOptions({ context: { auth, tenant: null } }));
+    await ping();
+    stopProfile();
     for (const options of [
       api.ctx.feed.queryOptions({ ...feed, singleFlight: false }),
       api.ctx.feed.queryOptions({
@@ -1752,6 +1762,8 @@ describe("single-flight cache reconciliation", () => {
     }
     expect(offers).toEqual([
       [{ path: ["ctx", "feed"], input: { cursor: null } }],
+      [{ path: ["ctx", "feed"], input: { cursor: null } }],
+      undefined,
       undefined,
       undefined,
       undefined,
@@ -2400,7 +2412,7 @@ describe("bound context", () => {
     expect(bob).not.toContain("alice");
   });
 
-  it("shares sibling write generations, but requires the same provider for inline refresh", async () => {
+  it("shares sibling write generations and matches inline refresh by canonical public context ID", async () => {
     const writes: { refresh?: unknown; resolve: (r: Response) => void }[] = [];
     const client = root(async (_, init) => {
       if (init?.method !== "POST") return jsonResponse({ type: "ok", data: "refetched" });
@@ -2448,11 +2460,19 @@ describe("bound context", () => {
       writes[1].resolve(reply());
       await first;
       expect(cache.getQueryData(query.queryKey)).toBe("refetched");
-      const other = write(contextHeader("auth", "alice"));
+      // Recreated contextHeader with the same public ID stays SFM-eligible.
+      const recreated = write(contextHeader("auth", { id: "alice", value: () => "alice-v2" }));
       await vi.waitFor(() => expect(writes).toHaveLength(4));
-      expect(writes[3]?.refresh).toBeUndefined();
-      writes[3].resolve(jsonResponse({ type: "ok", data: "saved" }));
-      await other;
+      expect(writes[3]?.refresh).toEqual([{ path: ["ctx", "feed"], input }]);
+      writes[3].resolve(reply());
+      await recreated;
+      expect(cache.getQueryData(query.queryKey)).toBe("inline");
+      // Distinct public ID (different user or permission scope) is NOT eligible for Alice's query.
+      const distinct = write(contextHeader("auth", { id: "alice:viewer", value: () => "viewer" }));
+      await vi.waitFor(() => expect(writes).toHaveLength(5));
+      expect(writes[4]?.refresh).toBeUndefined();
+      writes[4].resolve(jsonResponse({ type: "ok", data: "saved" }));
+      await distinct;
     } finally {
       stop();
       cache.clear();

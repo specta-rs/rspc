@@ -105,10 +105,12 @@ successful. Bob's cache stays untouched. Even optional query header keys
 must be declared on the mutation. Disable SFM for writes that change
 credential-derived state, including roles embedded in a token.
 
-The adapter requires the same provider object or the same explicit absence.
-Two providers with the same account ID can have different scopes. Share a
-provider within one signed-in scope and keep server renders isolated.
-A normal refetch resolves the query's own providers again.
+The adapter matches single-flight eligibility by canonical public context ID
+(and explicit `null` vs absent) on the same client root and `baseKey`, following
+the exact same contract as TanStack Query cache keys. Recreating
+`contextHeader(...)` closures across React renders keeps single-flight intact;
+distinct permission scopes must use distinct public IDs. Keep server renders
+isolated. A normal refetch resolves the query's own providers again.
 
 ## Two cases where fallback alone is insufficient
 

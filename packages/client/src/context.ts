@@ -17,7 +17,9 @@ export interface ContextHeaderValueArgs {
  */
 export interface ContextHeaderConfig {
   readonly id: string;
-  readonly value: (args: ContextHeaderValueArgs) => string | Promise<string>;
+  readonly value: (
+    args: ContextHeaderValueArgs,
+  ) => string | null | undefined | Promise<string | null | undefined>;
 }
 
 /**
@@ -28,7 +30,9 @@ export interface ContextHeaderValue<K extends string = string> {
   readonly [CONTEXT_HEADER_BRAND]: true;
   readonly key: K;
   readonly id: string;
-  readonly value: (args: ContextHeaderValueArgs) => string | Promise<string>;
+  readonly value: (
+    args: ContextHeaderValueArgs,
+  ) => string | null | undefined | Promise<string | null | undefined>;
 }
 
 /**
@@ -77,7 +81,7 @@ export function contextHeader<const K extends string>(
     typeof configOrValue.value !== "function"
   ) {
     throw new TypeError(
-      `contextHeader("${key}", ...) requires a non-empty string or { id: non-empty string, value: ({ signal }) => string | Promise<string> }`,
+      `contextHeader("${key}", ...) requires a non-empty string or { id: non-empty string, value: ({ signal }) => string | null | undefined | Promise<string | null | undefined> }`,
     );
   }
   const { id, value } = configOrValue;
