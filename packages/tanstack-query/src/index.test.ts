@@ -40,7 +40,11 @@ import { describe, expect, expectTypeOf, it, vi } from "vitest";
 import { effectScope, nextTick, shallowRef } from "vue";
 
 import { freshness } from "./freshness";
-import { type CreateTanstackQueryUtilsOptions, createTanstackQueryUtils } from "./index";
+import {
+  type CreateTanstackQueryUtilsOptions,
+  createTanstackQueryUtils,
+  pending as pendingMutations,
+} from "./index";
 
 type AppError = { code: "NotFound"; detail: { id: number } } | { code: "EmptyName" };
 
@@ -2274,10 +2278,12 @@ describe("bound context", () => {
       api.ctx.stream.subscriptionKey(),
       api.ctx.stream.streamedQueryOptions().queryKey,
       api.ctx.feed.infiniteQueryKey(),
-      api.ctx.ping.mutationKey(),
     ]) {
-      expect(key.at(-1)).toMatchObject({ context: { auth: "alice" } });
+      expect(key.at(-1)).toHaveProperty("context", { auth: "alice" });
     }
+    expect(api.ctx.ping.mutationKey().at(-1)).toMatchObject({
+      context: { auth: "alice", tenant: "org" },
+    });
     expect(value).not.toHaveBeenCalled();
     await view.publicInfo.query();
     await cache.fetchQuery(opts);
@@ -2294,6 +2300,33 @@ describe("bound context", () => {
     expect(value).toHaveBeenCalledTimes(2);
     expect(value).toHaveBeenCalledWith({ signal: expect.any(AbortSignal) });
     cache.clear();
+  });
+
+  it("keeps pending inputs on the issuing tenant even for a mutation that only sends auth", async () => {
+    const response = Promise.withResolvers<Response>();
+    const session = withContext(
+      root(() => response.promise),
+      { auth: contextHeader("auth", "alice") },
+    );
+    const view = (org: string) =>
+      createTanstackQueryUtils(withContext(session, { tenant: contextHeader("tenant", org) }));
+    const client = freshCache();
+    const intents = (org: string) => {
+      const { filters, select } = pendingMutations({ update: view(org).ctx.update });
+      return client.getMutationCache().findAll(filters).map(select);
+    };
+    const observer = new MutationObserver(client, view("a").ctx.update.mutationOptions());
+    const write = observer.mutate({ input: { name: "private draft" } });
+    try {
+      expect(intents("b")).toEqual([]);
+      observer.setOptions(view("b").ctx.update.mutationOptions());
+      expect(intents("b")).toEqual([]);
+      expect(intents("a").map((i) => i.input.name)).toEqual(["private draft"]);
+    } finally {
+      response.resolve(jsonResponse({ type: "ok", data: "done" }));
+      await write;
+      client.clear();
+    }
   });
 
   it("keeps a bound mutation marker through Vue Query option copying", async () => {

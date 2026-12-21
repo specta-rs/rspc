@@ -143,7 +143,18 @@ export interface ExecuteMutationParams {
   path: readonly string[];
   input: unknown;
   call?: CallOptions | undefined;
+  /** Called once the write attempt is over, before any read is reconciled with it. */
+  onAttempt?: (() => void) | undefined;
 }
+
+/**
+ * Installed per `QueryClient` by its first pending view, which is then told when a mutation's
+ * write attempt is over. Until then mutations skip the bookkeeping entirely.
+ */
+export const reconcileWatchers = new WeakMap<
+  QueryClient,
+  (client: QueryClient, keyHash: string, variables: unknown) => void
+>();
 
 /**
  * Injected causal freshness & single-flight engine created by `freshness()` from
@@ -444,9 +455,11 @@ export async function executePlainMutation(
   input: unknown,
   call: CallOptions | undefined,
   invalidating = true,
+  onAttempt?: () => void,
 ): Promise<unknown> {
   const ids = extractContextIds(call?.context);
   const attempt = await runtime.tryMutation(path, input, call);
+  if (attempt.ok || attempt.change || attempt.unanswered) onAttempt?.();
   const { change } = attempt.ok ? attempt.value : attempt;
   try {
     if (change) {

@@ -6,6 +6,7 @@ packages:
   - examples/dependent-reads
   - examples/invalidation
   - examples/nextjs
+  - examples/optimistic-todos
   - examples/tauri
   - examples/sfm
   - examples/auth-clerk/web

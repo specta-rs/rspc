@@ -5,7 +5,7 @@ export default defineConfig({
   resolve: { conditions: ["browser", "development"] },
   ssr: { resolve: { conditions: ["browser", "development"] } },
   test: {
-    include: ["src/solid.test.ts"],
+    include: ["src/solid.test.ts", "src/solid-pending-view.test.ts"],
     server: { deps: { inline: [/solid-js/] } },
   },
 });

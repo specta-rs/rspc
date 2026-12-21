@@ -228,7 +228,7 @@ configure `Endpoint::single_flight` with `rspc_axum::SingleFlight`. Remaining
 matches that do not fit the inline budget still refetch automatically. See
 [single-flight mutations](docs/single-flight-mutations.md) and
 [advanced cache patterns](docs/advanced-cache-patterns.md) (including
-create → navigate and optimistic UI with `pending()`).
+create → navigate and optimistic UI with `usePendingView`).
 
 A plain client can opt in per call through `.execute()` with `refresh`. The
 usual `.mutate()` returns the declared output alone.
@@ -312,6 +312,7 @@ Use `err.kind` and the original typed `err.error` for application logic.
 | Resume an SSE subscription from the last applied event   | [Cursor recovery example](examples/cursor-recovery)                                                             |
 | Render on the server                                     | [Next.js App Router](examples/nextjs)                                                                           |
 | Fetch posts and authors in one request                   | [Dependent reads](examples/dependent-reads)                                                                     |
+| Show writes before the server answers                    | [Optimistic todos](examples/optimistic-todos) in React and Solid                                                |
 | Authenticate requests                                    | [Clerk](examples/auth-clerk) or [WorkOS](examples/auth-workos)                                                  |
 | Protect a subrouter or validate inputs                   | [Middleware and migration](rspc/middleware.md)                                                                  |
 | Test procedures without a server                         | [TestCaller examples](rspc/tests/references.rs)                                                                 |

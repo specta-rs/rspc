@@ -256,7 +256,16 @@ describe("freshness architecture & protocol invariants", () => {
     );
     check(
       HERE,
-      ["index.ts", "engine.ts", "keys.ts", "subscription.ts", "react.ts", "solid.ts"],
+      [
+        "index.ts",
+        "engine.ts",
+        "keys.ts",
+        "pending.ts",
+        "pending-view.ts",
+        "subscription.ts",
+        "react.ts",
+        "solid.ts",
+      ],
       /from\s+["']\.\/(invalidation|freshness-machine|freshness)["']|from\s+["']@rspc\/client\/sse["']/,
       "Plain/React/Solid entrypoints must never statically import freshness or SSE",
     );

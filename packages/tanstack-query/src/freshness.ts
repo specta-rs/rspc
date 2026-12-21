@@ -52,7 +52,7 @@ export function freshness(options?: FreshnessOptions): FreshnessEngine {
     executeQuery: executeFreshQuery,
     markQuery,
     executeMutation: (p: ExecuteMutationParams) =>
-      executeMutation(p.runtime, p.client, p.baseKey, p.mode, p.path, p.input, p.call),
+      executeMutation(p.runtime, p.client, p.baseKey, p.mode, p.path, p.input, p.call, p.onAttempt),
     acquireChangeFeed: acquireSharedChangeFeed,
   });
 }

@@ -77,6 +77,16 @@ const SCENARIOS = [
     forbid: NO_FRESHNESS,
   },
   {
+    name: "tq/plain+react-view",
+    code: `${C} import { createTanstackQueryUtils } from "@rspc/tanstack-query"; import { usePendingView } from "@rspc/tanstack-query/react"; export const api = createTanstackQueryUtils(createClient({ transport: httpTransport({ url: "/rpc" }) })); export { usePendingView };`,
+    forbid: NO_FRESHNESS,
+  },
+  {
+    name: "tq/plain+solid-view",
+    code: `${C} import { createTanstackQueryUtils } from "@rspc/tanstack-query"; import { createPendingView } from "@rspc/tanstack-query/solid"; export const api = createTanstackQueryUtils(createClient({ transport: httpTransport({ url: "/rpc" }) })); export { createPendingView };`,
+    forbid: NO_FRESHNESS,
+  },
+  {
     name: "tq/freshness+react",
     code: `${C} import { changeFeed } from "@rspc/client/sse"; import { freshness } from "@rspc/tanstack-query/freshness"; import { createRspcContext, useChangeFeed } from "@rspc/tanstack-query/react"; export const ctx = createRspcContext(); export const eng = freshness({ singleFlight: true }); export const c = createClient({ transport: httpTransport({ url: "/rpc", changeFeed: changeFeed() }) }); export { useChangeFeed };`,
     forbid: [],
@@ -137,6 +147,16 @@ for (const { name, code, forbid, ext = [] } of SCENARIOS) {
   const raw = out.outputFiles[0].contents.byteLength;
   const gzip = gzipSync(out.outputFiles[0].contents, { level: 9 }).byteLength;
   const inputs = Object.keys(out.metafile.inputs);
+  // Both framework entrypoints import the shared pending-view helper. Only opt-in consumers should emit it.
+  const hasView = Object.values(out.metafile.outputs).some((output) =>
+    Object.entries(output.inputs).some(
+      ([path, input]) =>
+        path.includes("tanstack-query/dist/pending-view-") && input.bytesInOutput > 0,
+    ),
+  );
+  if (hasView !== name.endsWith("-view")) {
+    failures.push(`${name}: pending-view code ${hasView ? "leaked" : "missing"}`);
+  }
   for (const mod of forbid) {
     const leaked = inputs.filter((p) => p.includes(mod));
     if (leaked.length) failures.push(`${name}: forbidden module "${mod}" via ${leaked.join(", ")}`);

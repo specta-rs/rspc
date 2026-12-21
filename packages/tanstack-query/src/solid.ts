@@ -5,8 +5,16 @@ import {
   type Procedures,
   type RspcError,
 } from "@rspc/client";
-import { hashKey, type QueryClient } from "@tanstack/query-core";
-import { createEffect, createMemo, createSignal, untrack } from "solid-js";
+import { hashKey, type Mutation, type QueryClient, replaceEqualDeep } from "@tanstack/query-core";
+import {
+  createEffect,
+  createMemo,
+  createOptimistic,
+  createSignal,
+  isHydrating,
+  snapshot as takeSnapshot,
+  untrack,
+} from "solid-js";
 
 import {
   type ChangeFeedHandle,
@@ -15,6 +23,16 @@ import {
   IDLE_CHANGE_FEED_SNAPSHOT,
   readFeedUtils,
 } from "./engine";
+import type { PendingProcedure } from "./pending";
+import {
+  differs,
+  isReconciling,
+  onReconciling,
+  pendingEntries,
+  type PendingEntry,
+  type PendingRules,
+  projectPending,
+} from "./pending-view";
 import {
   IDLE_STATE,
   runSubscription,
@@ -34,6 +52,8 @@ import type {
 } from "./types";
 
 export type { ChangeFeedSnapshot, ChangeFeedState, ChangeFeedStatus } from "./engine";
+export type { PendingIntent } from "./pending";
+export type { PendingRule, PendingRules } from "./pending-view";
 export type { SubscriptionState, SubscriptionStatus } from "./subscription";
 
 export interface CreateChangeFeedOptions {
@@ -205,4 +225,110 @@ export function createSubscription<P extends Procedure, B = unknown>(
       return state().error;
     },
   } as SubscriptionState<ProcedureTypes<P>["output"], ProcedureTypes<P>["error"]>;
+}
+
+export interface CreatePendingViewOptions {
+  /** The TanStack `QueryClient` whose mutations are shown (for example from `useQueryClient()`). */
+  queryClient: QueryClient;
+}
+
+/**
+ * Show query data with the pending calls of some mutation procedures already applied.
+ *
+ * ```tsx
+ * const list = useQuery(() => api.todos.list.queryOptions());
+ * const todos = createPendingView(
+ *   () => list.data,
+ *   () => [
+ *     [api.todos.create, (todos, { input, seq }) => [...todos, { id: -seq, ...input, done: false }]],
+ *     [api.todos.remove, (todos, { input }) => todos.filter((todo) => todo.id !== input.id)],
+ *   ],
+ *   () => ({ queryClient }),
+ * );
+ * <For each={todos()}>{(todo) => <li>{todo.title}</li>}</For>
+ * ```
+ *
+ * Each rule pairs a mutation procedure with a reducer. Pending calls apply in the order they were
+ * submitted, across all rules. `data` can be anything rendered from a query: a detail, a list, an
+ * `InfiniteData` or the result of `select`. While it is `undefined` the view is too.
+ *
+ * A call stops being applied as soon as `data` reflects it, which can be well before its mutation
+ * settles, and is rolled back if the mutation fails. Reducers therefore need not be idempotent.
+ * Nothing is written to the query cache. Calls made through another `withContext` identity or
+ * with a per-call `context` are not shown.
+ *
+ * All three arguments are tracked, so `rules` can read an accessor for a changing client view.
+ * The view shows a call at once even when `mutate` runs inside an `action`.
+ */
+export function createPendingView<D, const P extends readonly PendingProcedure[]>(
+  data: () => D,
+  rules: () => PendingRules<NoInfer<Exclude<D, undefined>>, P>,
+  options: CreatePendingViewOptions | (() => CreatePendingViewOptions),
+): () => D {
+  const client = createMemo(
+    () => (typeof options === "function" ? options() : options).queryClient,
+  );
+  const current = createMemo(() => rules());
+  const source = createMemo(() => pendingEntries(client(), current()));
+  const read = (prev: readonly PendingEntry[]) => {
+    const { filters, select } = source();
+    return replaceEqualDeep(prev, client().getMutationCache().findAll(filters).map(select));
+  };
+
+  // A cache event inside an `action` writes a held signal. The optimistic node shows it at once,
+  // and the held write becomes its base when the action settles. Mutations don't cross server
+  // rendering, so a hydrating view starts empty like the server did.
+  const [committed, setCommitted] = createSignal<readonly PendingEntry[]>(
+    isHydrating() ? [] : untrack(() => read([])),
+    { ownedWrite: true },
+  );
+  const [entries, setEntries] = createOptimistic(() => committed(), { ownedWrite: true });
+  const sync = () => {
+    const next = untrack(() => read(untrack(committed)));
+    setCommitted(() => next);
+    setEntries(() => next);
+  };
+
+  // The data each write ended over, copied at that moment: query data can be a store that is
+  // reconciled in place. Solid evaluates a view for a held transition as well as for the screen,
+  // so evaluations share nothing but this. A write is reflected in any data that differs from it.
+  const endedOver = new WeakMap<object, unknown>();
+  const witness = (mutation: Mutation) => {
+    if (!untrack(source).filters.predicate(mutation)) return;
+    let before: unknown;
+    try {
+      before = takeSnapshot(untrack(data));
+    } catch {
+      // Not loaded yet: whatever loads was read after the write.
+    }
+    endedOver.set(mutation, before);
+  };
+
+  // Re-reads on attach, so nothing between creation and the first effect run is lost.
+  createEffect(
+    () => ({ client: client(), source: source() }),
+    ({ client: queryClient }) => {
+      sync();
+      const stopEvents = queryClient.getMutationCache().subscribe(sync);
+      const stopWitness = onReconciling(queryClient, witness);
+      return () => {
+        stopEvents();
+        stopWitness();
+      };
+    },
+  );
+
+  return createMemo((previous: D | undefined) => {
+    const shown = data();
+    return projectPending(
+      shown,
+      entries(),
+      current(),
+      // A view that did not see a write end has no optimistic frame to keep.
+      (mutation) =>
+        isReconciling(mutation) &&
+        (!endedOver.has(mutation) || differs(endedOver.get(mutation), shown)),
+      previous,
+    );
+  });
 }
