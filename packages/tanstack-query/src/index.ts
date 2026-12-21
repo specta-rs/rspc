@@ -1,6 +1,5 @@
 import {
   type Client,
-  type ClientRuntime,
   type ContextHeaderValue,
   type CursorDescriptor,
   clientRuntime,
@@ -15,7 +14,6 @@ import {
 import {
   experimental_streamedQuery,
   hashKey,
-  type Mutation,
   type MutationFunctionContext,
   type QueryFunctionContext,
 } from "@tanstack/query-core";
@@ -26,6 +24,7 @@ import {
   executePlainMutation,
   type FreshnessEngine,
   isFreshnessEngine,
+  reconcileWatchers,
   UTILS_BASE_KEY,
   UTILS_ENGINE,
   UTILS_RUNTIME,
@@ -38,6 +37,7 @@ import {
   buildStreamedQueryKey,
   buildSubscriptionKey,
 } from "./keys";
+import { mutationMarker, mutationOwners, sameOwner } from "./pending";
 import { isSkipToken, UTILS_CLIENT } from "./subscription";
 import type {
   CreateTanstackQueryUtilsOptions,
@@ -55,6 +55,8 @@ export type {
   FreshnessEngine,
 } from "./engine";
 export * from "./keys";
+export { type Pending, type PendingIntent, type PendingProcedure, pending } from "./pending";
+export type { PendingRule, PendingRules } from "./pending-view";
 export * from "./types";
 
 const METHOD_NAMES = [
@@ -102,19 +104,6 @@ function adapterError(cause: unknown, signal?: AbortSignal): never {
   if (signal?.aborted || isRspcError(cause)) throw cause;
   throw new RspcTransportError("rspc call failed locally", { cause });
 }
-
-// TanStack may replace a paused mutation's function when its observer changes.
-// Only the issuing client can resume it. A serialized key loses that ownership.
-const mutationMarker = (key: readonly unknown[]) => key.at(-1) as object;
-type MutationOwner = {
-  runtime: ClientRuntime;
-  operation: string;
-  keyHash: string;
-  headers: RspcCallOptions["headers"];
-};
-const mutationOwners = new WeakMap<object, MutationOwner>();
-const sameOwner = (a?: MutationOwner, b?: MutationOwner) =>
-  !!a && !!b && a.runtime === b.runtime && a.operation === b.operation && a.headers === b.headers;
 
 // Use the same JSON value for the key, transport and refresh request. Reading
 // a reactive object or invoking toJSON again at fetch time can change it.
@@ -409,7 +398,9 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
   }
 
   function mutationKey(path: readonly string[], headers?: RspcCallOptions["headers"]) {
-    const ids = extractContextIds(runtime.resolveContext(path, undefined, true));
+    // Pending inputs belong to the issuing view, even when the procedure sends
+    // fewer headers. Equal keys let TanStack retarget an in-flight observer.
+    const ids = extractContextIds(runtime.boundContext());
     const key = buildMutationKey(baseKey, path, ids);
     mutationOwners.set(mutationMarker(key), {
       runtime,
@@ -606,6 +597,10 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
             const context = runtime.resolveContext(path, variables?.context);
             const call = { ...rspcOpts, context };
             if (!mutation) return (await runtime.mutation(path, input, call)).data;
+            // Pending views on this client stop projecting a write once their data reflects it.
+            const onAttempt = () =>
+              issued &&
+              reconcileWatchers.get(mutation.client)?.(mutation.client, issued.keyHash, variables);
             if (engine) {
               return await engine.executeMutation({
                 runtime,
@@ -615,6 +610,7 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
                 path,
                 input,
                 call,
+                onAttempt,
               });
             }
             return await executePlainMutation(
@@ -625,6 +621,7 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
               input,
               call,
               mode !== "nonInvalidating",
+              onAttempt,
             );
           } catch (cause) {
             adapterError(cause);
@@ -669,59 +666,4 @@ export function createTanstackQueryUtils<P extends Procedures, B = unknown>(
   }
 
   return createProxy([]) as TanstackQueryUtils<P, B>;
-}
-
-type MutationFamily = Record<
-  string,
-  { mutationKey(): readonly unknown[]; readonly "~types": { input: unknown } }
->;
-type PendingInput<P extends MutationFamily[string]> = P["~types"]["input"];
-
-/** Discriminated pending mutation intent returned by `useMutationState(pending(family))`. */
-export type Pending<T extends MutationFamily> = {
-  [K in keyof T & string]: {
-    readonly kind: K;
-    readonly input: PendingInput<T[K]> | (null extends PendingInput<T[K]> ? undefined : never);
-    readonly seq: number;
-    readonly paused: boolean;
-  };
-}[keyof T & string];
-
-const mutationVars = (m: Mutation) => m.state.variables as CallFields | undefined;
-
-/**
- * Typed options for TanStack Query's `useMutationState` selecting pending inputs of the given
- * rspc mutation procedures. Intents match by value of `(baseKey, path, contextIds)` across
- * recreated client views while validating rspc-issued option ownership. Writes with per-call
- * `context` overrides are absent from the key and skipped.
- */
-export function pending<const T extends MutationFamily>(family: T) {
-  const ops = new Map(Object.entries(family).map(([kind, p]) => [hashKey(p.mutationKey()), kind]));
-  if (ops.size !== Object.keys(family).length) {
-    throw new TypeError("pending() expects each mutation procedure once");
-  }
-
-  function kindOf(m: Mutation) {
-    const { mutationKey, mutationFn } = m.options;
-    if (!mutationKey || !mutationFn || mutationVars(m)?.context !== undefined) return;
-    const owner = mutationOwners.get(mutationMarker(mutationKey));
-    if (!sameOwner(owner, mutationOwners.get(mutationFn))) return;
-    try {
-      const keyHash = hashKey(mutationKey);
-      if (keyHash === owner!.keyHash) return ops.get(keyHash);
-    } catch {
-      return;
-    }
-  }
-
-  return {
-    filters: { status: "pending" as const, predicate: (m: Mutation) => kindOf(m) !== undefined },
-    select: (m: Mutation) =>
-      ({
-        kind: kindOf(m),
-        input: mutationVars(m)?.input,
-        seq: m.mutationId,
-        paused: m.state.isPaused,
-      }) as Pending<T>,
-  };
 }

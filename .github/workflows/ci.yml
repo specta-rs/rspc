@@ -125,7 +125,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Install dependencies
-        run: pnpm install --frozen-lockfile --filter . --filter ./crates/openapi/tests/consumer --filter @rspc/client... --filter @rspc/tauri... --filter @rspc/tanstack-query... --filter @rspc/examples-invalidation... --filter @rspc/examples-cursor-recovery... --filter @rspc/examples-dependent-reads...
+        run: pnpm install --frozen-lockfile --filter . --filter ./crates/openapi/tests/consumer --filter @rspc/client... --filter @rspc/tauri... --filter @rspc/tanstack-query... --filter @rspc/examples-invalidation... --filter @rspc/examples-cursor-recovery... --filter @rspc/examples-dependent-reads... --filter @rspc/examples-optimistic-todos...
 
       - name: Generate and run the OpenAPI TypeScript consumer against Axum
         run: cargo test -p rspc-openapi --test rpc -- --include-ignored
@@ -147,6 +147,11 @@ jobs:
           pnpm --filter @rspc/client test
           pnpm --filter @rspc/tauri test
           pnpm --filter @rspc/tanstack-query test
+
+      - name: Run the optimistic todos example in React and Solid
+        run: |
+          pnpm --filter @rspc/examples-optimistic-todos typecheck
+          pnpm --filter @rspc/examples-optimistic-todos test
 
       - name: Live E2E tests (TS <-> rspc-axum)
         run: |

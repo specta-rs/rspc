@@ -7,7 +7,7 @@ import {
   type RspcError,
 } from "@rspc/client";
 import { hashKey, type QueryClient } from "@tanstack/query-core";
-import { useQueryClient } from "@tanstack/react-query";
+import { useMutationState, useQueryClient } from "@tanstack/react-query";
 import {
   createContext,
   createElement,
@@ -31,6 +31,14 @@ import {
   readFeedUtils,
 } from "./engine";
 import { createTanstackQueryUtils } from "./index";
+import type { PendingProcedure } from "./pending";
+import {
+  differs,
+  isReconciling,
+  pendingEntries,
+  type PendingRules,
+  projectPending,
+} from "./pending-view";
 import {
   IDLE_STATE,
   runSubscription,
@@ -51,6 +59,8 @@ import type {
 } from "./types";
 
 export type { ChangeFeedSnapshot, ChangeFeedState, ChangeFeedStatus } from "./engine";
+export type { PendingIntent } from "./pending";
+export type { PendingRule, PendingRules } from "./pending-view";
 export type { SubscriptionState, SubscriptionStatus } from "./subscription";
 
 export interface UseChangeFeedOptions {
@@ -332,4 +342,70 @@ export function useSubscription<P extends Procedure, B = unknown>(
     ProcedureTypes<P>["output"],
     ProcedureTypes<P>["error"]
   >;
+}
+
+export interface UsePendingViewOptions {
+  /** Optional explicit `QueryClient` (defaults to `useQueryClient()` from `@tanstack/react-query`). */
+  queryClient?: QueryClient | undefined;
+}
+
+/**
+ * Show query data with the pending calls of some mutation procedures already applied.
+ *
+ * ```tsx
+ * const list = useQuery(api.todos.list.queryOptions());
+ * const todos = usePendingView(list.data, [
+ *   [api.todos.create, (todos, { input, seq }) => [...todos, { id: -seq, ...input, done: false }]],
+ *   [api.todos.remove, (todos, { input }) => todos.filter((todo) => todo.id !== input.id)],
+ * ]);
+ * ```
+ *
+ * Each rule pairs a mutation procedure with a reducer. Pending calls apply in the order they were
+ * submitted, across all rules. `data` can be anything rendered from a query: a detail, a list, an
+ * `InfiniteData` or the result of `select`. While it is `undefined` the view is too.
+ *
+ * A call stops being applied as soon as `data` reflects it, which can be well before its mutation
+ * settles, and is rolled back if the mutation fails. Reducers therefore need not be idempotent.
+ * Nothing is written to the query cache. Calls made through another `withContext` identity or
+ * with a per-call `context` are not shown.
+ */
+export function usePendingView<D, const P extends readonly PendingProcedure[]>(
+  data: D,
+  rules: PendingRules<NoInfer<Exclude<D, undefined>>, P>,
+  options?: UsePendingViewOptions,
+): D {
+  const queryClient = useQueryClient(options?.queryClient);
+  const identity = hashKey(rules.map((rule) => rule[0].mutationKey()));
+  const source = useMemo(
+    // oxlint-disable-next-line react/memo-dependencies -- procedures are compared by mutation key
+    () => pendingEntries(queryClient, rules),
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- procedures are compared by mutation key
+    [queryClient, identity],
+  );
+  const entries = useMutationState(source, queryClient);
+
+  // The first different `data` rendered after a write is over already contains it. `memory` is
+  // the previous committed render: its data, its view and whether each call it saw was reflected.
+  // It is written on commit only, so a discarded or repeated render derives the same view from it.
+  const memory = useRef<{ data: unknown; view: unknown; reflected: Map<unknown, boolean> }>(
+    undefined,
+  );
+  /* oxlint-disable react/refs -- read-only during render; see above */
+  const previous = memory.current;
+  let changed: boolean | undefined;
+  const reflected = new Map<unknown, boolean>();
+  for (const { mutation } of entries) {
+    reflected.set(
+      mutation,
+      isReconciling(mutation) &&
+        // A view that first meets a write in this phase has no optimistic frame to keep.
+        (previous?.reflected.get(mutation) !== false || (changed ??= differs(previous.data, data))),
+    );
+  }
+  const view = projectPending(data, entries, rules, (m) => reflected.get(m)!, previous?.view);
+  /* oxlint-enable react/refs */
+  useInsertionEffect(() => {
+    memory.current = { data, view, reflected };
+  });
+  return view;
 }

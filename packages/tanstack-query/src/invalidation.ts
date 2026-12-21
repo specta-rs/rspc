@@ -1189,6 +1189,7 @@ export async function executeMutation(
   path: readonly string[],
   input: unknown,
   call?: CallOptions,
+  onAttempt?: () => void,
 ) {
   const providers = call?.context && { ...call.context };
   const ids = extractContextIds(providers);
@@ -1220,6 +1221,7 @@ export async function executeMutation(
     const opts =
       offer && entries.length ? { ...call, ...mode, refresh: entries.map((e) => e.request) } : call;
     const attempt = await runtime.tryMutation(path, input, opts);
+    if (attempt.ok || attempt.change || attempt.unanswered) onAttempt?.();
     if (!attempt.ok) {
       const { error, change, unanswered } = attempt;
       try {

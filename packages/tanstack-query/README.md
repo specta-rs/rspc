@@ -177,7 +177,8 @@ TanStack mutation context skips this integration.
   error leaves the mutation successful. See
   [advanced cache patterns](../../docs/advanced-cache-patterns.md) for
   create → navigate and multi-tenant logout guidance.
-- Mutation keys include the procedure’s bound IDs. Overrides in mutation
+- Mutation keys include all public IDs bound to the issuing view, even when a
+  procedure sends fewer headers. Overrides in mutation
   variables affect dispatch and invalidation. Use a distinct view to give a
   different owner its own mutation key. A paused write can run only through
   its original view, operation and headers object. Vue Query can copy options
@@ -284,66 +285,135 @@ runs its own middleware on the mutation request's headers. Disable the
 optimization for credential changes and reads from lagging replicas.
 See the [todo example](../../examples/invalidation) and [protocol](../../PROTOCOL.md#single-flight-mutations).
 
-## Optimistic UI & `pending()`
+## Optimistic UI
 
-Because rspc's `mutationFn` awaits reconciliation before resolving, pending
-mutations stay in TanStack's mutation cache until authoritative data lands.
-Combine `pending()` with TanStack's `useMutationState` to project optimistic
-updates purely in the view layer without mutating the query cache by hand:
+rspc's `mutationFn` resolves only after the reads its write made stale have
+caught up, so a mutation stays `pending` in TanStack's mutation cache until
+authoritative data has landed. A pending view shows your query data with the
+pending writes already applied. Nothing is written to the query cache, so
+there is nothing to roll back by hand.
 
 ```tsx
-import { pending } from "@rspc/tanstack-query";
-import { useMutation, useMutationState, useQuery } from "@tanstack/react-query";
+import { usePendingView } from "@rspc/tanstack-query/react";
+import { useMutation, useQuery } from "@tanstack/react-query";
 
-function TodoList({ api }: { api: Api }) {
-  const { data: todos = [] } = useQuery(api.todos.list.queryOptions());
-  const toggle = useMutation({
-    ...api.todos.toggle.mutationOptions(),
-    scope: { id: "todos" },
-  });
-  const rename = useMutation({
-    ...api.todos.rename.mutationOptions(),
-    scope: { id: "todos" },
-  });
+function TodoList() {
+  const list = useQuery(api.todos.list.queryOptions());
+  const create = useMutation(api.todos.create.mutationOptions());
+  const toggle = useMutation(api.todos.toggle.mutationOptions());
+  const remove = useMutation(api.todos.remove.mutationOptions());
 
-  const intents = useMutationState(pending({ toggle: api.todos.toggle, rename: api.todos.rename }));
+  const todos = usePendingView(list.data, [
+    [
+      api.todos.create,
+      (todos, { input, seq }) => [...todos, { id: -seq, title: input.title, done: false }],
+    ],
+    [
+      api.todos.toggle,
+      (todos, { input }) => todos.map((t) => (t.id === input.id ? { ...t, done: input.done } : t)),
+    ],
+    [api.todos.remove, (todos, { input }) => todos.filter((t) => t.id !== input.id)],
+  ]);
 
-  // Absorbing presenter: fold ordered pending intents over server data.
-  const displayed = intents.reduce((list, intent) => {
-    if (intent.kind === "toggle") {
-      return list.map((t) => (t.id === intent.input.id ? { ...t, done: intent.input.done } : t));
-    }
-    return list.map((t) => (t.id === intent.input.id ? { ...t, title: intent.input.title } : t));
-  }, todos);
+  return todos?.map((todo) => <Todo key={todo.id} todo={todo} />);
 }
 ```
 
-- **Settlement contract:** `mutationFn` holds the mutation in `status: "pending"`
-  until every matched active query finishes its inline single-flight update or
-  reconciliation refetch (eviction-triggered refetches clear the cache
-  immediately and refetch in the background without blocking settlement). On an
-  unanswered failure (socket drop, timeout, or
-  HTTP 500 without a `change` receipt), tracked mutations automatically trigger
-  a single first-attempt recovery refetch of compatible queries under the same
-  `baseKey` and context IDs before rejecting (holding rejection until each
-  matched read settles, fails once, or pauses), preventing rollback flashes when
-  a commit succeeded on the server. Answered `domain` (422) and `middleware`
-  (401) errors without a `change` receipt issue zero refetches. If an active read
-  pauses offline (or fails on an uncertain write), it releases independently so
-  queued `scope` mutations never deadlock on reconnect and healthy sibling reads
-  still finish before settlement.
-- **Absorbing presenters & `scope`:** Prefer idempotent/absorbing reducers over
-  incremental flips (e.g., pass `{ id, done: !todo.done }` instead of toggling
-  blindly) and group writes touching the same entity under TanStack's
-  `scope: { id }`. `pending()` attaches a monotonic `seq` and `paused` flag to
-  each intent, matches by `(baseKey, path, contextIds)` across recreated views
-  and token rotations, validates rspc ownership (so mutations with a wrapped
-  `mutationFn` or custom `mutationKey` are skipped), and skips mutations using
-  per-call `context` overrides.
-- **Vue & Solid:** Pass `pending(...)` straight to `@tanstack/vue-query`'s
-  `useMutationState`. In Solid 2, pair `api.todos.toggle.mutationOptions()` with
-  `createOptimistic` (or TanStack's mutation state) inside an async action that
-  awaits `mutateAsync`.
+In Solid 2, `createPendingView` takes accessors and returns one. Pass the
+`QueryClient` as the other Solid helpers do.
+
+```tsx
+import { createPendingView } from "@rspc/tanstack-query/solid";
+import { useQuery, useQueryClient } from "@tanstack/solid-query";
+
+const queryClient = useQueryClient();
+const list = useQuery(() => api.todos.list.queryOptions());
+const todos = createPendingView(
+  () => list.data,
+  () => [
+    [
+      api.todos.create,
+      (todos, { input, seq }) => [...todos, { id: -seq, title: input.title, done: false }],
+    ],
+    [api.todos.remove, (todos, { input }) => todos.filter((t) => t.id !== input.id)],
+  ],
+  () => ({ queryClient }),
+);
+```
+
+- **Rules.** Each rule pairs a mutation procedure with a reducer for one of
+  its pending calls. List every procedure that shows up in the same data. Calls
+  apply in the order they were submitted, across all rules. The reducer's data
+  and the call's `input` are inferred. It also receives `seq`, the submission
+  order, which is unique and makes a temporary key, `paused` for a call that is
+  offline or waiting in a `scope`, and `submittedAt`.
+- **Data.** Pass whatever you render: a detail, a list, an `InfiniteData`, or
+  the result of `select`. While the data is `undefined` the view is too. Pass
+  `list.data ?? []` to show writes before the first load. For an infinite list
+  either reduce over `pages` or flatten them with `select` and reuse the rules
+  of a plain list.
+- **Handoff.** A mutation waits for its slowest read and then for your
+  `onSuccess`, so one query often has the new data long before its mutation
+  settles. Each view stops applying a call when its own data reflects it: the
+  first different data after the write is over. A reducer can therefore append
+  a row or add one to a count without ever showing it twice. A rejected call is
+  rolled back when its mutation fails. If the reply is lost after the server
+  committed, the recovery read brings the result before the mutation rejects.
+- **What the server must do.** The data has to catch up before the mutation
+  settles. That holds when the write returns a `change` receipt, with or
+  without `freshness()`, or when `onSuccess` returns
+  `queryClient.invalidateQueries(...)`. Otherwise the call disappears when the
+  mutation settles and comes back with the next refetch.
+- **Identity.** A view shows only the calls issued through its own
+  `withContext` identity, matched by value across recreated views and token
+  rotations. Calls with a per-call `context`, a wrapped `mutationFn` or a
+  custom `mutationKey` are not shown.
+- **Overlapping writes.** Put writes to the same entity in one TanStack
+  `scope: { id }`: each lands before the next one is sent, and the view moves
+  from one to the next without a gap. A read that overlaps an unscoped write
+  still in flight may or may not contain it, so that write can show twice until
+  its own read lands, unless its reducer is idempotent.
+- **Stable output.** The view is the data itself while nothing applies. Rows a
+  reducer leaves alone, or rebuilds unchanged, keep their identity.
+- **Solid.** All three arguments are tracked, so `rules` can read an accessor
+  for a changing client view. The view shows a call at once when `mutate` runs
+  inside an `action`, and works with data that is a store.
+
+The [optimistic todos example](../../examples/optimistic-todos) runs one app
+in React and in Solid and checks every state the page goes through.
+
+### `pending()`
+
+For Vue, Svelte, or a presentation that is not a fold over query data, pass
+`pending()` to TanStack's `useMutationState`. It selects the same pending calls
+as a discriminated union.
+
+```tsx
+import { pending } from "@rspc/tanstack-query";
+import { useMutationState } from "@tanstack/react-query";
+
+const intents = useMutationState(pending({ toggle: api.todos.toggle, rename: api.todos.rename }));
+const saving = intents.some((intent) => intent.kind === "rename" && !intent.paused);
+```
+
+A fold over these intents has no handoff: a call keeps applying until its
+mutation settles, on top of data that may already contain it. Use idempotent
+reducers there, such as `{ id, done }` instead of a blind toggle.
+
+### Settlement
+
+`mutationFn` holds the mutation in `status: "pending"` until every matched
+active query finishes its inline single-flight update or reconciliation
+refetch. Eviction-triggered refetches clear the cache immediately and refetch
+in the background without blocking settlement. On an unanswered failure
+(socket drop, timeout, or HTTP 500 without a `change` receipt), tracked
+mutations trigger a single first-attempt recovery refetch of compatible queries
+under the same `baseKey` and context IDs, and hold the rejection until each
+matched read settles, fails once, or pauses. Answered `domain` (422) and
+`middleware` (401) errors without a `change` receipt issue zero refetches. If
+an active read pauses offline, or fails on an uncertain write, it releases
+independently, so queued `scope` mutations never deadlock on reconnect and
+healthy sibling reads still finish before settlement.
 
 ## Infinite query keys
 

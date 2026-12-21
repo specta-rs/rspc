@@ -7,6 +7,8 @@
   "tq/plain": { "maxGzipBytes": 13800 },
   "tq/plain+react": { "maxGzipBytes": 14800 },
   "tq/plain+solid": { "maxGzipBytes": 14800 },
+  "tq/plain+react-view": { "maxGzipBytes": 14600 },
+  "tq/plain+solid-view": { "maxGzipBytes": 14600 },
   "tq/freshness+react": { "maxGzipBytes": 29200 },
   "tq/freshness+solid": { "maxGzipBytes": 28800 },
   "tauri/client": { "maxGzipBytes": 7600 }

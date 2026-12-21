@@ -2,7 +2,7 @@
 
 This guide covers involved client/server patterns built on top of `rspc`'s
 [causal freshness](../packages/tanstack-query/README.md#single-flight-mutations),
-warm single-flight mutations, `withContext`, and `pending()` optimistic UI —
+warm single-flight mutations, `withContext`, and optimistic pending views —
 without custom wire DSLs or patching TanStack Query.
 
 ---
@@ -211,22 +211,22 @@ first response.
 
 ---
 
-## 2. Combining Create → Navigate with `pending()` Optimistic UI & `scope`
+## 2. Combining Create → Navigate with an Optimistic Row & `scope`
 
 When a user creates items rapidly from a list view (or stays on the list while a
-create is in flight), combine `pending()`, `scope`, and warm SFM so the list
-shows the optimistic row immediately and hands off smoothly to authoritative
-server data without a flash:
+create is in flight), combine a pending view, `scope`, and warm SFM so the list
+shows the optimistic row immediately and hands off to authoritative server data
+without a flash or a duplicate:
 
 ```tsx
-import { pending } from "@rspc/tanstack-query";
-import { useMutation, useMutationState, useQuery, useQueryClient } from "@tanstack/react-query";
+import { usePendingView } from "@rspc/tanstack-query/react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 function TodoWorkspace({ orgId }: { orgId: string }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
 
-  const { data: todos = [] } = useQuery(api.todos.list.queryOptions({ input: { org_id: orgId } }));
+  const list = useQuery(api.todos.list.queryOptions({ input: { org_id: orgId } }));
 
   const createTodo = useMutation({
     ...api.todos.create.mutationOptions({
@@ -242,25 +242,21 @@ function TodoWorkspace({ orgId }: { orgId: string }) {
     scope: { id: `todos:${orgId}` },
   });
 
-  const intents = useMutationState(pending({ create: api.todos.create }));
-
-  const displayed = [
-    ...todos,
-    ...intents
-      .filter((i) => i.input.org_id === orgId)
-      .map((i) => ({
-        id: -i.seq, // deterministic temporary key from Mutation.mutationId
-        org_id: i.input.org_id,
-        title: i.input.title,
-        done: false,
-        pending: true,
-      })),
-  ];
+  const todos = usePendingView(list.data ?? [], [
+    [
+      api.todos.create,
+      (todos, { input, seq, paused }) =>
+        input.org_id === orgId
+          ? // `-seq` is a deterministic temporary key from `Mutation.mutationId`.
+            [...todos, { id: -seq, org_id: orgId, title: input.title, done: false, paused }]
+          : todos,
+    ],
+  ]);
 
   return (
     <ul>
-      {displayed.map((t) => (
-        <li key={t.id} style={{ opacity: "pending" in t ? 0.6 : 1 }}>
+      {todos.map((t) => (
+        <li key={t.id} style={{ opacity: t.id < 0 ? 0.6 : 1 }}>
           {t.title}
         </li>
       ))}
@@ -269,10 +265,15 @@ function TodoWorkspace({ orgId }: { orgId: string }) {
 }
 ```
 
-Because `rspc` keeps the mutation in `status: "pending"` until warm SFM (or
-reconciliation refetch) updates `todos.list`, the optimistic row disappears on
-the exact render where the real server row appears — and if you navigate inside
-`onSuccess`, `todos.byId` is already populated before the detail route renders.
+`rspc` keeps the mutation in `status: "pending"` until warm SFM (or a
+reconciliation refetch) has updated every matched query, and TanStack then
+awaits `onSuccess`. The list usually has the real row well before that. The
+view drops the optimistic row on the render where the list first contains the
+real one, not when the mutation settles, so the row is never shown twice — and
+if you navigate inside `onSuccess`, `todos.byId` is already populated before
+the detail route renders. See
+[Optimistic UI](../packages/tanstack-query/README.md#optimistic-ui) for the
+full contract.
 
 ---
 

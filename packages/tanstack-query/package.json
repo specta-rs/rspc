@@ -41,7 +41,7 @@
   "scripts": {
     "dev": "tsdown --watch",
     "build": "tsdown",
-    "test": "vitest run src/index.test.ts src/dx.test.ts src/architecture.test.ts src/freshness.test.ts src/freshness.model.test.ts src/freshness.sim.test.ts src/react.test.tsx src/react-change-feed.test.tsx src/subscription.test.ts && vitest run --config vitest.solid.config.ts",
+    "test": "vitest run src/index.test.ts src/dx.test.ts src/architecture.test.ts src/freshness.test.ts src/freshness.model.test.ts src/freshness.sim.test.ts src/react.test.tsx src/react-change-feed.test.tsx src/react-pending-view.test.tsx src/subscription.test.ts && vitest run --config vitest.solid.config.ts",
     "test:e2e": "vitest run src/e2e.test.ts",
     "typecheck": "tsc --noEmit",
     "prepare": "tsdown"

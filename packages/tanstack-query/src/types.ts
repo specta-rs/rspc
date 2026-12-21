@@ -544,7 +544,7 @@ export type QueryProcedureUtils<P extends Procedure, B = unknown> = QueryUtils<P
 interface MutationUtils<P extends Procedure, B = unknown> extends ProcedureTypesBrand<P> {
   /** Path prefix key for this procedure. */
   pathKey(): RspcPathKey;
-  /** Mutation key for `useMutationState` and mutation filters. */
+  /** Mutation filters include all public IDs bound to the issuing client view. */
   mutationKey(): RspcMutationKey;
   /**
    * Build TanStack Query v5 options for `useMutation`.
