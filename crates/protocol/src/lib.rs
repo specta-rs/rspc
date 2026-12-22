@@ -287,7 +287,7 @@ impl Frame {
             .as_ref()
             .map_or(DEFAULT_MAX_TAGS, |r| r.max_tags);
         let collected = fctx.stream.deps.finalize(max_tags);
-        let scope = fctx.stream.scope;
+        let scope = fctx.stream.deps.scope().map(str::to_owned);
 
         let data_json = match Self::encode_data(out, limit) {
             Ok(s) => s,
@@ -302,7 +302,6 @@ impl Frame {
         match fctx.kind {
             ProcedureKind::Query => {
                 let etag = compute_etag(data_json.as_bytes());
-                let unversioned = fctx.stream.unversioned || collected.unversioned;
                 let max_age = fctx
                     .stream
                     .max_age
@@ -311,7 +310,7 @@ impl Frame {
                     .min();
                 let fresh = QueryFreshness {
                     scope,
-                    rev: (!unversioned).then_some(fctx.stream.rev).flatten(),
+                    rev: (!collected.unversioned).then_some(collected.rev).flatten(),
                     tags: collected.reads,
                     etag: etag.clone(),
                     max_age_ms: max_age.map(|d| d.as_millis().min(u64::MAX as u128) as u64),
@@ -741,9 +740,9 @@ impl Call {
         let Some(stream) = self.stream.as_mut() else {
             return Poll::Ready(None);
         };
-        // Drivers that need a separate start acknowledgement can take this
-        // failure before constructing a Call. It precedes stream semantics.
-        if let Some(err) = stream.take_immediate_error() {
+        // A deferred decoder can reject during subscription setup. Only errors
+        // from the item stream itself are subject to SSE-06.
+        if let Err(err) = ready!(stream.poll_setup(cx)) {
             let frame = Frame::error(err, self.encoder.limit);
             self.close();
             return Poll::Ready(Some(frame));

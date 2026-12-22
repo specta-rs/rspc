@@ -86,9 +86,17 @@ Router methods accept async functions and layer factories. A configured
 route or procedure builder takes a layer value, such as `a()` or
 `Layer::map(signed_in_with_header)`.
 
-All declared headers are parsed before execution. Input
-decoding completes before any async layer runs. Setup hooks run once during
-[`crate::RouterPlan::bind`] or [`crate::Router::build`] with the final nested procedure name.
+All declared headers are parsed before execution. Put authentication in
+`Layer::map`, `Layer::around`, or an async function passed to `.then`. Rejection
+before `next.exec` skips typed input decoding entirely. An admitted request
+with invalid input reaches surrounding layers as [`DownstreamErrorKind::BadInput`]
+with status 400. Forward it with `?` to preserve the diagnostic.
+
+Context layers must run before `validate`, `transform`, and `try_transform`.
+The router rejects the opposite order at build time because a typed layer
+needs decoded input and can return a result without continuing. Setup hooks
+run once during [`crate::RouterPlan::bind`] or [`crate::Router::build`] with
+the final nested procedure name.
 
 - `Layer::map` supplies the next context or returns a typed error.
 - `Layer::around` observes metadata and awaits `next.exec(ctx)` once.
@@ -97,6 +105,32 @@ decoding completes before any async layer runs. Setup hooks run once during
   `E: rspc::Error`. A rejection is a typed middleware error.
 - `Layer::transform` can change context, input and output types. Use
   `Layer::try_transform` when the layer has its own error type.
+
+### Binding the freshness scope
+
+Set [`crate::Router::freshness`] on the root router. With a change log, every
+query and mutation needs at least one scope layer. With stateless freshness
+that layer is optional. Subscriptions need no scope. The router rejects scope
+layers without a root freshness configuration.
+
+When multiple `freshness_scope` bindings apply to a procedure (for example a
+root `.freshness_scope(|_| None)` fallback refined by `authed()` and then
+`organization()`), the **innermost** binding wins and outer scope extractors
+never run. Returning `None` explicitly leaves the call unscoped and suppresses
+any inherited outer scope.
+
+Use `router.freshness_scope(user_scope)` when the initial context already
+contains the verified identity. If authentication supplies it, use
+`router.then(login).freshness_scope(user_scope)` or place
+`Layer::freshness_scope(user_scope)` after authentication in a procedure
+builder. The extractor sees the context at that point in the chain. Versioned
+queries read the change-log head after decoding and before the first typed
+layer or handler. If a context middleware layer reads mutable application data
+before the watermark is captured (or a typed transform serves a stale cache
+hit), mark the query with `deps.unversioned()` unless your application
+establishes snapshot consistency separately.
+
+### Observing results
 
 For unary calls, awaiting the continuation observes the resolver result
 before serialization. For subscriptions it observes stream setup. The

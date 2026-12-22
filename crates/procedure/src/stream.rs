@@ -63,9 +63,6 @@ fn serialize_tracked_item<T: Serialize + Send + Sync>(
 pub struct StreamFreshness {
     pub deps: crate::freshness::Deps,
     pub runtime: Option<crate::freshness::FreshnessRuntime>,
-    pub scope: Option<String>,
-    pub rev: Option<String>,
-    pub unversioned: bool,
     pub max_age: Option<std::time::Duration>,
 }
 
@@ -74,16 +71,6 @@ impl ProcedureStream {
     pub fn with_freshness(mut self, freshness: Option<StreamFreshness>) -> Self {
         self.freshness = freshness;
         self
-    }
-
-    /// Set the resolved freshness scope and pre-read causal revision watermark on this stream.
-    pub fn set_freshness_context(&mut self, scope: Option<String>, rev: Option<String>) {
-        if let Some(freshness) = &mut self.freshness {
-            if scope.is_some() {
-                freshness.scope = scope;
-            }
-            freshness.rev = rev;
-        }
     }
 
     /// Take the request-scoped freshness context before polling so the protocol encoder can
@@ -242,14 +229,17 @@ impl ProcedureStream {
     /// Optional: [Self::next] also drives setup, yielding rejection as the first
     /// error or polling the first item in the same poll on success.
     pub async fn setup(&mut self) -> Result<(), ProcedureError> {
-        poll_fn(|cx| self.poll_setup(cx)).await;
-        match self.take_immediate_error() {
-            Some(err) => Err(err),
-            None => Ok(()),
-        }
+        poll_fn(|cx| self.poll_setup(cx)).await
     }
 
-    fn poll_setup(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+    /// Drive [Self::setup] without polling the first item. Setup failures are
+    /// consumed here, before a transport enters streaming semantics.
+    pub fn poll_setup(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), ProcedureError>> {
+        ready!(self.poll_setup_inner(cx));
+        Poll::Ready(self.take_immediate_error().map_or(Ok(()), Err))
+    }
+
+    fn poll_setup_inner(&mut self, cx: &mut Context<'_>) -> Poll<()> {
         while let Inner::Setup(future) = &mut self.inner {
             let result = catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx)));
             let next = match result {
@@ -296,7 +286,7 @@ impl ProcedureStream {
     }
 
     fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<Option<()>> {
-        ready!(self.poll_setup(cx));
+        ready!(self.poll_setup_inner(cx));
         match &mut self.inner {
             Inner::Setup(_) => unreachable!(),
             Inner::Dyn(v) => v.as_mut().poll_next_value(cx),

@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use rspc::{
-    ContextHeader, Cursor, CursorInitial, Deps, Freshness, Procedures, ResolvedCursor, Router,
-    RouterBuildError, Tag, Types, Typescript, cursor, query,
+    ContextHeader, Cursor, CursorInitial, Deps, Freshness, FreshnessScope, Procedures,
+    ResolvedCursor, Router, RouterBuildError, Tag, Types, Typescript, cursor, query,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -171,6 +171,7 @@ fn contract_hash_is_structural_name_free_doc_free_and_order_insensitive() {
     let (_, types_b) = Router::<()>::new()
         .single_flight(true)
         .freshness(Freshness::in_memory())
+        .freshness_scope(|_| Some(FreshnessScope::shared()))
         .procedure(
             "b",
             query(|_: (), _: ()| async {

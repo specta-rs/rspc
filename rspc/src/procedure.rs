@@ -19,13 +19,11 @@ use futures_util::{FutureExt, TryFutureExt, TryStreamExt};
 
 use specta::{Type, datatype::DataType};
 
-use rspc_procedure::{
-    ConcurrencyLimit, ConcurrencyLimiter, ContextHeaderSpec, ProcedurePolicy, StreamFreshness,
-};
+use rspc_procedure::{ConcurrencyLimit, ConcurrencyLimiter, ContextHeaderSpec, ProcedurePolicy};
 
 use crate::{
     Extension, Failure, ProcedureKind, State,
-    middleware::{CallHandler, DownstreamError, LayerOutput},
+    middleware::{Chain, DownstreamError, LayerOutput},
 };
 
 // Builder resolvers and registered async functions share the same response path.
@@ -37,14 +35,14 @@ pub(crate) fn call_handler<
     F: Future<Output = Result<O, E>> + Send + 'static,
 >(
     handler: impl Fn(C, I, ProcedureMeta) -> F + Send + Sync + 'static,
-) -> CallHandler<C, I, O> {
-    Arc::new(move |ctx, input, meta, _| {
+) -> Chain<C, I, O> {
+    Chain::Typed(Arc::new(move |ctx, input, meta| {
         Box::pin(handler(ctx, input, meta).map(|result| {
             result
                 .map(LayerOutput::new)
                 .map_err(DownstreamError::domain)
         }))
-    })
+    }))
 }
 
 pub(crate) type SetupHook = Box<dyn FnOnce(&mut State, ProcedureMeta)>;
@@ -101,12 +99,11 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                 kind,
                 resumable: kind == ProcedureKind::Subscription && TOutput::TRACKED,
                 factory: None,
-                setup: layers.setup,
+                layers,
+                invalid_layer_order: matches!(handler, Chain::InvalidOrder),
                 location,
                 policy: ProcedurePolicy::default(),
                 freshness: ErasedFreshness::default(),
-                context_headers: layers.headers,
-                middleware_errors: layers.errors,
                 signature: |types| {
                     (
                         TInput::data_type(types),
@@ -115,64 +112,17 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                     )
                 },
                 bind: Box::new(move |meta, bound_freshness| {
-                    Arc::new(move |ctx, input, mut parsed_context_headers, scope| {
-                        let input = match TInput::from_input(input) {
-                            Ok(input) => input,
-                            Err(err) => return err.into(),
-                        };
+                    Box::new(move |ctx, input, mut parsed| {
                         let mut call_meta = meta.clone();
-                        call_meta.last_event_id = parsed_context_headers.last_event_id.take();
-                        let stream_freshness = bound_freshness.as_ref().and_then(|bf| {
-                            if kind == ProcedureKind::Subscription {
-                                return None;
-                            }
-                            let max_tags = bf
-                                .runtime
-                                .as_ref()
-                                .map_or(rspc_procedure::freshness::DEFAULT_MAX_TAGS, |r| {
-                                    r.max_tags
-                                });
-                            let changelog = bf.runtime.as_ref().and_then(|r| r.changelog.clone());
-                            let deps = rspc_procedure::freshness::Deps::with_context(
-                                scope.clone(),
-                                max_tags,
-                                changelog,
-                            );
-                            if kind == ProcedureKind::Query {
-                                for tag in &bf.static_reads {
-                                    rspc_procedure::freshness::__private::push_static_read(
-                                        &deps,
-                                        tag.clone(),
-                                    );
-                                }
-                            } else if kind == ProcedureKind::Mutation {
-                                for tag in &bf.static_writes {
-                                    rspc_procedure::freshness::__private::push_static_write(
-                                        &deps,
-                                        tag.clone(),
-                                    );
-                                }
-                                for tag in &bf.static_evicts {
-                                    rspc_procedure::freshness::__private::push_static_evict(
-                                        &deps,
-                                        tag.clone(),
-                                    );
-                                }
-                            }
-                            call_meta.deps = Some(deps.clone());
-                            Some(StreamFreshness {
-                                deps,
-                                runtime: bf.runtime.clone(),
-                                scope,
-                                rev: None,
-                                unversioned: bf.unversioned,
-                                max_age: bf.max_age,
-                            })
-                        });
-                        let setup = ctx
-                            .call(&handler, input, call_meta, parsed_context_headers)
-                            .map_ok(|output| output.into_stream::<TError>())
-                            .map_err(|err| err.inner);
+                        call_meta.last_event_id = parsed.last_event_id.take();
+                        let stream_freshness =
+                            bound_freshness.as_ref().map(|bf| bf.start(&mut call_meta));
+                        let setup = match handler.call(ctx, input, call_meta, parsed) {
+                            Ok(setup) => setup,
+                            Err(err) => return err.into(),
+                        }
+                        .map_ok(|output| output.into_stream::<TError>())
+                        .map_err(|err| err.inner);
                         if kind == ProcedureKind::Subscription {
                             rspc_procedure::ProcedureStream::from_setup(
                                 setup.map_ok(TOutput::into_procedure_stream),
@@ -215,7 +165,7 @@ pub(crate) fn mutation_limit(limit: Option<usize>) -> ConcurrencyLimit {
 
 impl<TCtx: 'static, TInput, TOutput, E, K> Procedure<TCtx, TInput, TOutput, E, K> {
     pub fn with(mut self, extension: Extension<TCtx, TInput, TOutput>) -> Self {
-        self.erased.setup.extend(extension.setup);
+        self.erased.layers.setup.extend(extension.setup);
         self
     }
 

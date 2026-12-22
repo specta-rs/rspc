@@ -20,7 +20,7 @@ use std::{
     },
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -54,12 +54,96 @@ pub const MAX_REVISION_SEQ: u64 = 9_007_199_254_740_991;
 /// Hard bound on pending per-scope live delivery events queued while a drain loop is active.
 const MAX_PENDING_DELIVERY_EVENTS: usize = 4_096;
 
+/// Error returned when constructing a [`FreshnessScope`] from an empty or whitespace-only string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct InvalidFreshnessScope;
+
+impl fmt::Display for InvalidFreshnessScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("freshness scope must not be empty or whitespace-only")
+    }
+}
+
+impl std::error::Error for InvalidFreshnessScope {}
+
+/// Validated, non-empty freshness partition scope (for example `"org:acme"`, `"user:42"`,
+/// or [`FreshnessScope::shared()`]).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct FreshnessScope(String);
+
+impl FreshnessScope {
+    /// Validate a freshness scope partition name.
+    ///
+    /// Rejects empty and whitespace-only strings, which would collide with unscoped client keys.
+    pub fn new(value: impl Into<String>) -> Result<Self, InvalidFreshnessScope> {
+        let value = value.into();
+        if value.trim().is_empty() {
+            return Err(InvalidFreshnessScope);
+        }
+        Ok(Self(value))
+    }
+
+    /// Explicit shared partition (`"default"`) for single-tenant routers.
+    pub fn shared() -> Self {
+        Self("default".to_owned())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl AsRef<str> for FreshnessScope {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for FreshnessScope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
 #[doc(hidden)]
 pub mod __private {
     /// Sealed marker trait implemented only by `#[derive(Tag)]` on enums.
     pub trait SealedTag {}
 
     impl<T: SealedTag + ?Sized> SealedTag for &T {}
+
+    /// Bind the call's single effective freshness scope (precedence is resolved at build time).
+    pub fn bind_scope(deps: &super::Deps, scope: super::FreshnessScope) {
+        if let Some(ctx) = &deps.ctx {
+            debug_assert!(
+                ctx.scope.set(scope.into_string()).is_ok(),
+                "freshness scope already bound"
+            );
+        }
+    }
+
+    /// Capture the watermark on the same collector the encoder will finalize.
+    pub fn capture_head(
+        deps: &super::Deps,
+    ) -> Option<impl Future<Output = Result<(), super::ChangeLogError>> + Send + use<>> {
+        use super::ChangeLog;
+        let ctx = deps.ctx.as_ref()?;
+        let log = ctx.changelog.as_ref()?;
+        let scope = ctx.scope.get()?;
+        if deps.lock().unversioned {
+            return None;
+        }
+        let (log, scope, deps) = (log.clone(), scope.clone(), deps.clone());
+        Some(async move {
+            let rev = log.head(&scope).await?;
+            deps.lock().rev = Some(rev);
+            Ok(())
+        })
+    }
 
     /// Internal router binding hook for pre-validated enum static read tags.
     pub fn push_static_read(deps: &super::Deps, canonical: String) {
@@ -597,12 +681,6 @@ pub trait ChangeLog: Send + Sync + 'static {
     /// the SQL transaction plus periodic reconciliation). Backends that override this should wake
     /// their ordered replay worker rather than fanning out raw events directly out of commit order.
     fn on_committed(&self, _event: &ChangeEvent) {}
-
-    /// Optional synchronous fast-path for reading the current head revision of `scope` on
-    /// transports whose setup is synchronous (e.g. Tauri IPC).
-    fn head_sync_hint(&self, _scope: &str) -> Option<String> {
-        None
-    }
 }
 
 impl<T: ChangeLog> ChangeLog for Arc<T> {
@@ -634,10 +712,6 @@ impl<T: ChangeLog> ChangeLog for Arc<T> {
     fn on_committed(&self, event: &ChangeEvent) {
         (**self).on_committed(event);
     }
-
-    fn head_sync_hint(&self, scope: &str) -> Option<String> {
-        (**self).head_sync_hint(scope)
-    }
 }
 
 trait DynChangeLog: Send + Sync {
@@ -661,8 +735,6 @@ trait DynChangeLog: Send + Sync {
     fn dyn_transactional(&self) -> bool;
 
     fn dyn_on_committed(&self, event: &ChangeEvent);
-
-    fn dyn_head_sync_hint(&self, scope: &str) -> Option<String>;
 }
 
 impl<T: ChangeLog> DynChangeLog for T {
@@ -697,10 +769,6 @@ impl<T: ChangeLog> DynChangeLog for T {
 
     fn dyn_on_committed(&self, event: &ChangeEvent) {
         self.on_committed(event);
-    }
-
-    fn dyn_head_sync_hint(&self, scope: &str) -> Option<String> {
-        self.head_sync_hint(scope)
     }
 }
 
@@ -753,10 +821,6 @@ impl ChangeLog for SharedChangeLog {
 
     fn on_committed(&self, event: &ChangeEvent) {
         self.0.dyn_on_committed(event);
-    }
-
-    fn head_sync_hint(&self, scope: &str) -> Option<String> {
-        self.0.dyn_head_sync_hint(scope)
     }
 }
 
@@ -1184,10 +1248,6 @@ impl ChangeLog for InMemoryChangeLog {
                 .retain_subscribers(&scope_owned, |e| e.id != id);
         })
     }
-
-    fn head_sync_hint(&self, scope: &str) -> Option<String> {
-        Some(self.head_sync(scope))
-    }
 }
 
 /// Wire-ready, already-collapsed mutation change set produced by [`Deps::pending_change`].
@@ -1231,15 +1291,16 @@ impl PreparedChange {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 struct DepsContext {
-    scope: Option<String>,
+    scope: OnceLock<String>,
     max_tags: usize,
     changelog: Option<SharedChangeLog>,
 }
 
 #[derive(Debug, Default)]
 struct DepsInner {
+    rev: Option<String>,
     reads: Vec<String>,
     writes: Vec<String>,
     evicts: Vec<String>,
@@ -1253,6 +1314,8 @@ struct DepsInner {
 /// Snapshot drained from a request-scoped [`Deps`] collector once a procedure finishes.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CollectedDeps {
+    /// Query watermark captured before the first typed layer or resolver.
+    pub rev: Option<String>,
     pub reads: Vec<String>,
     pub writes: Vec<String>,
     pub evicts: Vec<String>,
@@ -1276,16 +1339,11 @@ impl Deps {
         Self::default()
     }
 
-    /// Construct a request-scoped [`Deps`] pre-bound with its extracted freshness scope, tag cap,
-    /// and optional [`SharedChangeLog`] before the handler closure runs.
-    pub fn with_context(
-        scope: Option<String>,
-        max_tags: usize,
-        changelog: Option<SharedChangeLog>,
-    ) -> Self {
+    /// Construct a request-scoped collector. Context middleware binds the partition.
+    pub fn with_context(max_tags: usize, changelog: Option<SharedChangeLog>) -> Self {
         Self {
             ctx: Some(Arc::new(DepsContext {
-                scope,
+                scope: OnceLock::new(),
                 max_tags: max_tags.max(1),
                 changelog,
             })),
@@ -1299,7 +1357,7 @@ impl Deps {
 
     /// The freshness partition scope extracted for this call (e.g. `Some("org:acme")`), if any.
     pub fn scope(&self) -> Option<&str> {
-        self.ctx.as_deref().and_then(|c| c.scope.as_deref())
+        self.ctx.as_ref()?.scope.get().map(String::as_str)
     }
 
     /// Record a read dependency tag (queries).
@@ -1360,7 +1418,7 @@ impl Deps {
     /// PostgreSQL `40001`).
     pub fn pending_change(&self) -> Option<PreparedChange> {
         let ctx = self.ctx.as_deref()?;
-        let scope = ctx.scope.as_deref()?;
+        let scope = self.scope()?;
         if !ctx.changelog.as_ref().is_some_and(ChangeLog::transactional) {
             return None;
         }
@@ -1393,11 +1451,10 @@ impl Deps {
     ///   advisory [`ChangeLog::on_committed`] wakeup.
     /// - Any *additional* tags recorded after `pending_change()` remain in `Deps` and will still
     ///   be published post-handler so nothing is silently lost.
-    /// - If `event` has a mismatched scope or invalid/inconsistent revision, degrades safely to a
-    ///   conservative scope wildcard invalidation (`tags: ["*"]`, no bogus `rev`) so clients
-    ///   reconcile cleanly instead of failing a committed write.
+    /// - If the call is unscoped, the scope mismatches, or the revision is invalid, sends
+    ///   a wildcard invalidation without a revision. The event cannot set the call's scope.
     pub fn mark_committed(&self, event: ChangeEvent) {
-        let expected_scope = self.ctx.as_deref().and_then(|c| c.scope.as_deref());
+        let expected_scope = self.scope();
         let max_tags = self.ctx.as_deref().map_or(DEFAULT_MAX_TAGS, |c| c.max_tags);
         let normalized = normalize_committed_event(event, expected_scope, max_tags);
 
@@ -1410,18 +1467,12 @@ impl Deps {
             inner.prepared_writes_len = 0;
             inner.prepared_evicts_len = 0;
 
-            match &mut inner.committed_change {
-                Some(prev) => {
-                    // Multiple commits in one handler: combine tags/evicts and keep the newer rev
-                    // if contiguous/monotonic in the same epoch, else degrade to wildcard without rev.
-                    *prev = merge_committed_events(prev.clone(), normalized.clone(), max_tags);
-                    prev.clone()
-                }
-                None => {
-                    inner.committed_change = Some(normalized.clone());
-                    normalized
-                }
-            }
+            let change = match inner.committed_change.take() {
+                Some(prev) => merge_committed_events(prev, normalized, max_tags),
+                None => normalized,
+            };
+            inner.committed_change = Some(change.clone());
+            change
         };
 
         if let Some(changelog) = self.ctx.as_deref().and_then(|c| c.changelog.as_ref()) {
@@ -1448,6 +1499,7 @@ impl Deps {
         inner.prepared_writes_len = 0;
         inner.prepared_evicts_len = 0;
         CollectedDeps {
+            rev: inner.rev.take(),
             reads,
             writes,
             evicts,
@@ -1463,11 +1515,9 @@ fn normalize_committed_event(
     expected_scope: Option<&str>,
     max_tags: usize,
 ) -> ChangeEvent {
-    let scope_ok = match (expected_scope, event.scope.as_deref()) {
-        (Some(exp), Some(act)) => exp == act,
-        (Some(_), None) => true,
-        (None, _) => true,
-    };
+    // A committed event cannot grant a partition to an unscoped call.
+    let scope_ok = expected_scope.is_some()
+        && (event.scope.is_none() || event.scope.as_deref() == expected_scope);
     let rev_ok = match (event.from.as_deref(), event.rev.as_deref()) {
         (None, None) => true,
         (Some(from_raw), Some(rev_raw)) => {
@@ -1480,7 +1530,7 @@ fn normalize_committed_event(
         (Some(_), None) => false,
     };
 
-    let scope = expected_scope.map(str::to_owned).or(event.scope);
+    let scope = expected_scope.map(str::to_owned);
     let (tags, evict) = collapse_change_to_budget(
         event.tags,
         event.evict,
@@ -1566,9 +1616,6 @@ fn merge_committed_events(first: ChangeEvent, second: ChangeEvent, max_tags: usi
 /// - `Ok(None)` signals normal end of pagination.
 /// - `Err(reason)` aborts the entire inline infinite slot rather than truncating partial pages.
 pub type CursorStepper = Arc<dyn Fn(&str, &str) -> Result<Option<String>, String> + Send + Sync>;
-
-/// Scope extraction function attached to a router/procedure runtime.
-pub type ScopeExtractor<TCtx> = Arc<dyn Fn(&TCtx) -> Option<String> + Send + Sync>;
 
 /// Runtime freshness configuration attached to a [`crate::Procedure`] / [`crate::Procedures`].
 #[derive(Clone)]

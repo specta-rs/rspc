@@ -3,7 +3,7 @@
 use crate::{
     Call, Deps, ErasedProcedure, Failure, LastEventId, Procedure, ProcedureExt, ProcedureKind,
     ProcedureMeta, ProcedureRef, ResolverInput, ResolverOutput, Router, Single, State, Unary,
-    middleware::{CallHandler, IntoMiddleware, LayerMeta},
+    middleware::{Chain, IntoMiddleware, LayerMeta},
     procedure::ErasedFreshness,
     reference::{MutationKind, QueryKind, SubscriptionKind},
 };
@@ -158,7 +158,7 @@ type Item<K, H, M> = <Output<K, H, M> as ResolverOutput<ErrOf<K, H, M>>>::T;
 type RouteRef<K, H, M> =
     ProcedureRef<K, <H as Handler<K, M>>::Input, Item<K, H, M>, PublicError<K, H, M>>;
 type RouteCall<K, H, M> = Call<K, <H as Handler<K, M>>::Input, Item<K, H, M>, PublicError<K, H, M>>;
-type Next<K, H, M, C> = CallHandler<C, <H as Handler<K, M>>::Input, Output<K, H, M>>;
+type Next<K, H, M, C> = Chain<C, <H as Handler<K, M>>::Input, Output<K, H, M>>;
 type Wrap<K, H, M, C> = Box<
     dyn FnOnce(&mut LayerMeta, Next<K, H, M, <H as Handler<K, M>>::Context>) -> Next<K, H, M, C>,
 >;

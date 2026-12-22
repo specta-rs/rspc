@@ -14,7 +14,7 @@ use axum::{
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use rspc::{
-    Deps, Freshness, Router, Tag,
+    Deps, Freshness, FreshnessScope, Router, Tag,
     freshness::{ChangeEvent, ChangeLog, ChangeLogError, InMemoryChangeLog, ReplayResult},
     mutation, query,
 };
@@ -79,19 +79,43 @@ async fn get_todo(ctx: AppCtx, id: u32, deps: Deps) -> Result<Todo, String> {
         .ok_or_else(|| "not found".into())
 }
 
-async fn list_page(ctx: AppCtx, input: PageInput) -> Result<TodoPage, String> {
-    let all = ctx.todos.read().unwrap();
+fn page(all: &[Todo], input: PageInput) -> TodoPage {
     let start = input.cursor.unwrap_or(0);
     let end = (start + input.limit).min(all.len());
-    let items = if start < all.len() {
-        all[start..end].to_vec()
-    } else {
-        Vec::new()
-    };
-    Ok(TodoPage {
-        items,
+    TodoPage {
+        items: all.get(start..end).unwrap_or_default().to_vec(),
         next_cursor: (end < all.len()).then_some(end),
+    }
+}
+
+fn next_page(input: &PageInput, page: &TodoPage) -> Option<PageInput> {
+    page.next_cursor.map(|cursor| PageInput {
+        cursor: Some(cursor),
+        ..input.clone()
     })
+}
+
+fn todo_router(freshness: Freshness) -> Router<AppCtx> {
+    Router::new()
+        .freshness(freshness)
+        .freshness_scope(|ctx: &AppCtx| FreshnessScope::new(format!("tenant:{}", ctx.tenant)).ok())
+}
+
+fn paginated_todos(freshness: Freshness) -> Router<AppCtx> {
+    todo_router(freshness)
+        .single_flight(true)
+        .procedure(
+            "todos.count",
+            query(count_todos).reads([AppTag::Todos(TodoTag::All)]),
+        )
+        .procedure(
+            "todos.list",
+            query(|ctx: AppCtx, input: PageInput| async move {
+                Ok::<_, String>(page(&ctx.todos.read().unwrap(), input))
+            })
+            .reads([AppTag::Todos(TodoTag::All)])
+            .next_page(next_page),
+        )
 }
 
 async fn count_todos(ctx: AppCtx) -> Result<usize, String> {
@@ -168,28 +192,8 @@ where
 async fn conditional_x_rspc_etag_and_infinite_cursor_chained_sfm() {
     let todos = sample_todos(6);
     let log = Arc::new(InMemoryChangeLog::new());
-    let (procedures, _) = Router::<AppCtx>::new()
-        .freshness(
-            Freshness::with_changelog(Arc::clone(&log))
-                .scope(|ctx: &AppCtx| Some(format!("tenant:{}", ctx.tenant))),
-        )
-        .single_flight(true)
+    let (procedures, _) = paginated_todos(Freshness::with_changelog(Arc::clone(&log)))
         .query("todos.get", get_todo)
-        .procedure(
-            "todos.list",
-            query(list_page)
-                .reads([AppTag::Todos(TodoTag::All)])
-                .next_page(|input: &PageInput, p: &TodoPage| {
-                    p.next_cursor.map(|c| PageInput {
-                        cursor: Some(c),
-                        ..input.clone()
-                    })
-                }),
-        )
-        .procedure(
-            "todos.count",
-            query(count_todos).reads([AppTag::Todos(TodoTag::All)]),
-        )
         .mutation("todos.complete", complete_todo)
         .build()
         .unwrap();
@@ -292,11 +296,7 @@ async fn conditional_x_rspc_etag_and_infinite_cursor_chained_sfm() {
 async fn app_mounted_change_feed_replay_resync_and_shutdown() {
     let todos = sample_todos(1);
     let log = Arc::new(InMemoryChangeLog::new().max_events_per_scope(2));
-    let (procedures, _) = Router::<AppCtx>::new()
-        .freshness(
-            Freshness::with_changelog(Arc::clone(&log))
-                .scope(|ctx: &AppCtx| Some(format!("tenant:{}", ctx.tenant))),
-        )
+    let (procedures, _) = todo_router(Freshness::with_changelog(Arc::clone(&log)))
         .query("todos.get", get_todo)
         .mutation("todos.complete", complete_todo)
         .build()
@@ -315,7 +315,7 @@ async fn app_mounted_change_feed_replay_resync_and_shutdown() {
 
     // Application owns the `/rpc/_changes` route and its own auth / scope extraction.
     let feed = ChangeFeed::new(Arc::clone(&log)).with_shutdown(shutdown.clone());
-    let app = AxumRouter::new().merge(rpc).route(
+    let app = rpc.route(
         "/rpc/_changes",
         get(move |headers: HeaderMap, cursor: ChangeCursor| {
             let feed = feed.clone();
@@ -327,7 +327,11 @@ async fn app_mounted_change_feed_replay_resync_and_shutdown() {
                 else {
                     return axum::response::IntoResponse::into_response(StatusCode::FORBIDDEN);
                 };
-                feed.stream(format!("tenant:{tenant}"), cursor).await
+                feed.stream(
+                    FreshnessScope::new(format!("tenant:{tenant}")).unwrap(),
+                    cursor,
+                )
+                .await
             }
         }),
     );
@@ -416,26 +420,7 @@ async fn x_rspc_etag_eviction_dominates_hints_and_infinite_page_and_read_budgets
         Ok(())
     }
 
-    let (procedures, _) = Router::<AppCtx>::new()
-        .freshness(
-            Freshness::in_memory().scope(|ctx: &AppCtx| Some(format!("tenant:{}", ctx.tenant))),
-        )
-        .single_flight(true)
-        .procedure(
-            "todos.count",
-            query(count_todos).reads([AppTag::Todos(TodoTag::All)]),
-        )
-        .procedure(
-            "todos.list",
-            query(list_page)
-                .reads([AppTag::Todos(TodoTag::All)])
-                .next_page(|input: &PageInput, p: &TodoPage| {
-                    p.next_cursor.map(|c| PageInput {
-                        cursor: Some(c),
-                        ..input.clone()
-                    })
-                }),
-        )
+    let (procedures, _) = paginated_todos(Freshness::in_memory())
         .procedure(
             "todos.complete",
             mutation(complete_todo).writes([AppTag::Todos(TodoTag::All)]),
@@ -533,7 +518,10 @@ async fn sse_overflow_resync_and_faulty_changelog_handling() {
         "/rpc/_changes",
         get(move |cursor: ChangeCursor| {
             let feed = feed.clone();
-            async move { feed.stream("tenant:acme", cursor).await }
+            async move {
+                feed.stream(FreshnessScope::new("tenant:acme").unwrap(), cursor)
+                    .await
+            }
         }),
     );
 
@@ -587,7 +575,7 @@ async fn sse_overflow_resync_and_faulty_changelog_handling() {
         "/rpc/_changes",
         get(move |cursor: ChangeCursor| {
             let feed = faulty_feed.clone();
-            async move { feed.stream("default", cursor).await }
+            async move { feed.stream(FreshnessScope::shared(), cursor).await }
         }),
     );
     let mut fstream = send(&faulty_app, "GET", "/rpc/_changes", &[], None)
@@ -644,6 +632,7 @@ async fn sse_overflow_resync_and_faulty_changelog_handling() {
     }
     let (slow_procs, _) = Router::<()>::new()
         .freshness(Freshness::with_changelog(Arc::new(SlowHeadLog)))
+        .freshness_scope(|_| Some(FreshnessScope::shared()))
         .query("ping", ping)
         .build()
         .unwrap();
@@ -654,7 +643,8 @@ async fn sse_overflow_resync_and_faulty_changelog_handling() {
     assert_eq!(timeout_resp.status(), StatusCode::GATEWAY_TIMEOUT);
 
     let (panic_procs, _) = Router::<()>::new()
-        .freshness(Freshness::in_memory().scope(|_: &()| panic!("scope boom")))
+        .freshness(Freshness::in_memory())
+        .freshness_scope(|_: &()| panic!("scope boom"))
         .query("ping", ping)
         .build()
         .unwrap();
@@ -730,11 +720,7 @@ async fn rfc9110_and_protocol_conformance_matrix() {
     // 2. Scoped freshness query + RFC 9110 header checks + /_changes private headers + Last-Event-ID precedence.
     let todos = sample_todos(2);
     let log = Arc::new(InMemoryChangeLog::new());
-    let (procedures, _) = Router::<AppCtx>::new()
-        .freshness(
-            Freshness::with_changelog(Arc::clone(&log))
-                .scope(|ctx: &AppCtx| Some(format!("tenant:{}", ctx.tenant))),
-        )
+    let (procedures, _) = todo_router(Freshness::with_changelog(Arc::clone(&log)))
         .procedure(
             "todos.count",
             query(count_todos).reads([AppTag::Todos(TodoTag::All)]),
@@ -748,11 +734,14 @@ async fn rfc9110_and_protocol_conformance_matrix() {
     })
     .mount("/rpc");
     let feed = ChangeFeed::new(Arc::clone(&log));
-    let app = AxumRouter::new().merge(rpc).route(
+    let app = rpc.route(
         "/rpc/_changes",
         get(move |cursor: ChangeCursor| {
             let feed = feed.clone();
-            async move { feed.stream("tenant:acme", cursor).await }
+            async move {
+                feed.stream(FreshnessScope::new("tenant:acme").unwrap(), cursor)
+                    .await
+            }
         }),
     );
 
@@ -833,7 +822,7 @@ async fn rfc9110_and_protocol_conformance_matrix() {
 }
 
 #[tokio::test]
-async fn scoped_change_feed_for_procedures_post_commit_error_and_sfm_watermark_guard() {
+async fn change_feed_for_procedures_post_commit_error_and_sfm_watermark_guard() {
     use rspc_procedure::freshness::{ChangeListener, SubscriptionGuard};
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -909,7 +898,7 @@ async fn scoped_change_feed_for_procedures_post_commit_error_and_sfm_watermark_g
 
     #[derive(Clone)]
     struct WmCtx {
-        tenant: Option<String>,
+        scope: Option<FreshnessScope>,
         log: Arc<WatermarkTestLog>,
         todos: Arc<RwLock<Vec<Todo>>>,
         sfm_hits: Arc<AtomicU32>,
@@ -919,11 +908,17 @@ async fn scoped_change_feed_for_procedures_post_commit_error_and_sfm_watermark_g
     let todos = sample_todos(4);
     let sfm_hits = Arc::new(AtomicU32::new(0));
 
+    fn tenant_scope(headers: &HeaderMap) -> Option<FreshnessScope> {
+        FreshnessScope::new(format!(
+            "tenant:{}",
+            headers.get("x-tenant")?.to_str().ok()?
+        ))
+        .ok()
+    }
+
     let (procedures, _) = Router::<WmCtx>::new()
-        .freshness(
-            Freshness::with_changelog(Arc::clone(&log))
-                .scope(|ctx: &WmCtx| ctx.tenant.as_ref().map(|t| format!("tenant:{t}"))),
-        )
+        .freshness(Freshness::with_changelog(Arc::clone(&log)))
+        .freshness_scope(|ctx| ctx.scope.clone())
         .single_flight(true)
         .procedure(
             "todos.count",
@@ -942,25 +937,10 @@ async fn scoped_change_feed_for_procedures_post_commit_error_and_sfm_watermark_g
         .procedure(
             "todos.list",
             query(|ctx: WmCtx, input: PageInput| async move {
-                let all = ctx.todos.read().unwrap();
-                let start = input.cursor.unwrap_or(0);
-                let end = (start + input.limit).min(all.len());
-                Ok::<_, String>(TodoPage {
-                    items: if start < all.len() {
-                        all[start..end].to_vec()
-                    } else {
-                        Vec::new()
-                    },
-                    next_cursor: (end < all.len()).then_some(end),
-                })
+                Ok::<_, String>(page(&ctx.todos.read().unwrap(), input))
             })
             .reads([AppTag::Todos(TodoTag::All)])
-            .next_page(|input: &PageInput, p: &TodoPage| {
-                p.next_cursor.map(|c| PageInput {
-                    cursor: Some(c),
-                    ..input.clone()
-                })
-            }),
+            .next_page(next_page),
         )
         .mutation("todos.touch", |_: WmCtx, id: u32, deps: Deps| async move {
             deps.write(AppTag::Todos(TodoTag::Id(id)));
@@ -979,40 +959,31 @@ async fn scoped_change_feed_for_procedures_post_commit_error_and_sfm_watermark_g
         .build()
         .unwrap();
 
-    let scoped_feed =
-        ChangeFeed::for_procedures(&procedures).expect("stateful changelog configured");
+    let feed = ChangeFeed::for_procedures(&procedures).expect("stateful changelog configured");
 
-    let mk_ctx = {
-        let log = Arc::clone(&log);
-        let todos = Arc::clone(&todos);
-        let sfm_hits = Arc::clone(&sfm_hits);
-        move |headers: &HeaderMap| WmCtx {
-            tenant: headers
-                .get("x-tenant")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned),
-            log: Arc::clone(&log),
-            todos: Arc::clone(&todos),
-            sfm_hits: Arc::clone(&sfm_hits),
-        }
+    let context = WmCtx {
+        scope: None,
+        log: log.clone(),
+        todos,
+        sfm_hits: sfm_hits.clone(),
     };
-    let mk_ctx_feed = mk_ctx.clone();
-    let rpc = Endpoint::new(procedures, move |headers: HeaderMap| mk_ctx(&headers))
-        .single_flight(SingleFlight::new().max_reads(8).max_infinite_pages(4))
-        .mount("/rpc");
-    let app = AxumRouter::new().merge(rpc).route(
+    let rpc = Endpoint::new(procedures, move |headers: HeaderMap| WmCtx {
+        scope: tenant_scope(&headers),
+        ..context.clone()
+    })
+    .single_flight(SingleFlight::new().max_reads(8).max_infinite_pages(4))
+    .mount("/rpc");
+    let app = rpc.route(
         "/rpc/_changes",
-        get(move |headers: HeaderMap, cursor: ChangeCursor| {
-            let feed = scoped_feed.clone();
-            let ctx = mk_ctx_feed(&headers);
-            async move { feed.stream_for(&ctx, cursor).await }
+        get(move |headers: HeaderMap, cursor: ChangeCursor| async move {
+            let scope = tenant_scope(&headers).ok_or(StatusCode::FORBIDDEN)?;
+            Ok::<_, StatusCode>(feed.stream(scope, cursor).await)
         }),
     );
 
     let acme = [("x-tenant", "acme")];
 
-    // 1. ScopedChangeFeed::stream_for returns 403 when router scope extractor returns None,
-    // and streams ready + live changes for a scoped tenant without duplicating scope logic.
+    // 1. The application rejects missing tenants and opens the authorized feed.
     assert_eq!(
         send(&app, "GET", "/rpc/_changes", &[], None).await.status(),
         StatusCode::FORBIDDEN
@@ -1173,7 +1144,8 @@ async fn degraded_or_declined_delta_returns_uncertified_wildcard_and_skips_inlin
     });
     let reads = Arc::new(AtomicU32::new(0));
     let (procedures, _) = Router::<Ctx>::new()
-        .freshness(Freshness::with_changelog(Arc::clone(&log)).scope(|_: &Ctx| Some("s".into())))
+        .freshness(Freshness::with_changelog(Arc::clone(&log)))
+        .freshness_scope(|_: &Ctx| FreshnessScope::new("s").ok())
         .single_flight(true)
         .procedure(
             "count",

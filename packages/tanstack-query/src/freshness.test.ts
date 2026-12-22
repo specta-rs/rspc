@@ -1,4 +1,5 @@
 import {
+  type ChangeFeedEvent,
   type ContextHeaderValue,
   contextHeader,
   createClient,
@@ -9,6 +10,7 @@ import {
   type RspcError,
   RspcFrameworkError,
   RspcTransportError,
+  type Transport,
   u64,
   withContext,
 } from "@rspc/client";
@@ -1855,6 +1857,108 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
         noopFeed.unsubscribe();
         noop.qc.clear();
       }
+    }
+
+    // 6. Cross-scope stateless SFM slot rejection: a mutation in scope `user:7` must not
+    // apply an inline refresh slot carrying a different scope (`org:acme`), falling back to refetch.
+    let statGets = 0;
+    const { transport: statTransport } = mockTransport({
+      async queryFresh() {
+        statGets++;
+        return {
+          data: { id: 1, done: statGets > 1 },
+          fresh: { scope: "user:7", tags: ["Todo"], etag: `et-${statGets}` },
+        };
+      },
+      async mutation() {
+        return mutOk({ scope: "user:7", tags: ["Todo"], evict: [] }, [
+          {
+            index: 0,
+            data: { id: 1, done: true },
+            fresh: { scope: "org:acme", tags: ["Todo"], etag: "et-wrong-scope" },
+          },
+        ]);
+      },
+    });
+    const stat = setupFreshness<TestProcedures>(statTransport, {
+      client: {
+        singleFlight: { queries: [["todos", "get"]], mutations: [["todos", "complete"]] },
+        freshness: { queries: [{ path: ["todos", "get"], reads: ["Todo"] }] },
+      },
+      utils: { singleFlight: true },
+    });
+    const statOpts = stat.utils.todos.get.queryOptions({ input: 1 });
+    const stopStat = new QueryObserver(stat.qc, statOpts).subscribe(() => {});
+    try {
+      await stat.qc.fetchQuery(statOpts);
+      expect(statGets).toBe(1);
+      await new MutationObserver(stat.qc, stat.utils.todos.complete.mutationOptions()).mutate({
+        input: 1,
+      });
+      // Cross-scope inline slot rejected -> fell back to refetching `user:7` query!
+      expect(statGets).toBe(2);
+      expect(stat.qc.getQueryData(statOpts.queryKey)).toEqual({ id: 1, done: true });
+    } finally {
+      stopStat();
+      stat.qc.clear();
+    }
+
+    // 7. Dual-feed URL identity: two feed URLs with identical context IDs must remember
+    // independent scopes on reconnect without overwriting each other.
+    const reconnectAfters: Record<string, (string | undefined)[]> = {
+      "/feed/user": [],
+      "/feed/org": [],
+    };
+    const handlersByUrl: Record<
+      string,
+      {
+        onEvent?: (ev: ChangeFeedEvent) => void;
+        after?: () => string | undefined;
+      }
+    > = {};
+    const dualTransport: Transport = {
+      async query() {
+        return {};
+      },
+      async mutation() {
+        return { data: {}, refreshed: [] };
+      },
+      changeFeed(opts) {
+        const u = opts?.url ?? "/feed/user";
+        const after = typeof opts?.after === "function" ? opts.after() : opts?.after;
+        reconnectAfters[u]?.push(after);
+        handlersByUrl[u] = {
+          onEvent: opts?.onEvent,
+          after: typeof opts?.after === "function" ? opts.after : undefined,
+        };
+        return { unsubscribe() {} };
+      },
+    };
+    const dual = setupFreshness<TestProcedures>(dualTransport);
+    const userFeed = attachChangeFeed(dual.qc, dual.utils, { url: "/feed/user" });
+    const orgFeed = attachChangeFeed(dual.qc, dual.utils, { url: "/feed/org" });
+    try {
+      handlersByUrl["/feed/user"]?.onEvent?.({ type: "ready", scope: "user:7", rev: "eu:1" });
+      handlersByUrl["/feed/org"]?.onEvent?.({ type: "ready", scope: "org:acme", rev: "eo:5" });
+      handlersByUrl["/feed/user"]?.onEvent?.({
+        type: "change",
+        event: { scope: "user:7", from: "eu:1", rev: "eu:2", tags: ["Todo"], evict: [] },
+      });
+      handlersByUrl["/feed/org"]?.onEvent?.({
+        type: "change",
+        event: { scope: "org:acme", from: "eo:5", rev: "eo:6", tags: ["Todo"], evict: [] },
+      });
+      await tick(10);
+      expect(handlersByUrl["/feed/user"]?.after?.()).toBe("eu:2");
+      expect(handlersByUrl["/feed/org"]?.after?.()).toBe("eo:6");
+      userFeed.reconnect();
+      orgFeed.reconnect();
+      expect(reconnectAfters["/feed/user"]).toEqual([undefined, "eu:2"]);
+      expect(reconnectAfters["/feed/org"]).toEqual([undefined, "eo:6"]);
+    } finally {
+      userFeed.unsubscribe();
+      orgFeed.unsubscribe();
+      dual.qc.clear();
     }
   });
 });

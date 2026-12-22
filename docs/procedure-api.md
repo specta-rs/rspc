@@ -102,9 +102,11 @@ let router = Router::new()
 ```
 
 Each `.with` wraps the existing route, just like `Router::with`. Here
-`require_user` runs first and can change the context. `positive` then checks
-the input before `get` runs. The older `Procedure::builder()` starts at
-the outermost layer, so its first declared layer runs first.
+`require_user` runs first and can change the context. Only after it succeeds
+does rspc decode the input for `positive` and `get`. The older
+`Procedure::builder()` starts at the outermost layer, so its first declared
+layer runs first. In both forms, context layers must run before typed
+validators and transforms.
 
 A layer that changes the public input or output needs a new identity.
 Put that builder in a named zero-argument factory and use
@@ -195,23 +197,44 @@ let items = caller.subscription(db, updates, ()).await?;
 Declare static tags on routes with `.reads([...])`, `.writes([...])`, and
 `.evicts([...])`, or record input-dependent tags dynamically through `Deps`.
 Tag matching is hierarchical (`#[tag(all)]` matches any variant of the same
-enum). Tags work statelessly without a change log; add `Router::freshness(...)`
-to enable revision watermarks, ETag validation, and live SSE change feeds.
-Only committed mutations emit `change` metadata.
+enum). Tags and ETags work without a change log. Only committed mutations
+emit `change` metadata.
+
+Set `.freshness(...)` on the root router. Each scope layer applies to the
+procedures in its group, including nested groups; when multiple scope layers
+apply, the innermost binding wins and outer extractors do not run.
+
+| Root configuration                                           | Scope bindings per query or mutation |
+| ------------------------------------------------------------ | ------------------------------------ |
+| No `.freshness(...)`                                         | None allowed                         |
+| `Freshness::stateless()`                                     | Zero or more (innermost wins)        |
+| `Freshness::in_memory()` or `Freshness::with_changelog(log)` | At least one (innermost wins)        |
+
+Subscriptions need no scope. If the context already contains verified
+identity, use `.freshness_scope(|ctx| FreshnessScope::new(format!("org:{}", ctx.org_id)).ok())`
+before registering routes. If middleware authenticates callers, bind the scope
+[after authentication](../rspc/middleware.md). A shared partition uses
+`.freshness_scope(|_| Some(FreshnessScope::shared()))`. Use
+`.freshness_scope(|_| None)` on the root or a subgroup for routes that should
+omit both scope and revision (an inner binding overrides an outer one). A query
+marked `.unversioned()` can still carry a scope.
 
 Calling `get(db, id, Deps::new()).await` directly bypasses middleware. The test
 caller executes the mounted route and deserializes its output and error. Use
 `query(get).at(id)` for a first-class call, for example with
-`caller.call_with_headers` or `caller.verify_invalidation`. Use
+`caller.call_with_headers`, `caller.verify_invalidation`, or
+`caller.verify_invalidation_with_headers`. Use
 `caller.query_fresh` and `caller.mutation_fresh` to inspect `QueryFreshness`
 and `ChangeEvent` metadata. For a finite stream,
 `caller.collect(db, subscription(updates).at(())).await?` collects the items.
 
 ### Testing live subscriptions
 
-`subscribe` checks the input and headers immediately. Async setup starts on the
-first poll. When testing a broadcast, drive the subscription until the listener
-signals readiness before publishing. A Tokio test can bound the wait for an item.
+`subscribe` checks registration, `Last-Event-ID`, and context headers
+immediately. The first poll runs context middleware, decodes typed input, and
+executes setup. When testing a broadcast, drive the subscription until the
+listener signals readiness before publishing. A Tokio test can bound the wait
+for an item.
 
 ```rust
 let mut sub = caller.subscribe(db, subscription(updates).at(()))?;

@@ -702,13 +702,13 @@ fn router_layers_and_transforms_share_headers_errors_policies_and_factory_identi
     use rspc::ProcedureExt;
     fn profile() -> rspc::Query<AuthedCtx, u32, String, DomainError> {
         Procedure::builder::<DomainError>()
+            .with(optional_tenant())
             .with(Layer::transform(
                 |ctx: AuthedCtx, id: u32, next| async move {
                     let result = next.exec(ctx, id + 1).await?;
                     Ok(result.map(|name: String| format!("user:{name}")))
                 },
             ))
-            .with(optional_tenant())
             .with(Layer::validate(|id: &u32| {
                 if *id == 2 {
                     return Err(RateLimitError {

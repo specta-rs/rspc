@@ -40,6 +40,12 @@ in RFC 2119. Each rule has a stable identifier.
   event ID, or event ID emitted on a non-resumable or unary call produces a
   fixed `Internal` envelope (without an event ID); diagnostics remain local. A
   panic while dropping a producer MUST NOT replace an already-decided result.
+- **CORE-05** Across all profiles, context-only middleware runs before typed
+  input decoding. A layer that rejects a call without continuing MUST prevent
+  the procedure's input deserializer, change-log head read, and resolver from
+  running. A layer that accepts typed input runs after decoding. On a
+  versioned query the server MUST capture the pre-read watermark after
+  context middleware succeeds and before calling any typed layer or resolver.
 
 ### Tauri IPC
 
@@ -65,7 +71,9 @@ in RFC 2119. Each rule has a stable identifier.
   per-frame `status` follows RES-01, with `200` for `done`. Clients MUST buffer
   subscription frames arriving before the start acknowledgement (default cap:
   1,024 frames). On buffer overflow, the client reports a local `transport`
-  error and sends one abort once registration succeeds.
+  error and sends one abort once registration succeeds. Typed input decoding
+  errors after registration are delivered as a single terminal `400 BadInput`
+  channel frame.
 - **IPC-03** To cancel a call, clients send
   `{"method":"abort","params":<channel id>}`, which is acknowledged with
   `{"type":"aborted"}`. Channel IDs are scoped to the window; destroying a
@@ -83,12 +91,13 @@ future drops the call; detached supervision and inline single-flight refreshes
 do not run.
 
 Subscriptions validate procedure registration, `Last-Event-ID` (via
-`.last_event_id(...)` or explicit headers), and input on creation and begin
-async setup on the first poll. Polling drives the stream on demand, yielding
-`Some(Ok(item))` (decodable as either `Tracked<T>` or plain `T`), at most one
-terminal `Some(Err(error))`, and fused `None` thereafter. Dropping a pending
-read leaves the subscription open; dropping the subscription handle cancels the
-producer.
+`.last_event_id(...)` or explicit headers), and context headers on creation.
+The first poll runs context middleware, decodes typed input only if middleware
+continues, and runs setup. Setup errors, including `BadInput`, terminate the
+call. Polling drives the stream on demand, yielding `Some(Ok(item))` (decodable
+as either `Tracked<T>` or plain `T`), at most one terminal `Some(Err(error))`,
+and fused `None` thereafter. Dropping a pending read leaves the subscription
+open; dropping the subscription handle cancels the producer.
 
 ## HTTP and SSE
 
@@ -176,10 +185,10 @@ These terms have fixed meanings throughout this document:
   reject malformed HTTP framing before routing (for example non-numeric
   `Content-Length` or non-UTF-8 URI bytes) with a plain `400` response and no
   envelope.
-- **IN-07** The server deserializes the JSON value into the procedure's input
-  type. Deserialization failure produces `400 BadInput`. This check MUST
-  complete before any response bytes are sent for every procedure kind;
-  `BadInput` MUST NOT occur inside an SSE stream.
+- **IN-07** Only after context middleware continues the call (CORE-05) may
+  the server deserialize the JSON value into the procedure's input type.
+  A typed deserialization failure produces `400 BadInput` before any response
+  bytes are sent. `BadInput` MUST NOT occur inside an SSE stream.
 
 ## 4. Envelope
 
@@ -255,7 +264,7 @@ These terms have fixed meanings throughout this document:
     it ends, the server sends `200`. If it yields a second item of any kind,
     the server drops the procedure and sends `500 Internal`.
   - If the producer ends with no items, the server sends `500 Internal`.
-- **RES-03** Failures in ORD-01 steps 1 to 8 and subscription setup failures
+- **RES-03** Failures in ORD-01 steps 1 to 10 and subscription setup failures
   (SSE-01) use the RES-01 JSON format and HTTP status codes.
 - **RES-04** The HTTP driver MAY allow a primary query, mutation, or
   subscription setup to stage application response headers. Header names and
@@ -372,8 +381,8 @@ fresh query data in the same response.
 
 ## 6. Subscription responses (SSE)
 
-- **SSE-01** After ORD-01 steps 1 to 8, the server awaits subscription
-  middleware and resolver setup within the setup deadline (LIM-01). Setup
+- **SSE-01** The server awaits subscription context middleware, typed input
+  decoding and resolver setup within the setup deadline (LIM-01). Setup
   failure returns JSON (RES-03). On success, the server commits status `200`
   with `Content-Type: text/event-stream` and `X-Accel-Buffering: no` before
   polling the first item, using `Cache-Control: no-cache, no-transform` (or
@@ -472,18 +481,20 @@ contract and cursor transport.
 - **ORD-01** For procedure calls, the server runs these checks in order and
   returns the first failure:
 
-  | Step | Check                                         | Failure                                     |
-  | ---- | --------------------------------------------- | ------------------------------------------- |
-  | 1    | Path matches a key (HTTP-01)                  | `404 NotFound`                              |
-  | 2    | Method permitted for the kind                 | `405 MethodNotAllowed`                      |
-  | 3    | `POST` content type (IN-03)                   | `415 UnsupportedMediaType`                  |
-  | 4    | `POST` body size (IN-05)                      | `413 PayloadTooLarge`                       |
-  | 5    | Input is one JSON value (IN-02, IN-06)        | `400 BadInput`                              |
-  | 5a   | `Last-Event-ID` valid and allowed (RESUME-03) | `400 BadInput`                              |
-  | 6    | Context headers valid (CTX-03)                | `400`–`499 ContextHeader` or `500 Internal` |
-  | 7    | Context build succeeds                        | `500 Internal`                              |
-  | 8    | Input deserializes (IN-07)                    | `400 BadInput`                              |
-  | 9    | Execute procedure or set up stream            | RES-01 to RES-03 or Sec. 6                  |
+  | Step | Check                                                | Failure                                     |
+  | ---- | ---------------------------------------------------- | ------------------------------------------- |
+  | 1    | Path matches a key (HTTP-01)                         | `404 NotFound`                              |
+  | 2    | Method permitted for the kind                        | `405 MethodNotAllowed`                      |
+  | 3    | `POST` content type (IN-03)                          | `415 UnsupportedMediaType`                  |
+  | 4    | `POST` body size (IN-05)                             | `413 PayloadTooLarge`                       |
+  | 5    | JSON and offer framing (IN-02, IN-04, IN-06, SFM-01) | `400 BadInput` or `413 PayloadTooLarge`     |
+  | 5a   | `Last-Event-ID` valid and allowed (RESUME-03)        | `400 BadInput`                              |
+  | 6    | Context headers valid (CTX-03)                       | `400`–`499 ContextHeader` or `500 Internal` |
+  | 7    | Context build succeeds                               | `500 Internal`                              |
+  | 8    | Context middleware continues (CORE-05)               | `middleware_error` or `500 Internal`        |
+  | 9    | Input deserializes (IN-07)                           | `400 BadInput`                              |
+  | 10   | Capture versioned query head (FRESH-01)              | `500 Internal`                              |
+  | 11   | Run typed layers and resolver or set up stream       | RES-01 to RES-03 or Sec. 6                  |
 
   During graceful shutdown, new requests are rejected immediately with
   `503 Unavailable` before step 1 (LIM-04).
@@ -659,12 +670,18 @@ envelope shape of plain RPC calls (procedures without freshness emit no
   - `etag` is a deterministic 96-bit SHA-256 hex content hash of the serialized
     `data` JSON. HTTP drivers also emit an informational `ETag: "<etag>"`
     response header matching `fresh.etag`.
-  - `scope` and `rev` (`<epoch>:<seq>`) are included when a change log and
-    scope extractor are configured and the query is not marked unversioned.
+  - Include `scope` whenever the call has a scope. Include `rev`
+    (`<epoch>:<seq>`) when the call has a scope, a change log is configured
+    and the query is not marked unversioned.
     Scoped query responses MUST set `Cache-Control: private, no-store`
     (RES-01).
-  - `rev` MUST be captured **before** executing the query resolver (pre-read
-    watermark: `data_snapshot >= rev`).
+  - A server with a change log MUST explicitly select a partition or leave
+    the call unscoped. There is no implicit shared partition. An unscoped
+    call is unversioned. The same scope MUST be used for dependency
+    recording, transactional changes and response metadata.
+  - For a scoped, versioned query, capture `rev` from the resolved scope at
+    ORD-01 step 10 so `data_snapshot >= rev`. This also applies independently
+    to each inline read and each page of an infinite refresh (SFM-03).
   - `tags` are `/`-delimited canonical hierarchical paths (`%2F`-escaped).
     `"*"` is the universal wildcard.
   - `maxAgeMs` is omitted unless the query declares a static or dynamic
@@ -717,6 +734,10 @@ envelope shape of plain RPC calls (procedures without freshness emit no
   `failure` envelope; clients MUST reconcile cache state from `change` before
   propagating the error and MUST NOT run single-flight reads for non-`ok`
   responses.
+
+  If a handler supplies a committed event for an unscoped mutation, the
+  server MUST omit `scope`, `from` and `rev`, widen `tags` to `["*"]` and
+  preserve evictions. An event cannot establish a scope for the call.
 
   When a versioned mutation (carrying `change.scope` and `change.rev`) runs
   single-flight refresh reads (SFM), both server and client MUST skip inline
@@ -771,8 +792,10 @@ envelope shape of plain RPC calls (procedures without freshness emit no
 - **FRESH-08** Applications MAY mount a scoped change-feed SSE endpoint
   (conventionally `GET {prefix}/_changes`, or any application-chosen route)
   backed by a router's change log. The application owns routing, scope
-  determination, and any request access control; the server MUST NOT trust an
-  unvalidated client-supplied scope. Open change-feed SSE responses MUST
+  determination, and any request access control. The server MUST NOT trust a
+  client-supplied scope without validation. Each connection MUST establish
+  access to the selected scope before subscribing or reading its change log.
+  Open change-feed SSE responses MUST
   include `Content-Type: text/event-stream`,
   `Cache-Control: private, no-store, no-transform`, and `X-Accel-Buffering: no`.
 - **FRESH-09** The server MUST subscribe to the scope's change log **before**

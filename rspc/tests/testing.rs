@@ -366,13 +366,13 @@ fn stream_observers_nest_and_report_one_outcome_per_call() {
             .procedure(
                 "events",
                 rspc::subscription(events)
+                    .with(Layer::transform(|ctx, input, next| async move {
+                        Ok(next.exec(ctx, input).await?.map(|v| v))
+                    }))
                     .with(observe("inner"))
                     .with(Layer::<u32, ()>::map(|ctx, ()| async move {
                         assert_eq!(ctx, 1);
                         Ok(())
-                    }))
-                    .with(Layer::transform(|ctx, input, next| async move {
-                        Ok(next.exec(ctx, input).await?.map(|v| v))
                     })),
             )
             .with(|| observe("outer")),
@@ -509,11 +509,15 @@ fn subscription_rejects_bad_input_at_open_and_bad_output_once() {
     }
     let caller = TestCaller::new(Router::new().subscription("echo", echo)).unwrap();
     let echo = rspc::subscription(echo);
-    assert!(matches!(
-        caller.subscribe((), echo.at(Some(Mismatch { value: 1 }))),
-        Err(TestError::BadInput(_))
-    ));
     futures_executor::block_on(async {
+        let mut bad = caller
+            .subscribe((), echo.at(Some(Mismatch { value: 1 })))
+            .unwrap();
+        assert!(matches!(
+            bad.next().await,
+            Some(Err(TestError::BadInput(_)))
+        ));
+        assert!(bad.is_terminated());
         let mut sub = caller.subscribe((), echo.at(None)).unwrap();
         assert!(matches!(
             sub.next().await,

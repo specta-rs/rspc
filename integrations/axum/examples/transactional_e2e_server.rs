@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Live Axum E2E server exercising transactional `ChangeLog`, RPITIT `async fn`,
-//! `ChangeFeed::for_procedures` + `ScopedChangeFeed::stream_for`, post-commit domain & `LIM-02`
+//! `ChangeFeed::for_procedures` + `ChangeFeed::stream`, post-commit domain & `LIM-02`
 //! errors carrying `change`, eviction on post-commit error, self-healing fallbacks, and SFM
 //! revision watermark guards.
 
@@ -14,9 +14,12 @@ use std::{
     time::Duration,
 };
 
-use axum::{Router as AxumRouter, http::HeaderMap, routing::get};
+use axum::{
+    http::{HeaderMap, StatusCode},
+    routing::get,
+};
 use rspc::{
-    Deps, Error, Freshness, ProcedureError, ResolverError, Router, Tag,
+    Deps, Error, Freshness, FreshnessScope, ProcedureError, ResolverError, Router, Tag,
     freshness::{
         ChangeEvent, ChangeListener, ChangeLog, ChangeLogError, ReplayResult, Revision,
         SubscriptionGuard,
@@ -241,10 +244,15 @@ struct DbState {
 
 #[derive(Clone)]
 struct Ctx {
-    tenant: Option<String>,
+    scope: Option<FreshnessScope>,
     db: Arc<Mutex<DbState>>,
     log: Arc<TxDemoChangeLog>,
     sfm_reads: Arc<AtomicU32>,
+}
+
+fn tenant_scope(headers: &HeaderMap) -> Option<FreshnessScope> {
+    let tenant = headers.get("x-tenant")?.to_str().ok()?;
+    (tenant == "acme").then(|| FreshnessScope::new(format!("tenant:{tenant}")).unwrap())
 }
 
 #[tokio::main]
@@ -410,52 +418,32 @@ async fn main() {
         });
 
     let (procedures, _) = Router::<Ctx>::new()
-        .freshness(
-            Freshness::with_changelog(Arc::clone(&log)).scope(|ctx: &Ctx| {
-                ctx.tenant
-                    .as_deref()
-                    .filter(|t| *t == "acme")
-                    .map(|t| format!("tenant:{t}"))
-            }),
-        )
+        .freshness(Freshness::with_changelog(Arc::clone(&log)))
+        .freshness_scope(|ctx| ctx.scope.clone())
         .nest("items", items_router)
         .build()
         .unwrap();
 
-    let feed_procedures = procedures.clone();
-    let mk_ctx = {
-        let db = Arc::clone(&db);
-        let log = Arc::clone(&log);
-        let sfm_reads = Arc::clone(&sfm_reads);
-        move |headers: &HeaderMap| Ctx {
-            tenant: headers
-                .get("x-tenant")
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_owned),
-            db: Arc::clone(&db),
-            log: Arc::clone(&log),
-            sfm_reads: Arc::clone(&sfm_reads),
-        }
-    };
-    let mk_ctx_feed = mk_ctx.clone();
+    let feed = ChangeFeed::for_procedures(&procedures).unwrap();
+    let (rpc, shutdown) = Endpoint::new(procedures, move |headers: HeaderMap| Ctx {
+        scope: tenant_scope(&headers),
+        db: Arc::clone(&db),
+        log: Arc::clone(&log),
+        sfm_reads: Arc::clone(&sfm_reads),
+    })
+    .single_flight(
+        SingleFlight::new()
+            .max_reads(8)
+            .timeout(Duration::from_millis(500)),
+    )
+    .mount_with_shutdown("/rspc");
 
-    let (rpc, shutdown) = Endpoint::new(procedures, move |headers: HeaderMap| mk_ctx(&headers))
-        .single_flight(
-            SingleFlight::new()
-                .max_reads(8)
-                .timeout(Duration::from_millis(500)),
-        )
-        .mount_with_shutdown("/rspc");
-
-    let feed = ChangeFeed::for_procedures(&feed_procedures)
-        .unwrap()
-        .with_shutdown(shutdown);
-    let app = AxumRouter::new().merge(rpc).route(
+    let feed = feed.with_shutdown(shutdown);
+    let app = rpc.route(
         "/rspc/_changes",
-        get(move |headers: HeaderMap, cursor: ChangeCursor| {
-            let feed = feed.clone();
-            let ctx = mk_ctx_feed(&headers);
-            async move { feed.stream_for(&ctx, cursor).await }
+        get(move |headers: HeaderMap, cursor: ChangeCursor| async move {
+            let scope = tenant_scope(&headers).ok_or(StatusCode::FORBIDDEN)?;
+            Ok::<_, StatusCode>(feed.stream(scope, cursor).await)
         }),
     );
 

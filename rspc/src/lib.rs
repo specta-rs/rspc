@@ -16,7 +16,6 @@
 pub mod freshness;
 pub mod middleware;
 
-mod context_header;
 mod cursor;
 mod error;
 mod extension;
@@ -32,11 +31,10 @@ mod stream;
 pub mod testing;
 mod types;
 
-pub use context_header::{ContextHeader, ContextHeaderError, FromContextHeader};
 pub use cursor::{Cursor, CursorBuilder, CursorInitial, CursorPath, ResolvedCursor, TypedCursor};
 pub use error::{Error, Failure, Fault, Internal, internal};
 pub use extension::Extension;
-pub use freshness::{__private, Deps, Freshness, Tag};
+pub use freshness::{__private, Deps, Freshness, FreshnessScope, Tag};
 pub use handler::{ProcedureTarget, Route, mutation, query, subscription};
 #[allow(unused)]
 pub use languages::*;
@@ -51,6 +49,9 @@ pub use reference::{
 };
 pub use resume::{LastEventId, Tracked};
 pub use router::{LayeredRouter, Router, RouterBuildError, RouterPlan};
+pub use rspc_procedure::{
+    ContextHeader, ContextHeaderParseError as ContextHeaderError, FromContextHeader,
+};
 pub use stream::Stream;
 pub use testing::{TestCaller, TestError, TestItem, TestSubscription};
 pub use types::{ProcedureInfo, Types};

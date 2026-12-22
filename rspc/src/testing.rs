@@ -18,10 +18,11 @@ use futures_util::{
 };
 use rspc_procedure::{
     ContextHeaderFailure, HeaderLookup, HeaderLookupResult, ProcedureKind, Procedures,
-    freshness::{ChangeEvent, ChangeLog, QueryFreshness, tags_hit},
+    freshness::{ChangeEvent, QueryFreshness, tags_hit},
 };
 use rspc_protocol::{Call as ProtocolCall, Frame, Outcome, format_panic};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
 
 use crate::{
     Call, MutationKind, ProcedureRef, ProcedureTarget, QueryKind, Router, RouterBuildError,
@@ -110,7 +111,7 @@ pub enum TestError<E> {
     /// A middleware [`crate::middleware::Layer`] returned a typed middleware error.
     Middleware {
         status: u16,
-        error: serde_json::Value,
+        error: Value,
     },
     /// Declared context header was missing, duplicate, or rejected (`401`/`400`).
     ContextHeader {
@@ -384,19 +385,15 @@ impl<TCtx> TestCaller<TCtx> {
         expected_etag: Option<&str>,
         headers: &[(&str, &str)],
     ) -> Result<QueryFreshResult<O>, TestError<E>> {
-        let input_json = catch_unwind(AssertUnwindSafe(|| serde_json::to_string(input)))
-            .map_err(|_| TestError::BadInput("test input serializer panicked".into()))?
-            .map_err(|err| TestError::BadInput(err.to_string()))?;
         let frame = self
-            .start_unary_json(
+            .start_call(
                 ctx,
                 ProcedureKind::Query,
                 key,
-                &input_json,
+                input,
                 headers,
                 expected_etag.map(str::to_owned),
-            )
-            .await?
+            )?
             .finish_frame()
             .await;
         if frame.outcome != Outcome::Ok {
@@ -438,8 +435,7 @@ impl<TCtx> TestCaller<TCtx> {
         headers: &[(&str, &str)],
     ) -> Result<MutationFreshResult<O>, TestError<E>> {
         let frame = self
-            .start_unary(ctx, ProcedureKind::Mutation, key, input, headers, None)
-            .await?
+            .start_call(ctx, ProcedureKind::Mutation, key, input, headers, None)?
             .finish_frame()
             .await;
         let data: O = decode(&frame)?;
@@ -454,13 +450,14 @@ impl<TCtx> TestCaller<TCtx> {
     ///
     /// Runs `query`, then `mutation`, then `query` again with `ctx.clone()`. Returns an
     /// [`InvalidationReport`] where [`InvalidationReport::is_missed`] is `true` if the query's
-    /// serialized output ETag changed without matching any emitted tag or eviction.
+    /// serialized output ETag changed without matching any emitted tag or eviction in a
+    /// compatible freshness scope.
     pub async fn verify_invalidation<QI, QO, QE, MI, MO, ME>(
         &self,
         ctx: TCtx,
         query: Call<QueryKind, QI, QO, QE>,
         mutation: Call<MutationKind, MI, MO, ME>,
-    ) -> Result<InvalidationReport, TestError<serde_json::Value>>
+    ) -> Result<InvalidationReport, TestError<Value>>
     where
         TCtx: Clone,
         QI: Serialize,
@@ -470,106 +467,82 @@ impl<TCtx> TestCaller<TCtx> {
         MO: DeserializeOwned,
         ME: DeserializeOwned,
     {
-        let q_key = query
-            .procedure
-            .key(self.procedures.state())
-            .ok_or_else(|| TestError::NotFound(query.procedure.name.to_owned()))?
-            .to_owned();
-        let m_key = mutation
-            .procedure
-            .key(self.procedures.state())
-            .ok_or_else(|| TestError::NotFound(mutation.procedure.name.to_owned()))?
-            .to_owned();
-        let q_input_json = serde_json::to_string(&query.input)
+        self.verify_invalidation_with_headers(ctx, query, mutation, &[])
+            .await
+    }
+
+    /// Like [`Self::verify_invalidation`], forwarding explicit HTTP headers (for example
+    /// [`crate::ContextHeader`] credentials) to both the query and mutation calls.
+    pub async fn verify_invalidation_with_headers<QI, QO, QE, MI, MO, ME>(
+        &self,
+        ctx: TCtx,
+        query: Call<QueryKind, QI, QO, QE>,
+        mutation: Call<MutationKind, MI, MO, ME>,
+        headers: &[(&str, &str)],
+    ) -> Result<InvalidationReport, TestError<Value>>
+    where
+        TCtx: Clone,
+        QI: Serialize,
+        QO: DeserializeOwned,
+        QE: DeserializeOwned,
+        MI: Serialize,
+        MO: DeserializeOwned,
+        ME: DeserializeOwned,
+    {
+        let q_key = self.registered_key(query.procedure)?;
+        let m_key = self.registered_key(mutation.procedure)?;
+        let input = serde_json::to_string(&query.input)
             .map_err(|err| TestError::BadInput(err.to_string()))?;
+        let read = async |ctx, json| {
+            let frame = self
+                .start_call_json::<Value>(ctx, ProcedureKind::Query, q_key, json, headers, None)?
+                .finish_frame()
+                .await;
+            let _: Value = decode(&frame)?;
+            Ok::<_, TestError<Value>>(match frame.fresh {
+                Some(fresh) => (fresh.etag, fresh.tags, fresh.scope),
+                None => (
+                    rspc_procedure::freshness::compute_etag(frame.json.as_bytes()),
+                    Vec::new(),
+                    None,
+                ),
+            })
+        };
 
-        let before = self
-            .start_unary_json::<serde_json::Value>(
-                ctx.clone(),
-                ProcedureKind::Query,
-                &q_key,
-                &q_input_json,
-                &[],
-                None,
-            )
-            .await?
-            .finish_frame()
-            .await;
-        let _: serde_json::Value = decode(&before)?;
-        let prev_etag = before
-            .fresh
-            .as_ref()
-            .map(|f| f.etag.clone())
-            .unwrap_or_else(|| rspc_procedure::freshness::compute_etag(before.json.as_bytes()));
-        let query_tags = before
-            .fresh
-            .as_ref()
-            .map(|f| f.tags.clone())
-            .unwrap_or_default();
-
-        let mut_res = self
-            .mutation_by_key_fresh::<MI, serde_json::Value, serde_json::Value>(
-                ctx.clone(),
-                &m_key,
-                &mutation.input,
-                &[],
-            )
+        let (prev_etag, query_tags, query_scope) = read(ctx.clone(), input.clone()).await?;
+        let mutation = self
+            .mutation_by_key_fresh::<_, Value, Value>(ctx.clone(), m_key, &mutation.input, headers)
             .await?;
-
-        let after = self
-            .start_unary_json::<serde_json::Value>(
-                ctx,
-                ProcedureKind::Query,
-                &q_key,
-                &q_input_json,
-                &[],
-                None,
-            )
-            .await?
-            .finish_frame()
-            .await;
-        let _: serde_json::Value = decode(&after)?;
-        let new_etag = after
-            .fresh
-            .as_ref()
-            .map(|f| f.etag.clone())
-            .unwrap_or_else(|| rspc_procedure::freshness::compute_etag(after.json.as_bytes()));
-
-        let mutation_tags = mut_res
-            .change
-            .as_ref()
-            .map(|c| c.tags.clone())
-            .unwrap_or_default();
-        let mutation_evicts = mut_res
-            .change
-            .as_ref()
-            .map(|c| c.evict.clone())
-            .unwrap_or_default();
-        let tag_matched =
-            tags_hit(&query_tags, &mutation_tags) || tags_hit(&query_tags, &mutation_evicts);
-
+        let (new_etag, _, _) = read(ctx, input).await?;
+        let change = mutation.change.unwrap_or_default();
+        let scope_matches = match (query_scope.as_deref(), change.scope.as_deref()) {
+            (Some(q), Some(m)) => q == m,
+            (_, None) => true,
+            (None, Some(_)) => false,
+        };
         Ok(InvalidationReport {
             changed: prev_etag != new_etag,
-            invalidated: tag_matched,
+            invalidated: scope_matches
+                && (tags_hit(&query_tags, &change.tags) || tags_hit(&query_tags, &change.evict)),
             prev_etag,
             new_etag,
             query_tags,
-            mutation_tags,
-            mutation_evicts,
+            mutation_tags: change.tags,
+            mutation_evicts: change.evict,
         })
     }
 
-    fn registered_key<K, I, O, E>(
+    fn registered_key<K, I, O, E, TError>(
         &self,
         procedure: ProcedureRef<K, I, O, E>,
-    ) -> Result<&str, TestError<E>> {
+    ) -> Result<&str, TestError<TError>> {
         procedure
             .key(self.procedures.state())
             .ok_or_else(|| TestError::NotFound(procedure.name.to_owned()))
     }
 
-    /// Check registration, headers and input immediately. Async middleware and
-    /// resolver setup run on the first [`TestSubscription::next`] call.
+    /// Check registration and headers immediately. Context middleware, typed input
+    /// decoding, and resolver setup run on the first [`TestSubscription::next`] call.
     pub fn subscribe<I: Serialize, O: TestItem, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
@@ -659,7 +632,8 @@ impl<TCtx> TestCaller<TCtx> {
         input: &I,
         headers: &[(&str, &str)],
     ) -> Result<TestSubscription<O, E>, TestError<E>> {
-        let started = self.start_call(ctx, ProcedureKind::Subscription, key, input, headers)?;
+        let started =
+            self.start_call(ctx, ProcedureKind::Subscription, key, input, headers, None)?;
         Ok(TestSubscription {
             started: Some(started),
             marker: PhantomData,
@@ -675,92 +649,10 @@ impl<TCtx> TestCaller<TCtx> {
         headers: &[(&str, &str)],
     ) -> Result<O, TestError<E>> {
         let frame = self
-            .start_unary(ctx, expected_kind, key, input, headers, None)
-            .await?
+            .start_call(ctx, expected_kind, key, input, headers, None)?
             .finish_frame()
             .await;
         decode(&frame)
-    }
-
-    async fn start_unary<TInput: Serialize, TError: DeserializeOwned>(
-        &self,
-        ctx: TCtx,
-        expected_kind: ProcedureKind,
-        key: &str,
-        input: &TInput,
-        headers: &[(&str, &str)],
-        expected_etag: Option<String>,
-    ) -> Result<Started, TestError<TError>> {
-        let input_json = catch_unwind(AssertUnwindSafe(|| serde_json::to_string(input)))
-            .map_err(|_| TestError::BadInput("test input serializer panicked".into()))?
-            .map_err(|err| TestError::BadInput(err.to_string()))?;
-        self.start_unary_json(ctx, expected_kind, key, &input_json, headers, expected_etag)
-            .await
-    }
-
-    async fn start_unary_json<TError: DeserializeOwned>(
-        &self,
-        ctx: TCtx,
-        expected_kind: ProcedureKind,
-        key: &str,
-        input_json: &str,
-        headers: &[(&str, &str)],
-        expected_etag: Option<String>,
-    ) -> Result<Started, TestError<TError>> {
-        let procedure = self
-            .procedures
-            .get(key)
-            .ok_or_else(|| TestError::NotFound(key.to_string()))?;
-        if procedure.kind() != expected_kind {
-            return Err(TestError::WrongKind {
-                key: key.to_string(),
-                expected: expected_kind,
-                actual: procedure.kind(),
-            });
-        }
-
-        let parsed_ctx = parse_headers(procedure, headers)?;
-
-        let policy = procedure.policy();
-        let permit = rspc_protocol::admit(expected_kind, policy, None)
-            .map_err(|_| TestError::Unavailable)?;
-
-        // Pre-read causal revision watermark captured BEFORE executing the procedure.
-        let pre_scope = if procedure.freshness().enabled {
-            catch_unwind(AssertUnwindSafe(|| procedure.extract_scope(&ctx)))
-                .map_err(|_| TestError::Internal("freshness scope extractor panicked".into()))?
-        } else {
-            None
-        };
-        let pre_rev = if expected_kind == ProcedureKind::Query
-            && procedure.freshness().enabled
-            && !procedure.freshness().unversioned
-        {
-            match (&procedure.freshness().runtime, &pre_scope) {
-                (Some(rt), Some(scope)) => match &rt.changelog {
-                    Some(cl) => Some(
-                        cl.head(scope)
-                            .await
-                            .map_err(|err| TestError::Internal(err.to_string()))?,
-                    ),
-                    None => None,
-                },
-                _ => None,
-            }
-        } else {
-            None
-        };
-
-        let mut de = serde_json::Deserializer::from_str(input_json);
-        let stream = procedure.exec_with_freshness(ctx, &mut de, parsed_ctx, pre_scope, pre_rev);
-        let limit = policy
-            .response_limit
-            .unwrap_or(Some(rspc_protocol::DEFAULT_RESPONSE_LIMIT));
-        Ok(Started {
-            call: ProtocolCall::new_with_etag(stream, expected_kind, limit, expected_etag),
-            timeout: policy.timeout.flatten(),
-            _permit: permit,
-        })
     }
 
     fn start_call<TInput: Serialize, TError: DeserializeOwned>(
@@ -770,6 +662,22 @@ impl<TCtx> TestCaller<TCtx> {
         key: &str,
         input: &TInput,
         headers: &[(&str, &str)],
+        expected_etag: Option<String>,
+    ) -> Result<Started, TestError<TError>> {
+        let input_json = catch_unwind(AssertUnwindSafe(|| serde_json::to_string(input)))
+            .map_err(|_| TestError::BadInput("test input serializer panicked".into()))?
+            .map_err(|err| TestError::BadInput(err.to_string()))?;
+        self.start_call_json(ctx, expected_kind, key, input_json, headers, expected_etag)
+    }
+
+    fn start_call_json<TError: DeserializeOwned>(
+        &self,
+        ctx: TCtx,
+        expected_kind: ProcedureKind,
+        key: &str,
+        input_json: String,
+        headers: &[(&str, &str)],
+        expected_etag: Option<String>,
     ) -> Result<Started, TestError<TError>> {
         let procedure = self
             .procedures
@@ -788,22 +696,22 @@ impl<TCtx> TestCaller<TCtx> {
         let policy = procedure.policy();
         let permit = rspc_protocol::admit(expected_kind, policy, None)
             .map_err(|_| TestError::Unavailable)?;
-        let input_json = catch_unwind(AssertUnwindSafe(|| serde_json::to_string(input)))
-            .map_err(|_| TestError::BadInput("test input serializer panicked".into()))?
-            .map_err(|err| TestError::BadInput(err.to_string()))?;
-        let mut de = serde_json::Deserializer::from_str(&input_json);
-        let mut stream = procedure.exec_with_deserializer_and_context(ctx, &mut de, parsed_ctx);
+
+        let mut stream = procedure.exec_with_context_header(
+            ctx,
+            crate::DynInput::new_json(input_json),
+            parsed_ctx,
+        );
         let limit = policy
             .response_limit
             .unwrap_or(Some(rspc_protocol::DEFAULT_RESPONSE_LIMIT));
-        // Reject synchronous setup failures without polling for the first event.
         if expected_kind == ProcedureKind::Subscription
             && let Some(err) = stream.take_immediate_error()
         {
             decode::<(), TError>(&Frame::error(err, limit))?;
         }
         Ok(Started {
-            call: ProtocolCall::new(stream, expected_kind, limit)
+            call: ProtocolCall::new_with_etag(stream, expected_kind, limit, expected_etag)
                 .resumable(procedure.is_resumable()),
             timeout: policy.timeout.flatten(),
             _permit: permit,
@@ -868,7 +776,7 @@ fn decode<O: DeserializeOwned, E: DeserializeOwned>(frame: &Frame) -> Result<O, 
         ),
         Outcome::Middleware(status) => TestError::Middleware {
             status,
-            error: serde_json::from_str::<Failure<serde_json::Value>>(&frame.json)
+            error: serde_json::from_str::<Failure<Value>>(&frame.json)
                 .map_err(invalid)?
                 .error,
         },

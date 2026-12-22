@@ -48,7 +48,7 @@ pub const DEFAULT_SUBSCRIPTION_SETUP_TIMEOUT: Duration = Duration::from_secs(15)
 /// Default SSE keepalive interval: 15 seconds (`PROTOCOL.md` SSE-09).
 pub const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(15);
 
-/// Map an immediate error from `ProcedureStream::take_immediate_error()` (`ORD-01` step 7 / `IN-07`
+/// Map an immediate error from `ProcedureStream::take_immediate_error()` (`ORD-01` step 9 / `IN-07`
 /// / `ORD-03`) to its pre-execution [`http::Response`] and optional internal log detail (`ENV-06`).
 pub fn handle_immediate_error(err: ProcedureError) -> (http::Response<Vec<u8>>, Option<String>) {
     handle_immediate_error_with_limit(err, None)

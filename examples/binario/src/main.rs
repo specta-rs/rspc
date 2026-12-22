@@ -120,12 +120,12 @@ pub fn rspc_binario_handler(procedures: Procedures<()>) -> axum::Router {
                     }
                 };
 
-                let mut input = Some(rspc_binario::BinarioInput::from_bytes(bytes.to_vec()));
-                let mut stream = procedure.exec(ctx.clone(), DynInput::new_value(&mut input));
+                let input = rspc_binario::BinarioInput::from_bytes(bytes.to_vec());
+                let mut stream = procedure.exec(ctx.clone(), DynInput::new_value(input));
 
-                // Input deserialization happens before the procedure runs, so a malformed body is
-                // reported as `400 BadInput` instead of a `422` domain error.
-                if let Some(err) = stream.take_immediate_error() {
+                // Finish subscription setup before committing response headers so even
+                // input errors deferred by context middleware can return 400 BadInput.
+                if let Err(err) = stream.setup().await {
                     let (response, _detail) = rspc_http::handle_immediate_error(err);
                     return into_axum_response(response);
                 }

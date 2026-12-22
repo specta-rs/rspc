@@ -21,7 +21,7 @@ use std::{
 use axum::{
     body::Body,
     extract::FromRequestParts,
-    http::{Response, StatusCode, request::Parts},
+    http::{Response, request::Parts},
     response::{
         IntoResponse, Sse,
         sse::{Event, KeepAlive},
@@ -35,7 +35,7 @@ use rspc_http::{
 use rspc_procedure::{
     Procedures,
     freshness::{
-        ChangeEvent, ChangeLog, ChangeLogError, ReplayResult, Revision, ScopeExtractor,
+        ChangeEvent, ChangeLog, ChangeLogError, FreshnessScope, ReplayResult, Revision,
         SharedChangeLog, SubscriptionGuard,
     },
 };
@@ -101,28 +101,22 @@ pub struct ChangeFeed {
 
 impl ChangeFeed {
     pub fn new(changelog: impl ChangeLog) -> Self {
+        Self::from_shared(SharedChangeLog::new(changelog))
+    }
+
+    fn from_shared(changelog: SharedChangeLog) -> Self {
         Self {
-            changelog: SharedChangeLog::new(changelog),
+            changelog,
             keep_alive: DEFAULT_KEEP_ALIVE,
             shutdown: None,
         }
     }
 
-    /// Build a [`ScopedChangeFeed`] reusing the exact [`ChangeLog`] and scope extractor configured
-    /// on `procedures` (avoiding duplicated scope-formatting logic between RPC routes and
-    /// `/_changes`).
-    ///
-    /// Returns `None` if `procedures` was not configured with a changelog.
-    pub fn for_procedures<TCtx>(procedures: &Procedures<TCtx>) -> Option<ScopedChangeFeed<TCtx>> {
-        let changelog = procedures.freshness()?.changelog.clone()?;
-        Some(ScopedChangeFeed {
-            feed: Self {
-                changelog,
-                keep_alive: DEFAULT_KEEP_ALIVE,
-                shutdown: None,
-            },
-            scope_extractor: procedures.scope_extractor().cloned(),
-        })
+    /// Reuse the router's change log, if configured. The application authenticates
+    /// each connection and passes its authorized scope to [Self::stream].
+    pub fn for_procedures<C>(procedures: &Procedures<C>) -> Option<Self> {
+        let runtime = procedures.freshness()?;
+        runtime.changelog.clone().map(Self::from_shared)
     }
 
     /// Configure the SSE keepalive comment interval (default 15 seconds).
@@ -148,7 +142,7 @@ impl ChangeFeed {
 
     /// Stream scoped freshness changes (`event: change`, `event: ready`, `event: resync`) as an
     /// SSE response for the application-resolved `scope`.
-    pub async fn stream(&self, scope: impl Into<String>, cursor: ChangeCursor) -> Response<Body> {
+    pub async fn stream(&self, scope: FreshnessScope, cursor: ChangeCursor) -> Response<Body> {
         if self
             .shutdown
             .as_ref()
@@ -157,7 +151,7 @@ impl ChangeFeed {
             return unavailable_response().map(Body::from);
         }
 
-        let scope = scope.into();
+        let scope = scope.into_string();
         let changelog = self.changelog.clone();
 
         // Subscribe BEFORE reading head / replaying so no committed event can slip into a gap.
@@ -177,7 +171,7 @@ impl ChangeFeed {
         );
 
         let mut initial_events: VecDeque<Event> = VecDeque::new();
-        let latest_rev = if let Some(after) = cursor.0 {
+        let (control, rev) = if let Some(after) = cursor.0 {
             match changelog.since(&scope, &after).await {
                 Ok(ReplayResult::Events(events)) => {
                     let mut rev = after;
@@ -189,13 +183,9 @@ impl ChangeFeed {
                             initial_events.push_back(sse);
                         }
                     }
-                    initial_events.push_back(encode_control_sse_event("ready", &scope, &rev));
-                    Some(rev)
+                    ("ready", rev)
                 }
-                Ok(ReplayResult::Resync { rev }) => {
-                    initial_events.push_back(encode_control_sse_event("resync", &scope, &rev));
-                    Some(rev)
-                }
+                Ok(ReplayResult::Resync { rev }) => ("resync", rev),
                 Err(err) => {
                     tracing::error!(error = %err, scope = %scope, "freshness changelog replay failed");
                     return internal_error_response().map(Body::from);
@@ -203,10 +193,7 @@ impl ChangeFeed {
             }
         } else {
             match changelog.head(&scope).await {
-                Ok(rev) => {
-                    initial_events.push_back(encode_control_sse_event("ready", &scope, &rev));
-                    (!rev.is_empty()).then_some(rev)
-                }
+                Ok(rev) => ("ready", rev),
                 Err(err) => {
                     tracing::error!(error = %err, scope = %scope, "freshness changelog head failed");
                     return internal_error_response().map(Body::from);
@@ -214,7 +201,7 @@ impl ChangeFeed {
             }
         };
 
-        let last_emitted = latest_rev.as_deref().and_then(Revision::parse);
+        initial_events.push_back(encode_control_sse_event(control, &scope, &rev));
         let shutdown_wait: Option<Pin<Box<dyn Future<Output = bool> + Send>>> =
             self.shutdown.as_ref().map(|handle| {
                 let mut shutdown_rx = handle.subscribe();
@@ -225,14 +212,10 @@ impl ChangeFeed {
         let sse = Sse::new(ChangeFeedStream {
             scope,
             changelog,
-            phase: if initial_events.is_empty() {
-                FeedPhase::Live
-            } else {
-                FeedPhase::Initial(initial_events)
-            },
+            phase: FeedPhase::Initial(initial_events),
             rx,
             overflowed,
-            last_emitted,
+            last_emitted: Revision::parse(&rev),
             shutdown_wait,
             _guard: guard,
         })
@@ -241,57 +224,6 @@ impl ChangeFeed {
         let mut resp = sse.into_response();
         apply_private_sse_headers(resp.headers_mut());
         resp
-    }
-}
-
-/// Router-bound SSE responder created by [`ChangeFeed::for_procedures`].
-///
-/// Reuses the router's own `Freshness::scope(...)` extractor so RPC procedures and `/_changes`
-/// always agree on scope names.
-pub struct ScopedChangeFeed<TCtx> {
-    feed: ChangeFeed,
-    scope_extractor: Option<ScopeExtractor<TCtx>>,
-}
-
-impl<TCtx> Clone for ScopedChangeFeed<TCtx> {
-    fn clone(&self) -> Self {
-        Self {
-            feed: self.feed.clone(),
-            scope_extractor: self.scope_extractor.clone(),
-        }
-    }
-}
-
-impl<TCtx> ScopedChangeFeed<TCtx> {
-    /// Configure the SSE keepalive comment interval (default 15 seconds).
-    pub fn keep_alive(mut self, interval: Duration) -> Self {
-        self.feed = self.feed.keep_alive(interval);
-        self
-    }
-
-    /// Link this change feed to an endpoint's [`ShutdownHandle`].
-    pub fn with_shutdown(mut self, shutdown: ShutdownHandle) -> Self {
-        self.feed = self.feed.with_shutdown(shutdown);
-        self
-    }
-
-    /// Resolve the freshness scope for `ctx` using the router's configured extractor.
-    pub fn scope_for(&self, ctx: &TCtx) -> Option<String> {
-        self.scope_extractor.as_ref().and_then(|f| f(ctx))
-    }
-
-    /// Stream scoped freshness changes for `ctx`, returning `403 Forbidden` if the router's scope
-    /// extractor returns `None` for this context.
-    pub async fn stream_for(&self, ctx: &TCtx, cursor: ChangeCursor) -> Response<Body> {
-        let Some(scope) = self.scope_for(ctx) else {
-            return StatusCode::FORBIDDEN.into_response();
-        };
-        self.feed.stream(scope, cursor).await
-    }
-
-    /// Access the underlying unscoped [`ChangeFeed`] for custom scope routing.
-    pub fn inner(&self) -> &ChangeFeed {
-        &self.feed
     }
 }
 
@@ -333,6 +265,29 @@ struct ChangeFeedStream {
 }
 
 impl ChangeFeedStream {
+    fn live_event(&mut self, change: &ChangeEvent) -> Option<Event> {
+        if let Some(rev) = change.rev.as_deref()
+            && let Some(parsed) = Revision::parse(rev)
+        {
+            if let Some(prev) = &self.last_emitted {
+                if prev.epoch == parsed.epoch && parsed.seq <= prev.seq {
+                    return None;
+                }
+                let gap = change
+                    .from
+                    .as_deref()
+                    .and_then(Revision::parse)
+                    .is_some_and(|from| from.epoch == prev.epoch && from.seq > prev.seq);
+                if prev.epoch != parsed.epoch || gap {
+                    self.last_emitted = Some(parsed);
+                    return Some(encode_control_sse_event("resync", &self.scope, rev));
+                }
+            }
+            self.last_emitted = Some(parsed);
+        }
+        encode_change_sse_event(change)
+    }
+
     fn check_overflow(&mut self) -> bool {
         if !self.overflowed.swap(false, Ordering::AcqRel) {
             return false;
@@ -397,50 +352,19 @@ impl Stream for ChangeFeedStream {
                     if this.check_overflow() {
                         continue;
                     }
-                    match this.rx.poll_recv(cx) {
-                        Poll::Pending => {
-                            if this.check_overflow() {
-                                continue;
-                            }
-                            return Poll::Pending;
-                        }
-                        Poll::Ready(None) => {
-                            this.phase = FeedPhase::Closed;
-                            return Poll::Ready(None);
-                        }
-                        Poll::Ready(Some(change)) => {
-                            if this.check_overflow() {
-                                continue;
-                            }
-                            if let Some(parsed) = change.rev.as_deref().and_then(Revision::parse) {
-                                if let Some(ref prev) = this.last_emitted {
-                                    if prev.epoch == parsed.epoch && parsed.seq <= prev.seq {
-                                        continue;
-                                    }
-                                    let epoch_changed = prev.epoch != parsed.epoch;
-                                    let non_contiguous = change
-                                        .from
-                                        .as_deref()
-                                        .and_then(Revision::parse)
-                                        .is_some_and(|from| {
-                                            from.epoch == prev.epoch && from.seq > prev.seq
-                                        });
-                                    if epoch_changed || non_contiguous {
-                                        let rev = change.rev.as_deref().unwrap_or("");
-                                        this.last_emitted = Some(parsed);
-                                        return Poll::Ready(Some(Ok(encode_control_sse_event(
-                                            "resync",
-                                            &this.scope,
-                                            rev,
-                                        ))));
-                                    }
-                                }
-                                this.last_emitted = Some(parsed);
-                            }
-                            if let Some(ev) = encode_change_sse_event(&change) {
-                                return Poll::Ready(Some(Ok(ev)));
-                            }
-                        }
+                    let received = this.rx.poll_recv(cx);
+                    if let Poll::Ready(None) = received {
+                        this.phase = FeedPhase::Closed;
+                        return Poll::Ready(None);
+                    }
+                    if this.check_overflow() {
+                        continue;
+                    }
+                    let Poll::Ready(Some(change)) = received else {
+                        return Poll::Pending;
+                    };
+                    if let Some(event) = this.live_event(&change) {
+                        return Poll::Ready(Some(Ok(event)));
                     }
                 }
             }

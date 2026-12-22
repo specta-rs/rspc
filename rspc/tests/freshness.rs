@@ -10,8 +10,13 @@ use std::{
 
 use futures_executor::block_on;
 use rspc::{
-    Deps, Freshness, Router, Tag, TestCaller,
-    freshness::{ChangeEvent, ChangeLog, ChangeLogError, InMemoryChangeLog, ReplayResult},
+    Deps, Freshness, FreshnessScope, Procedure, Router, RouterBuildError, Tag, TestCaller,
+    TestError,
+    freshness::{
+        ChangeEvent, ChangeLog, ChangeLogError, InMemoryChangeLog, InvalidFreshnessScope,
+        ReplayResult,
+    },
+    middleware::{Layer, LayerOutput, Next},
     mutation, query,
     testing::QueryFreshResult,
 };
@@ -95,10 +100,8 @@ fn stateless_and_stateful_freshness_tags_etag_and_unversioned() {
 
     let log = Arc::new(InMemoryChangeLog::new());
     let router = Router::<Ctx>::new()
-        .freshness(
-            Freshness::with_changelog(Arc::clone(&log))
-                .scope(|ctx: &Ctx| Some(format!("org:{}", ctx.org))),
-        )
+        .freshness(Freshness::with_changelog(Arc::clone(&log)))
+        .freshness_scope(|ctx: &Ctx| FreshnessScope::new(format!("org:{}", ctx.org)).ok())
         .single_flight(true)
         .query("todos.get", |ctx: Ctx, id: u32, deps: Deps| async move {
             deps.read(AppTag::Todos(TodoTag::Id(id)));
@@ -263,6 +266,7 @@ fn test_caller_verify_invalidation_catches_missed_excess_and_honors_explicit_hin
 
     let router = Router::<Store>::new()
         .freshness(Freshness::in_memory())
+        .freshness_scope(|_| Some(FreshnessScope::shared()))
         .procedure("val", query(read_val).reads([AppTag::Todos(TodoTag::All)]))
         .mutation("buggyWrite", buggy_write)
         .procedure(
@@ -361,104 +365,212 @@ fn typescript_freshness_metadata_exports_query_descriptors_without_mutation_tags
 }
 
 #[test]
-fn nested_merged_and_wrapped_router_freshness_fails_to_compile() {
+fn nested_and_merged_routers_cannot_configure_the_change_log() {
     let sub = || {
         Router::<()>::new()
             .freshness(Freshness::stateless())
             .query("ping", |_: ()| async { Ok::<_, String>(1u32) })
     };
-    let errs = Router::<()>::new()
-        .nest("sub", sub())
-        .compile()
+    for (router, expected) in [
+        (Router::new().nest("sub", sub()), vec!["sub"]),
+        (Router::new().merge(sub()), vec![]),
+    ] {
+        assert!(matches!(router.compile().unwrap_err().as_slice(),
+            [RouterBuildError::NestedFreshness { path, .. }] if path == &expected
+        ));
+    }
+}
+
+#[test]
+fn scope_bindings_require_a_runtime_and_every_stateful_unary_route_needs_one() {
+    async fn read(_: ()) -> Result<(), String> {
+        Ok(())
+    }
+    let scoped = || query(read).with(Layer::freshness_scope(|_| None));
+    let plain = Router::new().query("read", read);
+    assert!(plain.build().unwrap().0.freshness().is_none());
+
+    for orphan in [
+        Router::<()>::new().freshness_scope(|_| None),
+        Router::new()
+            .freshness_scope(|_| None)
+            .query("read", |(), _: Deps| async { Ok::<_, String>(()) }),
+        Router::new().procedure("read", scoped()),
+    ] {
+        let errors = orphan.compile().unwrap_err();
+        assert!(matches!(
+            &errors[..],
+            [RouterBuildError::MissingFreshness { .. }]
+        ));
+        assert!(format!("{errors:?}").contains(".freshness(...)"));
+    }
+    // Innermost freshness_scope wins (outer scope extractor does not run).
+    let outer_calls = Arc::new(AtomicU32::new(0));
+    let outer_seen = Arc::clone(&outer_calls);
+    let refined = TestCaller::new(
+        Router::<()>::new()
+            .freshness(Freshness::in_memory())
+            .freshness_scope(move |_| {
+                outer_seen.fetch_add(1, Ordering::SeqCst);
+                Some(FreshnessScope::shared())
+            })
+            .procedure("read", scoped()),
+    )
+    .unwrap();
+    let ((), fresh) = read_fresh(&refined, (), "read");
+    assert_eq!((fresh.scope, fresh.rev), (None, None));
+    assert_eq!(outer_calls.load(Ordering::SeqCst), 0);
+
+    // Empty and whitespace-only scope names are rejected by FreshnessScope::new.
+    for bad in ["", " ", "\t\n"] {
+        assert_eq!(FreshnessScope::new(bad), Err(InvalidFreshnessScope));
+    }
+
+    let todos = Router::new()
+        .procedure("read", query(read).unversioned())
+        .mutation("write", |()| async { Ok::<_, String>(()) })
+        .subscription("updates", |()| async {
+            Ok::<_, String>(futures_util::stream::empty::<Result<(), String>>())
+        });
+    let missing = Router::new()
+        .freshness(Freshness::in_memory())
+        .nest("todos", todos)
+        .build()
         .unwrap_err();
-    assert!(matches!(
-        &errs[..],
-        [rspc::RouterBuildError::NestedFreshness { path, .. }] if path == &["sub"]
-    ));
-    let errs = Router::<()>::new().merge(sub()).compile().unwrap_err();
-    assert!(matches!(
-        &errs[..],
-        [rspc::RouterBuildError::NestedFreshness { .. }]
-    ));
-    let errs = sub()
-        .with(|| rspc::middleware::Layer::<()>::map(|ctx, _| async move { Ok(ctx) }))
-        .compile()
-        .unwrap_err();
-    assert!(matches!(
-        &errs[..],
-        [rspc::RouterBuildError::NestedFreshness { .. }]
-    ));
+    assert_eq!(missing.len(), 2);
+    for (error, name) in missing.iter().zip(["read", "write"]) {
+        assert!(matches!(error,
+            RouterBuildError::MissingFreshnessScope { path, .. } if path == &["todos", name]));
+        let message = format!("{error:?}");
+        assert!(message.contains(&format!("todos.{name}")));
+        assert!(message.contains(".freshness_scope(|ctx| ...)"));
+        assert!(message.contains(".freshness_scope(|_| Some(FreshnessScope::shared()))"));
+        assert!(message.contains(".freshness_scope(|_| None)"));
+    }
+}
+
+fn read_fresh<C, O: serde::de::DeserializeOwned>(
+    caller: &TestCaller<C>,
+    ctx: C,
+    key: &str,
+) -> (O, rspc::freshness::QueryFreshness) {
+    let result = block_on(caller.query_by_key_fresh::<_, O, String>(ctx, key, &(), None, &[]));
+    match result.unwrap() {
+        QueryFreshResult::Data { data, fresh } => (data, fresh.unwrap()),
+        QueryFreshResult::Unchanged { .. } => panic!("unexpected conditional response for {key}"),
+    }
+}
+
+fn user_scope(id: &u32) -> Option<FreshnessScope> {
+    FreshnessScope::new(format!("user:{id}")).ok()
+}
+
+#[test]
+fn stateless_partition_is_optional_and_wrapping_a_root_keeps_its_change_log() {
+    let scoped = || {
+        Router::new()
+            .freshness_scope(user_scope)
+            .query("read", |_: u32| async { Ok::<_, String>(()) })
+    };
+    let stateless = TestCaller::new(
+        Router::new()
+            .freshness(Freshness::stateless())
+            .query("public", |_: u32| async { Ok::<_, String>(()) })
+            .nest("private", scoped()),
+    )
+    .unwrap();
+    for (key, scope) in [("public", None), ("private.read", Some("user:7"))] {
+        let ((), fresh) = read_fresh(&stateless, 7, key);
+        assert_eq!(fresh.scope.as_deref(), scope);
+        assert!(fresh.rev.is_none());
+    }
+
+    let wrapped = TestCaller::new(
+        scoped()
+            .freshness(Freshness::in_memory().max_tags(7))
+            .with(|user: Option<u32>| async move { user.ok_or("denied".to_owned()) }),
+    )
+    .unwrap();
+    assert_eq!(wrapped.procedures().freshness().unwrap().max_tags, 7);
+    let ((), fresh) = read_fresh(&wrapped, Some(7), "read");
+    assert_eq!(fresh.scope.as_deref(), Some("user:7"));
+    assert!(fresh.rev.as_deref().unwrap().ends_with(":0"));
+}
+
+#[test]
+fn unscoped_commit_cannot_supply_a_partition_or_revision() {
+    let log = Arc::new(InMemoryChangeLog::new());
+    let caller = TestCaller::new(
+        Router::new()
+            .freshness(Freshness::with_changelog(log.clone()))
+            .freshness_scope(|_| None)
+            .mutation("write", |(), deps: Deps| async move {
+                assert!(deps.scope().is_none());
+                deps.mark_committed(ChangeEvent {
+                    scope: Some("other".into()),
+                    from: Some("epoch:3".into()),
+                    rev: Some("epoch:4".into()),
+                    tags: vec!["Item".into()],
+                    evict: vec!["Secret".into()],
+                });
+                Ok::<_, String>(())
+            }),
+    )
+    .unwrap();
+
+    let response =
+        block_on(caller.mutation_by_key_fresh::<_, (), String>((), "write", &(), &[])).unwrap();
+    let change = response.change.unwrap();
+    assert_eq!((change.scope, change.from, change.rev), (None, None, None));
+    assert_eq!(change.tags, ["*"]);
+    assert_eq!(change.evict, ["Secret"]);
+    assert_eq!(log.active_scope_count(), 0);
 }
 
 #[test]
 fn mutation_response_limit_still_publishes_committed_change_and_timeout_and_errors_are_handled() {
-    struct PendingChangeLog;
-    impl ChangeLog for PendingChangeLog {
-        async fn head(&self, _: &str) -> Result<String, ChangeLogError> {
-            Ok("e1:0".to_owned())
-        }
-        async fn record(
-            &self,
-            _: &str,
-            _: Vec<String>,
-            _: Vec<String>,
-        ) -> Result<Option<ChangeEvent>, ChangeLogError> {
-            std::future::pending().await
-        }
-        async fn since(&self, _: &str, _: &str) -> Result<ReplayResult, ChangeLogError> {
-            Ok(ReplayResult::Events(Vec::new()))
-        }
-        fn subscribe(
-            &self,
-            _: &str,
-            _: rspc_procedure::freshness::ChangeListener,
-        ) -> rspc_procedure::freshness::SubscriptionGuard {
-            rspc_procedure::freshness::SubscriptionGuard::noop()
-        }
+    use rspc::freshness::{ChangeListener, SubscriptionGuard};
+    enum FaultyLog {
+        Pending,
+        Failing,
     }
-
-    struct FailingChangeLog;
-    impl ChangeLog for FailingChangeLog {
+    impl ChangeLog for FaultyLog {
         async fn head(&self, _: &str) -> Result<String, ChangeLogError> {
-            Err(ChangeLogError::new("db down"))
-        }
-        async fn record(
-            &self,
-            _: &str,
-            _: Vec<String>,
-            _: Vec<String>,
-        ) -> Result<Option<ChangeEvent>, ChangeLogError> {
-            Err(ChangeLogError::new("write failed"))
-        }
-        async fn since(&self, _: &str, _: &str) -> Result<ReplayResult, ChangeLogError> {
-            Err(ChangeLogError::new("replay failed"))
-        }
-        fn subscribe(
-            &self,
-            _: &str,
-            _: rspc_procedure::freshness::ChangeListener,
-        ) -> rspc_procedure::freshness::SubscriptionGuard {
-            rspc_procedure::freshness::SubscriptionGuard::noop()
-        }
-    }
-
-    struct FireAfterPolls(u8);
-    impl std::future::Future for FireAfterPolls {
-        type Output = ();
-        fn poll(
-            mut self: std::pin::Pin<&mut Self>,
-            cx: &mut std::task::Context<'_>,
-        ) -> std::task::Poll<()> {
-            if self.0 == 0 {
-                return std::task::Poll::Ready(());
+            match self {
+                Self::Pending => Ok("e1:0".to_owned()),
+                Self::Failing => Err(ChangeLogError::new("db down")),
             }
-            self.0 -= 1;
-            cx.waker().wake_by_ref();
-            std::task::Poll::Pending
+        }
+        async fn record(
+            &self,
+            _: &str,
+            _: Vec<String>,
+            _: Vec<String>,
+        ) -> Result<Option<ChangeEvent>, ChangeLogError> {
+            match self {
+                Self::Pending => std::future::pending().await,
+                Self::Failing => Err(ChangeLogError::new("write failed")),
+            }
+        }
+        async fn since(&self, _: &str, _: &str) -> Result<ReplayResult, ChangeLogError> {
+            match self {
+                Self::Pending => Ok(ReplayResult::Events(Vec::new())),
+                Self::Failing => Err(ChangeLogError::new("replay failed")),
+            }
+        }
+        fn subscribe(&self, _: &str, _: ChangeListener) -> SubscriptionGuard {
+            SubscriptionGuard::noop()
         }
     }
 
-    let write_ok = || mutation(|_: ()| async { Ok::<_, String>(1u32) });
+    fn shared(log: impl ChangeLog) -> Router<()> {
+        Router::new()
+            .freshness(Freshness::with_changelog(log))
+            .freshness_scope(|_| FreshnessScope::new("shared").ok())
+    }
+    let write = || {
+        mutation(|_: ()| async { Ok::<_, String>(1u32) }).writes([AppTag::Todos(TodoTag::Id(1))])
+    };
 
     // 1. Self-healing LIM-02: once a mutation commits, an oversized response body returns
     // `Internal` AND STILL publishes + attaches the committed `change` event so clients converge.
@@ -466,14 +578,13 @@ fn mutation_response_limit_still_publishes_committed_change_and_timeout_and_erro
     let notified = Arc::new(AtomicU32::new(0));
     let n_cb = Arc::clone(&notified);
     let _sub = log.subscribe(
-        "default",
+        "shared",
         Arc::new(move |_| {
             n_cb.fetch_add(1, Ordering::SeqCst);
             true
         }),
     );
-    let (limit_procs, _) = Router::<()>::new()
-        .freshness(Freshness::with_changelog(Arc::clone(&log)))
+    let (limit_procs, _) = shared(log.clone())
         .procedure(
             "bigWrite",
             mutation(|_: ()| async { Ok::<_, String>("x".repeat(256)) })
@@ -498,7 +609,7 @@ fn mutation_response_limit_still_publishes_committed_change_and_timeout_and_erro
             .expect("committed change must still be attached on LIM-02 failure");
         assert!(change.rev.as_deref().unwrap().ends_with(":1"));
         assert!(frame.json.contains("\"change\""));
-        assert!(log.head_sync("default").ends_with(":1"));
+        assert!(log.head_sync("shared").ends_with(":1"));
         assert_eq!(
             notified.load(Ordering::SeqCst),
             1,
@@ -508,10 +619,9 @@ fn mutation_response_limit_still_publishes_committed_change_and_timeout_and_erro
 
     // 2. Fallible ChangeLog errors surface as Internal failures rather than silently dropping revs.
     let fail_caller = TestCaller::new(
-        Router::<()>::new()
-            .freshness(Freshness::with_changelog(Arc::new(FailingChangeLog)))
+        shared(Arc::new(FaultyLog::Failing))
             .procedure("q", query(|_: ()| async { Ok::<_, String>(1u32) }))
-            .procedure("m", write_ok().writes([AppTag::Todos(TodoTag::Id(1))])),
+            .procedure("m", write()),
     )
     .unwrap();
     block_on(async {
@@ -531,20 +641,25 @@ fn mutation_response_limit_still_publishes_committed_change_and_timeout_and_erro
 
     // 3. Unary timeout deadline must cover `changelog.record(...)` as well!
     block_on(async {
-        let (procs, _) = Router::<()>::new()
-            .freshness(Freshness::with_changelog(Arc::new(PendingChangeLog)))
-            .procedure(
-                "slowRecord",
-                write_ok().writes([AppTag::Todos(TodoTag::Id(1))]),
-            )
+        let (procs, _) = shared(Arc::new(FaultyLog::Pending))
+            .procedure("slowRecord", write())
             .build()
             .unwrap();
         let stream = procs
             .get("slowRecord")
             .unwrap()
             .exec_with_deserializer((), serde_json::Value::Null);
+        // Allow one pending poll before expiring the deadline.
+        let mut polled = false;
+        let deadline = std::future::poll_fn(|cx| {
+            if std::mem::replace(&mut polled, true) {
+                return std::task::Poll::Ready(());
+            }
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        });
         let frame = rspc_protocol::Call::new(stream, rspc_procedure::ProcedureKind::Mutation, None)
-            .unary(Some(FireAfterPolls(1)))
+            .unary(Some(deadline))
             .await;
         assert_eq!(frame.outcome, rspc_protocol::Outcome::Timeout);
     });
@@ -1078,10 +1193,14 @@ fn transactional_mvcc_changelog_passes_conformance_and_broken_bigserial_is_caugh
     let sync_scope_capture = Arc::clone(&seen_sync_scope);
 
     let (procs, _) = Router::<TxCtx>::new()
-        .freshness(
-            Freshness::with_changelog(Arc::clone(&router_log))
-                .scope(|ctx: &TxCtx| Some(format!("org:{}", ctx.org))),
-        )
+        .freshness(Freshness::with_changelog(Arc::clone(&router_log)))
+        .then(|ctx: TxCtx| async move {
+            if ctx.org.is_empty() {
+                return Err("denied".to_owned());
+            }
+            Ok(ctx)
+        })
+        .freshness_scope(|ctx| FreshnessScope::new(format!("org:{}", ctx.org)).ok())
         .procedure(
             "tx.happy",
             mutation(move |ctx: TxCtx, id: u32, deps: Deps| {
@@ -1190,6 +1309,19 @@ fn transactional_mvcc_changelog_passes_conformance_and_broken_bigserial_is_caugh
     );
 
     block_on(async {
+        let denied = TxCtx {
+            org: String::new(),
+            log: router_log.clone(),
+        };
+        assert!(matches!(
+            caller
+                .mutation_by_key_fresh::<_, u32, String>(denied, "tx.happy", &42, &[])
+                .await,
+            Err(rspc::TestError::Middleware { .. })
+        ));
+        assert_eq!(router_log.on_committed_calls.load(Ordering::SeqCst), 0);
+        assert!(seen_sync_scope.lock().unwrap().is_none());
+
         // 3a. Happy path: 0 record() calls, 1 on_committed() wakeup, sync scope captured!
         let happy = caller
             .mutation_by_key_fresh::<_, u32, String>(ctx.clone(), "tx.happy", &42u32, &[])
@@ -1279,6 +1411,7 @@ fn transactional_mvcc_changelog_passes_conformance_and_broken_bigserial_is_caugh
         let non_tx_caller = TestCaller::new(
             Router::<()>::new()
                 .freshness(Freshness::in_memory())
+                .freshness_scope(|_| Some(FreshnessScope::shared()))
                 .mutation("check", |_: (), deps: Deps| async move {
                     deps.write(AppTag::Todos(TodoTag::Id(1)));
                     Ok::<_, String>(deps.pending_change().is_some())
@@ -1661,10 +1794,8 @@ fn transactional_deps_protocol_antithesis_fault_injection_sim() {
         let saw_sync_scope = Arc::new(AtomicBool::new(false));
 
         let (procs, _) = Router::<SimCtx>::new()
-            .freshness(
-                Freshness::with_changelog(Arc::clone(&log))
-                    .scope(|_: &SimCtx| Some("org:sim".to_owned())),
-            )
+            .freshness(Freshness::with_changelog(Arc::clone(&log)))
+            .freshness_scope(|_: &SimCtx| FreshnessScope::new("org:sim").ok())
             .query("item.get", |ctx: SimCtx, id: u32, deps: Deps| async move {
                 deps.read(AppTag::Todos(TodoTag::Id(id)));
                 let db = ctx.db.lock().unwrap();
@@ -2427,4 +2558,190 @@ fn transactional_deps_protocol_antithesis_fault_injection_sim() {
         "expected >500 ALWAYS checks, got {}",
         catalog.always_count
     );
+}
+
+// A change at resolver or transform construction must follow the captured watermark.
+fn advance(log: &InMemoryChangeLog) -> String {
+    log.record_sync("user:7", vec!["Item".into()], vec![])
+        .unwrap()
+        .from
+        .unwrap()
+}
+
+fn assert_watermark(caller: &TestCaller<bool>, key: &str, log: &InMemoryChangeLog) {
+    let (before, fresh) = read_fresh::<_, String>(caller, true, key);
+    assert_eq!(fresh.scope.as_deref(), Some("user:7"));
+    assert_eq!(fresh.rev.as_ref(), Some(&before));
+    assert!(before.ends_with(":0"));
+    assert_ne!(before, log.head_sync("user:7"));
+}
+
+#[test]
+fn sibling_scopes_are_independent_and_precede_synchronous_reads() {
+    let log = Arc::new(InMemoryChangeLog::new());
+    let readings = log.clone();
+    let public =
+        query(|_: bool| async { Ok::<_, String>(()) }).with(Layer::freshness_scope(|_| {
+            FreshnessScope::new("shared").ok()
+        }));
+    let private = Procedure::builder::<String>()
+        .with(Layer::map(|allowed: bool, ()| async move {
+            allowed.then_some(7u32).ok_or("denied".to_owned())
+        }))
+        .with(Layer::freshness_scope(user_scope))
+        .query_with_deps(move |id, (), deps| {
+            assert_eq!(id, 7);
+            assert_eq!(deps.scope(), Some("user:7"));
+            let before = advance(&readings);
+            async move { Ok(before) }
+        });
+    let anonymous =
+        Router::new()
+            .freshness_scope(|_| None)
+            .query("read", |_: bool, deps: Deps| async move {
+                assert_eq!(deps.scope(), None);
+                Ok::<_, String>(())
+            });
+    let caller = TestCaller::new(
+        Router::new()
+            .freshness(Freshness::with_changelog(log.clone()))
+            .procedure("public", public)
+            .procedure("private", private)
+            .nest("anonymous", anonymous),
+    )
+    .unwrap();
+
+    let denied = block_on(caller.query_by_key::<_, String, String>(false, "private", &()));
+    assert!(matches!(denied, Err(TestError::Middleware { .. })));
+    assert_eq!(log.active_scope_count(), 0);
+    let ((), fresh) = read_fresh(&caller, true, "anonymous.read");
+    assert_eq!((fresh.scope, fresh.rev), (None, None));
+    assert_eq!(log.active_scope_count(), 0);
+    assert_watermark(&caller, "private", &log);
+    let ((), fresh) = read_fresh(&caller, true, "public");
+    assert_eq!(fresh.scope.as_deref(), Some("shared"));
+}
+
+#[test]
+fn query_head_follows_all_context_checks_and_precedes_a_cache_hit() {
+    let log = Arc::new(InMemoryChangeLog::new());
+    let cache = log.clone();
+    let hit = Layer::<()>::transform(move |(), (), _: Next<(), (), String>| {
+        let before = advance(&cache);
+        async move { Ok(LayerOutput::new(before)) }
+    });
+    let cached = Procedure::<(), (), String>::builder::<String>()
+        .with(hit)
+        .query(|(), ()| async { Err("must not run".into()) });
+    let caller = TestCaller::new(
+        Router::new()
+            .freshness(Freshness::with_changelog(log.clone()))
+            .freshness_scope(|_: &bool| FreshnessScope::new("user:7").ok())
+            .then(|allowed: bool| async move { allowed.then_some(()).ok_or("denied".to_owned()) })
+            .procedure("cached", cached),
+    )
+    .unwrap();
+
+    let denied =
+        block_on(caller.query_by_key_fresh::<_, String, String>(false, "cached", &(), None, &[]));
+    assert!(matches!(denied, Err(TestError::Middleware { .. })));
+    assert_eq!(log.active_scope_count(), 0);
+    assert_watermark(&caller, "cached", &log);
+}
+
+#[test]
+fn verify_invalidation_checks_freshness_scope_and_forwards_headers() {
+    #[derive(Clone)]
+    struct Store {
+        value: Arc<AtomicU32>,
+    }
+    struct Auth(String);
+    impl rspc::ContextHeader for Auth {
+        const KEY: &'static str = "auth";
+        const HEADER: &'static str = "authorization";
+        fn parse(raw: &str) -> Result<Self, rspc::ContextHeaderError> {
+            Ok(Self(raw.to_owned()))
+        }
+    }
+    struct Authed {
+        user: String,
+        value: Arc<AtomicU32>,
+    }
+    async fn login(store: Store, auth: Auth) -> Result<Authed, String> {
+        Ok(Authed {
+            user: auth.0,
+            value: store.value,
+        })
+    }
+    async fn read_val(ctx: Authed) -> Result<u32, String> {
+        Ok(ctx.value.load(Ordering::SeqCst))
+    }
+    async fn write_org(ctx: Authed, v: u32) -> Result<(), String> {
+        ctx.value.store(v, Ordering::SeqCst);
+        Ok(())
+    }
+    async fn write_me(ctx: Authed, v: u32) -> Result<(), String> {
+        ctx.value.store(v, Ordering::SeqCst);
+        Ok(())
+    }
+
+    let authed = || {
+        Router::<Store>::new()
+            .then(login)
+            .freshness_scope(|ctx| FreshnessScope::new(format!("user:{}", ctx.user)).ok())
+    };
+    let org = authed()
+        .freshness_scope(|_| FreshnessScope::new("org:acme").ok())
+        .procedure(
+            "write",
+            mutation(write_org).writes([AppTag::Todos(TodoTag::All)]),
+        );
+    let me = authed()
+        .procedure("read", query(read_val).reads([AppTag::Todos(TodoTag::All)]))
+        .procedure(
+            "write",
+            mutation(write_me).writes([AppTag::Todos(TodoTag::All)]),
+        );
+    let caller = TestCaller::new(
+        Router::<Store>::new()
+            .freshness(Freshness::in_memory())
+            .freshness_scope(|_| None)
+            .nest("me", me)
+            .nest("org", org),
+    )
+    .unwrap();
+    let store = Store {
+        value: Arc::new(AtomicU32::new(1)),
+    };
+    let headers = [("authorization", "alice")];
+
+    block_on(async {
+        // Same tag across different scopes (`user:alice` vs `org:acme`) is NOT invalidated.
+        let cross = caller
+            .verify_invalidation_with_headers(
+                store.clone(),
+                query(read_val).at(()),
+                mutation(write_org).at(2),
+                &headers,
+            )
+            .await
+            .unwrap();
+        assert!(cross.changed);
+        assert!(!cross.invalidated);
+        assert!(cross.is_missed());
+
+        // Same tag in the matching `user:alice` scope IS invalidated.
+        let same = caller
+            .verify_invalidation_with_headers(
+                store.clone(),
+                query(read_val).at(()),
+                mutation(write_me).at(3),
+                &headers,
+            )
+            .await
+            .unwrap();
+        assert!(same.changed);
+        assert!(same.invalidated);
+        assert!(!same.is_missed());
+    });
 }

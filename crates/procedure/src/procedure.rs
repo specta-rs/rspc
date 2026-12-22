@@ -141,47 +141,18 @@ impl ProcedurePolicy {
 
 // TODO: Discuss cancellation safety
 
-type ProcedureHandler<TCtx> = Arc<
-    dyn Fn(TCtx, DynInput, ParsedContextHeaders, Option<String>) -> ProcedureStream + Send + Sync,
->;
+type ProcedureHandler<TCtx> =
+    Arc<dyn Fn(TCtx, DynInput, ParsedContextHeaders) -> ProcedureStream + Send + Sync>;
 
 /// Freshness metadata stored on a built [`Procedure`].
-pub struct ProcedureFreshness<TCtx> {
+#[derive(Clone, Default)]
+pub struct ProcedureFreshness {
     pub runtime: Option<crate::freshness::FreshnessRuntime>,
-    pub scope_extractor: Option<crate::freshness::ScopeExtractor<TCtx>>,
     pub static_reads: Arc<[String]>,
     pub cursor_stepper: Option<crate::freshness::CursorStepper>,
     pub max_age: Option<Duration>,
     pub unversioned: bool,
     pub enabled: bool,
-}
-
-impl<TCtx> Default for ProcedureFreshness<TCtx> {
-    fn default() -> Self {
-        Self {
-            runtime: None,
-            scope_extractor: None,
-            static_reads: Arc::from([]),
-            cursor_stepper: None,
-            max_age: None,
-            unversioned: false,
-            enabled: false,
-        }
-    }
-}
-
-impl<TCtx> Clone for ProcedureFreshness<TCtx> {
-    fn clone(&self) -> Self {
-        Self {
-            runtime: self.runtime.clone(),
-            scope_extractor: self.scope_extractor.clone(),
-            static_reads: Arc::clone(&self.static_reads),
-            cursor_stepper: self.cursor_stepper.clone(),
-            max_age: self.max_age,
-            unversioned: self.unversioned,
-            enabled: self.enabled,
-        }
-    }
 }
 
 /// A single type-erased operation that the server can execute.
@@ -191,7 +162,7 @@ pub struct Procedure<TCtx> {
     policy: ProcedurePolicy,
     context_headers: Arc<[RegisteredContextHeader]>,
     canonical_path: Arc<[String]>,
-    freshness: ProcedureFreshness<TCtx>,
+    freshness: ProcedureFreshness,
     handler: ProcedureHandler<TCtx>,
 
     #[cfg(debug_assertions)]
@@ -209,23 +180,6 @@ impl<TCtx> Procedure<TCtx> {
     /// Construct a [`Procedure`] with declared [`RegisteredContextHeader`] extractors.
     pub fn new_with_context_headers<
         F: Fn(TCtx, DynInput, ParsedContextHeaders) -> ProcedureStream + Send + Sync + 'static,
-    >(
-        kind: ProcedureKind,
-        context_headers: Vec<RegisteredContextHeader>,
-        handler: F,
-    ) -> Self {
-        Self::new_with_context_and_scope(kind, context_headers, move |ctx, input, headers, _| {
-            handler(ctx, input, headers)
-        })
-    }
-
-    /// Construct a [`Procedure`] receiving both declared context headers and the pre-extracted
-    /// freshness scope so request-scoped `Deps` has its scope before the handler closure runs.
-    pub fn new_with_context_and_scope<
-        F: Fn(TCtx, DynInput, ParsedContextHeaders, Option<String>) -> ProcedureStream
-            + Send
-            + Sync
-            + 'static,
     >(
         kind: ProcedureKind,
         context_headers: Vec<RegisteredContextHeader>,
@@ -271,19 +225,14 @@ impl<TCtx> Procedure<TCtx> {
     }
 
     /// Attach freshness configuration & metadata to this procedure.
-    pub fn with_freshness(mut self, freshness: ProcedureFreshness<TCtx>) -> Self {
+    pub fn with_freshness(mut self, freshness: ProcedureFreshness) -> Self {
         self.freshness = freshness;
         self
     }
 
     /// Freshness configuration & metadata for this procedure.
-    pub fn freshness(&self) -> &ProcedureFreshness<TCtx> {
+    pub fn freshness(&self) -> &ProcedureFreshness {
         &self.freshness
-    }
-
-    /// Extract the freshness scope for `ctx` if configured.
-    pub fn extract_scope(&self, ctx: &TCtx) -> Option<String> {
-        self.freshness.scope_extractor.as_ref().and_then(|f| f(ctx))
     }
 
     /// Declared context header extractors required or accepted by this procedure in chain order.
@@ -296,9 +245,6 @@ impl<TCtx> Procedure<TCtx> {
         &self,
         headers: &dyn HeaderLookup,
     ) -> Result<ParsedContextHeaders, ContextHeaderFailure> {
-        if self.context_headers.is_empty() {
-            return Ok(ParsedContextHeaders::default());
-        }
         parse_context_headers(&self.context_headers, headers)
     }
 
@@ -367,24 +313,15 @@ impl<TCtx> Procedure<TCtx> {
         input: DynInput,
         context_headers: ParsedContextHeaders,
     ) -> ProcedureStream {
-        let mut scope_for_stream = None;
-        let (Ok(mut v) | Err(mut v)) = catch_unwind(AssertUnwindSafe(|| {
-            let scope = if self.freshness.enabled {
-                self.extract_scope(&ctx)
-            } else {
-                None
-            };
-            scope_for_stream = scope.clone();
-            (self.handler)(ctx, input, context_headers, scope)
+        catch_unwind(AssertUnwindSafe(|| {
+            (self.handler)(ctx, input, context_headers)
         }))
-        .map_err(|err| ProcedureError::Unwind(err).into());
-        if self.freshness.enabled {
-            v.set_freshness_context(scope_for_stream, None);
-        }
-        v
+        .unwrap_or_else(|err| ProcedureError::Unwind(err).into())
     }
 
-    pub fn exec_with_deserializer<'de, D: Deserializer<'de> + Send>(
+    /// Supply an owned deserializer so the input can outlive async context checks.
+    /// For raw JSON, use [Self::exec] with [DynInput::new_json].
+    pub fn exec_with_deserializer<D: Deserializer<'static> + Send + 'static>(
         &self,
         ctx: TCtx,
         input: D,
@@ -392,53 +329,13 @@ impl<TCtx> Procedure<TCtx> {
         self.exec_with_deserializer_and_context(ctx, input, ParsedContextHeaders::default())
     }
 
-    pub fn exec_with_deserializer_and_context<'de, D: Deserializer<'de> + Send>(
+    pub fn exec_with_deserializer_and_context<D: Deserializer<'static> + Send + 'static>(
         &self,
         ctx: TCtx,
         input: D,
         context_headers: ParsedContextHeaders,
     ) -> ProcedureStream {
-        let mut scope_for_stream = None;
-        let (Ok(mut v) | Err(mut v)) = catch_unwind(AssertUnwindSafe(|| {
-            let scope = if self.freshness.enabled {
-                self.extract_scope(&ctx)
-            } else {
-                None
-            };
-            scope_for_stream = scope.clone();
-            let mut deserializer = <dyn erased_serde::Deserializer>::erase(input);
-            let value = DynInput::new_deserializer(&mut deserializer);
-            (self.handler)(ctx, value, context_headers, scope)
-        }))
-        .map_err(|err| ProcedureError::Unwind(err).into());
-        if self.freshness.enabled {
-            v.set_freshness_context(scope_for_stream, None);
-        }
-        v
-    }
-
-    /// Execute with pre-extracted freshness `scope` and pre-read causal revision `rev`, passing
-    /// `scope` into `Deps` before invoking the handler closure and attaching `(scope, rev)` to
-    /// the returned stream.
-    pub fn exec_with_freshness<'de, D: Deserializer<'de> + Send>(
-        &self,
-        ctx: TCtx,
-        input: D,
-        context_headers: ParsedContextHeaders,
-        scope: Option<String>,
-        rev: Option<String>,
-    ) -> ProcedureStream {
-        let mut deserializer = <dyn erased_serde::Deserializer>::erase(input);
-        let value = DynInput::new_deserializer(&mut deserializer);
-
-        let (Ok(mut stream) | Err(mut stream)) = catch_unwind(AssertUnwindSafe(|| {
-            (self.handler)(ctx, value, context_headers, scope.clone())
-        }))
-        .map_err(|err| ProcedureError::Unwind(err).into());
-        if self.freshness.enabled {
-            stream.set_freshness_context(scope, rev);
-        }
-        stream
+        self.exec_with_context_header(ctx, DynInput::new_deserializer(input), context_headers)
     }
 }
 

@@ -2,7 +2,7 @@ use std::{fmt, future::Future, marker::PhantomData, time::Duration};
 
 use crate::{
     Failure, Procedure,
-    middleware::{CallHandler, IntoMiddleware, LayerMeta},
+    middleware::{Chain, IntoMiddleware, LayerMeta},
 };
 
 use super::{ErasedProcedure, ProcedureKind, ProcedureMeta, ResolverOutput};
@@ -10,12 +10,14 @@ use super::{ErasedProcedure, ProcedureKind, ProcedureMeta, ResolverOutput};
 use futures_util::{FutureExt, Stream};
 use rspc_procedure::State;
 
+type Build<BaseCtx, C, I, O> =
+    Box<dyn FnOnce(ProcedureKind, LayerMeta, Chain<C, I, O>) -> ErasedProcedure<BaseCtx>>;
+
 /// Each layer can change the context, input and result seen by the next layer.
 /// The base types stay fixed for dispatch and generated bindings.
 pub struct ProcedureBuilder<E, BaseCtx, C, BaseInput, I, BaseOutput, O> {
     pub(crate) policy: rspc_procedure::ProcedurePolicy,
-    pub(crate) build:
-        Box<dyn FnOnce(ProcedureKind, LayerMeta, CallHandler<C, I, O>) -> ErasedProcedure<BaseCtx>>,
+    pub(crate) build: Build<BaseCtx, C, I, O>,
     pub(crate) phantom: PhantomData<(BaseInput, BaseOutput, E)>,
 }
 

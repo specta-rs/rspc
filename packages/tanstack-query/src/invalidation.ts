@@ -1000,16 +1000,20 @@ function applyRefreshedSlot(
   ) {
     return false;
   }
-  const mutRev =
-    mutationChange?.scope && mutationChange.rev ? parseRevision(mutationChange.rev) : undefined;
-  if (mutRev && mutationChange?.scope) {
-    const slotRev =
-      slot.fresh?.scope === mutationChange.scope && slot.fresh.rev
-        ? parseRevision(slot.fresh.rev)
-        : undefined;
-    if (!slotRev || slotRev.epoch !== mutRev.epoch || slotRev.seq < mutRev.seq) {
+  const prevScope = committedScope(store.getCommitted(query));
+  if (mutationChange?.scope) {
+    if (slot.fresh?.scope !== mutationChange.scope) {
       return false;
     }
+    const mutRev = mutationChange.rev ? parseRevision(mutationChange.rev) : undefined;
+    if (mutRev) {
+      const slotRev = slot.fresh.rev ? parseRevision(slot.fresh.rev) : undefined;
+      if (!slotRev || slotRev.epoch !== mutRev.epoch || slotRev.seq < mutRev.seq) {
+        return false;
+      }
+    }
+  } else if (prevScope && slot.fresh?.scope && slot.fresh.scope !== prevScope) {
+    return false;
   }
   const effectiveTags = mergeTags(slot.fresh?.tags, queryStaticReads(runtime, owner.request.path));
   if (slot.fresh?.scope && slot.fresh.rev) {
@@ -1023,7 +1027,6 @@ function applyRefreshedSlot(
     }
   }
 
-  const prevScope = committedScope(store.getCommitted(query));
   const commitSlot = (
     nextData: unknown,
     writeData: boolean,
@@ -1626,7 +1629,7 @@ export function acquireSharedChangeFeed(
   const boundIds = extractContextIds(
     extraCtx ? { ...runtime.boundContext(), ...extraCtx } : runtime.boundContext(),
   );
-  const identityKey = hashKey([baseKey, boundIds ?? null]);
+  const identityKey = hashKey([baseKey, boundIds ?? null, options?.url ?? null]);
   const key = hashKey([
     baseKey,
     boundIds ?? null,

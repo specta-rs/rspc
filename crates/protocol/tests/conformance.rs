@@ -18,9 +18,6 @@ fn unary_requires_one_item_and_preserves_change_after_execution() {
         let sf = StreamFreshness {
             deps,
             runtime: None,
-            scope: None,
-            rev: None,
-            unversioned: false,
             max_age: None,
         };
         let mut encoder =

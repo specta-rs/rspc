@@ -1,12 +1,13 @@
 use std::{sync::Arc, time::Duration};
 
 use axum::{
-    Router as AxumRouter,
     http::{HeaderMap, StatusCode},
-    response::IntoResponse,
     routing::get,
 };
-use rspc::{Deps, Freshness, Router, Tag, cursor, freshness::InMemoryChangeLog, mutation, query};
+use rspc::{
+    Deps, Error, Freshness, FreshnessScope, ProcedureError, ResolverError, Router, Tag, cursor,
+    mutation, query,
+};
 use rspc_axum::{ChangeCursor, ChangeFeed, Endpoint, SingleFlight};
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -46,10 +47,47 @@ struct TodoPage {
 }
 
 #[derive(Clone)]
+struct RequestCtx {
+    tenant: Option<String>,
+    todos: Arc<RwLock<Vec<Todo>>>,
+    notice: Arc<RwLock<Option<String>>>,
+}
+
+#[derive(Clone)]
 struct Ctx {
     tenant: String,
     todos: Arc<RwLock<Vec<Todo>>>,
     notice: Arc<RwLock<Option<String>>>,
+}
+
+#[derive(Serialize, Type)]
+struct ForbiddenTenant;
+
+impl Error for ForbiddenTenant {
+    fn http_status(&self) -> u16 {
+        403
+    }
+    fn into_procedure_error(self) -> ProcedureError {
+        ResolverError::from_value(self).into()
+    }
+}
+
+/// Shared tenant policy used by both RPC middleware and the `/rspc/_changes` route.
+fn authorized_tenant(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("x-tenant")
+        .and_then(|v| v.to_str().ok())
+        .filter(|t| *t == "acme")
+        .map(str::to_owned)
+}
+
+async fn require_tenant(ctx: RequestCtx) -> Result<Ctx, ForbiddenTenant> {
+    let tenant = ctx.tenant.ok_or(ForbiddenTenant)?;
+    Ok(Ctx {
+        tenant,
+        todos: ctx.todos,
+        notice: ctx.notice,
+    })
 }
 
 async fn get_todo(ctx: Ctx, id: u32, deps: Deps) -> Result<Todo, String> {
@@ -128,10 +166,12 @@ async fn delete_notice(ctx: Ctx) -> Result<(), String> {
     Ok(())
 }
 
+fn tenant_scope(tenant: &str) -> FreshnessScope {
+    FreshnessScope::new(format!("tenant:{tenant}")).expect("non-empty tenant prefix")
+}
+
 #[tokio::main]
 async fn main() {
-    let changelog = Arc::new(InMemoryChangeLog::new());
-
     let todos_router = Router::<Ctx>::new()
         .single_flight(true)
         .query("get", get_todo)
@@ -148,11 +188,10 @@ async fn main() {
             mutation(delete_notice).evicts([AppTag::Notice]),
         );
 
-    let (procedures, types) = Router::<Ctx>::new()
-        .freshness(
-            Freshness::with_changelog(changelog.clone())
-                .scope(|ctx: &Ctx| Some(format!("tenant:{}", ctx.tenant))),
-        )
+    let (procedures, types) = Router::<RequestCtx>::new()
+        .freshness(Freshness::in_memory())
+        .then(require_tenant)
+        .freshness_scope(|ctx| Some(tenant_scope(&ctx.tenant)))
         .nest("todos", todos_router)
         .build()
         .unwrap();
@@ -168,21 +207,12 @@ async fn main() {
         Todo { id: 4, done: false },
     ]));
     let notice = Arc::new(RwLock::new(Some("maintenance-at-midnight".to_owned())));
-    let feed_procedures = procedures.clone();
-    let feed_todos = Arc::clone(&todos);
-    let feed_notice = Arc::clone(&notice);
+    let feed = ChangeFeed::for_procedures(&procedures).unwrap();
 
-    let (rpc, shutdown) = Endpoint::new(procedures, move |headers: HeaderMap| {
-        let tenant = headers
-            .get("x-tenant")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("acme")
-            .to_owned();
-        Ctx {
-            tenant,
-            todos: Arc::clone(&todos),
-            notice: Arc::clone(&notice),
-        }
+    let (rpc, shutdown) = Endpoint::new(procedures, move |headers: HeaderMap| RequestCtx {
+        tenant: authorized_tenant(&headers),
+        todos: Arc::clone(&todos),
+        notice: Arc::clone(&notice),
     })
     .single_flight(
         SingleFlight::new()
@@ -192,31 +222,13 @@ async fn main() {
     )
     .mount_with_shutdown("/rspc");
 
-    // Application owns the `/rspc/_changes` route and reuses the router's scope extractor.
-    let feed = ChangeFeed::for_procedures(&feed_procedures)
-        .unwrap()
-        .with_shutdown(shutdown);
-    let app = AxumRouter::new().merge(rpc).route(
+    // Reuse the exact same tenant policy on `/rspc/_changes`.
+    let feed = feed.with_shutdown(shutdown);
+    let app = rpc.route(
         "/rspc/_changes",
-        get(move |headers: HeaderMap, cursor: ChangeCursor| {
-            let feed = feed.clone();
-            let todos = Arc::clone(&feed_todos);
-            let notice = Arc::clone(&feed_notice);
-            async move {
-                let Some(tenant) = headers
-                    .get("x-tenant")
-                    .and_then(|v| v.to_str().ok())
-                    .filter(|t| *t == "acme")
-                else {
-                    return StatusCode::FORBIDDEN.into_response();
-                };
-                let ctx = Ctx {
-                    tenant: tenant.to_owned(),
-                    todos,
-                    notice,
-                };
-                feed.stream_for(&ctx, cursor).await
-            }
+        get(move |headers: HeaderMap, cursor: ChangeCursor| async move {
+            let tenant = authorized_tenant(&headers).ok_or(StatusCode::FORBIDDEN)?;
+            Ok::<_, StatusCode>(feed.stream(tenant_scope(&tenant), cursor).await)
         }),
     );
 

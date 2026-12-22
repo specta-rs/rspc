@@ -30,9 +30,8 @@ where
     fn into_wrapper(self) -> impl Fn(ErasedProcedure<N>) -> ErasedProcedure<C> {
         // Each procedure needs its own FnOnce setup hooks.
         move |procedure| {
-            let mut layer = self();
-            let setup = std::mem::take(&mut layer.setup);
-            procedure.wrap::<C, H, E>(layer.compile(), setup)
+            let layer = self();
+            procedure.wrap(&layer.exec, layer.setup)
         }
     }
 }
@@ -50,8 +49,8 @@ where
 
     fn into_wrapper(self) -> impl Fn(ErasedProcedure<N>) -> ErasedProcedure<C> {
         // Async functions have no setup hooks. Share the compiled layer across routes.
-        let layer = Layer::map(move |ctx, ()| self(ctx)).compile();
-        move |procedure| procedure.wrap::<C, (), E>(layer.clone(), Vec::new())
+        let layer = Layer::map(move |ctx, ()| self(ctx)).exec;
+        move |procedure| procedure.wrap(&layer, Vec::new())
     }
 }
 
@@ -68,8 +67,8 @@ where
     type Next = N;
 
     fn into_wrapper(self) -> impl Fn(ErasedProcedure<N>) -> ErasedProcedure<C> {
-        let layer = Layer::map(self).compile();
-        move |procedure| procedure.wrap::<C, H, E>(layer.clone(), Vec::new())
+        let layer = Layer::map(self).exec;
+        move |procedure| procedure.wrap(&layer, Vec::new())
     }
 }
 

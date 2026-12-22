@@ -45,13 +45,16 @@
 //!     .procedure("edit", rspc::mutation(|_: ()| async { Ok::<_, String>(()) }).writes([AppTag::Todos(TodoTag::Id(7))]));
 //! ```
 
-use std::{fmt, sync::Arc, time::Duration};
+use std::time::Duration;
+
+use rspc_procedure::freshness::FreshnessRuntime;
 
 pub use rspc_macros::Tag;
 pub use rspc_procedure::freshness::{
     BoxFuture, ChangeEvent, ChangeListener, ChangeLog, ChangeLogError, DEFAULT_CHANGE_BYTE_BUDGET,
-    DEFAULT_MAX_TAGS, InMemoryChangeLog, MAX_REVISION_SEQ, PreparedChange, QueryFreshness,
-    ReplayResult, Revision, SharedChangeLog, SubscriptionGuard, Tag, TagSegment, conformance,
+    DEFAULT_MAX_TAGS, FreshnessScope, InMemoryChangeLog, InvalidFreshnessScope, MAX_REVISION_SEQ,
+    PreparedChange, QueryFreshness, ReplayResult, Revision, SharedChangeLog, SubscriptionGuard,
+    Tag, TagSegment, conformance,
 };
 
 #[doc(hidden)]
@@ -140,38 +143,24 @@ impl Deps {
 }
 
 /// Router-level freshness configuration attached via [`crate::Router::freshness`].
-pub struct Freshness<TCtx> {
-    pub(crate) changelog: Option<SharedChangeLog>,
-    pub(crate) scope_extractor: Option<rspc_procedure::freshness::ScopeExtractor<TCtx>>,
-    pub(crate) max_tags: usize,
-}
+///
+/// Configure the change log here. Select each call's partition with
+/// [`crate::Router::freshness_scope`] or [`crate::middleware::Layer::freshness_scope`].
+#[derive(Debug)]
+pub struct Freshness(pub(crate) FreshnessRuntime);
 
-impl<TCtx> fmt::Debug for Freshness<TCtx> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Freshness")
-            .field("has_changelog", &self.changelog.is_some())
-            .field("has_scope_extractor", &self.scope_extractor.is_some())
-            .field("max_tags", &self.max_tags)
-            .finish()
-    }
-}
-
-impl<TCtx> Freshness<TCtx> {
+impl Freshness {
     /// Zero-RAM stateless freshness: emits `etag`, `tags`, and `maxAgeMs` on queries, `change`
     /// tags on mutations, supports conditional `X-Rspc-Etag` (`unchanged: true`) and SFM without
     /// maintaining a server-side revision log.
     pub fn stateless() -> Self {
-        Self {
-            changelog: None,
-            scope_extractor: None,
-            max_tags: DEFAULT_MAX_TAGS,
-        }
+        Self(FreshnessRuntime::default())
     }
 
     /// Stateful freshness backed by a bounded LRU/TTL [`InMemoryChangeLog`] with scoped
     /// `epoch:rev` causal tracking.
     ///
-    /// Defaults to a single `"default"` scope; call [`Self::scope`] for multi-tenant isolation.
+    /// Each query and mutation needs one explicit scope binding.
     pub fn in_memory() -> Self {
         Self::with_changelog(InMemoryChangeLog::new())
     }
@@ -179,46 +168,17 @@ impl<TCtx> Freshness<TCtx> {
     /// Stateful freshness backed by any [`ChangeLog`] (e.g. a shared `Arc<InMemoryChangeLog>`,
     /// [`SharedChangeLog`], or a custom Postgres / SQLite / Redis backend).
     ///
-    /// Defaults to a single `"default"` scope; call [`Self::scope`] for multi-tenant isolation
-    /// (strongly recommended for database-backed per-scope counter logs).
+    /// Each query and mutation needs one explicit scope binding.
     pub fn with_changelog(changelog: impl ChangeLog) -> Self {
-        Self {
+        Self(FreshnessRuntime {
             changelog: Some(SharedChangeLog::new(changelog)),
-            scope_extractor: Some(Arc::new(|_| Some("default".to_owned()))),
-            ..Self::stateless()
-        }
-    }
-
-    /// Extract the freshness cache partition scope (e.g. `format!("org:{}", ctx.org_id)`) from
-    /// the request context.
-    ///
-    /// Returning `None` leaves that individual call unscoped / unversioned.
-    pub fn scope(
-        mut self,
-        extract: impl Fn(&TCtx) -> Option<String> + Send + Sync + 'static,
-    ) -> Self {
-        self.scope_extractor = Some(Arc::new(extract));
-        self
+            ..Default::default()
+        })
     }
 
     /// Cap wire tags emitted per query/mutation before collapsing to ancestor prefixes or `"*"`.
     pub fn max_tags(mut self, max: usize) -> Self {
-        self.max_tags = max.max(1);
+        self.0.max_tags = max.max(1);
         self
-    }
-
-    pub(crate) fn into_parts(
-        self,
-    ) -> (
-        rspc_procedure::freshness::FreshnessRuntime,
-        Option<rspc_procedure::freshness::ScopeExtractor<TCtx>>,
-    ) {
-        (
-            rspc_procedure::freshness::FreshnessRuntime {
-                changelog: self.changelog,
-                max_tags: self.max_tags,
-            },
-            self.scope_extractor,
-        )
     }
 }

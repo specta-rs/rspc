@@ -54,7 +54,8 @@ async fn write(_: ()) -> Result<(), String> {
 
 #[test]
 fn same_router_over_axum_tauri_and_test_caller() {
-    let (procedures, _) = Router::<()>::new()
+    let public = Router::<()>::new()
+        .freshness_scope(|_| None)
         .procedure("get", query(get).reads([TauriTag::Item]))
         .query("private", private)
         .procedure(
@@ -81,7 +82,7 @@ fn same_router_over_axum_tauri_and_test_caller() {
                 .with(Layer::<(), (), (), String>::map(|_, _| async {
                     Err("denied".into())
                 }))
-                .query(|_, _: ()| async { Ok(()) }),
+                .query(|_, _: u32| async { Ok(()) }),
         )
         .procedure(
             "boom",
@@ -97,6 +98,23 @@ fn same_router_over_axum_tauri_and_test_caller() {
                     Ok(8),
                 ]))
             }),
+        );
+    let (procedures, _) = Router::new()
+        .freshness(rspc::Freshness::in_memory())
+        .merge(public)
+        .nest(
+            "protected",
+            Router::new()
+                .then(|| {
+                    Layer::<()>::around(|ctx, _, _, next| async move { Ok(next.exec(ctx).await?) })
+                })
+                .then(|()| async { Ok::<_, String>(7u32) })
+                .freshness_scope(|id| rspc::FreshnessScope::new(format!("user:{id}")).ok())
+                .query("read", |id: u32| async move { Ok::<_, String>(id) })
+                .query("bad", |_: u32, _: u32| async { Ok::<_, String>(()) })
+                .subscription("badStream", |_: u32, _: u32| async {
+                    Ok::<_, String>(futures_util::stream::empty::<Result<u32, String>>())
+                }),
         )
         .build()
         .unwrap();
@@ -151,6 +169,9 @@ fn same_router_over_axum_tauri_and_test_caller() {
         ("get", "query"),
         ("write", "mutation"),
         ("deny", "query"),
+        ("protected.read", "query"),
+        ("protected.bad", "query"),
+        ("protected.badStream", "subscription"),
         ("boom", "query"),
     ] {
         let (status, body) = request(key);
@@ -159,6 +180,19 @@ fn same_router_over_axum_tauri_and_test_caller() {
             ipc(key, kind),
             [json!({"status":status,"envelope":serde_json::from_str::<Value>(&body).unwrap()})]
         );
+    }
+    let read = ipc("protected.read", "query");
+    let fresh = &read[0]["envelope"]["fresh"];
+    assert_eq!(fresh["scope"], "user:7");
+    assert!(fresh["rev"].as_str().unwrap().ends_with(":0"));
+    for (key, kind) in [
+        ("protected.bad", "query"),
+        ("protected.badStream", "subscription"),
+    ] {
+        let frames = ipc(key, kind);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["status"], 400);
+        assert_eq!(frames[0]["envelope"]["code"], "BadInput");
     }
     assert_eq!(
         ipc("badInput", "subscription")[0]["envelope"]["code"],

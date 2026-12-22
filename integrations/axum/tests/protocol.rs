@@ -21,7 +21,8 @@ use axum::http::request::Parts;
 use futures_core::Stream;
 use futures_util::stream;
 use rspc::{
-    Error, Procedure, ProcedureError, ProcedureKind, ProcedureStream, ResolverError, Router,
+    ContextHeader, ContextHeaderError, Error, Procedure, ProcedureError, ProcedureKind,
+    ProcedureStream, ResolverError, Router,
 };
 use rspc_axum::{Endpoint, SingleFlight};
 use rspc_procedure::Procedure as LowLevelProcedure;
@@ -204,23 +205,41 @@ async fn request(addr: SocketAddr, line: &str) -> RawResponse {
     send_raw(addr, &req).await
 }
 
+fn bearer_get(path: &str, user: &str) -> String {
+    format!(
+        "GET /rspc/{path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {user}\r\nConnection: close\r\n\r\n"
+    )
+}
+
+async fn get_as(addr: SocketAddr, path: &str, user: &str) -> RawResponse {
+    send_raw(addr, &bearer_get(path, user)).await
+}
+
 async fn post_json(addr: SocketAddr, path: &str, body: &str) -> RawResponse {
     let body = format!(r#"{{"input":{body}}}"#);
     post_envelope(addr, path, &body).await
 }
 
 async fn post_envelope(addr: SocketAddr, path: &str, body: &str) -> RawResponse {
+    post_with_headers(addr, path, body, "").await
+}
+
+async fn post_with_headers(addr: SocketAddr, path: &str, body: &str, headers: &str) -> RawResponse {
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {path} HTTP/1.1\r\nHost: localhost\r\n{headers}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     send_raw(addr, &req).await
 }
 
-async fn send_raw(addr: SocketAddr, request: &str) -> RawResponse {
+async fn open_raw(addr: SocketAddr, request: &str) -> TcpStream {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
+    stream
+}
 
+async fn send_raw(addr: SocketAddr, request: &str) -> RawResponse {
+    let mut stream = open_raw(addr, request).await;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await.unwrap();
     parse_raw_http(&raw)
@@ -498,8 +517,7 @@ async fn spawn_test_server(body_limit: usize, keep_alive: Duration) -> TestServe
         malformed_query(|| PanicDropStream::new([Ok(1), Ok(2)])),
     );
 
-    // Low-level procedures whose handlers fail synchronously with a domain error, so the
-    // immediate-error path (ORD-01 step 7) sees a `ProcedureError::Resolver` (RES-03).
+    // Low-level procedures can also return a domain error synchronously (RES-03).
     procedures.insert(
         "immediate.domain".into(),
         LowLevelProcedure::new(ProcedureKind::Query, |_, _| {
@@ -2095,33 +2113,33 @@ async fn observer_and_trace_id_header_cover_all_outcomes_and_panicking_observer(
     assert_eq!(sub_cancel.items_emitted, 1);
 }
 
+struct AuthHeader(String);
+impl ContextHeader for AuthHeader {
+    const KEY: &'static str = "auth";
+    const HEADER: &'static str = "authorization";
+
+    fn parse(raw: &str) -> Result<Self, ContextHeaderError> {
+        if raw == "Bearer panic" {
+            panic!("TOP_SECRET_CTX_PANIC");
+        }
+        if raw == "Bearer internal500" {
+            return Err(ContextHeaderError::new(500, "TOP_SECRET_CTX_500"));
+        }
+        let Some(token) = raw.strip_prefix("Bearer ") else {
+            return Err(ContextHeaderError::unauthorized("expected Bearer token"));
+        };
+        if token.is_empty() {
+            return Err(ContextHeaderError::unauthorized("empty Bearer token"));
+        }
+        Ok(Self(token.to_string()))
+    }
+}
+
 #[tokio::test]
 async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
-    use rspc::{ContextHeader, ContextHeaderError, middleware::Layer};
+    use rspc::middleware::Layer;
     use rspc_procedure::{CallEvent, CallObserver, CallOutcome};
     use std::{convert::Infallible, sync::Mutex};
-
-    struct AuthHeader(String);
-    impl ContextHeader for AuthHeader {
-        const KEY: &'static str = "auth";
-        const HEADER: &'static str = "authorization";
-
-        fn parse(raw: &str) -> Result<Self, ContextHeaderError> {
-            if raw == "Bearer panic" {
-                panic!("TOP_SECRET_CTX_PANIC");
-            }
-            if raw == "Bearer internal500" {
-                return Err(ContextHeaderError::new(500, "TOP_SECRET_CTX_500"));
-            }
-            let Some(token) = raw.strip_prefix("Bearer ") else {
-                return Err(ContextHeaderError::unauthorized("expected Bearer token"));
-            };
-            if token.is_empty() {
-                return Err(ContextHeaderError::unauthorized("empty Bearer token"));
-            }
-            Ok(Self(token.to_string()))
-        }
-    }
 
     struct TenantHeader(String);
     impl ContextHeader for TenantHeader {
@@ -2237,12 +2255,7 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
 
     // POST body smuggling ignored too; POST gets `private, no-store` and no `Vary`.
     let body = r#"{"input":{"authorization":"Bearer alice"}}"#;
-    let req = format!(
-        "POST /rspc/ctx.update HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
-    );
-    let res = send_raw(addr, &req).await;
+    let res = post_envelope(addr, "/rspc/ctx.update", body).await;
     assert_eq!(res.status, 401);
     assert_eq!(res.header("cache-control"), Some("private, no-store"));
     assert_eq!(res.header("vary"), None);
@@ -2271,11 +2284,8 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
     assert_eq!(ctx_fn_calls.load(Ordering::SeqCst), 0);
 
     // 4. Parser returning 500 or panicking -> 500 Internal with NO secret leak!
-    for hdr in ["Bearer internal500", "Bearer panic"] {
-        let req = format!(
-            "GET /rspc/ctx.profile HTTP/1.1\r\nHost: localhost\r\nAuthorization: {hdr}\r\nConnection: close\r\n\r\n"
-        );
-        let res = send_raw(addr, &req).await;
+    for user in ["internal500", "panic"] {
+        let res = get_as(addr, "ctx.profile", user).await;
         assert_eq!(res.status, 500);
         assert_eq!(res.header("cache-control"), Some("private, no-store"));
         assert_eq!(
@@ -2299,11 +2309,7 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
     assert_eq!(ctx_fn_calls.load(Ordering::SeqCst), 1);
 
     // 6. Middleware errors with custom status (401, 403) and >=500 -> 500 Internal
-    let res = send_raw(
-        addr,
-        "GET /rspc/ctx.profile HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer forbidden\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = get_as(addr, "ctx.profile", "forbidden").await;
     assert_eq!(res.status, 403);
     assert_eq!(res.header("cache-control"), Some("private, no-store"));
     assert_eq!(
@@ -2311,20 +2317,12 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
         json!({ "type": "middleware_error", "error": { "code": "Forbidden" } })
     );
 
-    let res = send_raw(
-        addr,
-        "GET /rspc/ctx.profile HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer bug\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = get_as(addr, "ctx.profile", "bug").await;
     assert_eq!(res.status, 500);
     assert_eq!(res.json()["code"], "Internal");
 
     // 7. Subscription: only open SSE after authentication succeeds
-    let res = send_raw(
-        addr,
-        "GET /rspc/ctx.stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer alice\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = get_as(addr, "ctx.stream", "alice").await;
     assert_eq!(res.status, 200);
     assert_eq!(res.header("content-type"), Some("text/event-stream"));
     assert_eq!(res.header("cache-control"), Some("no-cache, no-transform"));
@@ -2333,11 +2331,7 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
         "data: {\"type\":\"ok\",\"data\":\"hi:alice\"}\n\ndata: {\"type\":\"done\"}\n\n"
     );
 
-    let res = send_raw(
-        addr,
-        "GET /rspc/ctx.stream HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer expired\r\nConnection: close\r\n\r\n",
-    )
-    .await;
+    let res = get_as(addr, "ctx.stream", "expired").await;
     assert_eq!(res.status, 401);
     assert_eq!(res.header("content-type"), Some("application/json"));
     assert_eq!(res.header("cache-control"), Some("private, no-store"));
@@ -2776,7 +2770,7 @@ mod single_flight {
 
 #[tokio::test]
 async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
-    use rspc::{ContextHeader, ContextHeaderError, middleware::Layer};
+    use rspc::middleware::Layer;
 
     struct Account(String);
     impl ContextHeader for Account {
@@ -2846,12 +2840,10 @@ async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
     .supervise_mutations(true)
     .mount_with_shutdown("/rpc");
     let addr = serve(app).await;
-    let request = |path: &str, role: &str, user: &str| {
+    let request = async |path: &str, role: &str, user: &str| {
         let body = r#"{"input":null,"refresh":[{"path":["protected"],"input":2,"tags":["AuthTag/Item/2"]},{"path":["protected"],"input":null,"tags":["AuthTag/Null"]},{"path":["protected"],"input":1,"tags":["AuthTag/Item/1"]}]}"#;
-        format!(
-            "POST /rpc/{path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Account: {role}\r\nCookie: demo={user}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        )
+        let headers = format!("X-Account: {role}\r\nCookie: demo={user}\r\n");
+        post_with_headers(addr, &format!("/rpc/{path}"), body, &headers).await
     };
     for (path, role, user, allowed) in [
         ("write", "reader", "first", true),
@@ -2860,7 +2852,7 @@ async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
         ("write", "reader", "second", true),
         ("unscoped", "reader", "second", false),
     ] {
-        let res = send_raw(addr, &request(path, role, user)).await;
+        let res = request(path, role, user).await;
         assert_eq!(res.status, 200);
         let body = res.json();
         let mut tags: Vec<String> = serde_json::from_value(body["change"]["tags"].clone()).unwrap();
@@ -2877,8 +2869,7 @@ async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
         }
     }
     shutdown.begin_shutdown();
-    let late = request("write", "reader", "late");
-    assert_eq!(send_raw(addr, &late).await.status, 503);
+    assert_eq!(request("write", "reader", "late").await.status, 503);
     assert_eq!(extractions.load(Ordering::SeqCst), 5);
     assert_eq!(checks.load(Ordering::SeqCst), 12); // Four writes and eight read checks.
 }
@@ -3130,3 +3121,6 @@ mod response_metadata {
         }
     }
 }
+
+#[path = "protocol/auth_scope.rs"]
+mod auth_scope;

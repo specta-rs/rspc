@@ -49,11 +49,8 @@ impl<T: Decode + Type + Send + 'static> ResolverInput for TypedBinarioInput<T> {
         T::definition(types)
     }
 
-    fn from_input(mut input: DynInput) -> Result<Self, ProcedureError> {
-        let input = input
-            .value::<Option<BinarioInput>>()?
-            .take()
-            .expect("unreachable");
+    fn from_input(input: DynInput) -> Result<Self, ProcedureError> {
+        let input = input.value::<BinarioInput>()?;
 
         decode_from_slice::<T>(&input.0)
             .map(Self)
@@ -254,8 +251,8 @@ mod tests {
         let procedures = procedures();
         let procedure = procedures.get("binario").expect("procedure should exist");
 
-        let mut input = Some(BinarioInput::from_bytes(Vec::new()));
-        let mut stream = procedure.exec((), DynInput::new_value(&mut input));
+        let input = BinarioInput::from_bytes(Vec::new());
+        let mut stream = procedure.exec((), DynInput::new_value(input));
 
         let err = match stream.take_immediate_error() {
             Some(err) => err,

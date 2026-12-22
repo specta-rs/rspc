@@ -193,11 +193,23 @@ async fn complete(ctx: Ctx, id: u32, deps: rspc::Deps) -> Result<Todo, String> {
 | `deps.write(TodoTag::Bucket(false))` | Paginated open list refreshes inline (preserving unchanged pages by ETag); total count skips re-render. |
 | `.evicts([AppTag::Notice])`          | Evicts cached entries immediately on mounted and inactive observers without inline refresh.             |
 
-Tags work statelessly out of the box with zero extra server infrastructure. Add
-`Router::freshness(Freshness::with_changelog(changelog).scope(...))` and mount
-`rspc_axum::ChangeFeed` at `/_changes` to layer live cross-client SSE sync,
-ETag validation (`unchanged: true`), and transactional revision watermarks on
-top without changing your handlers.
+Tags and ETags work without a change log. For revision watermarks and live
+cross-client updates, configure a log on the root router and select a
+partition for every query and mutation. For example, when middleware
+authenticates the caller, use the resulting context to select the tenant.
+
+```rust
+let (procedures, _) = Router::new()
+    .freshness(Freshness::with_changelog(changelog))
+    .then(login)
+    .freshness_scope(|user| FreshnessScope::new(format!("tenant:{}", user.tenant_id)).ok())
+    .nest("todos", todos)
+    .build()?;
+```
+
+Mount `rspc_axum::ChangeFeed::for_procedures(&procedures)` on an
+[application-owned `/_changes` route](docs/transactional-changelog.md#when-middleware-verifies-the-credentials).
+Authenticate each connection and pass the authorized partition to `feed.stream(scope, cursor)`.
 
 Opt into automatic freshness reconciliation (and optional single-flight reads)
 on the [TanStack Query adapter](packages/tanstack-query/README.md#mutation-invalidation):
