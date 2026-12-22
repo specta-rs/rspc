@@ -1,5 +1,6 @@
 import {
   type ChangeEvent,
+  type ChangeFeedEvent,
   type ContextHeaderValue,
   contextHeader,
   createClient,
@@ -12,7 +13,7 @@ import {
   RspcFrameworkError,
   RspcTransportError,
 } from "@rspc/client";
-import { changeFeed } from "@rspc/client/sse";
+import { subscriptions } from "@rspc/client/sse";
 import {
   dehydrate,
   hydrate,
@@ -32,7 +33,9 @@ import { createRenderer, defineComponent, h } from "vue";
 import { attachChangeFeed, freshness } from "./freshness";
 import {
   assertScopeInvariants,
+  type ChangeFeedTestProcedure,
   changeEv,
+  feedSseFrame,
   freshOk,
   mockTransport,
   setupFreshness,
@@ -307,6 +310,7 @@ function mutateSchedule(base: SimSchedule, seed: number): SimSchedule {
 }
 
 type SimProcedures = {
+  changes: ChangeFeedTestProcedure;
   items: {
     get: {
       kind: "query";
@@ -412,7 +416,7 @@ async function executeSchedule(
   let observedSecretAfterRevoke = false;
   let item1Fetches = 0;
 
-  // Virtual HTTP/SSE transport state driving REAL `httpTransport` + REAL `connectChangeFeed`!
+  // Virtual HTTP/SSE transport state driving REAL `httpTransport` + REAL `subscriptions()`!
   let nextStreamId = 0;
   let activeStream: VirtualSseStream | undefined;
   let denyNextFeed = false;
@@ -442,8 +446,7 @@ async function executeSchedule(
     if (activeStream && !activeStream.closed) queuedSse.push(ev);
     return ev;
   };
-  const formatSse = (kind: string, id: string | undefined, data: unknown) =>
-    `event: ${kind}\n${id ? `id: ${id}\n` : ""}data: ${JSON.stringify(data)}\n\n`;
+  const formatSse = (ev: ChangeFeedEvent, id?: string) => feedSseFrame(ev, id);
 
   const storeRef: {
     current?: ReturnType<typeof getFreshnessStore>;
@@ -453,13 +456,11 @@ async function executeSchedule(
     const parsed = new URL(url);
     const path = parsed.pathname.replace(/^\/rpc\//, "");
 
-    // 1. Real `/_changes` SSE endpoint (`FRESH-08` / `FRESH-09` / `FRESH-10`)
-    if (path === "_changes") {
-      const headerLastId = init?.headers?.get("last-event-id")?.trim() || undefined;
-      const queryAfter = parsed.searchParams.get("after") || undefined;
-      const effectiveAfter = headerLastId ?? queryAfter;
+    // 1. Real in-router `changes` resumable SSE subscription (`FRESH-08` / `FRESH-09` / `FRESH-10`)
+    if (path === "changes") {
+      const effectiveAfter = init?.headers?.get("last-event-id")?.trim() || undefined;
 
-      // Witness real `connectChangeFeed` reconnect using gap-aware `getAfter()`!
+      // Witness real `SharedChangeFeed` reconnect using gap-aware `Last-Event-ID`!
       const phaseBefore = storeRef.current?.getScopePhase("org:sim");
       if (
         phaseBefore?.kind === "attached" &&
@@ -783,7 +784,7 @@ async function executeSchedule(
   const transport = httpTransport({
     url: "http://sim.test/rpc",
     fetch: virtualFetch,
-    changeFeed: changeFeed(),
+    subscriptions: subscriptions(),
   });
 
   const makeClientSetup = (withUserlandAuthHandler = false) =>
@@ -945,7 +946,7 @@ async function executeSchedule(
       phaseBefore !== undefined &&
       phaseBefore.epoch !== `e${ctrl.epochIdx}` &&
       phaseBefore.seenOldEpochs.includes(`e${ctrl.epochIdx}`);
-    ctrl.stream.sendRaw(formatSse(ctrl.kind, ctrl.rev, { scope: "org:sim", rev: ctrl.rev }));
+    ctrl.stream.sendRaw(formatSse({ type: ctrl.kind, scope: "org:sim", rev: ctrl.rev }, ctrl.rev));
     await tick(4);
     if (staleEpoch) {
       catalog.sometimes("seen-old-epoch-control-ignored", true);
@@ -954,9 +955,8 @@ async function executeSchedule(
 
   const openFeed = async (drainNow: boolean) => {
     if (feedSub) return;
-    feedSub = attachChangeFeed(qc, utils, {
-      reconnect: (_attempt, err) =>
-        err instanceof RspcTransportError && err.status === 403 ? false : 2,
+    feedSub = attachChangeFeed(qc, utils.changes, {
+      reconnect: (_attempt, err) => (err?.status === 403 ? false : 2),
       onError(err) {
         if (err.status === 403) {
           feedDeniedCount++;
@@ -972,7 +972,7 @@ async function executeSchedule(
       if (stream) {
         while (queuedSse.length && !stream.closed) {
           const ev = queuedSse.shift()!;
-          stream.sendRaw(formatSse("change", ev.rev, ev));
+          stream.sendRaw(formatSse({ type: "change", event: ev }, ev.rev));
         }
       }
       while (pendingControls.length) await deliverControlFrame(0);
@@ -1138,8 +1138,8 @@ async function executeSchedule(
             ev.evict.length > 0 &&
             sp?.kind === "attached" &&
             sp.gapRanges.some((g) => evSeq > g.from && evSeq <= g.to);
-          activeStream.sendRaw(formatSse("change", ev.rev, ev));
-          if (step.dup) activeStream.sendRaw(formatSse("change", ev.rev, ev));
+          activeStream.sendRaw(formatSse({ type: "change", event: ev }, ev.rev));
+          if (step.dup) activeStream.sendRaw(formatSse({ type: "change", event: ev }, ev.rev));
           await tick(4);
           if (inGap) catalog.sometimes("gap-eviction-delivered-out-of-order", true);
         }
@@ -1150,7 +1150,7 @@ async function executeSchedule(
       case "drop-feed-socket":
         if (activeStream && !activeStream.closed) {
           overflowNextFeed = step.overflowRing;
-          // Close the real ReadableStream so REAL `connectChangeFeed` executes reconnect + `getAfter()`!
+          // Close the real ReadableStream so real `SharedChangeFeed` reconnects with the computed `Last-Event-ID`!
           activeStream.close();
           await tick(10);
           if (step.overflowRing && secretRevoked) {
@@ -1287,7 +1287,7 @@ async function executeSchedule(
     if (stream) {
       while (queuedSse.length && !stream.closed) {
         const ev = queuedSse.shift()!;
-        stream.sendRaw(formatSse("change", ev.rev, ev));
+        stream.sendRaw(formatSse({ type: "change", event: ev }, ev.rev));
         pushed = true;
       }
     }
@@ -1388,7 +1388,7 @@ async function shrinkSchedule(failing: SimSchedule) {
   return { minimal: current, error: lastError };
 }
 
-describe("Antithesis/Hegel full-stack deterministic fault-injection simulation (real httpTransport + connectChangeFeed + TanStack Query)", () => {
+describe("Antithesis/Hegel full-stack deterministic fault-injection simulation (real httpTransport + subscriptions + TanStack Query)", () => {
   it("[FRESH-11] converges across swarm-tested & novelty-guided adversarial schedules with full sometimes/always coverage and automatic shrinking", async () => {
     const catalog = new AssertionCatalog();
     const globalFrontier = new Set<string>();
@@ -1467,6 +1467,7 @@ describe("Antithesis/Hegel full-stack deterministic fault-injection simulation (
     let rev = "e1:0";
     let secretData = "vue-secret-1";
     type VueProcs = {
+      changes: ChangeFeedTestProcedure;
       secret: { kind: "query"; input: null; output: string; error: string };
     };
     const { transport, emit } = mockTransport({
@@ -1481,7 +1482,7 @@ describe("Antithesis/Hegel full-stack deterministic fault-injection simulation (
     const qc = new VueQueryClient({
       defaultOptions: { queries: { staleTime: Infinity, retry: false } },
     });
-    const feed = attachChangeFeed(qc, utils);
+    const feed = attachChangeFeed(qc, utils.changes);
     emit({ type: "ready", scope: "s1", rev: "e1:0" });
 
     let result!: {

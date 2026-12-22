@@ -30,6 +30,7 @@ import {
   reconcileWatchers,
   UTILS_BASE_KEY,
   UTILS_ENGINE,
+  UTILS_PATH,
   UTILS_RUNTIME,
 } from "./engine";
 import {
@@ -52,6 +53,7 @@ import type {
 export type {
   AttachChangeFeedOptions,
   ChangeFeedHandle,
+  ChangeFeedProcedureUtils,
   ChangeFeedSnapshot,
   ChangeFeedState,
   ChangeFeedStatus,
@@ -247,7 +249,7 @@ function normalizeInfinite(
  *
  * Plain RPC apps pay only for lightweight option builders and ordinary path/input
  * invalidation. For causal freshness, ETags, single-flight refreshes, or live
- * `/_changes` feeds, inject `freshness()` from `@rspc/tanstack-query/freshness`.
+ * `change_feed()` subscriptions, inject `freshness()` from `@rspc/tanstack-query/freshness`.
  */
 export function createTanstackQueryUtils<
   P extends Procedures,
@@ -431,6 +433,7 @@ export function createTanstackQueryUtils<
           if (key === UTILS_RUNTIME) return runtime;
           if (key === UTILS_BASE_KEY) return baseKey;
           if (key === UTILS_ENGINE) return engine;
+          if (key === UTILS_PATH) return path;
           return undefined;
         }
         if (key === "then" || key === "toJSON") {

@@ -10,7 +10,7 @@ import {
   subscribe,
 } from "./codec";
 import { isRspcError, type RspcMutationError } from "./error";
-import { requiredContextKey } from "./http-kit";
+import { dynamicHeadersKey, requiredContextKey } from "./http-kit";
 import { compileManifest, type OperationDescriptor, type OperationManifest } from "./manifest";
 import {
   attemptKey,
@@ -24,7 +24,6 @@ import { subscriptionIterator } from "./stream";
 import type {
   CallOptions,
   ChangeEvent,
-  ChangeFeedOptions,
   ContextBindings,
   ContextField,
   CursorDescriptor,
@@ -72,7 +71,13 @@ export * from "./error";
 export * from "./http";
 export type { OperationDescriptor, OperationManifest } from "./manifest";
 export type { WriteFailure, WriteOutcome } from "./outcome";
-export { decodeEnvelope, mutationResult, queryResult, reportCallbackError } from "./protocol";
+export {
+  decodeEnvelope,
+  mutationResult,
+  parseChangeFeedEvent,
+  queryResult,
+  reportCallbackError,
+} from "./protocol";
 export { type ParsedRevision, parseRevision, tagsHit } from "./revision";
 export * from "./types";
 export * from "./upload";
@@ -378,9 +383,10 @@ export interface ClientRuntime {
         unanswered: boolean;
       }
   >;
-  changeFeed?: (
-    opts?: Omit<ChangeFeedOptions, "url"> & { url?: string | undefined },
-  ) => Unsubscribable;
+  /** True when the underlying transport supports subscriptions. */
+  readonly hasSubscriptions: boolean;
+  /** True when the underlying transport resolves headers dynamically per request. */
+  readonly hasDynamicHeaders: boolean;
   singleFlight: SingleFlight | undefined;
   freshness: FreshnessMetadata | undefined;
   writes: WeakMap<object, { generation: number; active: number }>;
@@ -573,31 +579,10 @@ export function createClient<
           refreshed,
         };
       },
-      ...(transport.changeFeed
-        ? {
-            changeFeed(feedOpts) {
-              const bound = context.bound();
-              const hasBound = Object.keys(bound).length > 0;
-              const rawCtx = feedOpts?.context;
-              const mergedContext =
-                typeof rawCtx === "function"
-                  ? () => {
-                      const extra = rawCtx();
-                      return hasBound || extra ? { ...bound, ...extra } : undefined;
-                    }
-                  : hasBound || rawCtx
-                    ? { ...bound, ...rawCtx }
-                    : undefined;
-              return transport.changeFeed!({
-                ...feedOpts,
-                ...(mergedContext ? { context: mergedContext } : {}),
-                ...(contextHeaders !== undefined
-                  ? { contextHeaders: feedOpts?.contextHeaders ?? contextHeaders }
-                  : {}),
-              });
-            },
-          }
-        : {}),
+      hasSubscriptions: typeof transport.subscription === "function",
+      hasDynamicHeaders: Boolean(
+        (transport as { [dynamicHeadersKey]?: boolean })[dynamicHeadersKey],
+      ),
       singleFlight,
       freshness,
       writes,

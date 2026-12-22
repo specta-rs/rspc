@@ -45,9 +45,12 @@
 //!     .procedure("edit", rspc::mutation(|_: ()| async { Ok::<_, String>(()) }).writes([AppTag::Todos(TodoTag::Id(7))]));
 //! ```
 
-use std::time::Duration;
+use std::{convert::Infallible, time::Duration};
 
+use futures_util::StreamExt;
 use rspc_procedure::freshness::FreshnessRuntime;
+use serde::{Deserialize, Serialize};
+use specta::Type;
 
 pub use rspc_macros::Tag;
 pub use rspc_procedure::freshness::{
@@ -56,6 +59,147 @@ pub use rspc_procedure::freshness::{
     PreparedChange, QueryFreshness, ReplayResult, Revision, SharedChangeLog, SubscriptionGuard,
     Tag, TagSegment, conformance,
 };
+
+/// Wire shape of a [`ChangeEvent`] delivered inside [`ChangeFeedEvent::Change`].
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChangeFeedDelta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rev: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evict: Vec<String>,
+}
+
+impl From<ChangeEvent> for ChangeFeedDelta {
+    fn from(ev: ChangeEvent) -> Self {
+        Self {
+            scope: ev.scope,
+            from: ev.from,
+            rev: ev.rev,
+            tags: ev.tags,
+            evict: ev.evict,
+        }
+    }
+}
+
+/// Live freshness change-feed item yielded by [`change_feed()`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ChangeFeedEvent {
+    Ready {
+        scope: String,
+        rev: String,
+    },
+    Change {
+        #[specta(inline)]
+        event: ChangeFeedDelta,
+    },
+    Resync {
+        scope: String,
+        rev: String,
+    },
+}
+
+impl From<rspc_procedure::freshness::ChangeFeedEvent> for ChangeFeedEvent {
+    fn from(ev: rspc_procedure::freshness::ChangeFeedEvent) -> Self {
+        match ev {
+            rspc_procedure::freshness::ChangeFeedEvent::Ready { scope, rev } => {
+                Self::Ready { scope, rev }
+            }
+            rspc_procedure::freshness::ChangeFeedEvent::Change { event } => Self::Change {
+                event: event.into(),
+            },
+            rspc_procedure::freshness::ChangeFeedEvent::Resync { scope, rev } => {
+                Self::Resync { scope, rev }
+            }
+        }
+    }
+}
+
+type ChangeFeedOutputStream = futures_util::stream::Map<
+    rspc_procedure::freshness::ChangeFeedStream,
+    fn(
+        Result<(Option<String>, rspc_procedure::freshness::ChangeFeedEvent), ChangeLogError>,
+    ) -> Result<crate::Tracked<ChangeFeedEvent>, crate::Fault<Infallible>>,
+>;
+
+fn map_feed_item(
+    item: Result<(Option<String>, rspc_procedure::freshness::ChangeFeedEvent), ChangeLogError>,
+) -> Result<crate::Tracked<ChangeFeedEvent>, crate::Fault<Infallible>> {
+    match item {
+        Ok((Some(id), ev)) => Ok(crate::Tracked::new(id, ChangeFeedEvent::from(ev))),
+        Ok((None, ev)) => Ok(crate::Tracked::untracked(ChangeFeedEvent::from(ev))),
+        Err(err) => Err(crate::internal(err).into()),
+    }
+}
+
+/// Built-in resumable subscription procedure that streams scoped freshness changes
+/// (`ready`, `change`, `resync`) from the router's configured [`ChangeLog`].
+///
+/// Mount inside any router group that binds [`crate::Router::freshness_scope`]; the feed
+/// automatically inherits all surrounding auth middleware, [`crate::ContextHeader`] parsers,
+/// scope partitioning, timeouts, observability, and graceful shutdown across Axum, Tauri, and
+/// [`crate::TestCaller`].
+///
+/// ```rust
+/// use rspc::{Freshness, FreshnessScope, Router, freshness::change_feed};
+///
+/// let (_procedures, _types) = Router::<()>::new()
+///     .freshness(Freshness::in_memory())
+///     .freshness_scope(|_| Some(FreshnessScope::shared()))
+///     .procedure("changes", change_feed())
+///     .build()
+///     .unwrap();
+/// ```
+#[track_caller]
+pub fn change_feed<TCtx: Send + 'static>()
+-> crate::Subscription<TCtx, (), ChangeFeedEvent, crate::Fault<Infallible>> {
+    let builder = crate::Procedure::<TCtx, (), crate::Stream<ChangeFeedOutputStream>>::builder::<
+        crate::Fault<Infallible>,
+    >();
+    let mut erased = (builder.build)(
+        crate::ProcedureKind::Subscription,
+        crate::middleware::LayerMeta::default(),
+        crate::procedure::call_handler(
+            move |_ctx: TCtx, (): (), meta: crate::ProcedureMeta| async move {
+                let deps = meta.deps.as_ref().ok_or_else(|| {
+                    crate::Fault::from(crate::internal(ChangeLogError::new(
+                        "change_feed requires a router configured with Freshness::with_changelog",
+                    )))
+                })?;
+                let changelog =
+                    rspc_procedure::freshness::__private::changelog(deps).ok_or_else(|| {
+                        crate::Fault::from(crate::internal(ChangeLogError::new(
+                            "change_feed requires a stateful ChangeLog",
+                        )))
+                    })?;
+                let scope = deps.scope().ok_or_else(|| {
+                    crate::Fault::from(crate::internal(ChangeLogError::new(
+                        "change_feed requires freshness_scope to return Some(FreshnessScope)",
+                    )))
+                })?;
+                let stream = rspc_procedure::freshness::open_change_feed(
+                    changelog,
+                    scope.to_owned(),
+                    meta.last_event_id(),
+                )
+                .await
+                .map_err(|err| crate::Fault::from(crate::internal(err)))?;
+                Ok::<_, crate::Fault<Infallible>>(crate::Stream(
+                    stream.map(map_feed_item as fn(_) -> _),
+                ))
+            },
+        ),
+    );
+    erased.freshness.is_change_feed = true;
+    crate::Procedure::from_erased(erased)
+}
 
 #[doc(hidden)]
 pub mod __private {

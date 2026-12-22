@@ -211,45 +211,33 @@ revision and preserves evictions.
 ### When middleware verifies the credentials
 
 Suppose `login` takes `(RequestCtx, Option<Token>)` and returns
-`Result<AppCtx, AuthError>`. Bind `org_scope` after login and reuse both
-functions on the feed route. The application authenticates each new connection
-and chooses the response for missing credentials or denied access.
+`Result<AppCtx, AuthError>`. Bind `org_scope` after `login` and register
+`rspc::freshness::change_feed()` in the same authenticated branch. Each live
+connection passes through `login`, resolves its authorized scope, and streams
+over the router's regular subscription transport (Axum SSE, Tauri IPC, or
+`TestCaller`) with no separate route or duplicated auth handler.
 
 ```rust
-use axum::{http::{HeaderMap, StatusCode}, routing::get};
-use rspc_axum::{ChangeCursor, ChangeFeed, Endpoint};
+use rspc::freshness::change_feed;
+use rspc_axum::Endpoint;
 
 let (procedures, _) = Router::new()
     .freshness(Freshness::with_changelog(pg_changelog.clone()))
     .then(login)
     .freshness_scope(org_scope)
+    .procedure("changes", change_feed())
     .mutation("todos.complete", complete_todo)
     .build()?;
 
-let rpc_ctx = ctx.clone();
-let (rpc, shutdown) = Endpoint::new(&procedures, move |()| rpc_ctx.clone())
-    .mount_with_shutdown("/rspc");
-let feed = ChangeFeed::for_procedures(&procedures)
-    .expect("stateful changelog configured")
-    .with_shutdown(shutdown);
-
-let app = rpc.route("/rspc/_changes", get(
-    move |headers: HeaderMap, cursor: ChangeCursor| {
-        let ctx = ctx.clone();
-        let feed = feed.clone();
-        async move {
-            let token = parse_token(&headers)?;
-            let verified = login(ctx, token).await.map_err(|_| StatusCode::UNAUTHORIZED)?;
-            let scope = org_scope(&verified).ok_or(StatusCode::FORBIDDEN)?;
-            Ok::<_, StatusCode>(feed.stream(scope, cursor).await)
-        }
-    },
-));
+let app = Endpoint::new(&procedures, move |()| ctx.clone()).mount("/rspc");
 ```
 
-`ChangeFeed::for_procedures` reuses the router's change log and returns
-`None` without one. The route chooses the partition. Always derive it from
-verified access to that partition, even when the client supplies a cursor.
+`change_feed()` reuses the router's configured change log (failing at
+`.build()` if no change log is configured) and fails with `Internal` if
+`.freshness_scope(...)` returns `None` (middleware owns authentication and
+authorization failures such as `401`/`403`). Always derive the scope from
+verified server-side state so a client cannot subscribe to another partition,
+even when supplying a `Last-Event-ID` cursor.
 
 ## Verifying Your Backend With the Conformance Suite
 

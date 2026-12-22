@@ -4,8 +4,9 @@ import {
   type ChangeFeedEvent,
   type ClientRuntime,
   extractContextIds,
-  type FeedTransportState,
+  type HeadersRecord,
   isRspcError,
+  parseChangeFeedEvent,
   parseRevision,
   type QueryFreshness,
   type RefreshedEntry,
@@ -21,6 +22,7 @@ import {
   type AttachChangeFeedOptions,
   type ChangeFeedHandle,
   type ChangeFeedSnapshot,
+  IDLE_CHANGE_FEED_SNAPSHOT,
   invalidateMatchedQueries,
   namespaceQueryPredicate,
   type QueryOwner,
@@ -1316,9 +1318,26 @@ export async function executeMutation(
 
 export type { AttachChangeFeedOptions };
 
+const DEFAULT_RECONNECT_BASE_MS = 250;
+const DEFAULT_RECONNECT_MAX_MS = 30_000;
+const MAX_SAFE_TIMER_MS = 2_147_483_647;
+
+function defaultFeedBackoff(attempt: number): number {
+  const exp = Math.min(
+    DEFAULT_RECONNECT_MAX_MS,
+    DEFAULT_RECONNECT_BASE_MS * 2 ** Math.min(attempt, 10),
+  );
+  return Math.round(exp * (0.75 + Math.random() * 0.25));
+}
+
+function isDefaultTerminalStatus(status: number): boolean {
+  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+}
+
 interface FeedLeaseRecord {
   onEvent?: ((event: ChangeFeedEvent) => void) | undefined;
   onError?: ((error: RspcError<unknown, unknown>) => void) | undefined;
+  getReconnect?: (() => AttachChangeFeedOptions["reconnect"]) | undefined;
   deferDispose: boolean;
   getRuntime?: (() => ClientRuntime) | undefined;
 }
@@ -1334,6 +1353,7 @@ class SharedChangeFeed {
     resyncCount: 0,
   });
   private activeSub: Unsubscribable | undefined;
+  private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private boundScope: string | undefined;
   private tentativeScope: string | undefined;
   private activeConnId = 0;
@@ -1345,19 +1365,51 @@ class SharedChangeFeed {
     private readonly client: QueryClient,
     private readonly runtime: ClientRuntime,
     private readonly baseKey: readonly unknown[],
+    private readonly path: readonly string[],
     private readonly identityKey: string,
     private readonly options: AttachChangeFeedOptions | undefined,
     private readonly onDispose: () => void,
   ) {}
 
-  acquire(lease: FeedLeaseRecord): ChangeFeedHandle {
+  acquire(lease: FeedLeaseRecord, signal?: AbortSignal): ChangeFeedHandle {
+    if (signal?.aborted) {
+      return {
+        getSnapshot: () => IDLE_CHANGE_FEED_SNAPSHOT,
+        subscribe: () => () => {},
+        reconnect: () => {},
+        unsubscribe: () => {},
+      };
+    }
+
     this.leases.add(lease);
     this.teardownScheduled = false;
-    if (!this.activeSub && !this.disposed) {
+    if (!this.activeSub && !this.retryTimer && !this.disposed) {
       this.openConnection();
     }
 
     let released = false;
+    const release = () => {
+      if (released) return;
+      released = true;
+      signal?.removeEventListener("abort", release);
+      this.leases.delete(lease);
+      if (this.leases.size === 0) {
+        if (lease.deferDispose) {
+          if (!this.teardownScheduled) {
+            this.teardownScheduled = true;
+            queueMicrotask(() => {
+              if (!this.teardownScheduled || this.leases.size > 0) return;
+              this.dispose();
+            });
+          }
+        } else {
+          this.teardownScheduled = false;
+          this.dispose();
+        }
+      }
+    };
+    signal?.addEventListener("abort", release, { once: true });
+
     return {
       getSnapshot: () => this.snapshot,
       subscribe: (listener) => {
@@ -1370,25 +1422,7 @@ class SharedChangeFeed {
         if (released || this.disposed) return;
         this.reconnect();
       },
-      unsubscribe: () => {
-        if (released) return;
-        released = true;
-        this.leases.delete(lease);
-        if (this.leases.size === 0) {
-          if (lease.deferDispose) {
-            if (!this.teardownScheduled) {
-              this.teardownScheduled = true;
-              queueMicrotask(() => {
-                if (!this.teardownScheduled || this.leases.size > 0) return;
-                this.dispose();
-              });
-            }
-          } else {
-            this.teardownScheduled = false;
-            this.dispose();
-          }
-        }
-      },
+      unsubscribe: release,
     };
   }
 
@@ -1420,170 +1454,289 @@ class SharedChangeFeed {
     }
   }
 
-  private closeActiveSub() {
+  private clearRetryTimer() {
+    if (this.retryTimer !== undefined) {
+      clearTimeout(this.retryTimer);
+      this.retryTimer = undefined;
+    }
+  }
+
+  private closeActiveSub(clearScope = true) {
+    this.clearRetryTimer();
     const store = getFreshnessStore(this.client, this.runtime);
     const prevTarget = this.boundScope ?? this.tentativeScope;
     if (prevTarget && this.activeConnId) store.markFeedDisconnect(prevTarget, this.activeConnId);
     const sub = this.activeSub;
     this.activeSub = undefined;
     this.activeConnId = 0;
-    this.boundScope = undefined;
-    this.tentativeScope = undefined;
+    if (clearScope) {
+      this.boundScope = undefined;
+      this.tentativeScope = undefined;
+    }
     sub?.unsubscribe();
   }
 
   private reconnect() {
     if (this.disposed || this.leases.size === 0) return;
-    this.closeActiveSub();
+    this.closeActiveSub(true);
     this.setSnapshot({ status: "connecting", error: null, failureCount: 0 });
     this.openConnection();
   }
 
+  private latestRuntime(): ClientRuntime {
+    let rt = this.runtime;
+    for (const lease of this.leases) {
+      if (lease.getRuntime) rt = lease.getRuntime();
+    }
+    return rt;
+  }
+
+  private reconnectPolicy(): AttachChangeFeedOptions["reconnect"] {
+    for (const lease of this.leases) {
+      const policy = lease.getReconnect?.();
+      if (policy !== undefined) return policy;
+    }
+    return this.options?.reconnect;
+  }
+
   private openConnection() {
     if (this.disposed || this.leases.size === 0) return;
-    if (!this.runtime.changeFeed) {
+    if (!this.runtime.hasSubscriptions) {
       throw new TypeError(
-        'Live change feeds require `changeFeed: changeFeed()` from "@rspc/client/sse" on httpTransport().',
+        'Live change feeds require a subscription-capable transport. Configure `subscriptions: subscriptions()` from "@rspc/client/sse" on httpTransport(), or use tauriTransport().',
       );
     }
     const gen = ++this.connectionGen;
     const store = getFreshnessStore(this.client, this.runtime);
-    let activeConnId = 0;
-    let boundScope: string | undefined;
-    let tentativeScope: string | undefined;
-    let attachStartEpochGen = store.epochGeneration;
-    let lastRequestedAfter: string | undefined;
+    let attempt = 0;
+    // Allow one auth-refresh retry on 401 when dynamic headers or context providers exist.
+    let authRetried = false;
 
-    const recordConnect = (attempt: number) => {
-      activeConnId = ++store.feedGeneration;
+    const openAttempt = () => {
+      if (this.disposed || gen !== this.connectionGen || this.leases.size === 0) return;
+      this.clearRetryTimer();
+      const attemptNum = attempt;
+      const activeConnId = ++store.feedGeneration;
       this.activeConnId = activeConnId;
-      attachStartEpochGen = store.epochGeneration;
-      const targetScope = boundScope ?? tentativeScope ?? store.tentativeScopeFor(this.identityKey);
-      if (!boundScope) {
-        tentativeScope = targetScope;
+      const attachStartEpochGen = store.epochGeneration;
+      const targetScope =
+        this.boundScope ?? this.tentativeScope ?? store.tentativeScopeFor(this.identityKey);
+      if (!this.boundScope) {
         this.tentativeScope = targetScope;
       }
-      lastRequestedAfter = targetScope ? store.reconnectAfterRev(targetScope) : undefined;
+      const lastEventId = targetScope ? store.reconnectAfterRev(targetScope) : undefined;
       if (targetScope) {
         store.markFeedConnect(
           targetScope,
           activeConnId,
-          attempt,
-          lastRequestedAfter,
+          attemptNum,
+          lastEventId,
           attachStartEpochGen,
         );
       } else {
         store.epochGeneration++;
       }
-      return lastRequestedAfter;
-    };
 
-    recordConnect(0);
-    let connectAttempt = 0;
-    const resolveAfter = () => {
-      const attempt = connectAttempt++;
-      return attempt === 0 ? lastRequestedAfter : recordConnect(attempt);
-    };
-
-    const onEvent = (ev: ChangeFeedEvent) => {
-      if (this.disposed || gen !== this.connectionGen) return;
-      const eventScope = ev.type === "change" ? ev.event.scope : ev.scope || undefined;
-      if (!boundScope && eventScope) {
-        if (tentativeScope && tentativeScope !== eventScope) {
-          store.markFeedDisconnect(tentativeScope, activeConnId);
-        }
-        if (tentativeScope !== eventScope) {
-          store.markFeedConnect(
-            eventScope,
-            activeConnId,
-            Math.max(0, connectAttempt - 1),
-            tentativeScope ? undefined : lastRequestedAfter,
-            attachStartEpochGen,
-          );
-        }
-        boundScope = eventScope;
-        this.boundScope = eventScope;
-        store.scopeByIdentity.set(this.identityKey, eventScope);
-        tentativeScope = undefined;
-        this.tentativeScope = undefined;
-      }
-      const connId =
-        boundScope && eventScope && eventScope !== boundScope ? undefined : activeConnId;
-
-      if (ev.type === "resync") {
-        this.setSnapshot({
-          status: "resyncing",
-          scope: eventScope ?? this.snapshot.scope,
-          error: null,
-          failureCount: 0,
-          resyncCount: this.snapshot.resyncCount + 1,
-        });
+      if (attemptNum === 0 && this.snapshot.status === "idle") {
+        this.setSnapshot({ status: "connecting" });
       }
 
-      void (async () => {
-        try {
-          await applyChangeFeedEvent(this.client, this.runtime, this.baseKey, ev, connId);
+      const rt = this.latestRuntime();
+      let hasDynamicAuth = rt.hasDynamicHeaders || typeof this.options?.headers === "function";
+      let attemptEnded = false;
+
+      const finishAttempt = (err: RspcError<unknown, unknown> | null, forceTerminal = false) => {
+        if (this.disposed || gen !== this.connectionGen || attemptEnded) return;
+        attemptEnded = true;
+        this.closeActiveSub(false);
+        if (err !== null) {
+          this.setSnapshot({ error: err });
+          this.notifyLeases((lease) => lease.onError?.(err));
           if (this.disposed || gen !== this.connectionGen) return;
-          if (ev.type === "ready" || ev.type === "resync") {
-            this.setSnapshot({
-              status: "live",
-              scope: eventScope ?? this.snapshot.scope,
-              error: null,
-              failureCount: 0,
-            });
+        }
+
+        let defaultTerminal = forceTerminal;
+        if (!defaultTerminal && err !== null) {
+          if (err.kind === "framework" && err.code === "Unavailable") {
+            defaultTerminal = false;
+          } else if (err.kind === "transport" && err.reconnectable) {
+            defaultTerminal = false;
+          } else if (err.status === 401 && hasDynamicAuth && !authRetried) {
+            authRetried = true;
+            defaultTerminal = false;
+          } else if (err.status !== undefined && err.status >= 400) {
+            defaultTerminal = isDefaultTerminalStatus(err.status);
+          } else if (
+            err.kind === "framework" ||
+            err.kind === "domain" ||
+            err.kind === "middleware"
+          ) {
+            defaultTerminal = true;
+          } else {
+            defaultTerminal = err.message === "no fetch implementation available";
           }
-        } catch (err) {
-          report(err);
         }
-      })();
 
-      this.notifyLeases((lease) => lease.onEvent?.(ev));
-    };
-
-    const onError = (err: RspcError<unknown, unknown>) => {
-      if (this.disposed || gen !== this.connectionGen) return;
-      this.setSnapshot({ error: err });
-      this.notifyLeases((lease) => lease.onError?.(err));
-    };
-
-    const onState = (state: FeedTransportState) => {
-      if (this.disposed || gen !== this.connectionGen) return;
-      if (state.type === "connecting") {
-        if (state.attempt === 0 && this.snapshot.status === "idle") {
-          this.setSnapshot({ status: "connecting" });
+        const policy = this.reconnectPolicy() ?? true;
+        let delay: number | false;
+        if (policy === false) {
+          delay = false;
+        } else if (typeof policy === "function") {
+          try {
+            delay = policy(attempt++, err);
+          } catch (policyErr) {
+            report(policyErr);
+            delay = false;
+          }
+        } else if (defaultTerminal) {
+          attempt++;
+          delay = false;
+        } else {
+          delay = defaultFeedBackoff(attempt++);
         }
+
+        if (this.disposed || gen !== this.connectionGen) return;
+        if (delay === false || !Number.isFinite(delay) || delay < 0) {
+          this.setSnapshot({
+            status: "error",
+            failureCount: this.snapshot.failureCount + (err ? 1 : 0),
+            ...(err ? { error: err } : {}),
+          });
+          return;
+        }
+        this.setSnapshot({
+          status: "reconnecting",
+          failureCount: this.snapshot.failureCount + 1,
+          ...(err ? { error: err } : {}),
+        });
+        const timer = setTimeout(openAttempt, Math.min(Math.max(0, delay), MAX_SAFE_TIMER_MS));
+        if (typeof timer === "object" && timer !== null && "unref" in timer) {
+          (timer as { unref?: () => void }).unref?.();
+        }
+        this.retryTimer = timer;
+      };
+
+      let resolvedContext: ReturnType<ClientRuntime["resolveContext"]>;
+      try {
+        const extraCtx =
+          typeof this.options?.context === "function"
+            ? this.options.context()
+            : this.options?.context;
+        resolvedContext = rt.resolveContext(this.path, extraCtx);
+      } catch (cause) {
+        const err = isRspcError(cause)
+          ? cause
+          : new RspcTransportError("failed to resolve freshness feed context", { cause });
+        finishAttempt(err, true);
         return;
       }
-      const errField = isRspcError(state.error) ? { error: state.error } : {};
-      this.setSnapshot({
-        status: state.type === "retrying" ? "reconnecting" : "error",
-        failureCount:
-          this.snapshot.failureCount + (state.type === "retrying" || state.error ? 1 : 0),
-        ...errField,
-      });
-    };
 
-    const resolveLatestContext = () => {
-      let rt = this.runtime;
-      for (const lease of this.leases) {
-        if (lease.getRuntime) rt = lease.getRuntime();
+      if (resolvedContext !== undefined && Object.keys(resolvedContext).length > 0) {
+        hasDynamicAuth = true;
       }
-      const bound = rt.boundContext();
-      const extra =
-        typeof this.options?.context === "function"
-          ? this.options.context()
-          : this.options?.context;
-      return Object.keys(bound).length > 0 || extra ? { ...bound, ...extra } : undefined;
+
+      const handleEvent = (ev: ChangeFeedEvent) => {
+        if (this.disposed || gen !== this.connectionGen || attemptEnded) return;
+        attempt = 0;
+        authRetried = false;
+        const eventScope = ev.type === "change" ? ev.event.scope : ev.scope || undefined;
+        if (!this.boundScope && eventScope) {
+          const prevTentative = this.tentativeScope;
+          if (prevTentative && prevTentative !== eventScope) {
+            store.markFeedDisconnect(prevTentative, activeConnId);
+          }
+          if (prevTentative !== eventScope) {
+            store.markFeedConnect(
+              eventScope,
+              activeConnId,
+              attemptNum,
+              prevTentative ? undefined : lastEventId,
+              attachStartEpochGen,
+            );
+          }
+          this.boundScope = eventScope;
+          store.scopeByIdentity.set(this.identityKey, eventScope);
+          this.tentativeScope = undefined;
+        }
+        const connId =
+          this.boundScope && eventScope && eventScope !== this.boundScope
+            ? undefined
+            : activeConnId;
+
+        if (ev.type === "resync") {
+          this.setSnapshot({
+            status: "resyncing",
+            scope: eventScope ?? this.snapshot.scope,
+            error: null,
+            failureCount: 0,
+            resyncCount: this.snapshot.resyncCount + 1,
+          });
+        }
+
+        void (async () => {
+          try {
+            await applyChangeFeedEvent(this.client, this.runtime, this.baseKey, ev, connId);
+            if (this.disposed || gen !== this.connectionGen) return;
+            if (ev.type === "ready" || ev.type === "resync") {
+              this.setSnapshot({
+                status: "live",
+                scope: eventScope ?? this.snapshot.scope,
+                error: null,
+                failureCount: 0,
+              });
+            }
+          } catch (err) {
+            report(err);
+          }
+        })();
+
+        this.notifyLeases((lease) => lease.onEvent?.(ev));
+      };
+
+      const startSub = (headers: HeadersRecord | undefined) => {
+        if (this.disposed || gen !== this.connectionGen || attemptEnded) return;
+        const sub = rt.subscription(this.path, null, {
+          ...(headers !== undefined ? { headers } : {}),
+          ...(this.options?.method !== undefined ? { method: this.options.method } : {}),
+          ...(resolvedContext !== undefined ? { context: resolvedContext } : {}),
+          ...(lastEventId !== undefined ? { lastEventId } : {}),
+          onData: (raw) => {
+            if (this.disposed || gen !== this.connectionGen || attemptEnded) return;
+            const ev = parseChangeFeedEvent(raw);
+            if (ev) handleEvent(ev);
+          },
+          onError: (err) => finishAttempt(err),
+          onComplete: () => finishAttempt(null),
+        });
+        if (this.disposed || gen !== this.connectionGen || attemptEnded) {
+          sub.unsubscribe();
+        } else {
+          this.activeSub = sub;
+        }
+      };
+
+      const rawHeaders = this.options?.headers;
+      if (typeof rawHeaders === "function") {
+        void Promise.resolve()
+          .then(() => rawHeaders())
+          .then(
+            (headers) => startSub(headers),
+            (cause) => {
+              const err = isRspcError(cause)
+                ? cause
+                : new RspcTransportError("failed to resolve freshness feed headers", {
+                    cause,
+                    reconnectable: true,
+                  });
+              finishAttempt(err);
+            },
+          );
+      } else {
+        startSub(rawHeaders);
+      }
     };
 
-    this.activeSub = this.runtime.changeFeed({
-      ...this.options,
-      context: resolveLatestContext,
-      after: resolveAfter,
-      onEvent,
-      onError,
-      onState,
-    });
+    openAttempt();
   }
 
   private notifyLeases(fn: (lease: FeedLeaseRecord) => void) {
@@ -1600,7 +1753,7 @@ class SharedChangeFeed {
     if (this.disposed) return;
     this.disposed = true;
     this.connectionGen++;
-    this.closeActiveSub();
+    this.closeActiveSub(true);
     this.listeners.clear();
     this.onDispose();
   }
@@ -1610,32 +1763,27 @@ const feedRegistry = new WeakMap<QueryClient, WeakMap<object, Map<string, Shared
 
 /**
  * Acquire a ref-counted live change-feed handle shared per
- * `(queryClient, client root, baseKey, public context IDs, url, credentials)`.
+ * `(queryClient, client root, baseKey, procedure path, public context IDs)`.
  */
 export function acquireSharedChangeFeed(
   client: QueryClient,
   runtime: ClientRuntime,
   baseKey: readonly unknown[],
+  path: readonly string[],
   options?: AttachChangeFeedOptions,
   deferDispose = false,
   getRuntime?: () => ClientRuntime,
+  getReconnect?: () => AttachChangeFeedOptions["reconnect"],
 ): ChangeFeedHandle {
-  if (!runtime.changeFeed) {
+  if (!runtime.hasSubscriptions) {
     throw new TypeError(
-      'Live change feeds require `changeFeed: changeFeed()` from "@rspc/client/sse" on httpTransport().',
+      'Live change feeds require a subscription-capable transport. Configure `subscriptions: subscriptions()` from "@rspc/client/sse" on httpTransport(), or use tauriTransport().',
     );
   }
   const extraCtx = typeof options?.context === "function" ? options.context() : options?.context;
-  const boundIds = extractContextIds(
-    extraCtx ? { ...runtime.boundContext(), ...extraCtx } : runtime.boundContext(),
-  );
-  const identityKey = hashKey([baseKey, boundIds ?? null, options?.url ?? null]);
-  const key = hashKey([
-    baseKey,
-    boundIds ?? null,
-    options?.url ?? null,
-    options?.credentials ?? null,
-  ]);
+  const boundIds = extractContextIds(runtime.resolveContext(path, extraCtx, true));
+  const identityKey = hashKey([baseKey, path, boundIds ?? null]);
+  const key = identityKey;
 
   let byRoot = feedRegistry.get(client);
   if (!byRoot) {
@@ -1650,17 +1798,22 @@ export function acquireSharedChangeFeed(
   let shared = byIdentity.get(key);
   if (!shared) {
     const mapRef = byIdentity;
-    shared = new SharedChangeFeed(client, runtime, baseKey, identityKey, options, () => {
+    shared = new SharedChangeFeed(client, runtime, baseKey, path, identityKey, options, () => {
       if (mapRef.get(key) === shared) mapRef.delete(key);
     });
     byIdentity.set(key, shared);
   }
-  return shared.acquire({
-    onEvent: options?.onEvent,
-    onError: options?.onError,
-    deferDispose,
-    getRuntime: getRuntime ?? (() => runtime),
-  });
+  return shared.acquire(
+    {
+      onEvent: options?.onEvent,
+      onError: options?.onError,
+      getReconnect:
+        getReconnect ?? (options?.reconnect !== undefined ? () => options.reconnect : undefined),
+      deferDispose,
+      getRuntime: getRuntime ?? (() => runtime),
+    },
+    options?.signal,
+  );
 }
 
 /** Apply an out-of-band or SSE [`ChangeFeedEvent`] directly into a TanStack `QueryClient`. */

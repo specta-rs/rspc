@@ -8,6 +8,7 @@
 #[path = "freshness_conformance.rs"]
 pub mod conformance;
 
+use futures_core::Stream;
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
@@ -23,6 +24,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
+    task::{Context, Poll, Waker},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -158,6 +160,11 @@ pub mod __private {
     /// Internal router binding hook for pre-validated enum static eviction tags.
     pub fn push_static_evict(deps: &super::Deps, canonical: String) {
         deps.lock().evicts.push(canonical);
+    }
+
+    /// Access the router's configured [`super::SharedChangeLog`] for built-in change-feed subscriptions.
+    pub fn changelog(deps: &super::Deps) -> Option<super::SharedChangeLog> {
+        deps.ctx.as_ref()?.changelog.clone()
     }
 }
 
@@ -536,7 +543,7 @@ pub struct QueryFreshness {
     pub max_age_ms: Option<u64>,
 }
 
-/// Change metadata returned by a mutation (`change`) or pushed over the SSE `/_changes` feed.
+/// Change metadata returned by a mutation (`change`) or pushed over a freshness change-feed subscription.
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChangeEvent {
@@ -555,6 +562,248 @@ pub struct ChangeEvent {
 impl ChangeEvent {
     pub fn is_empty(&self) -> bool {
         self.tags.is_empty() && self.evict.is_empty()
+    }
+}
+
+/// Live freshness change-feed item yielded by a resumable `change_feed()` subscription.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ChangeFeedEvent {
+    Ready { scope: String, rev: String },
+    Change { event: ChangeEvent },
+    Resync { scope: String, rev: String },
+}
+
+const CHANGE_FEED_CHANNEL_CAPACITY: usize = 256;
+
+struct FeedQueue {
+    events: VecDeque<ChangeEvent>,
+    overflowed: bool,
+    closed: bool,
+    waker: Option<Waker>,
+}
+
+enum FeedPhase {
+    Initial(VecDeque<(Option<String>, ChangeFeedEvent)>),
+    Live,
+    Resyncing(BoxFuture<'static, Result<String, ChangeLogError>>),
+    Closed,
+}
+
+/// Transport-agnostic live change-feed stream implementing subscribe-before-replay ordering,
+/// deduplication, gap/epoch resync detection, and bounded-queue overflow recovery.
+pub struct ChangeFeedStream {
+    scope: String,
+    changelog: SharedChangeLog,
+    phase: FeedPhase,
+    queue: Arc<Mutex<FeedQueue>>,
+    last_emitted: Option<Revision>,
+    _guard: SubscriptionGuard,
+}
+
+fn feed_event_id(rev: Option<&str>) -> Option<String> {
+    rev.filter(|id| crate::is_valid_event_id(id))
+        .map(str::to_owned)
+}
+
+/// Open a transport-agnostic [`ChangeFeedStream`] for `scope`, subscribing before reading head or
+/// replaying after `after` so no committed event can slip into a gap.
+pub async fn open_change_feed(
+    changelog: SharedChangeLog,
+    scope: String,
+    after: Option<&str>,
+) -> Result<ChangeFeedStream, ChangeLogError> {
+    let queue = Arc::new(Mutex::new(FeedQueue {
+        events: VecDeque::new(),
+        overflowed: false,
+        closed: false,
+        waker: None,
+    }));
+    let queue_tx = Arc::clone(&queue);
+    // Subscribe BEFORE reading head / replaying so no committed event can slip into a gap.
+    let guard = changelog.subscribe(
+        &scope,
+        Arc::new(move |event| {
+            let mut q = queue_tx.lock().unwrap_or_else(|e| e.into_inner());
+            if q.closed {
+                return false;
+            }
+            if q.events.len() >= CHANGE_FEED_CHANNEL_CAPACITY {
+                q.overflowed = true;
+            } else {
+                q.events.push_back(event);
+            }
+            let waker = q.waker.take();
+            drop(q);
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+            true
+        }),
+    );
+
+    let mut initial = VecDeque::new();
+    let (resync, rev) = if let Some(after_rev) = after {
+        match changelog.since(&scope, after_rev).await? {
+            ReplayResult::Events(events) => {
+                let mut rev = after_rev.to_owned();
+                for event in events {
+                    if let Some(ref ev_rev) = event.rev {
+                        rev = ev_rev.clone();
+                    }
+                    let id = feed_event_id(event.rev.as_deref());
+                    initial.push_back((id, ChangeFeedEvent::Change { event }));
+                }
+                (false, rev)
+            }
+            ReplayResult::Resync { rev } => (true, rev),
+        }
+    } else {
+        (false, changelog.head(&scope).await?)
+    };
+
+    let control_id = feed_event_id(Some(rev.as_str()));
+    let control = if resync {
+        ChangeFeedEvent::Resync {
+            scope: scope.clone(),
+            rev: rev.clone(),
+        }
+    } else {
+        ChangeFeedEvent::Ready {
+            scope: scope.clone(),
+            rev: rev.clone(),
+        }
+    };
+    initial.push_back((control_id, control));
+
+    Ok(ChangeFeedStream {
+        scope,
+        changelog,
+        phase: FeedPhase::Initial(initial),
+        queue,
+        last_emitted: Revision::parse(&rev),
+        _guard: guard,
+    })
+}
+
+impl ChangeFeedStream {
+    fn live_event(&mut self, change: ChangeEvent) -> Option<(Option<String>, ChangeFeedEvent)> {
+        if let Some(rev) = change.rev.as_deref()
+            && let Some(parsed) = Revision::parse(rev)
+        {
+            if let Some(prev) = &self.last_emitted {
+                if prev.epoch == parsed.epoch && parsed.seq <= prev.seq {
+                    return None;
+                }
+                let gap = change
+                    .from
+                    .as_deref()
+                    .and_then(Revision::parse)
+                    .is_some_and(|from| from.epoch == prev.epoch && from.seq > prev.seq);
+                if prev.epoch != parsed.epoch || gap {
+                    let rev = rev.to_owned();
+                    let id = feed_event_id(Some(rev.as_str()));
+                    self.last_emitted = Some(parsed);
+                    return Some((
+                        id,
+                        ChangeFeedEvent::Resync {
+                            scope: self.scope.clone(),
+                            rev,
+                        },
+                    ));
+                }
+            }
+            self.last_emitted = Some(parsed);
+        }
+        let id = feed_event_id(change.rev.as_deref());
+        Some((id, ChangeFeedEvent::Change { event: change }))
+    }
+}
+
+impl Drop for ChangeFeedStream {
+    fn drop(&mut self) {
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        q.closed = true;
+        q.events.clear();
+        q.waker = None;
+    }
+}
+
+impl Stream for ChangeFeedStream {
+    type Item = Result<(Option<String>, ChangeFeedEvent), ChangeLogError>;
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            match &mut this.phase {
+                FeedPhase::Closed => return Poll::Ready(None),
+                FeedPhase::Initial(initial) => {
+                    if let Some(item) = initial.pop_front() {
+                        return Poll::Ready(Some(Ok(item)));
+                    }
+                    this.phase = FeedPhase::Live;
+                }
+                FeedPhase::Resyncing(resync_fut) => match resync_fut.as_mut().poll(cx) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Ok(rev)) => {
+                        this.phase = FeedPhase::Live;
+                        if let Some(parsed) = Revision::parse(&rev) {
+                            this.last_emitted = Some(parsed);
+                        }
+                        let id = feed_event_id(Some(rev.as_str()));
+                        return Poll::Ready(Some(Ok((
+                            id,
+                            ChangeFeedEvent::Resync {
+                                scope: this.scope.clone(),
+                                rev,
+                            },
+                        ))));
+                    }
+                    Poll::Ready(Err(err)) => {
+                        this.phase = FeedPhase::Closed;
+                        return Poll::Ready(Some(Err(err)));
+                    }
+                },
+                FeedPhase::Live => {
+                    enum NextAction {
+                        Overflow,
+                        Event(ChangeEvent),
+                        Pending,
+                    }
+                    let action = {
+                        let mut q = this.queue.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.overflowed {
+                            q.overflowed = false;
+                            // Drain stale queued events before reading head so events emitted AFTER
+                            // head() stay queued while events BEFORE head() deduplicate via last_emitted.
+                            q.events.clear();
+                            NextAction::Overflow
+                        } else if let Some(ev) = q.events.pop_front() {
+                            NextAction::Event(ev)
+                        } else {
+                            q.waker = Some(cx.waker().clone());
+                            NextAction::Pending
+                        }
+                    };
+                    match action {
+                        NextAction::Overflow => {
+                            let changelog = this.changelog.clone();
+                            let scope = this.scope.clone();
+                            this.phase = FeedPhase::Resyncing(Box::pin(async move {
+                                changelog.head(&scope).await
+                            }));
+                        }
+                        NextAction::Event(change) => {
+                            if let Some(item) = this.live_event(change) {
+                                return Poll::Ready(Some(Ok(item)));
+                            }
+                        }
+                        NextAction::Pending => return Poll::Pending,
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -635,8 +884,8 @@ impl Drop for SubscriptionGuard {
 /// Pluggable per-scope causal revision & replay backend.
 ///
 /// Implementors can write normal `async fn` methods (RPITIT `+ Send`); `rspc` erases the trait
-/// internally via [`SharedChangeLog`] so `Freshness::with_changelog(log)` and `ChangeFeed::new(log)`
-/// accept any concrete `T: ChangeLog` or `Arc<T>` directly with no manual `Box::pin` or casts.
+/// internally via [`SharedChangeLog`] so `Freshness::with_changelog(log)` accepts any concrete
+/// `T: ChangeLog` or `Arc<T>` directly with no manual `Box::pin` or casts.
 ///
 /// Use [`InMemoryChangeLog`] for single-node apps, or implement this trait over Postgres / SQLite /
 /// Redis in userland for multi-node durable replay.

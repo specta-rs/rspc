@@ -35,9 +35,9 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
   let root: Root;
   let qc: QueryClient;
 
-  const send = (stream: MockFeedStream, frame: string) =>
+  const send = (stream: MockFeedStream, ev: ChangeFeedEvent) =>
     act(async () => {
-      stream.send(frame);
+      stream.send(ev);
       await tick(15);
     });
 
@@ -65,7 +65,10 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
     const seenEvents: ChangeFeedEvent[] = [];
 
     function Listener({ tag }: { tag: string }) {
-      const feed = useChangeFeed(api, { onEvent: (ev) => seenEvents.push(ev) });
+      const feed = useChangeFeed(api.changes, {
+        reconnect: () => 5,
+        onEvent: (ev) => seenEvents.push(ev),
+      });
       if (tag === "primary") seenStates.push(feed);
       return <span>{`${feed.status}:${feed.resyncCount}`}</span>;
     }
@@ -87,11 +90,11 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
       "connecting",
     ]);
 
-    await send(streams[0], 'event: ready\nid: e1:0\ndata: {"scope":"s1","rev":"e1:0"}\n\n');
+    await send(streams[0], { type: "ready", scope: "s1", rev: "e1:0" });
     expect([seenStates.at(-1)?.status, seenStates.at(-1)?.scope]).toEqual(["live", "s1"]);
     expect(seenEvents.some((e) => e.type === "ready")).toBe(true);
 
-    await send(streams[0], 'event: resync\nid: e1:5\ndata: {"scope":"s1","rev":"e1:5"}\n\n');
+    await send(streams[0], { type: "resync", scope: "s1", rev: "e1:5" });
     expect([seenStates.at(-1)?.status, seenStates.at(-1)?.resyncCount]).toEqual(["live", 1]);
 
     setNextStatus(503);
@@ -108,7 +111,7 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
       seenStates.at(-1)?.reconnect();
       await tick(20);
     });
-    await send(streams.at(-1)!, 'event: ready\nid: e1:5\ndata: {"scope":"s1","rev":"e1:5"}\n\n');
+    await send(streams.at(-1)!, { type: "ready", scope: "s1", rev: "e1:5" });
     expect([seenStates.at(-1)?.status, seenStates.at(-1)?.failureCount]).toEqual(["live", 0]);
   });
 
@@ -130,8 +133,9 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
         }),
         { freshness: freshness() },
       );
-      latestState = useChangeFeed(api, {
+      latestState = useChangeFeed(api.changes, {
         enabled,
+        reconnect: () => 5,
         onEvent: (ev) => calls.push(`${user.label}:${ev.type}`),
       });
       return <div>{latestState.status}</div>;
@@ -145,17 +149,17 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
       ),
     );
     await tick(15);
-    await send(streams[0], 'event: ready\nid: e1:4\ndata: {"scope":"alice","rev":"e1:4"}\n\n');
+    await send(streams[0], { type: "ready", scope: "alice", rev: "e1:4" });
     expect(latestState.status).toBe("live");
 
     // Same-ID token rotation + callback update must NOT reconnect.
     await act(async () => setUserExt({ id: "alice", token: "tok-a2", label: "L2" }));
     await tick(15);
     expect(streams).toHaveLength(1);
-    await send(
-      streams[0],
-      'event: change\nid: e1:5\ndata: {"scope":"alice","from":"e1:4","rev":"e1:5","tags":["Count"],"evict":[]}\n\n',
-    );
+    await send(streams[0], {
+      type: "change",
+      event: { scope: "alice", from: "e1:4", rev: "e1:5", tags: ["Count"], evict: [] },
+    });
     expect(calls).toContain("L2:change");
 
     // Reconnect picks up rotated token.
@@ -168,8 +172,11 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
     // Identity switch tears down alice and opens bob WITHOUT alice's cursor.
     await act(async () => setUserExt({ id: "bob", token: "tok-b1", label: "B1" }));
     await tick(20);
-    expect([streams[1]?.aborted, streams[2]?.auth]).toEqual([true, "tok-b1"]);
-    expect(streams[2]?.url).not.toContain("after=e1");
+    expect([streams[1]?.aborted, streams[2]?.auth, streams[2]?.lastEventId]).toEqual([
+      true,
+      "tok-b1",
+      null,
+    ]);
 
     await act(async () => setEnabledExt(false));
     await tick(15);
@@ -192,7 +199,7 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
       bump = () => setN((v) => v + 1);
       return (
         <QueryClientProvider client={qc}>
-          <ctx.RspcProvider client={view} freshness={freshness()} changeFeed>
+          <ctx.RspcProvider client={view} freshness={freshness()} changeFeed={(api) => api.changes}>
             <Child />
             <span>{n}</span>
           </ctx.RspcProvider>
@@ -208,14 +215,23 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
     expect(observedUtils[1]).toBe(observedUtils[0]);
 
     // Plain <RspcProvider> without changeFeed works outside <QueryClientProvider>.
-    type Plain = { ping: { kind: "query"; input: null; output: string; error: never } };
+    type Plain = {
+      ping: { kind: "query"; input: null; output: string; error: never };
+      changes: {
+        kind: "subscription";
+        input: null;
+        output: ChangeFeedEvent;
+        error: never;
+        resumable: true;
+      };
+    };
     const plainClient = createClient<Plain>({
       transport: httpTransport({
         url: "http://test/rpc",
         fetch: async () => new Response(JSON.stringify({ type: "ok", data: "pong" })),
       }),
     });
-    const plainCtx = createRspcContext<Plain>();
+    const plainCtx = createRspcContext<Plain, unknown, false>();
     await act(async () =>
       root.render(
         <plainCtx.RspcProvider client={plainClient}>
@@ -229,7 +245,8 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
     const plainUtils = createTanstackQueryUtils(plainClient);
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
     function Bad() {
-      useChangeFeed(plainUtils);
+      // @ts-expect-error unary-only client does not support subscriptions
+      useChangeFeed(plainUtils.changes);
       return null;
     }
     try {

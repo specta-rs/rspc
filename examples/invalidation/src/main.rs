@@ -1,14 +1,11 @@
 use std::{sync::Arc, time::Duration};
 
-use axum::{
-    http::{HeaderMap, StatusCode},
-    routing::get,
-};
+use axum::http::HeaderMap;
 use rspc::{
-    Deps, Error, Freshness, FreshnessScope, ProcedureError, ResolverError, Router, Tag, cursor,
-    mutation, query,
+    Deps, Error, Freshness, FreshnessScope, ProcedureError, ResolverError, Router, Tag,
+    change_feed, cursor, mutation, query,
 };
-use rspc_axum::{ChangeCursor, ChangeFeed, Endpoint, SingleFlight};
+use rspc_axum::{Endpoint, SingleFlight};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tokio::{net::TcpListener, sync::RwLock};
@@ -72,7 +69,7 @@ impl Error for ForbiddenTenant {
     }
 }
 
-/// Shared tenant policy used by both RPC middleware and the `/rspc/_changes` route.
+/// Tenant extraction from incoming HTTP headers (authorization enforced by `require_tenant` middleware).
 fn authorized_tenant(headers: &HeaderMap) -> Option<String> {
     headers
         .get("x-tenant")
@@ -192,6 +189,7 @@ async fn main() {
         .freshness(Freshness::in_memory())
         .then(require_tenant)
         .freshness_scope(|ctx| Some(tenant_scope(&ctx.tenant)))
+        .procedure("changes", change_feed())
         .nest("todos", todos_router)
         .build()
         .unwrap();
@@ -207,9 +205,8 @@ async fn main() {
         Todo { id: 4, done: false },
     ]));
     let notice = Arc::new(RwLock::new(Some("maintenance-at-midnight".to_owned())));
-    let feed = ChangeFeed::for_procedures(&procedures).unwrap();
 
-    let (rpc, shutdown) = Endpoint::new(procedures, move |headers: HeaderMap| RequestCtx {
+    let app = Endpoint::new(procedures, move |headers: HeaderMap| RequestCtx {
         tenant: authorized_tenant(&headers),
         todos: Arc::clone(&todos),
         notice: Arc::clone(&notice),
@@ -220,17 +217,7 @@ async fn main() {
             .max_infinite_pages(5)
             .timeout(Duration::from_millis(500)),
     )
-    .mount_with_shutdown("/rspc");
-
-    // Reuse the exact same tenant policy on `/rspc/_changes`.
-    let feed = feed.with_shutdown(shutdown);
-    let app = rpc.route(
-        "/rspc/_changes",
-        get(move |headers: HeaderMap, cursor: ChangeCursor| async move {
-            let tenant = authorized_tenant(&headers).ok_or(StatusCode::FORBIDDEN)?;
-            Ok::<_, StatusCode>(feed.stream(tenant_scope(&tenant), cursor).await)
-        }),
-    );
+    .mount("/rspc");
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     println!("http://{}/rspc", listener.local_addr().unwrap());

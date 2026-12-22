@@ -199,24 +199,28 @@ partition for every query and mutation. For example, when middleware
 authenticates the caller, use the resulting context to select the tenant.
 
 ```rust
+use rspc::freshness::change_feed;
+
 let (procedures, _) = Router::new()
     .freshness(Freshness::with_changelog(changelog))
     .then(login)
     .freshness_scope(|user| FreshnessScope::new(format!("tenant:{}", user.tenant_id)).ok())
+    .procedure("changes", change_feed())
     .nest("todos", todos)
     .build()?;
 ```
 
-Mount `rspc_axum::ChangeFeed::for_procedures(&procedures)` on an
-[application-owned `/_changes` route](docs/transactional-changelog.md#when-middleware-verifies-the-credentials).
-Authenticate each connection and pass the authorized partition to `feed.stream(scope, cursor)`.
+`change_feed()` is a regular resumable subscription procedure: it inherits your
+router's auth middleware and `.freshness_scope(...)` binding and streams over
+any subscription-capable transport (HTTP SSE, Tauri IPC, or `TestCaller`). See
+[transactional change log](docs/transactional-changelog.md#when-middleware-verifies-the-credentials).
 
 Opt into automatic freshness reconciliation (and optional single-flight reads)
 on the [TanStack Query adapter](packages/tanstack-query/README.md#mutation-invalidation):
 
 ```ts
 import { createClient, httpTransport } from "@rspc/client";
-import { changeFeed } from "@rspc/client/sse";
+import { subscriptions } from "@rspc/client/sse";
 import { createTanstackQueryUtils } from "@rspc/tanstack-query";
 import { attachChangeFeed, freshness } from "@rspc/tanstack-query/freshness";
 
@@ -224,14 +228,14 @@ import { rpc, type Procedures } from "./bindings";
 
 const client = createClient<Procedures>({
   ...rpc,
-  transport: httpTransport({ url: "/rspc", changeFeed: changeFeed() }),
+  transport: httpTransport({ url: "/rspc", subscriptions: subscriptions() }),
 });
 const api = createTanstackQueryUtils(client, {
   freshness: freshness({ singleFlight: { maxReads: 6 } }),
 });
 
-// Optional: stream live cross-client updates from `/_changes` into your QueryClient.
-const feed = attachChangeFeed(queryClient, api);
+// Optional: stream live cross-client updates from `changes` into your QueryClient.
+const feed = attachChangeFeed(queryClient, api.changes);
 ```
 
 Use `freshness({ singleFlight: true })` to accept server defaults, or

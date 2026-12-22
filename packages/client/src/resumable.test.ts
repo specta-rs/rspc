@@ -8,7 +8,7 @@ import {
   RspcFrameworkError,
   RspcTransportError,
 } from "./index";
-import { connectChangeFeed, subscriptions } from "./sse";
+import { subscriptions } from "./sse";
 
 type FeedError = { code: "CursorExpired" };
 
@@ -245,7 +245,7 @@ describe("resumable subscriptions (@rspc/client)", () => {
     expect(err).toBeInstanceOf(RspcTransportError);
   });
 
-  it("enforces eager oversized id and single-chunk change-feed buffer cap over HTTP streams", async () => {
+  it("enforces eager oversized id and single-chunk subscription buffer cap over HTTP streams", async () => {
     const eagerErr = await run(
       makeClient(async () => {
         const body = new ReadableStream<Uint8Array>({
@@ -259,20 +259,17 @@ describe("resumable subscriptions (@rspc/client)", () => {
     expect(eagerErr).toBeInstanceOf(RspcTransportError);
     expect(eagerErr).toMatchObject({ reconnectable: false });
 
-    const feedErr = await new Promise<unknown>((resolve) => {
-      const sub = connectChangeFeed({
+    const cappedClient = createClient<ResumableProcedures>({
+      transport: httpTransport({
         url: "http://test/rspc",
-        maxSseBufferSize: 64,
-        reconnect: false,
-        fetch: async () =>
-          sse(`event: change\ndata: {"rev":"1","tags":["${"x".repeat(200)}"]}\n\n`),
-        onError(err) {
-          sub.unsubscribe();
-          resolve(err);
-        },
-      });
+        subscriptions: subscriptions({ maxSseBufferSize: 64 }),
+        fetch: async () => sse(`data: {"type":"ok","data":"${"x".repeat(200)}"}\n\n`),
+      }),
     });
-    expect(feedErr).toBeInstanceOf(RspcTransportError);
-    expect((feedErr as { cause?: Error }).cause?.message).toContain("SSE buffer exceeded limit");
+    const bufErr = await new Promise<unknown>((resolve) => {
+      cappedClient.feed.subscribe("x", { onError: resolve });
+    });
+    expect(bufErr).toBeInstanceOf(RspcTransportError);
+    expect((bufErr as Error).message).toContain("maximum buffer size");
   });
 });

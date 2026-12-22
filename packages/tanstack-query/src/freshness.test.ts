@@ -10,11 +10,11 @@ import {
   type RspcError,
   RspcFrameworkError,
   RspcTransportError,
-  type Transport,
+  type SubscriptionCapableTransport,
   u64,
   withContext,
 } from "@rspc/client";
-import { changeFeed } from "@rspc/client/sse";
+import { subscriptions } from "@rspc/client/sse";
 import {
   dehydrate,
   hydrate,
@@ -28,7 +28,9 @@ import { describe, expect, it, vi } from "vitest";
 import { attachChangeFeed, freshness } from "./freshness";
 import { EMPTY_SCOPE_MACHINE, reduceScope } from "./freshness-machine";
 import {
+  type ChangeFeedTestProcedure,
   changeEv,
+  feedSseFrame,
   freshOk,
   freshUnchanged,
   mockTransport,
@@ -39,6 +41,9 @@ import {
 import { createTanstackQueryUtils } from "./index";
 
 type TestProcedures = {
+  changes: ChangeFeedTestProcedure;
+  user: { changes: ChangeFeedTestProcedure };
+  org: { changes: ChangeFeedTestProcedure };
   todos: {
     get: {
       kind: "query";
@@ -214,7 +219,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
       },
       utils: { singleFlight: true },
     });
-    const feed = attachChangeFeed(qc, utils);
+    const feed = attachChangeFeed(qc, utils.changes);
     emit({ type: "ready", scope: "s1", rev: "e1:0" });
 
     const infOpts = listOptsFor(utils);
@@ -261,7 +266,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
     const { utils, qc } = setupFreshness<TestProcedures>(transport, {
       queries: { retry: false },
     });
-    const feed = attachChangeFeed(qc, utils);
+    const feed = attachChangeFeed(qc, utils.changes);
     emit({ type: "ready", scope: "s1", rev: "e1:0" });
 
     const secOpts = utils.todos.secret.queryOptions();
@@ -473,7 +478,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
     await qc.fetchQuery(countOpts);
 
     count = 3;
-    const feed = attachChangeFeed(qc, utils);
+    const feed = attachChangeFeed(qc, utils.changes);
     emit({ type: "ready", scope: "s1", rev: "e1:2" });
     await tick();
     expect(qc.getQueryData(countOpts.queryKey)).toEqual({ total: 3 });
@@ -510,7 +515,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
       },
     });
     const { utils, qc } = setupFreshness<TestProcedures>(transport);
-    const feed = attachChangeFeed(qc, utils);
+    const feed = attachChangeFeed(qc, utils.changes);
     emit({ type: "ready", scope: "s1", rev: "e1:0" });
 
     const t1 = utils.todos.get.queryOptions({ input: 1 });
@@ -577,7 +582,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
     const { utils, qc } = setupFreshness<TestProcedures>(transport, {
       queries: { retry: false },
     });
-    const feed = attachChangeFeed(qc, utils);
+    const feed = attachChangeFeed(qc, utils.changes);
     emit({ type: "ready", scope: "s1", rev: "e1:0" });
 
     const secOpts = utils.todos.secret.queryOptions();
@@ -718,8 +723,8 @@ describe("@rspc/tanstack-query freshness engine", () => {
         countFetches++;
         return freshOk({ total: 5 }, "e1:1", ["Todo"], "cnt-1");
       },
-      changeFeed(opts) {
-        receivedAfter = typeof opts?.after === "function" ? opts.after() : opts?.after;
+      subscription(_path, _input, opts) {
+        receivedAfter = opts?.lastEventId;
         return { unsubscribe() {} };
       },
     });
@@ -733,7 +738,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
     todoDone = true;
     await qc.fetchQuery(countOpts);
 
-    const feed = attachChangeFeed(qc, utils);
+    const feed = attachChangeFeed(qc, utils.changes);
     expect(receivedAfter).toBe("e1:0");
     emit({ type: "ready", scope: "s1", rev: "e1:1" });
     await tick();
@@ -760,7 +765,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
     const key = browser.utils.todos.secret.queryOptions().queryKey;
     expect(browser.qc.getQueryData(key)).toBe("ssr-secret");
 
-    const feed = attachChangeFeed(browser.qc, browser.utils);
+    const feed = attachChangeFeed(browser.qc, browser.utils.changes);
     emit({ type: "ready", scope: "s1", rev: "e1:0" });
     emit({
       type: "change",
@@ -789,7 +794,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
         queryKeyHashFn: (key) => `custom:${JSON.stringify(key)}`,
       },
     });
-    const feed = attachChangeFeed(qc, utils);
+    const feed = attachChangeFeed(qc, utils.changes);
     emit({ type: "ready", scope: "s1", rev: "e1:0" });
 
     const infOpts = listOptsFor(utils);
@@ -832,7 +837,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
 
     // 1. Cache on e1:0, open feed (control frame delayed), then query advances scope to e2:0.
     expect(await qc.fetchQuery(opts)).toEqual({ total: 1 });
-    const feed = attachChangeFeed(qc, utils);
+    const feed = attachChangeFeed(qc, utils.changes);
     phase = "e2:0";
     expect(await qc.fetchQuery(opts)).toEqual({ total: 2 });
 
@@ -864,7 +869,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
       queries: { staleTime: 0 },
     });
     const coldOpts = cold.utils.todos.count.queryOptions();
-    const coldFeed = attachChangeFeed(cold.qc, cold.utils);
+    const coldFeed = attachChangeFeed(cold.qc, cold.utils.changes);
     expect(await cold.qc.fetchQuery(coldOpts)).toEqual({ total: 10 });
     coldMock.emit({ type: "ready", scope: "s1", rev: "e1:0" });
     await tick(15);
@@ -910,7 +915,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
     expect(qc.getQueryData(countOpts.queryKey)).toEqual({ total: 42 });
   });
 
-  it("recomputes gap-aware ?after= dynamically on reconnect and delivers HTTP errors to onError", async () => {
+  it("recomputes gap-aware Last-Event-ID dynamically on reconnect and delivers HTTP errors to onError", async () => {
     const encoder = new TextEncoder();
     const feedRequests: { url: string; lastEventId: string | null }[] = [];
     let feedAttempt = 0;
@@ -918,9 +923,9 @@ describe("@rspc/tanstack-query freshness engine", () => {
 
     const transport = httpTransport({
       url: "http://example.test/rpc",
-      changeFeed: changeFeed(),
+      subscriptions: subscriptions(),
       fetch: async (url, init) => {
-        if (url.includes("/_changes")) {
+        if (url.includes("/changes")) {
           feedAttempt++;
           feedRequests.push({
             url,
@@ -931,7 +936,9 @@ describe("@rspc/tanstack-query freshness engine", () => {
             const stream = new ReadableStream({
               start(controller) {
                 controller.enqueue(
-                  encoder.encode('event: ready\nid: e1:0\ndata: {"scope":"s1","rev":"e1:0"}\n\n'),
+                  encoder.encode(
+                    `${feedSseFrame({ type: "ready", scope: "s1", rev: "e1:0" }, "e1:0")}data: {"type":"done"}\n\n`,
+                  ),
                 );
                 controller.close();
               },
@@ -985,9 +992,8 @@ describe("@rspc/tanstack-query freshness engine", () => {
     await qc.fetchQuery(secretOpts);
     expect(qc.getQueryData(secretOpts.queryKey)).toBe("classified");
 
-    const feed = attachChangeFeed(qc, utils, {
-      reconnect: (_attempt, err) =>
-        err instanceof RspcTransportError && err.status === 403 ? false : 25,
+    const feed = attachChangeFeed(qc, utils.changes, {
+      reconnect: (_attempt, err) => (err?.status === 403 ? false : 25),
       onError: (err) => seenErrors.push(err),
     });
 
@@ -996,12 +1002,11 @@ describe("@rspc/tanstack-query freshness engine", () => {
     const mut = new MutationObserver(qc, utils.todos.complete.mutationOptions());
     await mut.mutate({ input: 1 });
 
-    // Wait for reconnect attempt 2 -> MUST request gap-aware after=e1:0 (not e1:2!), then receive 403 via onError
+    // Wait for reconnect attempt 2 -> MUST request gap-aware Last-Event-ID e1:0 (not e1:2!), then receive 403 via onError
     // without automatically wiping cached queries (userland decides what to do on 403).
     await tick(60);
     expect(feedRequests.length).toBe(2);
-    expect(feedRequests[0]?.url).toContain("after=e1%3A0");
-    expect(feedRequests[1]?.url).toContain("after=e1%3A0");
+    expect(feedRequests[0]?.lastEventId).toBe("e1:0");
     expect(feedRequests[1]?.lastEventId).toBe("e1:0");
     expect(seenErrors.length).toBe(1);
     expect(seenErrors[0]?.status).toBe(403);
@@ -1027,7 +1032,7 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
     const dehydrated = dehydrate(ssr.qc);
     ssr.qc.clear();
 
-    // Mutate server before browser hydrates and attaches `/_changes`.
+    // Mutate server before browser hydrates and attaches the change feed.
     version = 2;
     serverFetches = 0;
     const browser = setupFreshness<TestProcedures>(transport);
@@ -1036,7 +1041,7 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
     const stop = new QueryObserver(browser.qc, opts).subscribe(() => {});
     expect(browser.qc.getQueryData(opts.queryKey)).toEqual({ total: 0 });
 
-    const feed = attachChangeFeed(browser.qc, browser.utils);
+    const feed = attachChangeFeed(browser.qc, browser.utils.changes);
     emit({ type: "ready", scope: "s1", rev: "e1:2" });
     await tick(25);
     expect(serverFetches).toBe(1);
@@ -1067,7 +1072,7 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
     const opts = browser.utils.todos.count.queryOptions();
     const stop = new QueryObserver(browser.qc, opts).subscribe(() => {});
 
-    const feed = attachChangeFeed(browser.qc, browser.utils);
+    const feed = attachChangeFeed(browser.qc, browser.utils.changes);
     emit({ type: "ready", scope: "s1", rev: "e1:0" });
     await tick(25);
     // Conservative resync ran once without an ETag (freshness metadata wasn't hydrated), establishing et-0.
@@ -1106,7 +1111,7 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
     expect(browser.qc.getQueryData(key)).toEqual({ total: 1 });
 
     // No mounted observer on `count` -> `ready` drops the inactive hydrated entry without fetching!
-    const feed = attachChangeFeed(browser.qc, browser.utils);
+    const feed = attachChangeFeed(browser.qc, browser.utils.changes);
     emit({ type: "ready", scope: "s1", rev: "e1:0" });
     await tick(20);
     expect(browser.qc.getQueryCache().find({ queryKey: key })).toBeUndefined();
@@ -1144,7 +1149,7 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
     const stopCount = countObs.subscribe(() => {});
     const stopNotice = noticeObs.subscribe(() => {});
 
-    const feed = attachChangeFeed(browser.qc, browser.utils);
+    const feed = attachChangeFeed(browser.qc, browser.utils.changes);
     // Deliver a change BEFORE ready! Hydrated queries have unknown dynamic tags, so both are conservatively updated/evicted.
     count = 2;
     deleted = true;
@@ -1239,7 +1244,7 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
     const stop = infObs.subscribe(() => {});
     expect(browser.qc.getQueryData(infOpts.queryKey)?.pages[1]?.items).toEqual([3, 4]);
 
-    const feed = attachChangeFeed(browser.qc, browser.utils);
+    const feed = attachChangeFeed(browser.qc, browser.utils.changes);
     emit({ type: "ready", scope: "s1", rev: "e1:1" });
     await tick(30);
     expect(browser.qc.getQueryData(infOpts.queryKey)?.pages[1]?.items).toEqual([3, 4, 5]);
@@ -1324,7 +1329,7 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
     const stop = obs.subscribe(() => {});
 
     phase = "slow";
-    const feed = attachChangeFeed(browser.qc, browser.utils);
+    const feed = attachChangeFeed(browser.qc, browser.utils.changes);
     // `ready` triggers conservative resync refetch (which is held in-flight).
     emit({ type: "ready", scope: "s1", rev: "e1:0" });
     await tick(10);
@@ -1600,7 +1605,7 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
     const { utils: ovUtils, qc: ovQc } = setupFreshness<TestProcedures>(ovTransport, {
       client: { freshness: { queries: [{ path: ["todos", "count"], reads: ["Todo"] }] } },
     });
-    const feed = attachChangeFeed(ovQc, ovUtils);
+    const feed = attachChangeFeed(ovQc, ovUtils.changes);
     const countOpts = ovUtils.todos.count.queryOptions();
     const stop = new QueryObserver(ovQc, countOpts).subscribe(() => {});
     try {
@@ -1650,7 +1655,7 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
         client: { freshness: { queries: [{ path: ["todos", "get"], reads: ["Todo"] }] } },
       });
       const customQc = new QueryClient({ defaultOptions: { queries: { staleTime: 0 } } });
-      const customFeed = attachChangeFeed(customQc, utils);
+      const customFeed = attachChangeFeed(customQc, utils.changes);
       try {
         const base = utils.todos.get.queryOptions({ input: 42 });
         const sibling = shared ? base : utils.todos.get.queryOptions({ input: 42 });
@@ -1732,7 +1737,7 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
             client: { freshness: { queries: [{ path: ["todos", "list"], reads: ["Todo"] }] } },
           });
           const infQc = new QueryClient({ defaultOptions: { queries: { staleTime: 0 } } });
-          const infFeed = attachChangeFeed(infQc, infUtils);
+          const infFeed = attachChangeFeed(infQc, infUtils.changes);
           try {
             const baseInf = infUtils.todos.list.infiniteQueryOptions({
               input: (cursor) => ({ cursor }),
@@ -1802,7 +1807,7 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
       },
       utils: { singleFlight: true },
     });
-    const sfFeed = attachChangeFeed(sf.qc, sf.utils);
+    const sfFeed = attachChangeFeed(sf.qc, sf.utils.changes);
     const sfOpts = sf.utils.todos.get.queryOptions({ input: 1 });
     const stopSf = new QueryObserver(sf.qc, sfOpts).subscribe(() => {});
     try {
@@ -1835,7 +1840,7 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
       const noop = setupFreshness<TestProcedures>(noopTransport, {
         client: { freshness: { queries: [{ path: ["todos", "list"], reads: ["Todo"] }] } },
       });
-      const noopFeed = attachChangeFeed(noop.qc, noop.utils);
+      const noopFeed = attachChangeFeed(noop.qc, noop.utils.changes);
       const noopOpts = noop.utils.todos.list.infiniteQueryOptions({
         input: (cursor) => ({ cursor }),
         initialPageParam: null as number | null,
@@ -1903,62 +1908,129 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
       stat.qc.clear();
     }
 
-    // 7. Dual-feed URL identity: two feed URLs with identical context IDs must remember
-    // independent scopes on reconnect without overwriting each other.
+    // 7. Dual-feed procedure-path identity: two in-router change_feed() procedures with
+    // identical context IDs must remember independent scopes on reconnect without overwriting each other.
     const reconnectAfters: Record<string, (string | undefined)[]> = {
-      "/feed/user": [],
-      "/feed/org": [],
+      "user.changes": [],
+      "org.changes": [],
     };
-    const handlersByUrl: Record<
+    const handlersByPath: Record<
       string,
       {
-        onEvent?: (ev: ChangeFeedEvent) => void;
-        after?: () => string | undefined;
+        onData?: (ev: ChangeFeedEvent) => void;
       }
     > = {};
-    const dualTransport: Transport = {
+    const dualTransport: SubscriptionCapableTransport = {
       async query() {
         return {};
       },
       async mutation() {
         return { data: {}, refreshed: [] };
       },
-      changeFeed(opts) {
-        const u = opts?.url ?? "/feed/user";
-        const after = typeof opts?.after === "function" ? opts.after() : opts?.after;
-        reconnectAfters[u]?.push(after);
-        handlersByUrl[u] = {
-          onEvent: opts?.onEvent,
-          after: typeof opts?.after === "function" ? opts.after : undefined,
+      subscription(path, _input, opts) {
+        const key = path.join(".");
+        reconnectAfters[key]?.push(opts?.lastEventId);
+        handlersByPath[key] = {
+          onData: opts?.onData,
         };
         return { unsubscribe() {} };
       },
     };
     const dual = setupFreshness<TestProcedures>(dualTransport);
-    const userFeed = attachChangeFeed(dual.qc, dual.utils, { url: "/feed/user" });
-    const orgFeed = attachChangeFeed(dual.qc, dual.utils, { url: "/feed/org" });
+    const userFeed = attachChangeFeed(dual.qc, dual.utils.user.changes);
+    const orgFeed = attachChangeFeed(dual.qc, dual.utils.org.changes);
     try {
-      handlersByUrl["/feed/user"]?.onEvent?.({ type: "ready", scope: "user:7", rev: "eu:1" });
-      handlersByUrl["/feed/org"]?.onEvent?.({ type: "ready", scope: "org:acme", rev: "eo:5" });
-      handlersByUrl["/feed/user"]?.onEvent?.({
+      handlersByPath["user.changes"]?.onData?.({ type: "ready", scope: "user:7", rev: "eu:1" });
+      handlersByPath["org.changes"]?.onData?.({ type: "ready", scope: "org:acme", rev: "eo:5" });
+      handlersByPath["user.changes"]?.onData?.({
         type: "change",
         event: { scope: "user:7", from: "eu:1", rev: "eu:2", tags: ["Todo"], evict: [] },
       });
-      handlersByUrl["/feed/org"]?.onEvent?.({
+      handlersByPath["org.changes"]?.onData?.({
         type: "change",
         event: { scope: "org:acme", from: "eo:5", rev: "eo:6", tags: ["Todo"], evict: [] },
       });
       await tick(10);
-      expect(handlersByUrl["/feed/user"]?.after?.()).toBe("eu:2");
-      expect(handlersByUrl["/feed/org"]?.after?.()).toBe("eo:6");
       userFeed.reconnect();
       orgFeed.reconnect();
-      expect(reconnectAfters["/feed/user"]).toEqual([undefined, "eu:2"]);
-      expect(reconnectAfters["/feed/org"]).toEqual([undefined, "eo:6"]);
+      expect(reconnectAfters["user.changes"]).toEqual([undefined, "eu:2"]);
+      expect(reconnectAfters["org.changes"]).toEqual([undefined, "eo:6"]);
     } finally {
       userFeed.unsubscribe();
       orgFeed.unsubscribe();
       dual.qc.clear();
+    }
+
+    // 8. Default reconnect policy: retries 401 once when dynamic auth exists, reconnects on
+    //    Unavailable shutdown frames, and stops immediately on terminal 403.
+    let authCalls = 0;
+    const seenAuthHeaders: (string | null)[] = [];
+    let attemptIndex = 0;
+    const encoder = new TextEncoder();
+    type AuthFeedProcs = {
+      changes: ChangeFeedTestProcedure & {
+        context: { auth: ContextHeaderValue<"auth"> };
+      };
+    };
+    const authClient = createClient<AuthFeedProcs>({
+      contextHeaders: { auth: "authorization" },
+      procedureContext: [[["changes"], [["auth", true]]]],
+      transport: httpTransport({
+        url: "http://example.test/rpc",
+        subscriptions: subscriptions(),
+        fetch: async (_url, init) => {
+          attemptIndex++;
+          seenAuthHeaders.push(init?.headers?.get("authorization") ?? null);
+          if (attemptIndex === 1) {
+            return new Response(
+              JSON.stringify({ type: "failure", code: "ContextHeader", message: "expired" }),
+              { status: 401, headers: { "content-type": "application/json" } },
+            );
+          }
+          if (attemptIndex === 2) {
+            const stream = new ReadableStream({
+              start(controller) {
+                controller.enqueue(
+                  encoder.encode(
+                    `${feedSseFrame({ type: "ready", scope: "t1", rev: "e1:1" }, "e1:1")}data: {"type":"failure","code":"Unavailable","message":"service unavailable"}\n\n`,
+                  ),
+                );
+                controller.close();
+              },
+            });
+            return new Response(stream, {
+              status: 200,
+              headers: { "content-type": "text/event-stream" },
+            });
+          }
+          return new Response(JSON.stringify({ type: "middleware_error", error: "forbidden" }), {
+            status: 403,
+            headers: { "content-type": "application/json" },
+          });
+        },
+      }),
+    });
+    const scopedAuth = withContext(authClient, {
+      auth: contextHeader("auth", {
+        id: "alice",
+        value: async () => `Bearer tok-${++authCalls}`,
+      }),
+    });
+    const authUtils = createTanstackQueryUtils(scopedAuth, { freshness: freshness() });
+    const authQc = new QueryClient();
+    const authEvents: ChangeFeedEvent[] = [];
+    const authFeed = attachChangeFeed(authQc, authUtils.changes, {
+      onEvent: (ev) => authEvents.push(ev),
+    });
+    try {
+      await tick(900);
+      expect(seenAuthHeaders).toEqual(["Bearer tok-1", "Bearer tok-2", "Bearer tok-3"]);
+      expect(authEvents).toEqual([{ type: "ready", scope: "t1", rev: "e1:1" }]);
+      expect(authFeed.getSnapshot().status).toBe("error");
+      expect(authFeed.getSnapshot().error?.status).toBe(403);
+    } finally {
+      authFeed.unsubscribe();
+      authQc.clear();
     }
   });
 });

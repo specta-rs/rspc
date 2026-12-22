@@ -2,6 +2,7 @@ import { RspcTransportError } from "./error";
 import {
   buildRequestUrl,
   createHttpKit,
+  dynamicHeadersKey,
   HeaderResolutionError,
   type HttpCapability,
   parseEnvelope,
@@ -106,36 +107,30 @@ function prepareOffers(
 
 export type HttpTransportResult<
   TSub extends HttpCapability<NonNullable<Transport["subscription"]>> | undefined = undefined,
-  TFeed extends HttpCapability<NonNullable<Transport["changeFeed"]>> | undefined = undefined,
 > = Transport &
   (TSub extends HttpCapability<NonNullable<Transport["subscription"]>>
     ? { subscription: NonNullable<Transport["subscription"]> }
-    : unknown) &
-  (TFeed extends HttpCapability<NonNullable<Transport["changeFeed"]>>
-    ? { changeFeed: NonNullable<Transport["changeFeed"]> }
     : unknown);
 
 /**
  * Stateless, SSR-safe unary HTTP transport implementing PROTOCOL.md v3.
  *
- * Opt into SSE subscriptions and live `/_changes` feeds by passing capabilities
- * from `@rspc/client/sse`:
+ * Opt into SSE subscriptions (including in-router `change_feed()` procedures)
+ * by passing `subscriptions()` from `@rspc/client/sse`:
  *
  * ```ts
  * import { createClient, httpTransport } from "@rspc/client";
- * import { subscriptions, changeFeed } from "@rspc/client/sse";
+ * import { subscriptions } from "@rspc/client/sse";
  *
  * const transport = httpTransport({
  *   url: "/rspc",
  *   subscriptions: subscriptions(),
- *   changeFeed: changeFeed(),
  * });
  * ```
  */
 export function httpTransport<
   TSub extends HttpCapability<NonNullable<Transport["subscription"]>> | undefined = undefined,
-  TFeed extends HttpCapability<NonNullable<Transport["changeFeed"]>> | undefined = undefined,
->(options: HttpTransportOptions<TSub, TFeed>): HttpTransportResult<TSub, TFeed> {
+>(options: HttpTransportOptions<TSub>): HttpTransportResult<TSub> {
   const kit = createHttpKit(options);
   const defaultQueryMethod = options.queryMethod ?? "GET";
 
@@ -261,7 +256,7 @@ export function httpTransport<
     return mutationResult(envelope, prepared?.offers);
   }
 
-  const transport: Transport = {
+  const transport: Transport & { [dynamicHeadersKey]?: boolean } = {
     query(path, input, opts) {
       return executeUnary(path.join("."), input, opts?.method ?? defaultQueryMethod, opts).then(
         (result) => result.data,
@@ -280,8 +275,8 @@ export function httpTransport<
     },
     mutation,
     ...(options.subscriptions ? { subscription: options.subscriptions(kit) } : {}),
-    ...(options.changeFeed ? { changeFeed: options.changeFeed(kit) } : {}),
+    ...(typeof options.headers === "function" ? { [dynamicHeadersKey]: true } : {}),
   };
 
-  return transport as HttpTransportResult<TSub, TFeed>;
+  return transport as HttpTransportResult<TSub>;
 }

@@ -95,7 +95,7 @@ export interface QueryFreshness {
   readonly maxAgeMs?: number | undefined;
 }
 
-/** Change metadata emitted by a committed mutation (`change`) or the SSE `/_changes` feed. */
+/** Change metadata emitted by a committed mutation (`change`) or an in-router `change_feed()` subscription. */
 export interface ChangeEvent {
   readonly scope?: string | undefined;
   readonly from?: string | undefined;
@@ -184,61 +184,29 @@ export type ChangeFeedEvent =
   | { readonly type: "change"; readonly event: ChangeEvent }
   | { readonly type: "resync"; readonly scope: string; readonly rev: string };
 
-export type FeedTransportState =
-  | { readonly type: "connecting"; readonly attempt: number }
-  | { readonly type: "retrying"; readonly delayMs: number; readonly error?: unknown }
-  | { readonly type: "closed"; readonly error?: unknown };
-
-export interface ChangeFeedOptions {
-  /** Base rspc endpoint URL (e.g. "/rspc" or "https://api.example.com/rspc"). */
-  url: string;
-  /**
-   * Optional revision token (`<epoch>:<seq>`) or dynamic resolver called right before each
-   * connect/reconnect attempt to replay missed changes after.
-   */
-  after?: string | (() => string | undefined) | undefined;
-  /** Static or dynamic request headers. */
-  headers?: HeadersInput | undefined;
-  /** Bound context header providers (or dynamic getter) resolved on every connection attempt. */
-  context?:
-    | Record<string, ContextHeaderValue | null>
-    | (() => Record<string, ContextHeaderValue | null> | undefined)
-    | undefined;
-  /** Mapping from context header key to HTTP header name. */
-  contextHeaders?: Readonly<Record<string, string>> | undefined;
-  /** Custom fetch implementation. Defaults to `globalThis.fetch`. */
-  fetch?: FetchLike | undefined;
-  /** Fetch credentials mode (`"include"`, `"same-origin"`, `"omit"`). */
-  credentials?: RequestCredentialsMode | undefined;
-  /** Abort signal to close the feed. */
-  signal?: AbortSignal | undefined;
-  /** Maximum buffered SSE frame size in characters (default 16 MiB). */
-  maxSseBufferSize?: number | undefined;
-  /**
-   * Automatic reconnect policy (default `true` with jittered exponential backoff; retries once on
-   * 401 when dynamic headers or context providers are configured before stopping on other 4xx
-   * responses besides 408/429). Passing a custom function overrides the default retry rule.
-   */
-  reconnect?: boolean | ((attempt: number, error?: unknown) => number | false) | undefined;
-  onEvent?: ((event: ChangeFeedEvent) => void) | undefined;
-  onError?: ((error: RspcError<unknown, unknown>) => void) | undefined;
-  onState?: ((state: FeedTransportState) => void) | undefined;
-}
+/**
+ * Wire shape yielded by an in-router `rspc::freshness::change_feed()` subscription
+ * (accepts both Specta-generated bindings and normalized `ChangeFeedEvent` values).
+ */
+export type ChangeFeedWireEvent =
+  | { readonly type: "ready"; readonly scope: string; readonly rev: string }
+  | {
+      readonly type: "change";
+      readonly event: {
+        readonly scope?: string | null | undefined;
+        readonly from?: string | null | undefined;
+        readonly rev?: string | null | undefined;
+        readonly tags?: readonly string[] | undefined;
+        readonly evict?: readonly string[] | undefined;
+      };
+    }
+  | { readonly type: "resync"; readonly scope: string; readonly rev: string };
 
 export interface HttpSubscriptionOptions {
   /** Default HTTP method for subscriptions. Defaults to `"GET"` (CLIENT-01). */
   method?: "GET" | "POST" | undefined;
   /** Maximum buffered SSE frame size in characters before aborting (default: 16 MiB). */
   maxSseBufferSize?: number | undefined;
-}
-
-export interface HttpChangeFeedOptions {
-  /** Optional explicit feed base URL (defaults to the HTTP transport's `url`). */
-  url?: string | undefined;
-  /** Maximum buffered SSE frame size in characters (default 16 MiB). */
-  maxSseBufferSize?: number | undefined;
-  /** Automatic reconnect policy (see `ChangeFeedOptions["reconnect"]`). */
-  reconnect?: ChangeFeedOptions["reconnect"];
 }
 
 export interface SubscriptionObserver<TValue, TError, TMiddlewareError = never> {
@@ -304,8 +272,6 @@ export interface Transport {
     input: unknown,
     opts?: TransportSubscriptionOptions,
   ): Unsubscribable;
-  /** Optional live SSE `/_changes` feed (on HTTP, attach `changeFeed()` from `@rspc/client/sse`). */
-  changeFeed?(opts?: Omit<ChangeFeedOptions, "url"> & { url?: string | undefined }): Unsubscribable;
 }
 
 export type SubscriptionCapableTransport = Transport & {
@@ -342,9 +308,6 @@ export interface HttpTransportOptions<
   TSub extends HttpCapability<NonNullable<Transport["subscription"]>> | undefined =
     | HttpCapability<NonNullable<Transport["subscription"]>>
     | undefined,
-  TFeed extends HttpCapability<NonNullable<Transport["changeFeed"]>> | undefined =
-    | HttpCapability<NonNullable<Transport["changeFeed"]>>
-    | undefined,
 > {
   /** Trim optional offers to a known intermediary limit, in UTF-8 bytes. */
   maxRequestBytes?: number;
@@ -358,10 +321,8 @@ export interface HttpTransportOptions<
   queryMethod?: "GET" | "POST" | undefined;
   /** Credentials mode forwarded to `fetch` (e.g. `"include"` or `"same-origin"`). */
   credentials?: RequestCredentialsMode | undefined;
-  /** Opt into SSE subscriptions via `subscriptions()` from `@rspc/client/sse`. */
+  /** Opt into SSE subscriptions (including in-router `change_feed()` procedures) via `subscriptions()` from `@rspc/client/sse`. */
   subscriptions?: TSub;
-  /** Opt into the live SSE freshness change feed via `changeFeed()` from `@rspc/client/sse`. */
-  changeFeed?: TFeed;
 }
 
 export type inferProcedureInput<P extends Procedure> = P["input"];

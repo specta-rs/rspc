@@ -34,7 +34,9 @@ mod types;
 pub use cursor::{Cursor, CursorBuilder, CursorInitial, CursorPath, ResolvedCursor, TypedCursor};
 pub use error::{Error, Failure, Fault, Internal, internal};
 pub use extension::Extension;
-pub use freshness::{__private, Deps, Freshness, FreshnessScope, Tag};
+pub use freshness::{
+    __private, ChangeFeedEvent, Deps, Freshness, FreshnessScope, Tag, change_feed,
+};
 pub use handler::{ProcedureTarget, Route, mutation, query, subscription};
 #[allow(unused)]
 pub use languages::*;

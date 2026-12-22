@@ -29,6 +29,9 @@ export type HttpCapability<T> = (kit: HttpKit) => T;
 /** Internal call option: context keys the procedure requires, so null/undefined values fail locally. */
 export const requiredContextKey = Symbol.for("@rspc/client.requiredContext");
 
+/** Internal transport marker set by `httpTransport` when `headers` is a dynamic function. */
+export const dynamicHeadersKey = Symbol.for("@rspc/client.dynamicHeaders");
+
 export class HeaderResolutionError {
   constructor(readonly cause: unknown) {}
 }

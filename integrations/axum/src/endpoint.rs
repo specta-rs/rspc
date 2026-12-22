@@ -98,10 +98,6 @@ impl ShutdownHandle {
         self.state.shutting_down.load(Ordering::SeqCst)
     }
 
-    pub(crate) fn subscribe(&self) -> watch::Receiver<bool> {
-        self.state.subscribe()
-    }
-
     /// Returns the number of currently running supervised mutations.
     pub fn in_flight_mutations(&self) -> usize {
         self.state.in_flight_mutations.load(Ordering::SeqCst)

@@ -101,7 +101,7 @@ export type ScopePhase =
       readonly epoch: string;
       readonly observedMinSeq: number;
       readonly observedMaxSeq: number;
-      /** Lowest replay cursor requested on `/_changes` before first SSE event arrives. */
+      /** Lowest replay cursor requested on the `change_feed()` subscription before first SSE event arrives. */
       readonly monitoredFromSeq?: number | undefined;
       readonly seenOldEpochs: readonly string[];
       readonly epochGen: number;
@@ -121,7 +121,7 @@ export type ScopePhase =
       readonly establishedByStartGen: number;
     };
 
-/** Active `/_changes` connection state tracked inside the pure scope state machine. */
+/** Active change-feed connection state tracked inside the pure scope state machine. */
 export interface FeedConnection {
   readonly id: number;
   readonly attempt: number;
@@ -960,7 +960,7 @@ export function reduceScope(
 }
 
 /**
- * Compute `?after=` for attaching/reconnecting `/_changes`.
+ * Compute the `Last-Event-ID` resume cursor for attaching/reconnecting a change feed.
  * Never skips past an unfilled `gapRanges` interval.
  */
 export function computeReconnectAfter(

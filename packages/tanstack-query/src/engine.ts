@@ -1,9 +1,11 @@
 import {
   type CallOptions,
   type ChangeFeedEvent,
-  type ChangeFeedOptions,
+  type ChangeFeedWireEvent,
   type ClientRuntime,
+  type ContextHeaderValue,
   extractContextIds,
+  type HeadersInput,
   type RefreshRequest,
   type RspcError,
   type SingleFlightOptions,
@@ -19,8 +21,24 @@ export const UTILS_RUNTIME: unique symbol = Symbol.for("@rspc/tanstack-query/run
 export const UTILS_BASE_KEY: unique symbol = Symbol.for("@rspc/tanstack-query/baseKey");
 /** Installed freshness engine (if configured via `freshness()`). */
 export const UTILS_ENGINE: unique symbol = Symbol.for("@rspc/tanstack-query/engine");
+/** Procedure path segments of a utils proxy node (empty on the root utils proxy). */
+export const UTILS_PATH: unique symbol = Symbol.for("@rspc/tanstack-query/path");
 /** Brand symbol identifying a `FreshnessEngine` created by `freshness()`. */
 export const ENGINE_BRAND: unique symbol = Symbol.for("@rspc/tanstack-query/freshnessEngine");
+
+/**
+ * A resumable `change_feed()` subscription procedure from `createTanstackQueryUtils()`
+ * whose transport supports subscriptions. Context headers may be bound via `withContext(...)`
+ * on the client/provider or supplied via `attachChangeFeed(..., { context })`.
+ */
+export interface ChangeFeedProcedureUtils {
+  readonly "~types": {
+    readonly input: null;
+    readonly output: ChangeFeedWireEvent;
+    readonly error: unknown;
+  };
+  subscribe(opts: { lastEventId?: string | undefined; context: never }): Unsubscribable;
+}
 
 export type ChangeFeedStatus =
   | "idle"
@@ -66,40 +84,70 @@ export interface UtilsFeedInternals {
   readonly runtime: ClientRuntime;
   readonly baseKey: readonly unknown[];
   readonly engine: FreshnessEngine;
+  readonly path: readonly string[];
 }
 
 export function readFeedUtils(
-  utils: unknown,
+  procedure: unknown,
   caller: string,
   clientSym: symbol,
 ): UtilsFeedInternals {
-  const raw = utils as Record<symbol, unknown>;
-  const runtime = raw[UTILS_RUNTIME] as ClientRuntime | undefined;
+  const raw = procedure as Record<symbol, unknown> | null | undefined;
+  const runtime = raw?.[UTILS_RUNTIME] as ClientRuntime | undefined;
   if (!runtime) {
-    throw new TypeError(`${caller} expects a utils proxy created by createTanstackQueryUtils()`);
+    throw new TypeError(
+      `${caller} expects a change_feed() subscription procedure from createTanstackQueryUtils() (for example \`utils.changes\`).`,
+    );
   }
-  const engine = raw[UTILS_ENGINE] as FreshnessEngine | undefined;
+  const path = raw?.[UTILS_PATH] as readonly string[] | undefined;
+  if (!path || path.length === 0) {
+    throw new TypeError(
+      `${caller} expects a change_feed() subscription procedure (for example \`utils.changes\`), not the root utils proxy.`,
+    );
+  }
+  const engine = raw?.[UTILS_ENGINE] as FreshnessEngine | undefined;
   if (!engine) {
     throw new TypeError(
       `${caller} requires a freshness engine. Pass \`freshness: freshness()\` from "@rspc/tanstack-query/freshness" to createTanstackQueryUtils().`,
     );
   }
   return {
-    root: (raw[clientSym] as object | undefined) ?? runtime.root,
+    root: (raw?.[clientSym] as object | undefined) ?? runtime.root,
     runtime,
-    baseKey: (raw[UTILS_BASE_KEY] as readonly unknown[] | undefined) ?? DEFAULT_BASE_KEY,
+    baseKey: (raw?.[UTILS_BASE_KEY] as readonly unknown[] | undefined) ?? DEFAULT_BASE_KEY,
     engine,
+    path,
   };
 }
 
-export interface AttachChangeFeedOptions extends Omit<
-  ChangeFeedOptions,
-  "url" | "after" | "onEvent" | "onState"
-> {
-  /** Optional explicit base URL overriding the transport's URL. */
-  url?: string | undefined;
+export interface AttachChangeFeedOptions {
+  /** Optional static or dynamic headers merged on every connect/reconnect attempt. */
+  headers?: HeadersInput | undefined;
+  /** Override the HTTP method (`"GET"` or `"POST"`) for the change-feed subscription. */
+  method?: "GET" | "POST" | undefined;
+  /**
+   * Optional per-connection context header overrides (or dynamic getter) merged with
+   * `withContext(...)` bindings on every connect/reconnect attempt.
+   */
+  context?:
+    | Record<string, ContextHeaderValue | null>
+    | (() => Record<string, ContextHeaderValue | null> | undefined)
+    | undefined;
+  /** Abort signal to close this feed handle. */
+  signal?: AbortSignal | undefined;
+  /**
+   * Automatic reconnect policy (default `true` with jittered exponential backoff; retries once on
+   * 401 when dynamic headers or context providers are configured before stopping on other 4xx
+   * responses besides 408/429). Passing a custom function overrides the default retry rule.
+   */
+  reconnect?:
+    | boolean
+    | ((attempt: number, error?: RspcError<unknown, unknown> | null) => number | false)
+    | undefined;
   /** Optional observer callback invoked for every received feed event (`ready`, `change`, `resync`). */
   onEvent?: ((event: ChangeFeedEvent) => void) | undefined;
+  /** Optional observer callback invoked on transport, protocol, or server errors. */
+  onError?: ((error: RspcError<unknown, unknown>) => void) | undefined;
 }
 
 export interface QueryOwner {
@@ -175,9 +223,11 @@ export interface FreshnessEngine {
     queryClient: QueryClient,
     runtime: ClientRuntime,
     baseKey: readonly unknown[],
+    path: readonly string[],
     options?: AttachChangeFeedOptions,
     deferDispose?: boolean,
     getRuntime?: () => ClientRuntime,
+    getReconnect?: () => AttachChangeFeedOptions["reconnect"],
   ): ChangeFeedHandle;
 }
 

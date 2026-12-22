@@ -1,5 +1,5 @@
 import { createClient, httpTransport } from "@rspc/client";
-import { changeFeed } from "@rspc/client/sse";
+import { subscriptions } from "@rspc/client/sse";
 import { createTanstackQueryUtils } from "@rspc/tanstack-query";
 import { attachChangeFeed, freshness } from "@rspc/tanstack-query/freshness";
 import {
@@ -33,14 +33,14 @@ async function waitFor(check: () => boolean, timeoutMs = 2_000) {
   throw new Error("timed out waiting for condition");
 }
 
-it("runs end-to-end freshness: enum tags, 1-RTT infinite SFM, ETag zero-rerender, app-mounted SSE /_changes, and evict", async () => {
+it("runs end-to-end freshness: enum tags, 1-RTT infinite SFM, ETag zero-rerender, in-router change_feed(), and evict", async () => {
   const requestsA: string[] = [];
   const clientA = createClient<Procedures>({
     ...rpc,
     transport: httpTransport({
       url,
       headers: { "x-tenant": "acme" },
-      changeFeed: changeFeed(),
+      subscriptions: subscriptions(),
       fetch: async (target, init) => {
         requestsA.push(`${init?.method} ${target}`);
         return fetch(target, init);
@@ -52,7 +52,7 @@ it("runs end-to-end freshness: enum tags, 1-RTT infinite SFM, ETag zero-rerender
     transport: httpTransport({
       url,
       headers: { "x-tenant": "acme" },
-      changeFeed: changeFeed(),
+      subscriptions: subscriptions(),
     }),
   });
 
@@ -77,21 +77,21 @@ it("runs end-to-end freshness: enum tags, 1-RTT infinite SFM, ETag zero-rerender
     defaultOptions: { queries: { staleTime: Infinity, retry: false } },
   });
 
-  // 1. Verify application-owned `/rspc/_changes` route rejects unauthorized tenant with 403.
-  const forbiddenRes = await fetch(`${url}/_changes`, {
+  // 1. Verify router middleware rejects unauthorized tenant on `changes` with 403.
+  const forbiddenRes = await fetch(`${url}/changes`, {
     headers: { "x-tenant": "other" },
   });
   expect(forbiddenRes.status).toBe(403);
 
-  // 2. Attach live SSE /_changes feeds to both Client A and Client B.
+  // 2. Attach live in-router `changes` feeds to both Client A and Client B.
   let readyA = false;
   let readyB = false;
-  const feedA = attachChangeFeed(cacheA, utilsA, {
+  const feedA = attachChangeFeed(cacheA, utilsA.changes, {
     onEvent: (ev) => {
       if (ev.type === "ready") readyA = true;
     },
   });
-  const feedB = attachChangeFeed(cacheB, utilsB, {
+  const feedB = attachChangeFeed(cacheB, utilsB.changes, {
     onEvent: (ev) => {
       if (ev.type === "ready") readyB = true;
     },
@@ -169,7 +169,7 @@ it("runs end-to-end freshness: enum tags, 1-RTT infinite SFM, ETag zero-rerender
       // Total count stayed 4 -> server returned `unchanged: true` -> 0 re-renders!
       expect(countRenders).toBe(0);
 
-      // 4. Client B converges automatically via live SSE `/_changes`!
+      // 4. Client B converges automatically via live in-router `changes` subscription!
       await waitFor(() => cacheB.getQueryData(todo3OptsB.queryKey)?.done === true);
       // Client A must NOT have fired any duplicate GET from its own SSE echo!
       await new Promise((r) => setTimeout(r, 50));

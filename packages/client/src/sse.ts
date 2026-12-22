@@ -8,7 +8,7 @@ import {
   postEnvelope,
   resolveHeadersAndContextOrAbort,
 } from "./http-kit";
-import { isEventStream, parseChangeEvent, reportCallbackError, splitBaseUrl } from "./protocol";
+import { isEventStream, reportCallbackError } from "./protocol";
 import {
   createSseParser,
   EVENT_ID_RE,
@@ -17,11 +17,8 @@ import {
   sseSlices,
 } from "./sse-parser";
 import type {
-  ChangeFeedOptions,
-  FeedTransportState,
   FetchLike,
   FetchRequestInit,
-  HttpChangeFeedOptions,
   HttpSubscriptionOptions,
   Transport,
   TransportSubscriptionOptions,
@@ -29,8 +26,6 @@ import type {
 } from "./types";
 
 const DEFAULT_MAX_SSE_BUFFER_SIZE = 16 * 1024 * 1024;
-const DEFAULT_RECONNECT_BASE_MS = 250;
-const DEFAULT_RECONNECT_MAX_MS = 30_000;
 
 function sseParseError(
   code: SseParseErrorCode,
@@ -46,7 +41,7 @@ function sseParseError(
   return new RspcTransportError(message, { status });
 }
 
-export type { FeedTransportState, HttpChangeFeedOptions, HttpSubscriptionOptions };
+export type { HttpSubscriptionOptions };
 
 /**
  * Enable SSE subscriptions (`.subscribe()` / `.iterate()`) on `httpTransport()`.
@@ -380,319 +375,4 @@ export function subscriptions(
       };
     };
   };
-}
-
-function defaultBackoff(attempt: number): number {
-  const exp = Math.min(
-    DEFAULT_RECONNECT_MAX_MS,
-    DEFAULT_RECONNECT_BASE_MS * 2 ** Math.min(attempt, 10),
-  );
-  return Math.round(exp * (0.75 + Math.random() * 0.25));
-}
-
-function isDefaultTerminalStatus(status: number): boolean {
-  return status >= 400 && status < 500 && status !== 408 && status !== 429;
-}
-
-function sleep(ms: number, signal: AbortSignal): Promise<boolean> {
-  if (signal.aborted) return Promise.resolve(false);
-  return new Promise((resolve) => {
-    const timer = setTimeout(() => {
-      signal.removeEventListener("abort", onAbort);
-      resolve(true);
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      resolve(false);
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-/**
- * Enable the live SSE freshness change feed (`GET {url}/_changes`) on `httpTransport()`.
- *
- * ```ts
- * import { httpTransport } from "@rspc/client";
- * import { changeFeed } from "@rspc/client/sse";
- *
- * const transport = httpTransport({
- *   url: "/rspc",
- *   changeFeed: changeFeed(),
- * });
- * ```
- */
-export function changeFeed(
-  opts?: HttpChangeFeedOptions,
-): HttpCapability<NonNullable<Transport["changeFeed"]>> {
-  return (kit: HttpKit) => {
-    return function openChangeFeed(feedOpts) {
-      const explicitUrl = feedOpts?.url ?? opts?.url;
-      // Do not forward transport credentials/headers across a caller-supplied URL override
-      // unless explicitly provided on the feed options.
-      const customUrl = explicitUrl !== undefined && explicitUrl !== kit.url;
-      return connectChangeFeed({
-        url: explicitUrl ?? kit.url,
-        fetch: feedOpts?.fetch ?? kit.fetch,
-        headers: feedOpts?.headers ?? (customUrl ? undefined : kit.headers),
-        credentials: feedOpts?.credentials ?? (customUrl ? undefined : kit.credentials),
-        maxSseBufferSize: feedOpts?.maxSseBufferSize ?? opts?.maxSseBufferSize,
-        reconnect: feedOpts?.reconnect ?? opts?.reconnect,
-        after: feedOpts?.after,
-        signal: feedOpts?.signal,
-        context: feedOpts?.context,
-        contextHeaders: feedOpts?.contextHeaders,
-        onEvent: feedOpts?.onEvent,
-        onError: feedOpts?.onError,
-        onState: feedOpts?.onState,
-      });
-    };
-  };
-}
-
-/**
- * Connect to a scoped SSE freshness change feed (conventionally `GET {url}/_changes`).
- * Uses `fetch` + `ReadableStream`, automatically resolves headers and bound `ContextHeader`
- * providers on every attempt, sends `Last-Event-ID` on reconnect, and emits `"ready"`,
- * `"change"`, and `"resync"` events.
- */
-export function connectChangeFeed(options: ChangeFeedOptions): Unsubscribable {
-  if (options.signal?.aborted) return { unsubscribe() {} };
-
-  const base = splitBaseUrl(options.url);
-  const maxSseBufferSize = options.maxSseBufferSize ?? DEFAULT_MAX_SSE_BUFFER_SIZE;
-  const controller = new AbortController();
-  let stopped = false;
-  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-  let lastEventId = typeof options.after === "string" ? options.after : undefined;
-
-  const cancelReader = () => {
-    const current = reader;
-    reader = undefined;
-    if (current) {
-      void current.cancel().catch(() => {});
-      current.releaseLock();
-    }
-  };
-
-  const onExternalAbort = () => stop(options.signal?.reason);
-  const stop = (reason?: unknown) => {
-    if (stopped) return;
-    stopped = true;
-    options.signal?.removeEventListener("abort", onExternalAbort);
-    cancelReader();
-    if (!controller.signal.aborted) controller.abort(reason);
-  };
-  options.signal?.addEventListener("abort", onExternalAbort, { once: true });
-
-  const invoke = <T>(cb: ((v: T) => void) | undefined, val: T) => {
-    if (stopped || !cb) return;
-    try {
-      cb(val);
-    } catch (err) {
-      reportCallbackError(err);
-    }
-  };
-
-  const emitState = (state: FeedTransportState) => {
-    invoke(options.onState, state);
-  };
-
-  const reconnectDelay = (
-    attempt: number,
-    error: unknown,
-    defaultTerminal: boolean,
-  ): number | false => {
-    const policy = options.reconnect ?? true;
-    if (policy === false) return false;
-    if (typeof policy === "function") return policy(attempt, error);
-    if (defaultTerminal) return false;
-    return defaultBackoff(attempt);
-  };
-
-  const buildFeedUrl = (afterToken: string | undefined): string => {
-    const params = new URLSearchParams(base.query);
-    if (afterToken) params.set("after", afterToken);
-    const qs = params.toString();
-    return qs ? `${base.path}/_changes?${qs}` : `${base.path}/_changes`;
-  };
-
-  void (async () => {
-    await Promise.resolve();
-    let attempt = 0;
-    // Allow one auth-refresh retry on 401/403 under the default reconnect policy before going terminal.
-    let authRetried = false;
-    // oxlint-disable-next-line eslint/no-unmodified-loop-condition -- mutated asynchronously by unsubscribe()
-    while (!stopped) {
-      let lastError: unknown;
-      let defaultTerminal = false;
-      emitState({ type: "connecting", attempt });
-      try {
-        const fetchFn: FetchLike | undefined = options.fetch ?? globalThis.fetch;
-        if (typeof fetchFn !== "function") {
-          const err = new RspcTransportError("no fetch implementation available");
-          invoke(options.onError, err);
-          emitState({ type: "closed", error: err });
-          return;
-        }
-        // When `after` is a dynamic resolver, its return value (including `undefined`) is authoritative.
-        const effectiveAfter = typeof options.after === "function" ? options.after() : lastEventId;
-
-        const resolvedContext =
-          typeof options.context === "function" ? options.context() : options.context;
-
-        let headers: Headers;
-        try {
-          headers = await resolveHeadersAndContextOrAbort(
-            options.headers,
-            {
-              context: resolvedContext,
-              contextHeaders: options.contextHeaders,
-            },
-            "GET",
-            controller.signal,
-          );
-        } catch (cause) {
-          if (stopped) return;
-          const err =
-            cause instanceof RspcFrameworkError || cause instanceof RspcTransportError
-              ? cause
-              : new RspcTransportError("failed to resolve freshness feed headers", {
-                  cause: cause instanceof HeaderResolutionError ? cause.cause : cause,
-                  reconnectable: true,
-                });
-          invoke(options.onError, err);
-          lastError = err;
-          defaultTerminal = cause instanceof RspcFrameworkError;
-          if (stopped) return;
-          const delay = reconnectDelay(attempt++, lastError, defaultTerminal);
-          if (delay === false) {
-            emitState({ type: "closed", error: lastError });
-            return;
-          }
-          emitState({ type: "retrying", delayMs: Math.max(0, delay), error: lastError });
-          if (!(await sleep(Math.max(0, delay), controller.signal))) return;
-          continue;
-        }
-
-        headers.set("Accept", "text/event-stream");
-        if (effectiveAfter) headers.set("Last-Event-ID", effectiveAfter);
-        if (stopped) return;
-
-        const init: FetchRequestInit = {
-          method: "GET",
-          headers,
-          signal: controller.signal,
-          ...(options.credentials !== undefined ? { credentials: options.credentials } : {}),
-        };
-        const response = await fetchFn(buildFeedUrl(effectiveAfter), init);
-        if (stopped) {
-          void response.body?.cancel().catch(() => {});
-          return;
-        }
-        if (!response.ok || !isEventStream(response.headers)) {
-          void response.body?.cancel().catch(() => {});
-          const status = response.status;
-          const hasDynamicAuth =
-            typeof options.headers === "function" ||
-            (resolvedContext !== undefined && Object.keys(resolvedContext).length > 0);
-          const canRetryAuth = status === 401 && hasDynamicAuth && !authRetried;
-          if (canRetryAuth) authRetried = true;
-          const terminal = isDefaultTerminalStatus(status) && !canRetryAuth;
-          const err: RspcError<unknown, unknown> = new RspcTransportError(
-            `rspc freshness feed rejected with status ${status}`,
-            {
-              status,
-              reconnectable: !terminal,
-            },
-          );
-          invoke(options.onError, err);
-          lastError = err;
-          defaultTerminal = terminal;
-        } else if (!response.body) {
-          const err = new RspcTransportError("rspc freshness feed response had no body", {
-            status: response.status,
-            reconnectable: true,
-          });
-          invoke(options.onError, err);
-          lastError = err;
-        } else {
-          authRetried = false;
-          reader = response.body.getReader();
-          const decoder = new TextDecoder("utf-8", { fatal: true });
-          const parser = createSseParser({ maxBufferSize: maxSseBufferSize });
-          const handleSteps = (decoded: string) => {
-            for (const step of parser.feed(decoded)) {
-              if (stopped) return;
-              if (step.type === "error") {
-                throw sseParseError(
-                  step.code,
-                  response.status,
-                  "rspc freshness feed SSE buffer exceeded limit",
-                );
-              }
-              const sse = step.event;
-              let parsed: unknown;
-              try {
-                parsed = JSON.parse(sse.data);
-              } catch {
-                // Do not advance `lastEventId` on malformed frames.
-                continue;
-              }
-              const kind = sse.event ?? "change";
-              if (kind === "ready" || kind === "resync") {
-                if (parsed && typeof parsed === "object") {
-                  const rec = parsed as Record<string, unknown>;
-                  const scope = typeof rec.scope === "string" ? rec.scope : "";
-                  const rev = typeof rec.rev === "string" ? rec.rev : "";
-                  if (rev) lastEventId = rev;
-                  else if (sse.id) lastEventId = sse.id;
-                  attempt = 0;
-                  invoke(options.onEvent, { type: kind, scope, rev });
-                }
-              } else if (kind === "change") {
-                const event = parseChangeEvent(parsed);
-                if (event) {
-                  if (event.rev) lastEventId = event.rev;
-                  else if (sse.id) lastEventId = sse.id;
-                  attempt = 0;
-                  invoke(options.onEvent, { type: "change", event });
-                }
-              }
-            }
-          };
-          // oxlint-disable-next-line eslint/no-unmodified-loop-condition -- mutated asynchronously by unsubscribe()/cancelReader()
-          while (!stopped && reader) {
-            const { done, value } = await reader.read();
-            if (stopped) return;
-            if (value) handleSteps(decoder.decode(value, { stream: true }));
-            if (done) {
-              handleSteps(decoder.decode(undefined, { stream: false }));
-              break;
-            }
-          }
-        }
-      } catch (cause) {
-        if (stopped) return;
-        const err = new RspcTransportError("rspc freshness feed disconnected", {
-          cause,
-          reconnectable: true,
-        });
-        invoke(options.onError, err);
-        lastError = err;
-      } finally {
-        cancelReader();
-      }
-      if (stopped) return;
-      const delay = reconnectDelay(attempt++, lastError, defaultTerminal);
-      if (delay === false) {
-        emitState({ type: "closed", error: lastError });
-        return;
-      }
-      emitState({ type: "retrying", delayMs: Math.max(0, delay), error: lastError });
-      if (!(await sleep(Math.max(0, delay), controller.signal))) return;
-    }
-  })();
-
-  return { unsubscribe: () => stop(options.signal?.reason) };
 }

@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 //! Live Axum E2E server exercising transactional `ChangeLog`, RPITIT `async fn`,
-//! `ChangeFeed::for_procedures` + `ChangeFeed::stream`, post-commit domain & `LIM-02`
+//! in-router `rspc::freshness::change_feed()`, post-commit domain & `LIM-02`
 //! errors carrying `change`, eviction on post-commit error, self-healing fallbacks, and SFM
 //! revision watermark guards.
 
@@ -14,19 +14,16 @@ use std::{
     time::Duration,
 };
 
-use axum::{
-    http::{HeaderMap, StatusCode},
-    routing::get,
-};
+use axum::http::HeaderMap;
 use rspc::{
     Deps, Error, Freshness, FreshnessScope, ProcedureError, ResolverError, Router, Tag,
     freshness::{
         ChangeEvent, ChangeListener, ChangeLog, ChangeLogError, ReplayResult, Revision,
-        SubscriptionGuard,
+        SubscriptionGuard, change_feed,
     },
     mutation, query,
 };
-use rspc_axum::{ChangeCursor, ChangeFeed, Endpoint, SingleFlight};
+use rspc_axum::{Endpoint, SingleFlight};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tokio::net::TcpListener;
@@ -255,6 +252,25 @@ fn tenant_scope(headers: &HeaderMap) -> Option<FreshnessScope> {
     (tenant == "acme").then(|| FreshnessScope::new(format!("tenant:{tenant}")).unwrap())
 }
 
+#[derive(Serialize, Type)]
+struct ForbiddenTenant;
+
+impl Error for ForbiddenTenant {
+    fn http_status(&self) -> u16 {
+        403
+    }
+    fn into_procedure_error(self) -> ProcedureError {
+        ResolverError::from_value(self).into()
+    }
+}
+
+async fn require_scope(ctx: Ctx) -> Result<Ctx, ForbiddenTenant> {
+    if ctx.scope.is_none() {
+        return Err(ForbiddenTenant);
+    }
+    Ok(ctx)
+}
+
 #[tokio::main]
 async fn main() {
     let log = Arc::new(TxDemoChangeLog::new());
@@ -420,12 +436,16 @@ async fn main() {
     let (procedures, _) = Router::<Ctx>::new()
         .freshness(Freshness::with_changelog(Arc::clone(&log)))
         .freshness_scope(|ctx| ctx.scope.clone())
+        .merge(
+            Router::new()
+                .then(require_scope)
+                .procedure("changes", change_feed()),
+        )
         .nest("items", items_router)
         .build()
         .unwrap();
 
-    let feed = ChangeFeed::for_procedures(&procedures).unwrap();
-    let (rpc, shutdown) = Endpoint::new(procedures, move |headers: HeaderMap| Ctx {
+    let app = Endpoint::new(procedures, move |headers: HeaderMap| Ctx {
         scope: tenant_scope(&headers),
         db: Arc::clone(&db),
         log: Arc::clone(&log),
@@ -436,16 +456,7 @@ async fn main() {
             .max_reads(8)
             .timeout(Duration::from_millis(500)),
     )
-    .mount_with_shutdown("/rspc");
-
-    let feed = feed.with_shutdown(shutdown);
-    let app = rpc.route(
-        "/rspc/_changes",
-        get(move |headers: HeaderMap, cursor: ChangeCursor| async move {
-            let scope = tenant_scope(&headers).ok_or(StatusCode::FORBIDDEN)?;
-            Ok::<_, StatusCode>(feed.stream(scope, cursor).await)
-        }),
-    );
+    .mount("/rspc");
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

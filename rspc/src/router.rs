@@ -269,7 +269,7 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
     }
 
     /// Enable end-to-end cache freshness (stateless ETags + tags, optional scoped `ChangeLog`,
-    /// SSE `/_changes` replay, and optional dev-mode invalidation checking) on this router.
+    /// in-router `change_feed()` replay, and optional dev-mode invalidation checking) on this router.
     ///
     /// Must be configured on the root router (before [`Self::build`] / [`Self::compile`]).
     /// Calling `.freshness(...)` on a child router that is later mounted via [`Self::nest`]
@@ -480,7 +480,15 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
                 self.errors.push(invalid(
                     "context layers must run before input transforms and validators",
                 ));
-            } else if stateful && scopes == 0 && proc.kind != ProcedureKind::Subscription {
+            } else if proc.freshness.is_change_feed && !stateful {
+                self.errors.push(RouterBuildError::MissingChangeLog {
+                    path: key.clone(),
+                    location: proc.location,
+                });
+            } else if stateful
+                && scopes == 0
+                && (proc.kind != ProcedureKind::Subscription || proc.freshness.is_change_feed)
+            {
                 self.errors.push(RouterBuildError::MissingFreshnessScope {
                     path: key.clone(),
                     location: proc.location,
@@ -644,14 +652,27 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
                 policy,
                 setup: p.layers.setup,
                 context_headers: p.layers.headers,
-                bound_freshness: freshness_enabled.then(|| BoundFreshness {
-                    runtime: proc_freshness.runtime.clone(),
-                    static_reads: p.freshness.static_reads,
-                    static_writes: p.freshness.static_writes,
-                    static_evicts: p.freshness.static_evicts,
-                    max_age: proc_freshness.max_age,
-                    unversioned: proc_freshness.unversioned,
-                }),
+                bound_freshness: if freshness_enabled {
+                    Some(BoundFreshness {
+                        runtime: proc_freshness.runtime.clone(),
+                        static_reads: p.freshness.static_reads,
+                        static_writes: p.freshness.static_writes,
+                        static_evicts: p.freshness.static_evicts,
+                        max_age: proc_freshness.max_age,
+                        unversioned: proc_freshness.unversioned,
+                    })
+                } else if p.freshness.is_change_feed {
+                    Some(BoundFreshness {
+                        runtime: freshness_runtime.clone(),
+                        static_reads: Vec::new(),
+                        static_writes: Vec::new(),
+                        static_evicts: Vec::new(),
+                        max_age: None,
+                        unversioned: false,
+                    })
+                } else {
+                    None
+                },
                 proc_freshness,
                 bind: p.bind,
             });
@@ -949,7 +970,12 @@ pub enum RouterBuildError {
     },
     /// A scope binding requires a freshness configuration on the root router.
     MissingFreshness { location: Location<'static> },
-    /// A change log requires one explicit scope binding for every query and mutation.
+    /// A `change_feed()` procedure requires a stateful [`crate::Freshness`] change log on the root router.
+    MissingChangeLog {
+        path: Vec<Cow<'static, str>>,
+        location: Location<'static>,
+    },
+    /// A change log requires one explicit scope binding for every query, mutation, and change feed.
     MissingFreshnessScope {
         path: Vec<Cow<'static, str>>,
         location: Location<'static>,
@@ -983,6 +1009,7 @@ impl RouterBuildError {
             | Self::DuplicateProcedureKey { path, .. }
             | Self::InvalidProcedureKey { path, .. }
             | Self::InvalidContextHeader { path, .. }
+            | Self::MissingChangeLog { path, .. }
             | Self::MissingFreshnessScope { path, .. }
             | Self::NestedFreshness { path, .. }
             | Self::InvalidCursor { path, .. }
@@ -1051,6 +1078,11 @@ impl fmt::Debug for RouterBuildError {
             Self::MissingFreshness { location } => write!(
                 f,
                 "The freshness_scope binding at {location} requires .freshness(...) on the root router. Use Freshness::stateless() for partitioned metadata without a change log."
+            ),
+            Self::MissingChangeLog { path, location } => write!(
+                f,
+                "Change feed '{}' at {location} requires a stateful .freshness(Freshness::in_memory()) or .freshness(Freshness::with_changelog(...)) on the root router.",
+                path.join(".")
             ),
             Self::MissingFreshnessScope { path, location } => write!(
                 f,
