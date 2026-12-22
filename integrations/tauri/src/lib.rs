@@ -15,7 +15,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use rspc_procedure::{ConcurrencyLimiter, ProcedureKind, Procedures, freshness::ChangeLog};
+use rspc_procedure::{ConcurrencyLimiter, DynInput, ProcedureKind, Procedures};
 use rspc_protocol::{Call, Frame, Outcome};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -158,32 +158,10 @@ where
                 let Ok(ctx) = catch_unwind(AssertUnwindSafe(|| (self.ctx_fn)(window))) else {
                     return CommandResult::failed(Frame::internal("context construction panicked"));
                 };
-                let pre_scope = procedure.extract_scope(&ctx);
-                let pre_rev = if kind == ProcedureKind::Query && !procedure.freshness().unversioned
-                {
-                    pre_scope.as_deref().and_then(|scope| {
-                        procedure
-                            .freshness()
-                            .runtime
-                            .as_ref()
-                            .and_then(|r| r.changelog.as_ref())
-                            .and_then(|cl| cl.head_sync_hint(scope))
-                    })
-                } else {
-                    None
-                };
-                let mut stream = match input {
-                    Some(i) => {
-                        procedure.exec_with_freshness(ctx, i.as_ref(), headers, pre_scope, pre_rev)
-                    }
-                    None => procedure.exec_with_freshness(
-                        ctx,
-                        serde_json::Value::Null,
-                        headers,
-                        pre_scope,
-                        pre_rev,
-                    ),
-                };
+                let json =
+                    input.map_or_else(|| "null".to_owned(), |raw| Box::<str>::from(raw).into());
+                let mut stream =
+                    procedure.exec_with_context_header(ctx, DynInput::new_json(json), headers);
                 if let Some(err) = stream.take_immediate_error() {
                     return CommandResult::failed(Frame::error(err, limit));
                 }

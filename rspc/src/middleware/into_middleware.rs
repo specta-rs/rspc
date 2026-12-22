@@ -1,19 +1,35 @@
-use super::{CallHandler, Layer, MiddlewareErrorTypeFn, Transform, error_type};
-use crate::{Extension, Failure, context_header::FromContextHeader, procedure::SetupHook};
+use super::{
+    Chain, Layer, MiddlewareErrorTypeFn, Transform, error_type,
+    layer::{LayerExec, LayerRun},
+};
+use crate::{Extension, Failure, FromContextHeader, procedure::SetupHook};
 use rspc_procedure::RegisteredContextHeader;
 
 #[derive(Default)]
 pub struct LayerMeta {
+    pub(crate) scope_layers: usize,
     pub(crate) setup: Vec<SetupHook>,
     pub(crate) headers: Vec<RegisteredContextHeader>,
     pub(crate) errors: Vec<MiddlewareErrorTypeFn>,
 }
 
 impl LayerMeta {
+    pub(crate) fn context<H: FromContextHeader, E: Failure, C, N>(
+        &mut self,
+        layer: &LayerExec<C, N, H, E>,
+        setup: Vec<SetupHook>,
+    ) {
+        self.prepend(setup);
+        if let Some(header) = H::registration() {
+            self.headers.insert(0, header);
+        }
+        self.errors.insert(0, error_type::<E>);
+        self.scope_layers += usize::from(layer.binds_scope());
+    }
+
     // Wrappers are built from the resolver outwards. Keep hooks in declaration order.
-    fn prepend(&mut self, mut hooks: Vec<SetupHook>) {
-        hooks.append(&mut self.setup);
-        self.setup = hooks;
+    fn prepend(&mut self, hooks: Vec<SetupHook>) {
+        self.setup.splice(..0, hooks);
     }
 }
 
@@ -25,14 +41,14 @@ pub trait IntoMiddleware<C, A, I, O, R> {
     fn wrap(
         self,
         meta: &mut LayerMeta,
-        next: CallHandler<Self::TNextCtx, Self::I, Self::R>,
-    ) -> CallHandler<C, I, R>;
+        next: Chain<Self::TNextCtx, Self::I, Self::R>,
+    ) -> Chain<C, I, R>;
 }
 
 impl<C, A, I, O, R, N, H, E> IntoMiddleware<C, A, I, O, R> for Layer<C, N, H, E>
 where
     C: Send + 'static,
-    I: Send + 'static,
+    I: crate::ResolverInput,
     R: Send + 'static,
     N: Send + 'static,
     H: FromContextHeader,
@@ -42,13 +58,25 @@ where
     type I = I;
     type R = R;
 
-    fn wrap(mut self, meta: &mut LayerMeta, next: CallHandler<N, I, R>) -> CallHandler<C, I, R> {
-        meta.prepend(std::mem::take(&mut self.setup));
-        if let Some(header) = H::registration() {
-            meta.headers.insert(0, header);
+    fn wrap(self, meta: &mut LayerMeta, next: Chain<N, I, R>) -> Chain<C, I, R> {
+        let suppressed = meta.scope_layers > 0 && self.exec.binds_scope();
+        meta.context(&self.exec, self.setup);
+        if matches!(next, Chain::InvalidOrder) {
+            return Chain::InvalidOrder;
         }
-        meta.errors.insert(0, error_type::<E>);
-        self.compile_procedure(next)
+        match self.exec.run {
+            LayerRun::Scope { identity, .. } if suppressed => {
+                Chain::Context(Box::new(move |root, input, meta, parsed| {
+                    next.call(root.map(identity), input, meta, parsed)
+                }))
+            }
+            run => {
+                let layer = run.to_context_layer();
+                Chain::Context(Box::new(move |root, input, meta, parsed| {
+                    next.call(root.wrap(layer.clone()), input, meta, parsed)
+                }))
+            }
+        }
     }
 }
 
@@ -59,10 +87,13 @@ impl<C, A, I, O, R, N, J, S, E: Failure> IntoMiddleware<C, A, I, O, R>
     type I = J;
     type R = S;
 
-    fn wrap(self, meta: &mut LayerMeta, next: CallHandler<N, J, S>) -> CallHandler<C, I, R> {
+    fn wrap(self, meta: &mut LayerMeta, next: Chain<N, J, S>) -> Chain<C, I, R> {
         meta.prepend(self.setup);
         meta.errors.insert(0, error_type::<E>);
-        (self.exec.0)(next)
+        match next {
+            Chain::Typed(handler) => Chain::Typed((self.exec.0)(handler)),
+            _ => Chain::InvalidOrder,
+        }
     }
 }
 
@@ -71,7 +102,7 @@ impl<C, A, I, O, R> IntoMiddleware<C, A, I, O, R> for Extension<C, A, O> {
     type I = I;
     type R = R;
 
-    fn wrap(self, meta: &mut LayerMeta, next: CallHandler<C, I, R>) -> CallHandler<C, I, R> {
+    fn wrap(self, meta: &mut LayerMeta, next: Chain<C, I, R>) -> Chain<C, I, R> {
         meta.prepend(self.setup);
         next
     }

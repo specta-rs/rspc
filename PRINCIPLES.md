@@ -30,7 +30,7 @@ We strive to be **SOTA / frontier / best-in-class** at everything an RPC layer s
 
 Instead, `rspc` provides sharp, **composable RPC primitives** that applications combine to solve those concerns cleanly:
 
-- **Tenant & identity isolation:** `ContextHeader` separates stable, secret-free cache identity IDs from per-call credential resolution; `withContext` creates immutable scoped client views; `Freshness::scope(...)` partitions cache revisions and change feeds — while the application owns auth tokens, session lifecycles, and access control.
+- **Tenant & identity isolation:** `ContextHeader` separates stable, secret-free cache identity IDs from per-call credential resolution; `withContext` creates immutable scoped client views; `freshness_scope(...)` partitions cache revisions and change feeds — while the application owns auth tokens, session lifecycles, and access control.
 - **Transactional durability:** `ChangeLog` and `Deps` (`pending_change` / `mark_committed`) let an application persist change events inside its own database transaction — while the application owns its database, transactions, and isolation level.
 - **Access revocation:** `deps.evict(...)` gives applications an explicit cache-eviction primitive — while the application decides when access is revoked.
 - **Write uncertainty:** `.outcome()` surfaces `acknowledged`, `rejected`, and `unknown` honestly — while the application owns idempotency keys and retry policy.

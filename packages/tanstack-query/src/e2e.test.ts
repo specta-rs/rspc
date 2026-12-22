@@ -333,7 +333,7 @@ async function waitForCondition(check: () => boolean, timeoutMs = 3_000) {
   throw new Error("timed out waiting for E2E condition");
 }
 
-describe("E2E: Transactional ChangeLog, post-commit errors, LIM-02, SFM watermarks & ScopedChangeFeed against real rspc-axum server", () => {
+describe("E2E: Transactional ChangeLog, post-commit errors, LIM-02, SFM watermarks & ChangeFeed against real rspc-axum server", () => {
   const txServer = setupRustServer({
     packageName: "rspc-axum",
     target: "--example",
@@ -404,7 +404,7 @@ describe("E2E: Transactional ChangeLog, post-commit errors, LIM-02, SFM watermar
       defaultOptions: { queries: { staleTime: Infinity, retry: false } },
     });
 
-    // 1. ScopedChangeFeed::stream_for rejects unscoped/unauthorized tenant with 403.
+    // 1. The application rejects unauthorized feed connections with 403.
     const forbidden = await fetch(`${txServer.url}/_changes`, {
       headers: { "x-tenant": "other" },
     });

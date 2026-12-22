@@ -11,5 +11,7 @@ pub use observe::StreamObserver;
 pub use transform::{Next, Transform};
 
 pub(crate) use into_middleware::{IntoMiddleware, LayerMeta};
-pub(crate) use layer::{CallHandler, ContextLayer, MiddlewareErrorTypeFn, Root, error_type};
+pub(crate) use layer::{
+    CallHandler, Chain, LayerExec, LayerRun, MiddlewareErrorTypeFn, Root, error_type,
+};
 pub(crate) use router_layer::RouterLayer;

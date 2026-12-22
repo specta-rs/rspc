@@ -7,7 +7,6 @@ pub struct Procedures<TCtx> {
     procedures: HashMap<Cow<'static, str>, Procedure<TCtx>>,
     state: Arc<State>,
     freshness: Option<crate::freshness::FreshnessRuntime>,
-    scope_extractor: Option<crate::freshness::ScopeExtractor<TCtx>>,
 }
 
 impl<TCtx> Procedures<TCtx> {
@@ -18,7 +17,6 @@ impl<TCtx> Procedures<TCtx> {
             procedures,
             state,
             freshness: None,
-            scope_extractor: None,
         }
     }
 
@@ -29,25 +27,6 @@ impl<TCtx> Procedures<TCtx> {
 
     pub fn freshness(&self) -> Option<&crate::freshness::FreshnessRuntime> {
         self.freshness.as_ref()
-    }
-
-    /// Attach the router-level freshness scope extractor so transport helpers (such as
-    /// `rspc_axum::ChangeFeed::for_procedures`) reuse the exact same scope logic as procedures.
-    pub fn with_scope_extractor(
-        mut self,
-        scope_extractor: Option<crate::freshness::ScopeExtractor<TCtx>>,
-    ) -> Self {
-        self.scope_extractor = scope_extractor;
-        self
-    }
-
-    pub fn scope_extractor(&self) -> Option<&crate::freshness::ScopeExtractor<TCtx>> {
-        self.scope_extractor.as_ref()
-    }
-
-    /// Extract the router-level freshness scope for `ctx`, if configured.
-    pub fn extract_scope(&self, ctx: &TCtx) -> Option<String> {
-        self.scope_extractor.as_ref().and_then(|f| f(ctx))
     }
 
     /// Add a transport or tooling procedure without replacing a typed registration.
@@ -72,7 +51,6 @@ impl<TCtx> Clone for Procedures<TCtx> {
             procedures: self.procedures.clone(),
             state: self.state.clone(),
             freshness: self.freshness.clone(),
-            scope_extractor: self.scope_extractor.clone(),
         }
     }
 }

@@ -3,77 +3,85 @@ use std::{
     fmt,
 };
 
-use serde::{Deserialize, de::Error};
+use serde::de::DeserializeOwned;
 
 use crate::{DeserializeError, DowncastError, ProcedureError};
 
-// It would be really nice if this with `&'a DynInput<'de>` but that would require `#[repr(transparent)]` with can only be constructed with unsafe which is probally not worth it.
-
-/// TODO
-pub struct DynInput<'a, 'de> {
-    inner: Repr<'a, 'de>,
-    pub(crate) type_name: &'static str,
+/// Owned input that can cross asynchronous middleware before a procedure decodes it.
+pub struct DynInput {
+    inner: Repr,
+    type_name: &'static str,
 }
 
-enum Repr<'a, 'de> {
-    Value(&'a mut (dyn Any + Send)),
-    Deserializer(&'a mut (dyn erased_serde::Deserializer<'de> + Send)),
+enum Repr {
+    Value(Box<dyn Any + Send>),
+    Json(String),
+    Deserializer(Box<dyn erased_serde::Deserializer<'static> + Send>),
 }
 
-impl<'a, 'de> DynInput<'a, 'de> {
-    // TODO: Discuss using `Option` as a workaround for ownership
-    pub fn new_value<T: Send + 'static>(value: &'a mut T) -> Self {
+impl DynInput {
+    /// Pass a transport-specific value to a custom input decoder.
+    pub fn new_value<T: Send + 'static>(value: T) -> Self {
         Self {
-            inner: Repr::Value(value),
+            inner: Repr::Value(Box::new(value)),
             type_name: type_name::<T>(),
         }
     }
 
-    // TODO: In a perfect world this would be public.
-    pub(crate) fn new_deserializer<D: erased_serde::Deserializer<'de> + Send>(
-        deserializer: &'a mut D,
+    /// Retain the original JSON for typed decoding, including locations and duplicate keys.
+    /// The transport is responsible for validating JSON framing before dispatch.
+    pub fn new_json(json: String) -> Self {
+        Self {
+            inner: Repr::Json(json),
+            type_name: "JSON",
+        }
+    }
+
+    pub(crate) fn new_deserializer<D: serde::Deserializer<'static> + Send + 'static>(
+        input: D,
     ) -> Self {
         Self {
-            inner: Repr::Deserializer(deserializer),
+            inner: Repr::Deserializer(Box::new(<dyn erased_serde::Deserializer>::erase(input))),
             type_name: type_name::<D>(),
         }
     }
 
-    /// TODO
-    pub fn deserialize<T: Deserialize<'de>>(self) -> Result<T, ProcedureError> {
-        let Repr::Deserializer(deserializer) = self.inner else {
-            return Err(ProcedureError::Deserialize(DeserializeError(
-                erased_serde::Error::custom(format!(
-                    "attempted to deserialize from value '{}' but expected deserializer",
-                    self.type_name
-                )),
-            )));
-        };
-
-        erased_serde::deserialize(deserializer)
-            .map_err(|err| ProcedureError::Deserialize(DeserializeError(err)))
+    /// Decode this input once, using the transport's original representation.
+    pub fn deserialize<T: DeserializeOwned>(self) -> Result<T, ProcedureError> {
+        match self.inner {
+            Repr::Json(json) => serde_json::from_str(&json).map_err(DeserializeError::custom),
+            Repr::Deserializer(mut de) => {
+                erased_serde::deserialize(&mut *de).map_err(DeserializeError)
+            }
+            Repr::Value(_) => Err(DeserializeError::custom(format!(
+                "attempted to deserialize from value '{}' but expected deserializer",
+                self.type_name
+            ))),
+        }
+        .map_err(Into::into)
     }
 
-    /// TODO
-    pub fn value<T: 'static>(&mut self) -> Result<&mut T, ProcedureError> {
-        let Repr::Value(ref mut value) = self.inner else {
-            return Err(DowncastError {
-                from: None,
-                to: type_name::<T>(),
-            }
-            .into());
-        };
-        Ok(value.downcast_mut::<T>().ok_or(DowncastError {
-            from: Some(self.type_name),
+    /// Take ownership of a transport-specific value.
+    pub fn value<T: 'static>(self) -> Result<T, ProcedureError> {
+        let mismatch = |from| DowncastError {
+            from,
             to: type_name::<T>(),
-        })?)
+        };
+        let Repr::Value(value) = self.inner else {
+            return Err(mismatch(None).into());
+        };
+        value
+            .downcast()
+            .map(|value| *value)
+            .map_err(|_| mismatch(Some(self.type_name)).into())
     }
 }
 
-impl<'a, 'de> fmt::Debug for DynInput<'a, 'de> {
+impl fmt::Debug for DynInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let kind = match self.inner {
             Repr::Value(_) => "Value",
+            Repr::Json(_) => "Json",
             Repr::Deserializer(_) => "Deserializer",
         };
         f.debug_struct("DynInput")

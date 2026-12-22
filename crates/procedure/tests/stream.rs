@@ -253,8 +253,8 @@ fn procedure_stream_map_handles_ok_and_errors_without_panicking() {
 
 #[test]
 fn debug_impls_do_not_panic() {
-    let mut val = 123i32;
-    let input = DynInput::new_value(&mut val);
+    let val = 123i32;
+    let input = DynInput::new_value(val);
     assert!(format!("{input:?}").contains("DynInput"));
 
     let stream = ProcedureStream::from(ProcedureError::NotFound);

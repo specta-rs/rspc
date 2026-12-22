@@ -2,7 +2,8 @@ use std::{sync::Arc, time::Duration};
 
 use axum::http::Request;
 use rspc::{
-    Deps, Freshness, Router, Tag, freshness::InMemoryChangeLog, middleware::Layer, mutation, query,
+    Deps, Freshness, FreshnessScope, Router, Tag, freshness::InMemoryChangeLog, middleware::Layer,
+    mutation, query,
 };
 use rspc_axum::{Endpoint, SingleFlight};
 use rspc_openapi::export;
@@ -30,6 +31,7 @@ fn fixture() -> Api {
     let log = Arc::new(InMemoryChangeLog::new());
     let (procedures, types) = Router::new()
         .freshness(Freshness::with_changelog(log.clone()))
+        .freshness_scope(|_| Some(FreshnessScope::shared()))
         .single_flight(true)
         .query("count", |_: Context, deps: Deps| async move {
             deps.read(Items::All);

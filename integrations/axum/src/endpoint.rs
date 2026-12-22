@@ -38,7 +38,7 @@ use rspc_procedure::{
     CallEvent, CallObserver, CallOutcome, ConcurrencyLimiter, ContextHeaderFailure,
     ParsedContextHeaders, Procedure, ProcedureKind, ProcedureStream, Procedures,
     freshness::{
-        ChangeEvent, ChangeLog, DEFAULT_MAX_TAGS, QueryFreshness, Revision, compute_etag,
+        ChangeEvent, DEFAULT_MAX_TAGS, QueryFreshness, Revision, compute_etag,
         normalize_and_collapse_tags,
     },
 };
@@ -986,23 +986,27 @@ enum RefreshOutcome {
     InfiniteFailed(&'static str),
 }
 
-/// Ensure an inline single-flight read meets or exceeds the committed mutation's revision
-/// watermark. Self-healing: if a read is unversioned, from another scope/epoch, or behind the
-/// mutation revision, skip embedding it so the client falls back to normal invalidation/refetch.
+/// Ensure an inline single-flight read matches the committed mutation's freshness scope and
+/// meets or exceeds its revision watermark. Self-healing: if a read is from another scope/epoch,
+/// unversioned when the mutation was versioned, or behind the mutation revision, skip embedding
+/// it so the client falls back to normal invalidation/refetch.
 fn refresh_meets_watermark(
     fresh: Option<&QueryFreshness>,
-    watermark: Option<(&str, &Revision)>,
+    mutation_scope: Option<&str>,
+    mutation_rev: Option<&Revision>,
 ) -> bool {
-    let Some((mut_scope, mut_rev)) = watermark else {
-        return true;
-    };
-    let Some(fresh) = fresh else {
-        return false;
-    };
-    if fresh.scope.as_deref() != Some(mut_scope) {
+    if let Some(mut_scope) = mutation_scope
+        && fresh.and_then(|f| f.scope.as_deref()) != Some(mut_scope)
+    {
         return false;
     }
-    let Some(q_rev) = fresh.rev.as_deref().and_then(Revision::parse) else {
+    let Some(mut_rev) = mutation_rev else {
+        return true;
+    };
+    let Some(q_rev) = fresh
+        .and_then(|f| f.rev.as_deref())
+        .and_then(Revision::parse)
+    else {
         return false;
     };
     q_rev.epoch == mut_rev.epoch && q_rev.seq >= mut_rev.seq
@@ -1020,11 +1024,11 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
     mutation_change: Option<&ChangeEvent>,
     response: &mut Response<Vec<u8>>,
 ) {
-    let mutation_watermark = mutation_change.and_then(|c| {
-        let scope = c.scope.as_deref()?;
-        let rev = c.rev.as_deref().and_then(Revision::parse)?;
-        Some((scope, rev))
-    });
+    let mutation_scope = mutation_change.and_then(|c| c.scope.as_deref());
+    let mutation_rev = mutation_change
+        .filter(|c| c.scope.is_some())
+        .and_then(|c| c.rev.as_deref())
+        .and_then(Revision::parse);
     let mut budget = rspc_http::RefreshBudget::new(
         response.body().len(),
         procedure
@@ -1105,7 +1109,7 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
             let remaining = budget.remaining();
             let refresh_exhausted = exhausted.clone();
             let max_infinite_pages = limits.max_infinite_pages;
-            let watermark = mutation_watermark.as_ref().map(|(s, r)| (*s, r));
+            let mut_rev = mutation_rev.as_ref();
             let make_recorder = |input: &str, ex: Option<Arc<AtomicBool>>| {
                 config.observer.as_ref().map(|observer| CallRecorder {
                     observer: Arc::clone(observer),
@@ -1257,7 +1261,11 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
                             fresh.tags = normalize_and_collapse_tags(merged_tags, max_tags);
                             fresh.etag = compute_etag(etag_seed.as_bytes());
                         }
-                        if !refresh_meets_watermark(composite_fresh.as_ref(), watermark) {
+                        if !refresh_meets_watermark(
+                            composite_fresh.as_ref(),
+                            mutation_scope,
+                            mut_rev,
+                        ) {
                             return (
                                 candidate.index,
                                 RefreshOutcome::InfiniteFailed("stale-refresh"),
@@ -1302,7 +1310,8 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
                         "read-failed"
                     } else if !refresh_meets_watermark(
                         meta.fresh.as_ref(),
-                        mutation_watermark.as_ref().map(|(s, r)| (*s, r)),
+                        mutation_scope,
+                        mutation_rev.as_ref(),
                     ) {
                         "stale-refresh"
                     } else if budget.append(response, &read, index) {
@@ -1460,8 +1469,8 @@ where
         .flatten();
     let mut pending = None;
     let prepare = async {
-        // ORD-01 step 7 / ORD-03: catch both synchronous and asynchronous factory/freshness panics.
-        let (ctx, pre_scope, pre_rev) = match AssertUnwindSafe(async {
+        // ORD-01 step 7 / ORD-03: catch both synchronous and asynchronous factory panics.
+        let ctx = AssertUnwindSafe(async {
             let mut ctx = build_context()
                 .await
                 .map_err(|()| Frame::internal("context construction failed"))?;
@@ -1472,56 +1481,22 @@ where
                 install(&mut ctx, reply);
                 pending = Some(owner);
             }
-            // Pre-read causal revision watermark: capture head BEFORE executing a query resolver
-            // so the stamped revision is guaranteed <= the data snapshot read by the handler.
-            let pre_scope = if procedure.freshness().enabled {
-                procedure.extract_scope(&ctx)
-            } else {
-                None
-            };
-            let pre_rev = if kind == ProcedureKind::Query
-                && procedure.freshness().enabled
-                && !procedure.freshness().unversioned
-            {
-                match (&procedure.freshness().runtime, &pre_scope) {
-                    (Some(rt), Some(scope)) => match &rt.changelog {
-                        Some(cl) => Some(cl.head(scope).await.map_err(|err| {
-                            Frame::internal(format!("freshness changelog head failed: {err}"))
-                        })?),
-                        None => None,
-                    },
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            Ok((ctx, pre_scope, pre_rev))
+            Ok(ctx)
         })
         .catch_unwind()
         .await
-        {
-            Ok(Ok(prepared)) => prepared,
-            Ok(Err(frame)) => return Err(frame),
-            Err(payload) => {
-                return Err(Frame::internal(format!(
-                    "context or freshness setup panicked: {}",
-                    format_panic(payload.as_ref())
-                )));
-            }
-        };
+        .map_err(|payload| {
+            Frame::internal(format!(
+                "context setup panicked: {}",
+                format_panic(payload.as_ref())
+            ))
+        })??;
 
-        // ORD-01 step 8 / IN-07: release the input before awaiting any middleware.
-        let mut stream = {
-            let mut deserializer = serde_json::Deserializer::from_str(&raw_json);
-            procedure.exec_with_freshness(
-                ctx,
-                &mut deserializer,
-                parsed_context_headers,
-                pre_scope,
-                pre_rev,
-            )
-        };
-        drop(raw_json);
+        let mut stream = procedure.exec_with_context_header(
+            ctx,
+            rspc_procedure::DynInput::new_json(raw_json.into_owned()),
+            parsed_context_headers,
+        );
 
         if kind == ProcedureKind::Subscription {
             let mut pending = PendingSubscription(None);
@@ -1564,7 +1539,7 @@ where
         Err(frame) => return finish_json(frame, recorder, pending),
     };
 
-    // ORD-01 step 9: supervised mutations already hold their shutdown guard.
+    // Supervised mutations already hold their shutdown guard.
     if in_flight_guard.is_none() && config.shutdown.is_shutting_down() {
         drop_procedure_stream(stream);
         return unavailable(recorder);

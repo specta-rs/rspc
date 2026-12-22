@@ -994,9 +994,6 @@ fn mutation_change_survives_data_envelope_limit() {
         let fresh = StreamFreshness {
             deps,
             runtime: None,
-            scope: None,
-            rev: None,
-            unversioned: false,
             max_age: None,
         };
         let mut collector = UnaryCollector::with_response_limit(limit).with_freshness(
@@ -1130,12 +1127,14 @@ fn freshness_unary_collector_headers_and_exact_sfm_tag_classification() {
         freshness::{ChangeEvent, Deps, QueryFreshness},
     };
 
+    let deps = Deps::with_context(32, None);
+    rspc_procedure::freshness::__private::bind_scope(
+        &deps,
+        rspc_procedure::freshness::FreshnessScope::new("tenant:acme").unwrap(),
+    );
     let fresh = StreamFreshness {
-        deps: Deps::default(),
+        deps,
         runtime: None,
-        scope: Some("tenant:acme".into()),
-        rev: Some("ep1:4".into()),
-        unversioned: false,
         max_age: Some(std::time::Duration::from_secs(15)),
     };
     let mut c = UnaryCollector::new().with_freshness(ProcedureKind::Query, Some(fresh), None);

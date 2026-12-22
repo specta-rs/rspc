@@ -116,6 +116,9 @@ async fn trace<T>(
         let outcome = match &result {
             Ok(_) => "ok",
             Err(LayerError::Downstream(e)) if e.status() >= 500 => "internal",
+            Err(LayerError::Downstream(e)) if e.kind() == DownstreamErrorKind::BadInput => {
+                "bad_input"
+            }
             Err(LayerError::Downstream(e)) if e.kind() == DownstreamErrorKind::Domain => {
                 "domain_error"
             }

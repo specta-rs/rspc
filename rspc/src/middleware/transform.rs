@@ -1,12 +1,10 @@
 use super::{CallHandler, Layer, LayerError, LayerOutput};
 use crate::{Failure, ProcedureMeta};
-use rspc_procedure::ParsedContextHeaders;
 use std::{convert::Infallible, future::Future, sync::Arc};
 
 /// Typed continuation for a [Transform]. Consumed on use.
 pub struct Next<C, I, R, E = Infallible> {
     meta: ProcedureMeta,
-    parsed: ParsedContextHeaders,
     handler: CallHandler<C, I, R>,
     marker: std::marker::PhantomData<fn() -> E>,
 }
@@ -16,7 +14,7 @@ impl<C, I, R, E> Next<C, I, R, E> {
         self.meta.clone()
     }
     pub async fn exec(self, ctx: C, input: I) -> Result<LayerOutput<R>, LayerError<E>> {
-        (self.handler)(ctx, input, self.meta, self.parsed)
+        (self.handler)(ctx, input, self.meta)
             .await
             .map_err(LayerError::Downstream)
     }
@@ -55,13 +53,12 @@ impl<C, N: 'static, E: Failure> Layer<C, N, (), E> {
             setup: Vec::new(),
             phantom: Default::default(),
             exec: Typed(Box::new(move |handler| {
-                Arc::new(move |ctx, input, meta, parsed| {
+                Arc::new(move |ctx, input, meta| {
                     let fut = f(
                         ctx,
                         input,
                         Next {
                             meta,
-                            parsed,
                             handler: handler.clone(),
                             marker: Default::default(),
                         },

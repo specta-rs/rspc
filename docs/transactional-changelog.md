@@ -186,20 +186,70 @@ async fn complete_todo(ctx: AppCtx, id: u32, deps: rspc::Deps) -> Result<Todo, A
 }
 ```
 
-Mount the router and change feed without duplicating scope logic or writing `as Arc<dyn ChangeLog>` casts:
+Configure the change log once on the root router. Every query and mutation
+needs at least one scope binding (when nested, the innermost binding wins).
+When the request context already contains the verified organization, select
+its scope before registering procedures.
 
 ```rust
+fn org_scope(ctx: &AppCtx) -> Option<rspc::FreshnessScope> {
+    rspc::FreshnessScope::new(format!("org:{}", ctx.org_id)).ok()
+}
+
 let (procedures, _) = Router::<AppCtx>::new()
-    .freshness(
-        Freshness::with_changelog(pg_changelog.clone())
-            .scope(|ctx: &AppCtx| Some(format!("org:{}", ctx.org_id))),
-    )
+    .freshness(Freshness::with_changelog(pg_changelog.clone()))
+    .freshness_scope(org_scope)
+    .mutation("todos.complete", complete_todo)
+    .build()?;
+```
+
+Returning `None` explicitly leaves a call unscoped (and suppresses any outer
+scope). In that case `pending_change()` returns `None`. If a handler still calls
+`mark_committed`, rspc emits a wildcard invalidation without a scope or
+revision and preserves evictions.
+
+### When middleware verifies the credentials
+
+Suppose `login` takes `(RequestCtx, Option<Token>)` and returns
+`Result<AppCtx, AuthError>`. Bind `org_scope` after login and reuse both
+functions on the feed route. The application authenticates each new connection
+and chooses the response for missing credentials or denied access.
+
+```rust
+use axum::{http::{HeaderMap, StatusCode}, routing::get};
+use rspc_axum::{ChangeCursor, ChangeFeed, Endpoint};
+
+let (procedures, _) = Router::new()
+    .freshness(Freshness::with_changelog(pg_changelog.clone()))
+    .then(login)
+    .freshness_scope(org_scope)
     .mutation("todos.complete", complete_todo)
     .build()?;
 
-let feed = rspc_axum::ChangeFeed::for_procedures(&procedures)
-    .expect("stateful changelog configured");
+let rpc_ctx = ctx.clone();
+let (rpc, shutdown) = Endpoint::new(&procedures, move |()| rpc_ctx.clone())
+    .mount_with_shutdown("/rspc");
+let feed = ChangeFeed::for_procedures(&procedures)
+    .expect("stateful changelog configured")
+    .with_shutdown(shutdown);
+
+let app = rpc.route("/rspc/_changes", get(
+    move |headers: HeaderMap, cursor: ChangeCursor| {
+        let ctx = ctx.clone();
+        let feed = feed.clone();
+        async move {
+            let token = parse_token(&headers)?;
+            let verified = login(ctx, token).await.map_err(|_| StatusCode::UNAUTHORIZED)?;
+            let scope = org_scope(&verified).ok_or(StatusCode::FORBIDDEN)?;
+            Ok::<_, StatusCode>(feed.stream(scope, cursor).await)
+        }
+    },
+));
 ```
+
+`ChangeFeed::for_procedures` reuses the router's change log and returns
+`None` without one. The route chooses the partition. Always derive it from
+verified access to that partition, even when the client supplies a cursor.
 
 ## Verifying Your Backend With the Conformance Suite
 

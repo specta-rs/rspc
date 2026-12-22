@@ -104,11 +104,11 @@ fn stack<O: ResolverOutput<String>>(
         builder = builder.with(map());
     }
     builder
-        .with(Layer::transform(|ctx, n, next| async move {
-            next.exec(ctx, n).await
-        }))
         .with(Layer::<u32>::around(|ctx, _, _, next| async move {
             Ok(next.exec(ctx).await?.hold(ctx).observe_stream(Watch(ctx)))
+        }))
+        .with(Layer::transform(|ctx, n, next| async move {
+            next.exec(ctx, n).await
         }))
 }
 
