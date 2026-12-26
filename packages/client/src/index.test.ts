@@ -2,9 +2,8 @@ import { describe, expect, expectTypeOf, it, vi } from "vitest";
 
 import { manifest, type Procedures, request, response } from "../test/operations";
 import {
-  type ContextHeaderValue,
   clientRuntime,
-  contextHeader,
+  type ContextProvider,
   createClient,
   type FetchLike,
   type HttpTransportOptions,
@@ -12,6 +11,7 @@ import {
   isRspcError,
   type ProcedureCodecs,
   reportCallbackError,
+  type RouterContext,
   RspcDomainError,
   RspcError,
   RspcFrameworkError,
@@ -1145,7 +1145,7 @@ type AuthProcedure<Kind, Input = null, Output = string> = {
   input: Input;
   output: Output;
   error: AppError;
-  context: { auth: ContextHeaderValue<"auth"> };
+  context: { auth: "secret" };
   middlewareError: AuthMwError;
 };
 
@@ -1162,8 +1162,8 @@ type ContextProcedures = {
     output: string;
     error: AppError;
     context: {
-      auth: ContextHeaderValue<"auth">;
-      tenant: ContextHeaderValue<"tenant"> | null;
+      auth: "secret";
+      tenant?: "public";
     };
     middlewareError: AuthMwError;
   };
@@ -1171,10 +1171,17 @@ type ContextProcedures = {
   feed: AuthProcedure<"subscription">;
 };
 
-const ctxHeaders = {
-  auth: "authorization",
-  tenant: "x-tenant-id",
-} as const;
+const routerContext: RouterContext = {
+  keys: {
+    auth: { secret: true, http: "authorization", bearer: true },
+    tenant: { secret: false, http: "x-tenant-id" },
+  },
+  procedures: [
+    [["profile"], { auth: true, tenant: false }],
+    [["update"], { auth: true }],
+    [["feed"], { auth: true }],
+  ],
+};
 
 function contextClient(
   options: Omit<HttpTransportOptions, "url" | "subscriptions"> & {
@@ -1183,7 +1190,7 @@ function contextClient(
 ) {
   const { subscriptionMethod, ...rest } = options;
   return createClient<ContextProcedures>({
-    contextHeaders: ctxHeaders,
+    context: routerContext,
     transport: httpTransport({
       url: "/rspc",
       ...rest,
@@ -1192,19 +1199,25 @@ function contextClient(
   });
 }
 
-/** Asserts a call fails locally with `ContextHeader` (status 0) and returns the error. */
-async function rejectsContextHeader(call: Promise<unknown>): Promise<RspcFrameworkError> {
+/** Asserts a call fails locally with `BadContext` and returns the error. */
+async function rejectsBadContext(
+  call: Promise<unknown>,
+  reason?: string,
+): Promise<RspcFrameworkError> {
   const err = await call.then(
-    () => expect.unreachable("expected a local ContextHeader error"),
+    () => expect.unreachable("expected a local BadContext error"),
     (error: unknown) => error,
   );
   expect(err).toBeInstanceOf(RspcFrameworkError);
-  expect(err).toMatchObject({ code: "ContextHeader", status: 0 });
+  expect(err).toMatchObject({ code: "BadContext", status: undefined });
+  if (reason !== undefined) {
+    expect((err as RspcFrameworkError).reason).toBe(reason);
+  }
   return err as RspcFrameworkError;
 }
 
-describe("ContextHeader & RspcMiddlewareError (CTX-06, CTX-07, ENV-01)", () => {
-  it("resolves static shorthand and dynamic value({ signal }) concurrently and strips contextHeaders from static/call headers", async () => {
+describe("CallContext, withContext & RspcMiddlewareError", () => {
+  it("resolves static public values and dynamic value({ signal }) concurrently and frames bearer headers", async () => {
     const seenHeaders: Headers[] = [];
     const seenSignals: (AbortSignal | undefined)[] = [];
 
@@ -1220,12 +1233,10 @@ describe("ContextHeader & RspcMiddlewareError (CTX-06, CTX-07, ENV-01)", () => {
       await barrier;
     };
 
-    const client = contextClient({
+    const root = contextClient({
       headers: async () => {
         await bump();
         return {
-          Authorization: "Bearer STALE_STATIC_MUST_BE_STRIPPED",
-          "X-Tenant-Id": "STALE_TENANT_MUST_BE_STRIPPED",
           "X-Custom": "keep-me",
         };
       },
@@ -1236,30 +1247,30 @@ describe("ContextHeader & RspcMiddlewareError (CTX-06, CTX-07, ENV-01)", () => {
     });
 
     const ac = new AbortController();
-    const auth = contextHeader("auth", {
-      id: "user_1",
-      value: async ({ signal }) => {
-        seenSignals.push(signal);
-        await bump();
-        return "Bearer fresh-token";
+    const view = withContext(root, {
+      auth: {
+        id: "user_1",
+        value: async ({ signal }) => {
+          seenSignals.push(signal);
+          await bump();
+          return "fresh-token";
+        },
       },
-    });
-    const tenant = contextHeader("tenant", {
-      id: "org_1",
-      value: async ({ signal }) => {
-        seenSignals.push(signal);
-        await bump();
-        return "org_1";
+      tenant: {
+        id: "org_1",
+        value: async ({ signal }) => {
+          seenSignals.push(signal);
+          await bump();
+          return "org_1";
+        },
       },
     });
 
-    await client.profile.query(null, {
+    await view.profile.query(null, {
       signal: ac.signal,
       headers: {
-        authorization: "Bearer CALL_HEADER_MUST_BE_STRIPPED",
         "x-other": "yes",
       },
-      context: { auth, tenant },
     });
 
     expect(seenSignals).toEqual([ac.signal, ac.signal]);
@@ -1268,84 +1279,97 @@ describe("ContextHeader & RspcMiddlewareError (CTX-06, CTX-07, ENV-01)", () => {
     expect(seenHeaders[0]?.get("x-custom")).toBe("keep-me");
     expect(seenHeaders[0]?.get("x-other")).toBe("yes");
 
-    // Static shorthand + optional null: stripped even when tenant is null or procedure has no context!
-    const simpleClient = contextClient({
+    // Ambient HTTP header collision with ANY registered context header rejects locally even on public calls.
+    const collidingClient = contextClient({
       headers: {
         Authorization: "Bearer SMUGGLED",
-        "X-Tenant-Id": "SMUGGLED_TENANT",
       },
       fetch: async (_url, init) => {
         seenHeaders.push(new Headers(init?.headers));
         return jsonResponse({ type: "ok", data: "ok" });
       },
     });
+    await rejectsBadContext(collidingClient.publicPing.query(), "invalid");
 
-    await simpleClient.publicPing.query();
-    expect(seenHeaders[1]?.get("authorization")).toBeNull();
-    expect(seenHeaders[1]?.get("x-tenant-id")).toBeNull();
-
-    await simpleClient.profile.query(null, {
-      context: {
-        auth: contextHeader("auth", "Bearer static-shorthand"),
-        tenant: null,
+    // Per-call header colliding with a registered context header also rejects locally.
+    const cleanRoot = contextClient({
+      fetch: async (_url, init) => {
+        seenHeaders.push(new Headers(init?.headers));
+        return jsonResponse({ type: "ok", data: "ok" });
       },
     });
-    expect(seenHeaders[2]?.get("authorization")).toBe("Bearer static-shorthand");
-    expect(seenHeaders[2]?.get("x-tenant-id")).toBeNull();
+    await rejectsBadContext(
+      cleanRoot.publicPing.query(null, { headers: { "X-Tenant-Id": "smuggled" } }),
+      "invalid",
+    );
+
+    // Optional key bound to null omits the header cleanly.
+    const anonTenant = withContext(cleanRoot, {
+      auth: { id: "user_1", value: () => "static-tok" },
+      tenant: null,
+    });
+    await anonTenant.profile.query();
+    expect(seenHeaders[1]?.get("authorization")).toBe("Bearer static-tok");
+    expect(seenHeaders[1]?.get("x-tenant-id")).toBeNull();
+
+    // Public key accepts plain string shorthand.
+    const withStringTenant = withContext(anonTenant, { tenant: "org_2" });
+    await withStringTenant.profile.query();
+    expect(seenHeaders[2]?.get("authorization")).toBe("Bearer static-tok");
+    expect(seenHeaders[2]?.get("x-tenant-id")).toBe("org_2");
   });
 
-  it("rethrows value() errors unchanged and rejects empty/non-string values locally with ContextHeader (CTX-07)", async () => {
-    expect(() => contextHeader("auth", { id: "", value: () => "Bearer x" })).toThrow(TypeError);
-    expect(() => contextHeader("tenant", "")).toThrow(TypeError);
-
+  it("rethrows value() errors unchanged and rejects bad provider outputs and double Bearer prefix locally", async () => {
     const fetchSpy = vi.fn(async () => jsonResponse({ type: "ok", data: "never" }));
-    const client = contextClient({ fetch: fetchSpy });
+    const root = contextClient({ fetch: fetchSpy });
+
+    expect(() => withContext(root, { auth: { id: "", value: () => "tok" }, tenant: null })).toThrow(
+      TypeError,
+    );
+    expect(() => withContext(root, { auth: { id: "u1", value: () => "tok" }, tenant: "" })).toThrow(
+      TypeError,
+    );
 
     class SessionExpiredError extends Error {}
     const sessionErr = new SessionExpiredError("re-login required");
-    const failingAuth = contextHeader("auth", {
-      id: "user_1",
-      value: async () => {
-        throw sessionErr;
+    const failingView = withContext(root, {
+      auth: {
+        id: "user_1",
+        value: async () => {
+          throw sessionErr;
+        },
       },
+      tenant: null,
     });
 
-    await expect(
-      client.profile.query(null, {
-        context: { auth: failingAuth, tenant: null },
-      }),
-    ).rejects.toBe(sessionErr);
+    await expect(failingView.profile.query()).rejects.toBe(sessionErr);
     expect(fetchSpy).not.toHaveBeenCalled();
 
-    const emptyAuth = contextHeader("auth", {
-      id: "user_1",
-      value: async () => "",
+    // Empty string, null, undefined, or non-string returned from a bound provider reject locally.
+    const emptyView = withContext(root, {
+      auth: { id: "user_1", value: async () => "" },
+      tenant: null,
     });
-    try {
-      await client.profile.query(null, {
-        context: { auth: emptyAuth, tenant: null },
-      });
-      expect.unreachable("empty context value must reject");
-    } catch (err) {
-      expect(err).toBeInstanceOf(RspcFrameworkError);
-      if (err instanceof RspcFrameworkError) {
-        expect(err.code).toBe("ContextHeader");
-        expect(err.status).toBe(0);
-      }
-    }
-    expect(fetchSpy).not.toHaveBeenCalled();
+    await rejectsBadContext(emptyView.profile.query(), "missing");
 
-    // Invalid non-string (e.g. number) MUST still reject locally without echoing the value.
-    // @ts-expect-error number is not a valid ContextHeaderConfig.value return
-    const invalidAuth = contextHeader("auth", { id: "user_1", value: async () => 12345 });
-    const invalid = await rejectsContextHeader(
-      client.profile.query(null, { context: { auth: invalidAuth, tenant: null } }),
+    // Double "Bearer " framing rejected locally before dispatch.
+    const doubleBearer = withContext(root, {
+      auth: { id: "user_1", value: async () => "Bearer already-prefixed" },
+      tenant: null,
+    });
+    await rejectsBadContext(doubleBearer.profile.query(), "invalid");
+
+    // Invalid non-string (e.g. number) rejects locally without echoing the value.
+    const invalidAuth = { id: "user_1", value: async () => 12345 } as unknown as ContextProvider;
+    const invalid = await rejectsBadContext(
+      withContext(root, { auth: invalidAuth, tenant: null }).profile.query(),
+      "invalid",
     );
     expect(invalid.message).not.toContain("12345");
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("omits null/undefined contextHeader values on optional headers and rejects locally on required headers (CTX-07)", async () => {
+  it("rejects bound providers returning null/undefined/empty locally (never downgrading to anonymous), and omits only when bound to null", async () => {
     const seenHeaders: Headers[] = [];
     const lastHeader = (name: string) => seenHeaders.at(-1)?.get(name);
     const fetchSpy = vi.fn<FetchLike>(async (url, init) => {
@@ -1360,60 +1384,40 @@ describe("ContextHeader & RspcMiddlewareError (CTX-06, CTX-07, ENV-01)", () => {
       input: null;
       output: string;
       error: AppError;
-      context: { auth: ContextHeaderValue<"auth"> | null };
+      context: { auth?: "secret" };
     };
-    const client = createClient<
+    const root = createClient<
       ContextProcedures & {
         optionalFeed: OptionalAuth<"subscription">;
         optionalMut: OptionalAuth<"mutation">;
       }
     >({
-      contextHeaders: ctxHeaders,
-      procedureContext: [
-        [
-          ["profile"],
-          [
-            ["auth", true],
-            ["tenant", false],
-          ],
+      context: {
+        keys: routerContext.keys,
+        procedures: [
+          ...routerContext.procedures,
+          [["optionalFeed"], { auth: false }],
+          [["optionalMut"], { auth: false }],
         ],
-        [["update"], [["auth", true]]],
-        [["feed"], [["auth", true]]],
-        [["optionalFeed"], [["auth", false]]],
-        [["optionalMut"], [["auth", false]]],
-      ],
+      },
       transport: httpTransport({
         url: "/rspc",
-        headers: { Authorization: "Bearer SMUGGLED", "X-Tenant-Id": "SMUGGLED_TENANT" },
         fetch: fetchSpy,
         subscriptions: subscriptions(),
       }),
     });
-    const bearer = contextHeader("auth", "Bearer tok");
+    const bearer: ContextProvider = { id: "user_1", value: () => "tok" };
 
-    // Optional header returning null or undefined omits the header cleanly (and strips any static header).
-    for (const missing of [null, undefined]) {
-      const tenant = contextHeader("tenant", { id: "org_none", value: async () => missing });
-      await expect(client.profile.query(null, { context: { auth: bearer, tenant } })).resolves.toBe(
-        "ok",
-      );
-      expect(lastHeader("authorization")).toBe("Bearer tok");
-      expect(lastHeader("x-tenant-id")).toBeNull();
-    }
-
-    // Optional auth header returning null omits it on mutation .outcome() and on subscriptions.
-    const signedOut = {
-      auth: contextHeader("auth", { id: "signed-out", value: async () => null }),
-    };
-    expect(await client.optionalMut.outcome(null, { context: signedOut })).toEqual({
+    // Explicit null on optional key omits the header cleanly on query, mutation .outcome(), and subscription.
+    const signedOut = withContext(root, { auth: null, tenant: null });
+    expect(await signedOut.optionalMut.outcome()).toEqual({
       write: "acknowledged",
       result: { data: "ok", refreshed: [] },
     });
     expect(lastHeader("authorization")).toBeNull();
     const subItems: string[] = [];
     await new Promise<void>((resolve, reject) => {
-      client.optionalFeed.subscribe(null, {
-        context: signedOut,
+      signedOut.optionalFeed.subscribe(null, {
         onData: (v) => subItems.push(v),
         onComplete: resolve,
         onError: reject,
@@ -1423,54 +1427,58 @@ describe("ContextHeader & RspcMiddlewareError (CTX-06, CTX-07, ENV-01)", () => {
     expect(lastHeader("authorization")).toBeNull();
 
     const callsBeforeErrors = fetchSpy.mock.calls.length;
-    // Required header returning null or undefined fails locally before dispatch on query,
-    // mutation .outcome() (a pre-dispatch provider rejection) and subscription.
-    for (const missing of [null, undefined]) {
-      const auth = contextHeader("auth", { id: "user_1", value: async () => missing });
-      await rejectsContextHeader(client.profile.query(null, { context: { auth, tenant: null } }));
-      const outcome = await client.update.outcome({ name: "x" }, { context: { auth } });
-      expect(outcome).toMatchObject({ write: "rejected", failure: { kind: "provider" } });
-      expect(outcome.write === "rejected" && outcome.failure.cause).toBeInstanceOf(
+    // A bound provider returning null, undefined, or "" ALWAYS rejects locally with BadContext
+    // (even on optional keys - never silently downgrades to anonymous).
+    for (const missing of [null, undefined, ""]) {
+      const missingAuth = withContext(root, {
+        auth: { id: "user_1", value: async () => missing },
+        tenant: null,
+      });
+      await rejectsBadContext(missingAuth.profile.query());
+      const reqOutcome = await missingAuth.update.outcome({ name: "x" });
+      expect(reqOutcome).toMatchObject({ write: "rejected", failure: { kind: "provider" } });
+      expect(reqOutcome.write === "rejected" && reqOutcome.failure.cause).toBeInstanceOf(
         RspcFrameworkError,
       );
-      await rejectsContextHeader(
+      // Optional mutation with bound provider returning null/undefined/"" ALSO rejects locally!
+      const optOutcome = await missingAuth.optionalMut.outcome();
+      expect(optOutcome).toMatchObject({ write: "rejected", failure: { kind: "provider" } });
+      expect(optOutcome.write === "rejected" && optOutcome.failure.cause).toBeInstanceOf(
+        RspcFrameworkError,
+      );
+      await rejectsBadContext(
         new Promise((_, reject) => {
-          client.feed.subscribe(null, { context: { auth }, onError: reject });
+          missingAuth.feed.subscribe(null, { onError: reject });
         }),
       );
+      await rejectsBadContext(
+        new Promise((_, reject) => {
+          missingAuth.optionalFeed.subscribe(null, { onError: reject });
+        }),
+      );
+
+      // Optional tenant bound to a provider returning null/undefined/"" also rejects locally.
+      const missingTenant = withContext(root, {
+        auth: bearer,
+        tenant: { id: "org_1", value: async () => missing },
+      });
+      await rejectsBadContext(missingTenant.profile.query());
     }
-
-    // Empty string "" on an OPTIONAL header MUST still fail locally (no silent empty headers).
-    const emptyTenant = contextHeader("tenant", { id: "org_1", value: async () => "" });
-    await rejectsContextHeader(
-      client.profile.query(null, { context: { auth: bearer, tenant: emptyTenant } }),
-    );
     expect(fetchSpy).toHaveBeenCalledTimes(callsBeforeErrors);
-
-    // Without procedureContext metadata (unknown requirement), null/undefined omits the header cleanly.
-    const noMetaClient = contextClient({ fetch: fetchSpy });
-    const context = {
-      auth: contextHeader("auth", { id: "anon", value: () => null }),
-      tenant: contextHeader("tenant", { id: "none", value: () => undefined }),
-    };
-    await expect(noMetaClient.profile.query(null, { context })).resolves.toBe("ok");
-    expect(lastHeader("authorization")).toBeNull();
-    expect(lastHeader("x-tenant-id")).toBeNull();
   });
 
   it("parses middleware_error into RspcMiddlewareError on unary and SSE calls", async () => {
-    const unaryClient = contextClient({
+    const unaryRoot = contextClient({
       fetch: async () =>
         jsonResponse({ type: "middleware_error", error: { code: "Forbidden" } }, 403),
     });
+    const unaryView = withContext(unaryRoot, {
+      auth: { id: "u1", value: () => "tok" },
+      tenant: null,
+    });
 
     try {
-      await unaryClient.profile.query(null, {
-        context: {
-          auth: contextHeader("auth", "Bearer tok"),
-          tenant: null,
-        },
-      });
+      await unaryView.profile.query();
       expect.unreachable("should throw RspcMiddlewareError");
     } catch (err) {
       expect(err).toBeInstanceOf(RspcError);
@@ -1485,7 +1493,7 @@ describe("ContextHeader & RspcMiddlewareError (CTX-06, CTX-07, ENV-01)", () => {
     }
 
     // SSE terminal middleware_error
-    const sseClient = contextClient({
+    const sseRoot = contextClient({
       fetch: async () =>
         sseResponse([
           new TextEncoder().encode(
@@ -1493,10 +1501,12 @@ describe("ContextHeader & RspcMiddlewareError (CTX-06, CTX-07, ENV-01)", () => {
           ),
         ]),
     });
+    const sseView = withContext(sseRoot, {
+      auth: { id: "u1", value: () => "expired" },
+    });
 
     const sseErr = await new Promise<unknown>((resolve) => {
-      sseClient.feed.subscribe(null, {
-        context: { auth: contextHeader("auth", "Bearer expired") },
+      sseView.feed.subscribe(null, {
         onError: (e) => resolve(e),
       });
     });
@@ -1509,7 +1519,7 @@ describe("ContextHeader & RspcMiddlewareError (CTX-06, CTX-07, ENV-01)", () => {
     }
   });
 
-  it("enforces compile-time ContextHeader safety", () => {
+  it("enforces compile-time CallContext and withContext safety", () => {
     const transport = httpTransport({
       url: "/rspc",
       subscriptions: subscriptions(),
@@ -1517,44 +1527,42 @@ describe("ContextHeader & RspcMiddlewareError (CTX-06, CTX-07, ENV-01)", () => {
     });
 
     function typeChecks() {
-      // @ts-expect-error contextHeaders is required when router declares context header
+      // @ts-expect-error context is required when router declares call context
       createClient<ContextProcedures>({ transport });
 
-      const client = createClient<ContextProcedures>({
+      const root = createClient<ContextProcedures>({
         transport,
-        contextHeaders: ctxHeaders,
+        context: routerContext,
       });
 
-      const auth = contextHeader("auth", "Bearer ok");
-      const tenant = contextHeader("tenant", "org_1");
+      const auth: ContextProvider = { id: "u1", value: () => "ok" };
 
-      // @ts-expect-error missing context on context-requiring procedure
-      void client.profile.query(null);
-      void client.profile.query(null, {
-        // @ts-expect-error raw string rejected instead of ContextHeaderValue
-        context: { auth: "Bearer raw", tenant },
-      });
-      void client.profile.query(null, {
-        // @ts-expect-error wrong key brand rejected
-        context: { auth: tenant, tenant: null },
-      });
-      // @ts-expect-error null rejected for required context key
-      void client.profile.query(null, { context: { auth: null, tenant: null } });
-      // @ts-expect-error context rejected on procedure without context header
-      void client.publicPing.query(null, { context: { auth } });
-
-      // @ts-expect-error iteration requires the same context as subscription
-      client.feed.iterate();
+      // @ts-expect-error unbound context on context-requiring procedure
+      void root.profile.query(null);
+      // @ts-expect-error secret key rejects raw string
+      withContext(root, { auth: "raw-token" });
+      // @ts-expect-error required auth cannot be satisfied by null
+      void withContext(root, { auth: null, tenant: null }).profile.query(null);
+      // @ts-expect-error iteration requires bound context just like subscribe
+      root.feed.iterate();
       // @ts-expect-error only subscriptions are iterable
-      client.publicPing.iterate();
-      // @ts-expect-error wrong input
-      client.feed.iterate(1, { context: { auth } });
+      root.publicPing.iterate();
 
-      // Valid calls compile cleanly
-      void client.profile.query(null, { context: { auth, tenant: null } });
-      void client.update.mutate({ name: "Ada" }, { context: { auth } });
-      void client.feed.subscribe(null, {
-        context: { auth },
+      const view = withContext(root, {
+        auth: { id: "u1", value: async ({ signal }) => (signal?.aborted ? "" : "ok") },
+        tenant: "org_1",
+      });
+      // @ts-expect-error wrong input
+      view.feed.iterate(1);
+
+      // Valid calls compile cleanly (and erased SlotState lets org 1's view type accept org 2's view)
+      const helper = (v: typeof view) => v.profile.query();
+      const org2 = withContext(root, { auth, tenant: "org_2" });
+      void helper(org2);
+      // Optional null binding also works cleanly
+      void withContext(root, { auth, tenant: null }).profile.query();
+      void view.update.mutate({ name: "Ada" });
+      void view.feed.subscribe(null, {
         onError: (err) => {
           if (err.kind === "middleware") {
             expectTypeOf(err.error.code).toEqualTypeOf<"Expired" | "Forbidden">();
@@ -1750,24 +1758,21 @@ describe("single-flight mutations", () => {
     );
     expect(fetch).not.toHaveBeenCalled();
     function types() {
-      const c = contextClient({ fetch });
-      const context = { auth: contextHeader("auth", "user") };
-      void c.update.execute(
+      const root = contextClient({ fetch });
+      const view = withContext(root, { auth: { id: "user", value: () => "tok" }, tenant: null });
+      void view.update.execute(
         input,
         // @ts-expect-error the mutation lacks the tenant key
-        { context, refresh: [c.profile.at(null)] },
+        { refresh: [view.profile.at(null)] },
       );
-      void c.update.execute(
-        input,
-        // @ts-expect-error the mutation requires context
-        { refresh: [c.publicPing.at(null)] },
-      );
-      // @ts-expect-error outcomes require the same context as execution
-      void c.update.outcome(input);
+      // @ts-expect-error the mutation requires bound context
+      void root.update.execute(input, { refresh: [root.publicPing.at(null)] });
+      // @ts-expect-error outcomes require bound context just like execution
+      void root.update.outcome(input);
       // @ts-expect-error a query cannot issue a write
-      void c.profile.outcome(null);
+      void view.profile.outcome(null);
       // @ts-expect-error a refresh cannot require context the mutation lacks
-      void c.update.outcome(input, { context, refresh: [c.profile.at(null)] });
+      void view.update.outcome(input, { refresh: [view.profile.at(null)] });
       // @ts-expect-error only queries have descriptors
       a.users.create.at(input);
       // @ts-expect-error wrong external input
@@ -1791,12 +1796,11 @@ describe("typed write outcomes", () => {
     const fail = async (): Promise<never> => {
       throw cause;
     };
-    const update = contextClient({ fetch }).update;
-    const context = {
-      auth: contextHeader("auth", { id: "alice", value: fail }),
-    };
+    const view = withContext(contextClient({ fetch }), {
+      auth: { id: "alice", value: fail },
+    });
     const outcomes = await Promise.all([
-      update.outcome(input, { context }),
+      view.update.outcome(input),
       testClient({ fetch, headers: fail }).users.create.outcome(input),
     ]);
     for (const outcome of outcomes) {
@@ -1805,7 +1809,7 @@ describe("typed write outcomes", () => {
       expect(outcome.failure.kind).toBe("provider");
       expect(outcome.failure.cause).toBe(cause);
     }
-    await expect(update.mutate(input, { context })).rejects.toBe(cause);
+    await expect(view.update.mutate(input)).rejects.toBe(cause);
     expect(fetch).not.toHaveBeenCalled();
   });
 
@@ -1839,7 +1843,7 @@ describe("typed write outcomes", () => {
     ["UnsupportedMediaType", 415, "rejected"],
     ["PayloadTooLarge", 413, "rejected"],
     ["BadInput", 400, "rejected"],
-    ["ContextHeader", 401, "rejected"],
+    ["BadContext", 401, "rejected"],
     ["Unavailable", 503, "rejected"],
     ["Internal", 500, "unknown"],
     ["Timeout", 504, "unknown"],
@@ -1865,12 +1869,13 @@ describe("typed write outcomes", () => {
     expectTypeOf(domain.failure.error).toEqualTypeOf<AppError>();
     expect(domain.failure.error).toEqual({ code: "EmptyName" });
 
-    const middleware = await contextClient({
-      fetch: async () =>
-        jsonResponse({ type: "middleware_error", error: { code: "Expired" } }, 401),
-    }).update.outcome(input, {
-      context: { auth: contextHeader("auth", "alice") },
-    });
+    const middleware = await withContext(
+      contextClient({
+        fetch: async () =>
+          jsonResponse({ type: "middleware_error", error: { code: "Expired" } }, 401),
+      }),
+      { auth: { id: "alice", value: () => "alice" } },
+    ).update.outcome(input);
     expect(middleware.write).toBe("unknown");
     if (middleware.write === "acknowledged" || middleware.failure.kind !== "middleware")
       expect.unreachable();
@@ -2109,7 +2114,6 @@ describe("generated operation manifest", () => {
       url: "/rspc",
       queryMethod: "POST",
       subscriptions: subscriptions(),
-      headers: { "x-tenant-id": "strip-me" },
       fetch: async (url, init) => {
         expect(init?.headers?.get("authorization")).toBe("Bearer alice");
         expect(init?.headers?.has("x-tenant-id")).toBe(false);
@@ -2133,26 +2137,25 @@ describe("generated operation manifest", () => {
         });
       },
     });
-    const client = createClient({ transport, manifest });
-    const context = {
-      auth: contextHeader("auth", { id: "alice", value: () => "Bearer alice" }),
+    const root = createClient({ transport, manifest });
+    const view = withContext(root, {
+      auth: { id: "alice", value: () => "alice" },
       tenant: null,
-    };
-    const read = client.todos["get.tree"];
+    });
+    const read = view.todos["get.tree"];
     type Read = Procedures["todos"]["get.tree"];
     expectTypeOf(response).toExtend<Read["output"]>();
-    const result = await read.query(request, { context });
+    const result = await read.query(request);
     expectTypeOf(result).toEqualTypeOf<Read["output"]>();
     expect(result).toEqual(response);
-    const saved = await client.todos.save.execute(null, {
-      context,
+    const saved = await view.todos.save.execute(undefined, {
       refresh: [read.at(request)],
     });
     expect(saved.refreshed).toEqual([response]);
-    expect(clientRuntime(client).operation?.(["todos", "save"], "mutation")).toMatchObject({
+    expect(clientRuntime(view).operation?.(["todos", "save"], "mutation")).toMatchObject({
       invalidates: true,
     });
-    expect(clientRuntime(client).singleFlight).toEqual({
+    expect(clientRuntime(view).singleFlight).toEqual({
       queries: [path],
       mutations: [["todos", "save"]],
       nonInvalidatingMutations: [["plain"]],
@@ -2189,17 +2192,20 @@ describe("generated operation manifest", () => {
         },
       },
     } satisfies ProcedureCodecs<Procedures>;
-    const client = createClient({ transport, manifest, codecs });
-    const read = client.todos["get.tree"];
-    const context = { auth: contextHeader("auth", "alice"), tenant: null };
-    const values = await read.query(9007199254740993n, { context });
+    const root = createClient({ transport, manifest, codecs });
+    const view = withContext(root, {
+      auth: { id: "alice", value: () => "alice" },
+      tenant: null,
+    });
+    const read = view.todos["get.tree"];
+    const values = await read.query(9007199254740993n);
     expectTypeOf(values).toEqualTypeOf<bigint[]>();
     expect(values).toEqual([255n]);
     function invalidCalls() {
       // @ts-expect-error input is the application type
       read.at(request);
       // @ts-expect-error the bound codec must preserve required context
-      void read.query(1n);
+      void root.todos["get.tree"].query(1n);
       createClient({
         transport,
         manifest,
@@ -2222,24 +2228,29 @@ describe("generated operation manifest", () => {
     expectTypeOf(invalidCalls).toBeFunction();
   });
 
-  it("projects context before dispatching public subscriptions", () => {
-    const subscription = vi.fn(() => ({ unsubscribe: vi.fn() }));
-    const client = createClient({
+  it("projects context to only declared keys on public subscriptions", async () => {
+    let seenOpts: TransportSubscriptionOptions | undefined;
+    const subscription = vi.fn(
+      (_path: readonly string[], _input: unknown, opts?: TransportSubscriptionOptions) => {
+        seenOpts = opts;
+        return { unsubscribe: vi.fn() };
+      },
+    );
+    const root = createClient({
       manifest,
       transport: { query: vi.fn(), mutation: vi.fn(), subscription },
     });
-    client.events.subscribe(null, {
-      // @ts-expect-error a dynamic caller supplied context to a public procedure
-      context: { auth: contextHeader("auth", "alice") },
+    const view = withContext(root, {
+      auth: { id: "alice", value: () => "alice" },
+      tenant: "org_1",
     });
-    expect(subscription).toHaveBeenCalledWith(
-      ["events"],
-      null,
-      expect.objectContaining({ context: undefined }),
-    );
+    view.events.subscribe(null, {});
+    expect(subscription).toHaveBeenCalledTimes(1);
+    // Public procedure receives empty resolved context (no auth or tenant sent)
+    expect(await seenOpts?.context?.resolve()).toEqual({});
   });
 
-  it("rejects version, path, kind and context mismatches before dispatch", () => {
+  it("rejects version, path, kind synchronously and unbound context asynchronously before dispatch", async () => {
     const fetch = vi.fn();
     const transport = httpTransport({ url: "/rspc", fetch, subscriptions: subscriptions() });
     const client = createClient({ transport, manifest });
@@ -2251,8 +2262,13 @@ describe("generated operation manifest", () => {
     expect(() => client.todos.get.tree.query(request)).toThrow(/Unknown/);
     // @ts-expect-error only queries have .at()
     expect(() => client.todos.save.at(null)).toThrow(/Unknown/);
-    // @ts-expect-error required context is missing
-    expect(() => client.todos["get.tree"].query(request)).toThrow(/auth/);
+    // Unbound context rejects asynchronously with BadContext (never throws synchronously).
+    await rejectsBadContext(
+      (client.todos["get.tree"].query as unknown as (i: typeof request) => Promise<unknown>)(
+        request,
+      ),
+      "missing",
+    );
     // @ts-expect-error the serialized output lacks the input-only draft
     expect(() => client.todos["get.tree"].at(response)).not.toThrow();
     expect(fetch).not.toHaveBeenCalled();
@@ -2264,7 +2280,10 @@ describe("generated operation manifest", () => {
       fetch: async () => jsonResponse({ type: "ok", data: "ok" }),
     });
     const unary = createClient({ transport: unaryTransport, manifest });
-    await expect(unary.plain.mutate(null)).resolves.toBe("ok");
+    // Unit input () mutation takes void (not null).
+    await expect(unary.plain.mutate()).resolves.toBe("ok");
+    // @ts-expect-error unit input mutation rejects explicit null
+    void unary.plain.mutate(null);
     expect(() =>
       // @ts-expect-error unary-only manifest client forbids .subscribe()
       unary.events.subscribe(null),
@@ -2278,44 +2297,46 @@ describe("generated operation manifest", () => {
 
 describe("withContext", () => {
   const transport = httpTransport({ url: "/rspc", subscriptions: subscriptions() });
-  const options = { transport, contextHeaders: ctxHeaders };
   const root = createClient<
     ContextProcedures & {
       withContext: AuthProcedure<"query">;
       "feed.latest": Route<"query", null, string> & {
-        context: { auth: ContextHeaderValue<"auth"> | null };
+        context: { auth?: "secret" };
       };
     }
   >({
-    ...options,
-    procedureContext: [
-      [
-        ["profile"],
-        [
-          ["auth", true],
-          ["tenant", false],
-        ],
+    transport,
+    context: {
+      keys: routerContext.keys,
+      procedures: [
+        ...routerContext.procedures,
+        [["withContext"], { auth: true }],
+        [["feed.latest"], { auth: false }],
       ],
-      [["update"], [["auth", true]]],
-      [["feed"], [["auth", true]]],
-      [["withContext"], [["auth", true]]],
-      [["feed.latest"], [["auth", false]]],
-    ],
+    },
   });
-  const auth = contextHeader("auth", "alice");
-  const tenant = contextHeader("tenant", "org");
+  const auth: ContextProvider = { id: "alice", value: () => "alice" };
+  const tenant = "org";
 
-  it("validates the manifest and provider names before dispatch", () => {
-    expect(() => withContext(createClient<ContextProcedures>(options), { auth })).toThrow(
-      "procedureContext",
-    );
+  it("validates unknown keys, secrets, and foreign view refresh descriptors", async () => {
     // @ts-expect-error unknown binding
     expect(() => withContext(root, { auth, other: tenant })).toThrow("Unknown context");
-    // @ts-expect-error wrong provider key
-    expect(() => withContext(root, { auth: tenant })).toThrow("contextHeader");
+    // @ts-expect-error secret key cannot be bound to a plain string
+    expect(() => withContext(root, { auth: "raw-secret" })).toThrow("secret");
     const view = withContext(root, { auth, tenant });
-    // @ts-expect-error required even when overriding a bound key
-    expect(() => view.profile.query(null, { context: { auth: null } })).toThrow("required");
+    // Rebinding a required key to null makes imperative calls reject asynchronously.
+    const signedOut = withContext(view, { auth: null });
+    await rejectsBadContext(
+      (signedOut.profile.query as unknown as () => Promise<unknown>)(),
+      "missing",
+    );
+    // Rebinding an already-bound key to undefined transitions back to waiting/idle.
+    const loading = withContext(view, { auth: undefined });
+    expect(clientRuntime(loading).context.select(["profile"]).waitingFor).toEqual(["auth"]);
+    await rejectsBadContext(
+      (loading.profile.query as unknown as () => Promise<unknown>)(),
+      "missing",
+    );
     expect(() =>
       view.update.execute(
         { name: "test" },
@@ -2326,13 +2347,12 @@ describe("withContext", () => {
     ).toThrow("this rspc client");
   });
 
-  it("keeps required arguments and full server refresh constraints", () => {
-    function check(maybe: typeof auth | null, loading: typeof auth | undefined) {
+  it("keeps required arguments, supports sub-tree views, and preserves server refresh constraints", () => {
+    function check(maybe: ContextProvider | null, loading: ContextProvider | undefined) {
       const partial = withContext(root, { auth });
-      // @ts-expect-error nullable tenant still needs an explicit choice
+      // @ts-expect-error nullable tenant still needs an explicit binding
       void partial.profile.query();
-      void partial.profile.query(null, { context: { tenant: null } });
-      const view = withContext(partial, { auth: undefined, tenant });
+      const view = withContext(partial, { tenant });
       void view.profile.query();
       view.feed.subscribe();
       void view.update.mutate({ name: "test" });
@@ -2345,10 +2365,12 @@ describe("withContext", () => {
       void withContext(root, { auth: maybe })["feed.latest"].query();
       // @ts-expect-error nullable provider cannot satisfy required auth
       withContext(root, { auth: maybe }).feed.subscribe();
-      // @ts-expect-error possibly undefined provider does not bind auth
+      // @ts-expect-error possibly undefined provider does not satisfy required auth
       withContext(root, { auth: loading }).feed.subscribe();
-      // @ts-expect-error undeclared context is not a valid override
-      void view.withContext.query(null, { context: { tenant } });
+      // Rebinding an already-bound key to undefined clears its ready state at type level too.
+      const reboundLoading = withContext(view, { auth: undefined });
+      // @ts-expect-error auth is now waiting
+      reboundLoading.feed.subscribe();
     }
     expect(typeof check).toBe("function");
   });
@@ -2488,7 +2510,7 @@ describe("tryMutation, output-codec change preservation, and admission rejection
         output: { ok: boolean };
         error: { code: "Invalid" };
         middlewareError: { code: "Unauthorized" };
-        context: { auth: ContextHeaderValue<"auth"> };
+        context: { auth: "secret" };
       };
     };
     type Mode = "drop" | "500" | "504" | "422" | "401" | "503" | "503-change";
@@ -2508,8 +2530,10 @@ describe("tryMutation, output-codec change preservation, and admission rejection
         json({ type: "failure", code: "Unavailable", message: "busy", change }, 503),
     };
     const root = createClient<P>({
-      contextHeaders: { auth: "authorization" },
-      procedureContext: [[["write"], [["auth", true]]]],
+      context: {
+        keys: { auth: { secret: true, http: "authorization", bearer: true } },
+        procedures: [[["write"], { auth: true }]],
+      },
       transport: httpTransport({
         url: "http://test/rpc",
         headers: () => {
@@ -2523,17 +2547,16 @@ describe("tryMutation, output-codec change preservation, and admission rejection
       }),
     });
     const view = withContext(root, {
-      auth: contextHeader("auth", {
+      auth: {
         id: "alice",
         value: () => {
           if (failContext) throw providerBoom;
-          return "Bearer alice";
+          return "alice";
         },
-      }),
+      },
     });
     const rt = clientRuntime(view);
-    const runTry = () =>
-      rt.tryMutation(["write"], { name: "a" }, { context: rt.resolveContext(["write"]) });
+    const runTry = () => rt.tryMutation(["write"], { name: "a" });
 
     for (const [m, unanswered, write, rev] of [
       ["drop", true, "unknown", undefined],

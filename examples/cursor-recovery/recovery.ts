@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 
-import type { Client, ContextHeaderValue, RspcError } from "@rspc/client";
+import { type Client, type ContextProvider, type RspcError, withContext } from "@rspc/client";
 
 import type { Counter, Procedures, ResumeError } from "./bindings";
 
@@ -9,13 +9,9 @@ type End = "done" | "overflow" | RspcError<ResumeError>;
 
 // One owner per viewer and room. Dispose it on an identity change.
 // Only this application knows how to replace a snapshot and handle duplicates.
-export function counterFeed(
-  client: Client<Procedures>,
-  room: string,
-  auth: ContextHeaderValue<"auth">,
-) {
+export function counterFeed(root: Client<Procedures>, room: string, auth: ContextProvider) {
   const key = ["watch", room, auth.id] as const;
-  const context = { auth };
+  const client = withContext(root, { auth });
   let current: Readonly<Counter> | undefined;
   let following = false;
 
@@ -32,7 +28,6 @@ export function counterFeed(
     const subscription = client.watch.subscribe(
       { room, after },
       {
-        context,
         signal,
         onData(event) {
           if (pending.length === 8) {
@@ -78,10 +73,7 @@ export function counterFeed(
     try {
       while (!signal.aborted) {
         if (!current) {
-          const snapshot = await client.snapshot.query(room, {
-            context,
-            signal,
-          });
+          const snapshot = await client.snapshot.query(room, { signal });
           signal.throwIfAborted();
           await apply(snapshot, signal);
           signal.throwIfAborted();

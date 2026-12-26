@@ -1,7 +1,9 @@
 import type {
   CallOptions,
-  ContextField,
+  ContextBindable,
+  ContextRequired,
   CursorDescriptor,
+  IdleContext,
   inferProcedureMiddlewareError,
   Procedure,
   Procedures,
@@ -10,7 +12,9 @@ import type {
   RspcMutationError,
   SubscriptionOptions,
   SubscriptionsRequired,
+  UnboundContext,
   Unsubscribable,
+  ViewType,
   WireCodec,
 } from "@rspc/client";
 import type {
@@ -34,7 +38,6 @@ import type { FreshnessEngine } from "./engine";
 import type {
   RspcInfiniteQueryKey,
   RspcMutationKey,
-  RspcPathKey,
   RspcSubscriptionKey,
   TaggedInfiniteQueryKey,
   TaggedQueryKey,
@@ -52,8 +55,8 @@ export type JsonValue =
   | readonly JsonValue[]
   | { readonly [key: string]: JsonValue | undefined };
 
-/** Per-call rspc options forwarded to `@rspc/client` (signal and context are supplied directly). */
-export type RspcCallOptions = Omit<CallOptions, "signal" | "context" | "contextHeaders">;
+/** Per-call rspc options forwarded to `@rspc/client`. TanStack supplies the signal. */
+export type RspcCallOptions = Omit<CallOptions, "signal">;
 
 export interface RspcOptionExtension {
   /** Disable automatic single-flight reads while retaining ordinary invalidation. */
@@ -73,32 +76,35 @@ type InputOptionField<I> =
 
 type IsOptionalInput<I> = [I] extends [null] ? true : null extends I ? true : false;
 
-type CallFields<P extends Procedure, B = unknown> = InputOptionField<P["input"]> &
-  ContextField<P, B>;
+type CallArgs<P extends Procedure, Options> =
+  IsOptionalInput<P["input"]> extends true ? [opts?: Options] : [opts: Options];
 
-type CallArgs<P extends Procedure, B, Options> =
-  ContextField<P, B> extends { context: unknown }
-    ? [opts: Options]
-    : IsOptionalInput<P["input"]> extends true
-      ? [opts?: Options]
-      : [opts: Options];
+// Key helpers also accept partial filters for required inputs.
+type KeyArgs<P extends Procedure, Filters = unknown> = [
+  opts?: { input?: P["input"] | undefined } & Filters,
+];
 
-// Without context, key helpers also accept partial filters for required inputs.
-type KeyArgs<P extends Procedure, B, Filters = unknown> =
-  ContextField<P, B> extends { context: unknown }
-    ? [opts: CallFields<P, B> & Filters]
-    : [opts?: { input?: P["input"] | undefined } & ContextField<P, B> & Filters];
+/**
+ * What `mutate` takes: the procedure input itself.
+ * Exact unit `()` (`null`) accepts `void` only (rejecting `mutate(null)` and accidental
+ * `onClick={mutate}`); nullable `Option<T>` (`T | null`) requires explicit `mutate(null)`.
+ */
+export type MutationVariables<Input> =
+  IsAny<Input> extends true ? any : [Input] extends [null] ? void : Input;
 
-type MutationFields<P extends Procedure, B = unknown> = {
-  [K in keyof CallFields<P, B>]: CallFields<P, B>[K];
-};
+/**
+ * `SkipToken` if a view with bindings `B` may be idle on context (loading `undefined` or
+ * signed-out `null` on a required key), which rules out suspense.
+ * All other types depend on the procedure alone, so views share them.
+ */
+type SkipWhileIdle<P extends Procedure, B> = [IdleContext<P, B>] extends [never]
+  ? never
+  : SkipToken;
 
-type MutationVariables<P extends Procedure, B = unknown> =
-  ContextField<P, B> extends { context: unknown }
-    ? MutationFields<P, B>
-    : IsOptionalInput<P["input"]> extends true
-      ? MutationFields<P, B> | void
-      : MutationFields<P, B>;
+/** The methods, or an error naming the context that a view with bindings `B` lacks. */
+type Callable<P extends Procedure, B, Methods> = [UnboundContext<P, B>] extends [never]
+  ? Methods
+  : Record<Exclude<keyof Methods, "~types">, ContextRequired<UnboundContext<P, B>>>;
 
 type ProcMiddlewareError<P extends Procedure> = inferProcedureMiddlewareError<P>;
 type ProcError<P extends Procedure> = RspcError<P["error"], ProcMiddlewareError<P>>;
@@ -294,7 +300,7 @@ type CursorInitialParamField<P extends Procedure, Page> =
 type AutoPageParam<P extends Procedure, Page> =
   CursorInitialMode<P> extends "required" ? Exclude<Page, null> : Page;
 
-type AutoInfiniteBase<P extends Procedure, B, Page, Data> = Omit<
+type AutoInfiniteBase<P extends Procedure, Page, Data> = Omit<
   InfiniteBase<
     P["output"],
     P["error"],
@@ -307,7 +313,6 @@ type AutoInfiniteBase<P extends Procedure, B, Page, Data> = Omit<
 > &
   RspcOptionExtension &
   CursorFilterInput<P> &
-  ContextField<P, B> &
   CursorInitialParamField<P, Page> & {
     getNextPageParam?: GetNextPageParamFunction<AutoPageParam<P, Page>, P["output"]> | undefined;
     getPreviousPageParam?:
@@ -316,16 +321,14 @@ type AutoInfiniteBase<P extends Procedure, B, Page, Data> = Omit<
     pagerKey?: string | undefined;
   };
 
-type AutoJsonInfiniteOpts<P extends Procedure, B, Data> = AutoInfiniteBase<
+type AutoJsonInfiniteOpts<P extends Procedure, Data> = AutoInfiniteBase<
   P,
-  B,
   CursorDecodedVal<P> | null,
   Data
 > & { cursor?: never };
 
-type AutoCodecInfiniteOpts<P extends Procedure, B, Wire extends JsonValue, Data> = AutoInfiniteBase<
+type AutoCodecInfiniteOpts<P extends Procedure, Wire extends JsonValue, Data> = AutoInfiniteBase<
   P,
-  B,
   Wire | null,
   Data
 > & {
@@ -333,38 +336,31 @@ type AutoCodecInfiniteOpts<P extends Procedure, B, Wire extends JsonValue, Data>
   cursor: WireCodec<CursorDecodedVal<P>, Wire>;
 };
 
-type CanOmitAutoArgs<P extends Procedure, B> =
-  ContextField<P, B> extends { context: unknown }
+type CanOmitAutoArgs<P extends Procedure> =
+  CursorInitialMode<P> extends "required"
     ? false
-    : CursorInitialMode<P> extends "required"
-      ? false
-      : [RequiredKeys<Omit<P["input"], CursorField<P>>>] extends [never]
-        ? true
-        : false;
+    : [RequiredKeys<Omit<P["input"], CursorField<P>>>] extends [never]
+      ? true
+      : false;
 
-type AutoJsonArgs<P extends Procedure, B, Data> =
-  CanOmitAutoArgs<P, B> extends true
-    ? [opts?: AutoJsonInfiniteOpts<P, B, Data>]
-    : [opts: AutoJsonInfiniteOpts<P, B, Data>];
+type AutoJsonArgs<P extends Procedure, Data> =
+  CanOmitAutoArgs<P> extends true
+    ? [opts?: AutoJsonInfiniteOpts<P, Data>]
+    : [opts: AutoJsonInfiniteOpts<P, Data>];
 
-type AutoKeyBase<P extends Procedure, B, Page> = CursorFilterInput<P> &
-  ContextField<P, B> &
+type AutoKeyBase<P extends Procedure, Page> = CursorFilterInput<P> &
   CursorInitialParamField<P, Page> & { pagerKey?: string | undefined };
 
-type AutoJsonKeyOpts<P extends Procedure, B> = AutoKeyBase<P, B, CursorDecodedVal<P> | null> & {
+type AutoJsonKeyOpts<P extends Procedure> = AutoKeyBase<P, CursorDecodedVal<P> | null> & {
   cursor?: never;
 };
 
-type AutoCodecKeyOpts<P extends Procedure, B, Wire extends JsonValue> = AutoKeyBase<
-  P,
-  B,
-  Wire | null
-> & { cursor: WireCodec<CursorDecodedVal<P>, Wire> };
+type AutoCodecKeyOpts<P extends Procedure, Wire extends JsonValue> = AutoKeyBase<P, Wire | null> & {
+  cursor: WireCodec<CursorDecodedVal<P>, Wire>;
+};
 
-type AutoJsonKeyArgs<P extends Procedure, B> =
-  CanOmitAutoArgs<P, B> extends true
-    ? [opts?: AutoJsonKeyOpts<P, B>]
-    : [opts: AutoJsonKeyOpts<P, B>];
+type AutoJsonKeyArgs<P extends Procedure> =
+  CanOmitAutoArgs<P> extends true ? [opts?: AutoJsonKeyOpts<P>] : [opts: AutoJsonKeyOpts<P>];
 
 // ---- End declarative pagination helpers ----
 
@@ -401,16 +397,16 @@ type InfiniteKey<P extends Procedure, Page> = TaggedInfiniteQueryKey<
 >;
 type StreamKey<P extends Procedure, Acc> = TaggedStreamedQueryKey<Acc, ProcError<P>>;
 
-type QueryOpts<P extends Procedure, B, Data> = RspcUndefinedInitialDataQueryOptions<
+type QueryOpts<P extends Procedure, Data> = RspcUndefinedInitialDataQueryOptions<
   P["output"],
   P["error"],
   Data,
   ProcedureKey<P>,
   ProcMiddlewareError<P>
 > &
-  CallFields<P, B>;
+  InputOptionField<P["input"]>;
 
-type InfiniteOpts<P extends Procedure, B, Page, Data> = RspcInfiniteQueryInputOptions<
+type InfiniteOpts<P extends Procedure, Page, Data> = RspcInfiniteQueryInputOptions<
   P["input"],
   P["output"],
   P["error"],
@@ -418,8 +414,7 @@ type InfiniteOpts<P extends Procedure, B, Page, Data> = RspcInfiniteQueryInputOp
   Page,
   InfiniteKey<P, Page>,
   ProcMiddlewareError<P>
-> &
-  ContextField<P, B>;
+>;
 
 type ReadResult<P extends Procedure, Data, Skip = never> = QueryResult<
   QueryBase<P["output"], P["error"], Data, ProcedureKey<P>, ProcMiddlewareError<P>>,
@@ -432,57 +427,80 @@ type PageResult<P extends Procedure, Page, Data, Skip = never> = QueryResult<
   QueryFunction<P["output"], InfiniteKey<P, Page>, Page> | Skip
 >;
 
-type AutoJsonPage<P extends Procedure> = AutoPageParam<P, CursorDecodedVal<P> | null>;
-
-type AutoInfiniteFilterOpts<P extends Procedure, B> = {
-  input?: Omit<P["input"], CursorField<P>> | undefined;
-} & Partial<ContextField<P, B>> &
-  OmitKeyof<QueryFilters, "queryKey">;
-
-type DeclarativePartialOpts<P extends Procedure, B> = ContextField<P, B> & {
-  input?: (CursorInitialMode<P> extends "required" ? CursorFilters<P> : never) | undefined;
-  initialPageParam?: never;
-  pagerKey?: never;
-  cursor?: never;
+// Omitting `select` / `initialData` / `placeholderData` lets a ternary like
+// `useQuery(cond ? api.x.queryOptions({ input, select }) : api.x.queryOptions(skipToken))`
+// preserve `select`'s narrowed return type instead of widening it back to `P["output"]`.
+type SkippedQueryResult<P extends Procedure> = Omit<
+  QueryBase<P["output"], P["error"], never, ProcedureKey<P>, ProcMiddlewareError<P>>,
+  "select" | "initialData" | "placeholderData"
+> & {
+  queryKey: ProcedureKey<P>;
+  queryFn: SkipToken;
 };
 
-type DeclarativePartialKeyArgs<P extends Procedure, B> =
-  ContextField<P, B> extends { context: unknown }
-    ? [opts: DeclarativePartialOpts<P, B>]
-    : [opts?: DeclarativePartialOpts<P, B>];
+type SkippedInfiniteResult<P extends Procedure, Page = never> = {
+  queryKey: InfiniteKey<P, Page>;
+  queryFn: SkipToken;
+  initialPageParam: Page;
+  getNextPageParam: (lastPage: P["output"]) => undefined;
+  retry?: boolean | number | ((failureCount: number, error: ProcError<P>) => boolean);
+};
 
-interface BaseQueryUtils<P extends Procedure, B = unknown>
-  extends NamespaceUtils, ProcedureTypesBrand<P> {
-  /** Tagged keys use only context IDs, never the wire value. */
-  queryKey(...args: KeyArgs<P, B>): ProcedureKey<P>;
+type SkippedStreamResult<P extends Procedure, Acc = P["output"][]> = Omit<
+  QueryBase<Acc, P["error"], never, StreamKey<P, Acc>, ProcMiddlewareError<P>>,
+  "select" | "initialData" | "placeholderData"
+> & {
+  queryKey: StreamKey<P, Acc>;
+  queryFn: SkipToken;
+};
+
+type AutoJsonPage<P extends Procedure> = AutoPageParam<P, CursorDecodedVal<P> | null>;
+
+type AutoInfiniteFilterOpts<P extends Procedure> = {
+  input?: Omit<P["input"], CursorField<P>> | undefined;
+} & OmitKeyof<QueryFilters, "queryKey">;
+
+type DeclarativePartialKeyArgs<P extends Procedure> = [
+  opts?: {
+    input?: (CursorInitialMode<P> extends "required" ? CursorFilters<P> : never) | undefined;
+    initialPageParam?: never;
+    pagerKey?: never;
+    cursor?: never;
+  },
+];
+
+/** Always available: an unbound key matches every identity, a bound one only its own. */
+interface QueryFilterUtils<P extends Procedure> extends NamespaceUtils, ProcedureTypesBrand<P> {
   /** Pass `exact: true` to avoid partial matching on nested object fields. */
   queryFilter(
-    ...args: KeyArgs<P, B, OmitKeyof<QueryFilters, "queryKey">>
+    ...args: KeyArgs<P, OmitKeyof<QueryFilters, "queryKey">>
   ): QueryFilters<ProcedureKey<P>>;
+  /** Partial filter matching infinite queries for this procedure across pagers. */
+  infiniteQueryFilter(...args: KeyArgs<P, OmitKeyof<QueryFilters, "queryKey">>): QueryFilters;
+}
+
+interface ExactQueryUtils<P extends Procedure, Skip> {
+  /** Tagged keys use only context IDs, never the wire value. */
+  queryKey(...args: KeyArgs<P>): ProcedureKey<P>;
 
   /** A possible skipToken excludes suspense. Defined initial data keeps data required. */
-  queryOptions<Data = P["output"]>(opts: SkipToken): ReadResult<P, Data, SkipToken>;
+  queryOptions(opts: SkipToken): SkippedQueryResult<P>;
   queryOptions<Data = P["output"]>(
-    opts: Defined<QueryOpts<P, B, Data>, P["output"]>,
-  ): Defined<ReadResult<P, Data>, P["output"]>;
+    opts: Defined<QueryOpts<P, Data>, P["output"]>,
+  ): Defined<ReadResult<P, Data, Skip>, P["output"]>;
   queryOptions<Data = P["output"]>(
-    ...args: CallArgs<P, B, QueryOpts<P, B, Data>>
-  ): ReadResult<P, Data>;
+    ...args: CallArgs<P, QueryOpts<P, Data>>
+  ): ReadResult<P, Data, Skip>;
   queryOptions<Data = P["output"]>(
-    opts: QueryOpts<P, B, Data> | SkipToken,
+    opts: QueryOpts<P, Data> | SkipToken,
   ): ReadResult<P, Data, SkipToken>;
 }
 
 // Overload order matters: intersected signatures resolve left to right, and `ReturnType`
 // reads the last `infiniteQueryKey` signature, so the branded exact key always comes last.
-type InfiniteFilterMethod<P extends Procedure, B> = {
-  /** Partial filter matching infinite queries for this procedure across pagers. */
-  infiniteQueryFilter(...args: KeyArgs<P, B, OmitKeyof<QueryFilters, "queryKey">>): QueryFilters;
-};
-
-type PagerKeyMethod<P extends Procedure, B> = {
+type PagerKeyMethod<P extends Procedure> = {
   /** Exact key, with the same page builder and initial parameter as the options. */
-  infiniteQueryKey<Page>(opts: ContextField<P, B> & Pager<P["input"], Page>): InfiniteKey<P, Page>;
+  infiniteQueryKey<Page>(opts: Pager<P["input"], Page>): InfiniteKey<P, Page>;
 };
 
 type PartialKeyMethod<Args extends unknown[]> = {
@@ -490,131 +508,136 @@ type PartialKeyMethod<Args extends unknown[]> = {
   infiniteQueryKey(...args: Args): RspcInfiniteQueryKey;
 };
 
-type CodecKeyMethod<P extends Procedure, B> = {
+type CodecKeyMethod<P extends Procedure> = {
   /** Exact key for a declarative cursor with a wire codec. */
   infiniteQueryKey<Wire extends JsonValue>(
-    opts: AutoCodecKeyOpts<P, B, Wire>,
+    opts: AutoCodecKeyOpts<P, Wire>,
   ): InfiniteKey<P, AutoPageParam<P, Wire | null>>;
 };
 
 type SkipPagerOptions<P extends Procedure> = {
-  infiniteQueryOptions<Page = unknown, Data = InfiniteData<P["output"], Page>>(
-    opts: SkipToken,
-  ): PageResult<P, Page, Data, SkipToken>;
+  infiniteQueryOptions(opts: SkipToken): SkippedInfiniteResult<P>;
 };
 
-interface PagerOptions<P extends Procedure, B> {
+interface PagerOptions<P extends Procedure, Skip> {
   infiniteQueryOptions<Page, Data = InfiniteData<P["output"], Page>>(
-    opts: Defined<InfiniteOpts<P, B, Page, Data>, InfiniteData<P["output"], Page>>,
-  ): Defined<PageResult<P, Page, Data>, InfiniteData<P["output"], Page>>;
+    opts: Defined<InfiniteOpts<P, Page, Data>, InfiniteData<P["output"], Page>>,
+  ): Defined<PageResult<P, Page, Data, Skip>, InfiniteData<P["output"], Page>>;
   infiniteQueryOptions<Page, Data = InfiniteData<P["output"], Page>>(
-    opts: InfiniteOpts<P, B, Page, Data>,
-  ): PageResult<P, Page, Data>;
+    opts: InfiniteOpts<P, Page, Data>,
+  ): PageResult<P, Page, Data, Skip>;
   infiniteQueryOptions<Page, Data = InfiniteData<P["output"], Page>>(
-    opts: InfiniteOpts<P, B, Page, Data> | SkipToken,
+    opts: InfiniteOpts<P, Page, Data> | SkipToken,
   ): PageResult<P, Page, Data, SkipToken>;
 }
 
-interface AutoCodecOptions<P extends Procedure, B> {
+interface AutoCodecOptions<P extends Procedure, Skip> {
   infiniteQueryOptions<
     Wire extends JsonValue,
     Data = InfiniteData<P["output"], AutoPageParam<P, Wire | null>>,
   >(
     opts: Defined<
-      AutoCodecInfiniteOpts<P, B, Wire, Data>,
+      AutoCodecInfiniteOpts<P, Wire, Data>,
       InfiniteData<P["output"], AutoPageParam<P, Wire | null>>
     >,
   ): Defined<
-    PageResult<P, AutoPageParam<P, Wire | null>, Data>,
+    PageResult<P, AutoPageParam<P, Wire | null>, Data, Skip>,
     InfiniteData<P["output"], AutoPageParam<P, Wire | null>>
   >;
   infiniteQueryOptions<
     Wire extends JsonValue,
     Data = InfiniteData<P["output"], AutoPageParam<P, Wire | null>>,
   >(
-    opts: AutoCodecInfiniteOpts<P, B, Wire, Data>,
-  ): PageResult<P, AutoPageParam<P, Wire | null>, Data>;
+    opts: AutoCodecInfiniteOpts<P, Wire, Data>,
+  ): PageResult<P, AutoPageParam<P, Wire | null>, Data, Skip>;
   infiniteQueryOptions<
     Wire extends JsonValue,
     Data = InfiniteData<P["output"], AutoPageParam<P, Wire | null>>,
   >(
-    opts: AutoCodecInfiniteOpts<P, B, Wire, Data> | SkipToken,
+    opts: AutoCodecInfiniteOpts<P, Wire, Data> | SkipToken,
   ): PageResult<P, AutoPageParam<P, Wire | null>, Data, SkipToken>;
 }
 
-interface AutoJsonMethods<P extends Procedure, B> {
+interface AutoJsonMethods<P extends Procedure, Skip> {
   /** Exact key matching declarative `infiniteQueryOptions()`. */
-  infiniteQueryKey(...args: AutoJsonKeyArgs<P, B>): InfiniteKey<P, AutoJsonPage<P>>;
-  infiniteQueryOptions<Data = InfiniteData<P["output"], AutoJsonPage<P>>>(
-    opts: SkipToken,
-  ): PageResult<P, AutoJsonPage<P>, Data, SkipToken>;
+  infiniteQueryKey(...args: AutoJsonKeyArgs<P>): InfiniteKey<P, AutoJsonPage<P>>;
+  infiniteQueryOptions(opts: SkipToken): SkippedInfiniteResult<P, AutoJsonPage<P>>;
   /** Declarative infinite query options (cursor, `initialPageParam`, and `getNextPageParam` inferred). */
   infiniteQueryOptions<Data = InfiniteData<P["output"], AutoJsonPage<P>>>(
-    opts: Defined<AutoJsonInfiniteOpts<P, B, Data>, InfiniteData<P["output"], AutoJsonPage<P>>>,
-  ): Defined<PageResult<P, AutoJsonPage<P>, Data>, InfiniteData<P["output"], AutoJsonPage<P>>>;
+    opts: Defined<AutoJsonInfiniteOpts<P, Data>, InfiniteData<P["output"], AutoJsonPage<P>>>,
+  ): Defined<
+    PageResult<P, AutoJsonPage<P>, Data, Skip>,
+    InfiniteData<P["output"], AutoJsonPage<P>>
+  >;
   infiniteQueryOptions<Data = InfiniteData<P["output"], AutoJsonPage<P>>>(
-    ...args: AutoJsonArgs<P, B, Data>
-  ): PageResult<P, AutoJsonPage<P>, Data>;
+    ...args: AutoJsonArgs<P, Data>
+  ): PageResult<P, AutoJsonPage<P>, Data, Skip>;
   infiniteQueryOptions<Data = InfiniteData<P["output"], AutoJsonPage<P>>>(
-    opts: AutoJsonInfiniteOpts<P, B, Data> | SkipToken,
+    opts: AutoJsonInfiniteOpts<P, Data> | SkipToken,
   ): PageResult<P, AutoJsonPage<P>, Data, SkipToken>;
 }
 
-type ManualInfiniteMethods<P extends Procedure, B> = InfiniteFilterMethod<P, B> &
-  PagerKeyMethod<P, B> &
-  PartialKeyMethod<KeyArgs<P, B>> &
+type ManualInfiniteMethods<P extends Procedure, Skip> = PagerKeyMethod<P> &
+  PartialKeyMethod<KeyArgs<P>> &
   SkipPagerOptions<P> &
-  PagerOptions<P, B>;
+  PagerOptions<P, Skip>;
 
-type DeclarativeInfiniteMethods<P extends Procedure, B> = {
-  /** Partial filter matching infinite queries for this procedure (cursor field omitted). */
-  infiniteQueryFilter(opts?: AutoInfiniteFilterOpts<P, B>): QueryFilters;
-} & InfiniteFilterMethod<P, B> &
-  PagerKeyMethod<P, B> &
+type DeclarativeInfiniteMethods<P extends Procedure, Skip> = PagerKeyMethod<P> &
   (IsJsonCursor<P> extends true
-    ? CodecKeyMethod<P, B> &
-        (CanOmitAutoArgs<P, B> extends true
+    ? CodecKeyMethod<P> &
+        (CanOmitAutoArgs<P> extends true
           ? unknown
-          : PartialKeyMethod<DeclarativePartialKeyArgs<P, B>>) &
-        AutoJsonMethods<P, B>
-    : PartialKeyMethod<
-        KeyArgs<P, B, { initialPageParam?: never; pagerKey?: never; cursor?: never }>
-      > &
-        CodecKeyMethod<P, B> &
+          : PartialKeyMethod<DeclarativePartialKeyArgs<P>>) &
+        AutoJsonMethods<P, Skip>
+    : PartialKeyMethod<KeyArgs<P, { initialPageParam?: never; pagerKey?: never; cursor?: never }>> &
+        CodecKeyMethod<P> &
         SkipPagerOptions<P>) &
-  AutoCodecOptions<P, B> &
-  PagerOptions<P, B>;
+  AutoCodecOptions<P, Skip> &
+  PagerOptions<P, Skip>;
 
-export type QueryProcedureUtils<P extends Procedure, B = unknown> = BaseQueryUtils<P, B> &
-  (HasCursor<P> extends true ? DeclarativeInfiniteMethods<P, B> : ManualInfiniteMethods<P, B>);
+type QueryMethods<P extends Procedure, Skip> = ExactQueryUtils<P, Skip> &
+  (HasCursor<P> extends true
+    ? DeclarativeInfiniteMethods<P, Skip>
+    : ManualInfiniteMethods<P, Skip>);
 
-interface MutationUtils<P extends Procedure, B = unknown> extends ProcedureTypesBrand<P> {
-  /** Path prefix key for this procedure. */
-  pathKey(): RspcPathKey;
-  /** Mutation filters include all public IDs bound to the issuing client view. */
+export type QueryProcedureUtils<P extends Procedure, B = unknown> = (HasCursor<P> extends true
+  ? {
+      /** Partial filter matching infinite queries for this procedure (cursor field omitted). */
+      infiniteQueryFilter(opts?: AutoInfiniteFilterOpts<P>): QueryFilters;
+    }
+  : unknown) &
+  QueryFilterUtils<P> &
+  Callable<P, B, QueryMethods<P, SkipWhileIdle<P, B>>>;
+
+interface MutationKeyUtils<P extends Procedure> extends ProcedureTypesBrand<P> {
+  /** Mutation filters include the projected public IDs declared by this mutation. */
   mutationKey(): RspcMutationKey;
+}
+
+interface MutationMethods<P extends Procedure> {
   /**
-   * Build TanStack Query v5 options for `useMutation`.
-   * Provide missing context or override bound providers via `mutate({ input, context })`.
+   * Build TanStack Query v5 options for `useMutation`. The variables are the procedure input:
+   * `mutate({ name })`. While the view is idle on context, calls reject without being sent.
    */
   mutationOptions<TContext = unknown>(
     opts?: RspcMutationInputOptions<
       P["output"],
       P["error"],
-      MutationVariables<P, B>,
+      MutationVariables<P["input"]>,
       TContext,
       ProcMiddlewareError<P>
-    > & { context?: never },
+    >,
   ): RspcMutationOptionsResult<
     P["output"],
     P["error"],
-    MutationVariables<P, B>,
+    MutationVariables<P["input"]>,
     TContext,
     ProcMiddlewareError<P>
   >;
 }
 
-export type MutationProcedureUtils<P extends Procedure, B = unknown> = MutationUtils<P, B>;
+export type MutationProcedureUtils<P extends Procedure, B = unknown> = MutationKeyUtils<P> &
+  Callable<P, B, MutationMethods<P>>;
 
 /** How `streamedQueryOptions` behaves on subsequent refetches (TanStack Query `streamedQuery`). */
 export type StreamedQueryRefetchMode = "append" | "reset" | "replace";
@@ -663,16 +686,16 @@ export type RspcStreamedReducerQueryOptions<
   initialValue: TAccumulated;
 };
 
-type StreamOpts<P extends Procedure, B, Data> = RspcStreamedDefaultQueryOptions<
+type StreamOpts<P extends Procedure, Data> = RspcStreamedDefaultQueryOptions<
   P["output"][],
   P["error"],
   Data,
   StreamKey<P, P["output"][]>,
   ProcMiddlewareError<P>
 > &
-  CallFields<P, B>;
+  InputOptionField<P["input"]>;
 
-type ReducerOpts<P extends Procedure, B, Acc, Data> = RspcStreamedReducerQueryOptions<
+type ReducerOpts<P extends Procedure, Acc, Data> = RspcStreamedReducerQueryOptions<
   P["output"],
   Acc,
   P["error"],
@@ -680,7 +703,7 @@ type ReducerOpts<P extends Procedure, B, Acc, Data> = RspcStreamedReducerQueryOp
   StreamKey<P, Acc>,
   ProcMiddlewareError<P>
 > &
-  CallFields<P, B>;
+  InputOptionField<P["input"]>;
 
 type StreamResult<P extends Procedure, Data, Acc = P["output"][], Skip = never> = QueryResult<
   QueryBase<Acc, P["error"], Data, StreamKey<P, Acc>, ProcMiddlewareError<P>>,
@@ -688,66 +711,69 @@ type StreamResult<P extends Procedure, Data, Acc = P["output"][], Skip = never> 
   QueryFunction<Acc, StreamKey<P, Acc>> | Skip
 >;
 
-interface SubscriptionUtils<P extends Procedure, B = unknown> extends ProcedureTypesBrand<P> {
-  /** Path prefix key for this procedure. */
-  pathKey(): RspcPathKey;
+interface SubscriptionKeys<P extends Procedure> {
   /** Deterministic identity for hashing in effects, including context IDs. */
-  subscriptionKey(...args: KeyArgs<P, B>): RspcSubscriptionKey;
+  subscriptionKey(...args: KeyArgs<P>): RspcSubscriptionKey;
   /** Default array history. For a custom reduction use its options.queryKey. */
-  streamedQueryKey(...args: KeyArgs<P, B, { reducerKey?: never }>): StreamKey<P, P["output"][]>;
+  streamedQueryKey(...args: KeyArgs<P, { reducerKey?: never }>): StreamKey<P, P["output"][]>;
+}
 
-  /** Subscribe over SSE; passing `skipToken` returns a no-op handle without connecting. */
+/** The part of a subscription procedure's utils that `useSubscription` and `createSubscription` need. */
+export interface SubscriptionCalls<P extends Procedure>
+  extends SubscriptionKeys<P>, ProcedureTypesBrand<P> {
+  /**
+   * Subscribe over SSE. Passing `skipToken`, or using a view idle on context, returns a no-op
+   * handle without connecting.
+   */
   subscribe(
     ...args: CallArgs<
       P,
-      B,
-      | (ResumeGated<
-          P,
-          Omit<
-            SubscriptionOptions<P["output"], P["error"], ProcMiddlewareError<P>>,
-            "context" | "contextHeaders"
-          >
-        > &
-          CallFields<P, B>)
+      | (ResumeGated<P, SubscriptionOptions<P["output"], P["error"], ProcMiddlewareError<P>>> &
+          InputOptionField<P["input"]>)
       | SkipToken
     >
   ): Unsubscribable;
+}
 
+interface StreamedQueryMethods<P extends Procedure, Skip> {
   /** Accumulate items into an array, or fold them with a named reducer. */
-  streamedQueryOptions<Data = P["output"][]>(
-    opts: SkipToken,
-  ): StreamResult<P, Data, P["output"][], SkipToken>;
+  streamedQueryOptions(opts: SkipToken): SkippedStreamResult<P>;
   streamedQueryOptions<Acc, Data = Acc>(
-    opts: ReducerOpts<P, B, Acc, Data>,
-  ): StreamResult<P, Data, Acc>;
+    opts: ReducerOpts<P, Acc, Data>,
+  ): StreamResult<P, Data, Acc, Skip>;
   streamedQueryOptions<Data = P["output"][]>(
-    ...args: CallArgs<P, B, StreamOpts<P, B, Data>>
-  ): StreamResult<P, Data>;
+    ...args: CallArgs<P, StreamOpts<P, Data>>
+  ): StreamResult<P, Data, P["output"][], Skip>;
   streamedQueryOptions<Acc, Data = Acc>(
-    opts: ReducerOpts<P, B, Acc, Data> | SkipToken,
+    opts: ReducerOpts<P, Acc, Data> | SkipToken,
   ): StreamResult<P, Data, Acc, SkipToken>;
   streamedQueryOptions<Data = P["output"][]>(
-    opts: StreamOpts<P, B, Data> | SkipToken,
+    opts: StreamOpts<P, Data> | SkipToken,
   ): StreamResult<P, Data, P["output"][], SkipToken>;
 }
 
 /** Subscribing and streamed queries require `subscriptions: subscriptions()` from `@rspc/client/sse`. */
-type UnarySubscriptionUtils<P extends Procedure, B> = Omit<
-  SubscriptionUtils<P, B>,
-  "subscribe" | "streamedQueryOptions"
-> &
-  Record<"subscribe" | "streamedQueryOptions", (error: SubscriptionsRequired) => never>;
-
 export type SubscriptionProcedureUtils<
   P extends Procedure,
   B = unknown,
   Sub extends boolean = true,
-> = Sub extends true ? SubscriptionUtils<P, B> : UnarySubscriptionUtils<P, B>;
+> = NamespaceUtils &
+  ProcedureTypesBrand<P> &
+  (Sub extends true
+    ? Callable<
+        P,
+        B,
+        // Keep the interface whole, so that hooks can infer `P` from it.
+        SubscriptionCalls<P> & StreamedQueryMethods<P, SkipWhileIdle<P, B>>
+      >
+    : Callable<P, B, SubscriptionKeys<P>> &
+        Record<"subscribe" | "streamedQueryOptions", (error: SubscriptionsRequired) => never>);
 
 export interface NamespaceUtils {
-  /** Path prefix key matching all rspc queries under this router namespace. */
-  pathKey(): RspcPathKey;
-  /** Filter object matching all rspc queries under this router namespace. */
+  /**
+   * Filter matching the queries under this path that belong to the view: entries of another
+   * identity are left out, public entries are included. Filters of the root view match everyone.
+   */
   pathFilter(filters?: OmitKeyof<QueryFilters, "queryKey">): QueryFilters;
 }
 
@@ -763,17 +789,22 @@ export type ProcedureUtils<
       ? SubscriptionProcedureUtils<P, B, Sub>
       : never;
 
+interface UtilsView<P extends Procedures, Sub extends boolean> extends ViewType {
+  readonly view: TanstackQueryUtils<P, this["bindings"], Sub>;
+}
+
 export type TanstackQueryUtils<
   P extends Procedures,
   B = unknown,
   Sub extends boolean = true,
-> = NamespaceUtils & {
-  [K in keyof P]: P[K] extends Procedure
-    ? ProcedureUtils<P[K], B, Sub>
-    : P[K] extends Procedures
-      ? TanstackQueryUtils<P[K], B, Sub>
-      : never;
-};
+> = ContextBindable<P, B, UtilsView<P, Sub>> &
+  NamespaceUtils & {
+    [K in keyof P]: P[K] extends Procedure
+      ? ProcedureUtils<P[K], B, Sub>
+      : P[K] extends Procedures
+        ? TanstackQueryUtils<P[K], B, Sub>
+        : never;
+  };
 
 type AnyProcedureUtils = {
   readonly "~types": { input: unknown; output: unknown; error: unknown };
@@ -791,17 +822,13 @@ export type inferError<T extends AnyProcedureUtils> = T["~types"]["error"];
  * reconnection and cancellation. They close the stream on unmount or
  * `skipToken`, and an external abort would leave their status stale.
  */
-export type SubscribeArgs<P extends Procedure, B = unknown> = CallArgs<
+export type SubscribeArgs<P extends Procedure> = CallArgs<
   P,
-  B,
   | (ResumeGated<
       P,
-      Omit<
-        SubscriptionOptions<P["output"], P["error"], ProcMiddlewareError<P>>,
-        "context" | "contextHeaders" | "signal"
-      >
+      Omit<SubscriptionOptions<P["output"], P["error"], ProcMiddlewareError<P>>, "signal">
     > &
-      CallFields<P, B> & {
+      InputOptionField<P["input"]> & {
         /**
          * By default retry connection loss and Unavailable with jittered backoff.
          * Set false to disable, or supply a policy for errors and clean completion (null).

@@ -41,7 +41,7 @@ function Example() {
   const echo = useQuery(() => utils.sendMsg.queryOptions({ input: "Hello From SolidJS!" }));
   const setMessage = useMutation(() => ({
     ...utils.setMessage.mutationOptions(),
-    onSuccess: () => qc.invalidateQueries({ queryKey: utils.sendMsg.pathKey() }),
+    onSuccess: () => qc.invalidateQueries(utils.sendMsg.pathFilter()),
   }));
 
   const [listening, setListening] = createSignal(true);
@@ -62,7 +62,7 @@ function Example() {
         {listening() ? "Stop" : "Start"} pings
       </button>
       <button
-        onClick={() => setMessage.mutate({ input: "Sent from SolidJS" })}
+        onClick={() => setMessage.mutate("Sent from SolidJS")}
         disabled={setMessage.isPending}
       >
         Set message

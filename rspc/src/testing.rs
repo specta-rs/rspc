@@ -5,6 +5,8 @@
 //! single-item semantics, and panic containment.
 
 use std::{
+    any::TypeId,
+    collections::BTreeMap,
     fmt,
     marker::PhantomData,
     panic::{AssertUnwindSafe, catch_unwind},
@@ -17,7 +19,7 @@ use futures_util::{
     stream::{FusedStream, Next},
 };
 use rspc_procedure::{
-    ContextHeaderFailure, HeaderLookup, HeaderLookupResult, ProcedureKind, Procedures,
+    CallContext, ContextErrorReason, PrepareError, PreparedCall, ProcedureKind, Procedures,
     freshness::{ChangeEvent, QueryFreshness, tags_hit},
 };
 use rspc_protocol::{Call as ProtocolCall, Frame, Outcome, format_panic};
@@ -113,9 +115,10 @@ pub enum TestError<E> {
         status: u16,
         error: Value,
     },
-    /// Declared context header was missing, duplicate, or rejected (`401`/`400`).
-    ContextHeader {
-        status: u16,
+    /// Declared call context was missing, duplicate, unknown, oversized, or rejected.
+    BadContext {
+        key: Option<String>,
+        reason: ContextErrorReason,
         message: String,
     },
     /// No procedure exists at the given key.
@@ -142,9 +145,14 @@ impl<E: fmt::Debug> fmt::Display for TestError<E> {
             Self::Middleware { status, error } => {
                 write!(f, "middleware error ({status}): {error}")
             }
-            Self::ContextHeader { status, message } => {
-                write!(f, "context header error ({status}): {message}")
-            }
+            Self::BadContext {
+                key,
+                reason,
+                message,
+            } => match key {
+                Some(key) => write!(f, "bad context '{key}' ({reason:?}): {message}"),
+                None => write!(f, "bad context ({reason:?}): {message}"),
+            },
             Self::NotFound(key) => write!(f, "procedure not found: {key}"),
             Self::WrongKind {
                 key,
@@ -158,26 +166,6 @@ impl<E: fmt::Debug> fmt::Display for TestError<E> {
             Self::Timeout => f.write_str("procedure timed out"),
             Self::Unavailable => f.write_str("service unavailable"),
             Self::Internal(msg) => write!(f, "internal error: {msg}"),
-        }
-    }
-}
-
-struct SliceHeaderLookup<'a>(&'a [(&'a str, &'a str)]);
-
-impl HeaderLookup for SliceHeaderLookup<'_> {
-    fn lookup_header(&self, name: &str) -> HeaderLookupResult<'_> {
-        let mut found: Option<&str> = None;
-        for &(k, v) in self.0 {
-            if k.eq_ignore_ascii_case(name) {
-                if found.is_some() {
-                    return HeaderLookupResult::Duplicate;
-                }
-                found = Some(v);
-            }
-        }
-        match found {
-            Some(v) => HeaderLookupResult::Single(v),
-            None => HeaderLookupResult::Missing,
         }
     }
 }
@@ -267,19 +255,25 @@ impl<O: TestItem, E: DeserializeOwned> TestSubscription<O, E> {
 /// In-process, runtime-agnostic test caller for an rspc [`Router`] or built [`Procedures`].
 pub struct TestCaller<TCtx> {
     procedures: Procedures<TCtx>,
+    typed_context: BTreeMap<&'static str, String>,
+    raw_context: Vec<(String, String)>,
+    last_event_id: Option<String>,
 }
 
 impl<TCtx> Clone for TestCaller<TCtx> {
     fn clone(&self) -> Self {
         Self {
             procedures: self.procedures.clone(),
+            typed_context: self.typed_context.clone(),
+            raw_context: self.raw_context.clone(),
+            last_event_id: self.last_event_id.clone(),
         }
     }
 }
 
 // Keep the typed and path-based APIs identical for both unary kinds.
 macro_rules! unary_caller {
-    ($call:ident, $kind:ident, $variant:ident, $by_key:ident, $with_headers:ident) => {
+    ($call:ident, $kind:ident, $variant:ident, $by_key:ident) => {
         #[doc = concat!("Execute a registered ", stringify!($call), " through its middleware pipeline.")]
         pub async fn $call<T: ProcedureTarget<$kind, M>, M>(
             &self, ctx: TCtx, target: T, input: T::Input,
@@ -296,14 +290,7 @@ macro_rules! unary_caller {
         pub async fn $by_key<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
             &self, ctx: TCtx, key: &str, input: &I,
         ) -> Result<O, TestError<E>> {
-            self.call_unary(ctx, ProcedureKind::$variant, key, input, &[]).await
-        }
-
-        #[doc = concat!("Execute a ", stringify!($call), " with explicit HTTP headers.")]
-        pub async fn $with_headers<I: Serialize, O: DeserializeOwned, E: DeserializeOwned>(
-            &self, ctx: TCtx, key: &str, input: &I, headers: &[(&str, &str)],
-        ) -> Result<O, TestError<E>> {
-            self.call_unary(ctx, ProcedureKind::$variant, key, input, headers).await
+            self.call_unary(ctx, ProcedureKind::$variant, key, input).await
         }
     };
 }
@@ -317,12 +304,68 @@ impl<TCtx> TestCaller<TCtx> {
         TCtx: 'static,
     {
         let (procedures, _) = router.build()?;
-        Ok(Self { procedures })
+        Ok(Self::from_procedures(procedures))
     }
 
     /// Wrap already-built [`Procedures`] in a [`TestCaller`].
     pub fn from_procedures(procedures: Procedures<TCtx>) -> Self {
-        Self { procedures }
+        Self {
+            procedures,
+            typed_context: BTreeMap::new(),
+            raw_context: Vec::new(),
+            last_event_id: None,
+        }
+    }
+
+    /// Derive a caller that attaches a typed [`CallContext`] value to procedures declaring `C`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if no procedure in this router declares `C`.
+    #[must_use]
+    pub fn with_context<C: CallContext>(&self, raw: impl Into<String>) -> Self {
+        let declared = self.procedures.values().any(|proc| {
+            proc.context()
+                .iter()
+                .any(|entry| entry.spec.key == C::KEY && entry.spec.type_id == TypeId::of::<C>())
+        });
+        assert!(
+            declared,
+            "CallContext '{}' ({}) is not declared on any procedure in this router",
+            C::KEY,
+            std::any::type_name::<C>(),
+        );
+        let mut next = self.clone();
+        next.typed_context.insert(C::KEY, raw.into());
+        next
+    }
+
+    /// Derive a caller with `C` removed from its typed context bindings.
+    #[must_use]
+    pub fn without_context<C: CallContext>(&self) -> Self {
+        let mut next = self.clone();
+        next.typed_context.remove(C::KEY);
+        next
+    }
+
+    /// Derive a caller that forwards verbatim `(key, value)` context pairs to every call,
+    /// allowing tests to exercise unknown, duplicate, or oversized context rejections.
+    #[must_use]
+    pub fn with_raw_context(&self, pairs: &[(&str, &str)]) -> Self {
+        let mut next = self.clone();
+        next.raw_context = pairs
+            .iter()
+            .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+            .collect();
+        next
+    }
+
+    /// Derive a caller that attaches a `Last-Event-ID` resume position to subscription calls.
+    #[must_use]
+    pub fn with_last_event_id(&self, id: impl Into<String>) -> Self {
+        let mut next = self.clone();
+        next.last_event_id = Some(id.into());
+        next
     }
 
     /// Borrow the underlying [`Procedures`].
@@ -336,24 +379,8 @@ impl<TCtx> TestCaller<TCtx> {
         ctx: TCtx,
         call: Call<K, I, O, E>,
     ) -> Result<O, TestError<E>> {
-        self.call_with_headers(ctx, call, &[]).await
-    }
-
-    /// Like [Self::call], with explicit headers for the context pipeline.
-    pub async fn call_with_headers<
-        K: Unary,
-        I: Serialize,
-        O: DeserializeOwned,
-        E: DeserializeOwned,
-    >(
-        &self,
-        ctx: TCtx,
-        call: Call<K, I, O, E>,
-        headers: &[(&str, &str)],
-    ) -> Result<O, TestError<E>> {
         let key = self.registered_key(call.procedure)?;
-        self.call_unary(ctx, K::KIND, key, &call.input, headers)
-            .await
+        self.call_unary(ctx, K::KIND, key, &call.input).await
     }
 
     /// Execute a registered query and inspect its [`QueryFreshness`] metadata and optional ETag
@@ -372,7 +399,7 @@ impl<TCtx> TestCaller<TCtx> {
     {
         let call = target.into_ref().at(input);
         let key = self.registered_key(call.procedure)?;
-        self.query_by_key_fresh(ctx, key, &call.input, expected_etag, &[])
+        self.query_by_key_fresh(ctx, key, &call.input, expected_etag)
             .await
     }
 
@@ -383,7 +410,6 @@ impl<TCtx> TestCaller<TCtx> {
         key: &str,
         input: &I,
         expected_etag: Option<&str>,
-        headers: &[(&str, &str)],
     ) -> Result<QueryFreshResult<O>, TestError<E>> {
         let frame = self
             .start_call(
@@ -391,7 +417,7 @@ impl<TCtx> TestCaller<TCtx> {
                 ProcedureKind::Query,
                 key,
                 input,
-                headers,
+                None,
                 expected_etag.map(str::to_owned),
             )?
             .finish_frame()
@@ -423,7 +449,7 @@ impl<TCtx> TestCaller<TCtx> {
     {
         let call = target.into_ref().at(input);
         let key = self.registered_key(call.procedure)?;
-        self.mutation_by_key_fresh(ctx, key, &call.input, &[]).await
+        self.mutation_by_key_fresh(ctx, key, &call.input).await
     }
 
     /// Execute a mutation by key and inspect its committed [`ChangeEvent`].
@@ -432,10 +458,9 @@ impl<TCtx> TestCaller<TCtx> {
         ctx: TCtx,
         key: &str,
         input: &I,
-        headers: &[(&str, &str)],
     ) -> Result<MutationFreshResult<O>, TestError<E>> {
         let frame = self
-            .start_call(ctx, ProcedureKind::Mutation, key, input, headers, None)?
+            .start_call(ctx, ProcedureKind::Mutation, key, input, None, None)?
             .finish_frame()
             .await;
         let data: O = decode(&frame)?;
@@ -448,37 +473,15 @@ impl<TCtx> TestCaller<TCtx> {
     /// Verify in tests that a mutation's freshness tags or evictions cover any output change
     /// observed on a deterministic query.
     ///
-    /// Runs `query`, then `mutation`, then `query` again with `ctx.clone()`. Returns an
-    /// [`InvalidationReport`] where [`InvalidationReport::is_missed`] is `true` if the query's
-    /// serialized output ETag changed without matching any emitted tag or eviction in a
-    /// compatible freshness scope.
+    /// Runs `query`, then `mutation`, then `query` again with `ctx.clone()` and any context bound
+    /// on `self` via [`Self::with_context`]. Returns an [`InvalidationReport`] where
+    /// [`InvalidationReport::is_missed`] is `true` if the query's serialized output ETag changed
+    /// without matching any emitted tag or eviction in a compatible freshness scope.
     pub async fn verify_invalidation<QI, QO, QE, MI, MO, ME>(
         &self,
         ctx: TCtx,
         query: Call<QueryKind, QI, QO, QE>,
         mutation: Call<MutationKind, MI, MO, ME>,
-    ) -> Result<InvalidationReport, TestError<Value>>
-    where
-        TCtx: Clone,
-        QI: Serialize,
-        QO: DeserializeOwned,
-        QE: DeserializeOwned,
-        MI: Serialize,
-        MO: DeserializeOwned,
-        ME: DeserializeOwned,
-    {
-        self.verify_invalidation_with_headers(ctx, query, mutation, &[])
-            .await
-    }
-
-    /// Like [`Self::verify_invalidation`], forwarding explicit HTTP headers (for example
-    /// [`crate::ContextHeader`] credentials) to both the query and mutation calls.
-    pub async fn verify_invalidation_with_headers<QI, QO, QE, MI, MO, ME>(
-        &self,
-        ctx: TCtx,
-        query: Call<QueryKind, QI, QO, QE>,
-        mutation: Call<MutationKind, MI, MO, ME>,
-        headers: &[(&str, &str)],
     ) -> Result<InvalidationReport, TestError<Value>>
     where
         TCtx: Clone,
@@ -495,7 +498,7 @@ impl<TCtx> TestCaller<TCtx> {
             .map_err(|err| TestError::BadInput(err.to_string()))?;
         let read = async |ctx, json| {
             let frame = self
-                .start_call_json::<Value>(ctx, ProcedureKind::Query, q_key, json, headers, None)?
+                .start_call_json::<Value>(ctx, ProcedureKind::Query, q_key, json, None, None)?
                 .finish_frame()
                 .await;
             let _: Value = decode(&frame)?;
@@ -511,7 +514,7 @@ impl<TCtx> TestCaller<TCtx> {
 
         let (prev_etag, query_tags, query_scope) = read(ctx.clone(), input.clone()).await?;
         let mutation = self
-            .mutation_by_key_fresh::<_, Value, Value>(ctx.clone(), m_key, &mutation.input, headers)
+            .mutation_by_key_fresh::<_, Value, Value>(ctx.clone(), m_key, &mutation.input)
             .await?;
         let (new_etag, _, _) = read(ctx, input).await?;
         let change = mutation.change.unwrap_or_default();
@@ -541,30 +544,15 @@ impl<TCtx> TestCaller<TCtx> {
             .ok_or_else(|| TestError::NotFound(procedure.name.to_owned()))
     }
 
-    /// Check registration and headers immediately. Context middleware, typed input
-    /// decoding, and resolver setup run on the first [`TestSubscription::next`] call.
+    /// Check registration, resume position, and call context immediately. Context middleware,
+    /// typed input decoding, and resolver setup run on the first [`TestSubscription::next`] call.
     pub fn subscribe<I: Serialize, O: TestItem, E: DeserializeOwned>(
         &self,
         ctx: TCtx,
         call: Call<SubscriptionKind, I, O, E>,
     ) -> Result<TestSubscription<O, E>, TestError<E>> {
-        self.subscribe_with_headers(ctx, call, &[])
-    }
-
-    /// Like [Self::subscribe], with explicit headers for the context pipeline.
-    pub fn subscribe_with_headers<I: Serialize, O: TestItem, E: DeserializeOwned>(
-        &self,
-        ctx: TCtx,
-        call: Call<SubscriptionKind, I, O, E>,
-        headers: &[(&str, &str)],
-    ) -> Result<TestSubscription<O, E>, TestError<E>> {
         let key = self.registered_key(call.procedure)?;
-        // `.last_event_id(..)` travels as the header a reconnecting client would send.
-        let mut headers = headers.to_vec();
-        if let Some(id) = &call.last_event_id {
-            headers.push(("last-event-id", id.as_str()));
-        }
-        self.start_subscription(ctx, key, &call.input, &headers)
+        self.start_subscription(ctx, key, &call.input, call.last_event_id.as_deref())
     }
 
     /// Collect all items of a finite registered subscription.
@@ -577,14 +565,8 @@ impl<TCtx> TestCaller<TCtx> {
         self.subscribe(ctx, call)?.try_collect().await
     }
 
-    unary_caller!(query, QueryKind, Query, query_by_key, query_with_headers);
-    unary_caller!(
-        mutation,
-        MutationKind,
-        Mutation,
-        mutation_by_key,
-        mutation_with_headers
-    );
+    unary_caller!(query, QueryKind, Query, query_by_key);
+    unary_caller!(mutation, MutationKind, Mutation, mutation_by_key);
 
     /// Execute a registered subscription through its middleware pipeline.
     pub async fn subscription<T: ProcedureTarget<SubscriptionKind, M>, M>(
@@ -609,20 +591,7 @@ impl<TCtx> TestCaller<TCtx> {
         key: &str,
         input: &I,
     ) -> Result<Vec<O>, TestError<E>> {
-        self.subscription_with_headers(ctx, key, input, &[]).await
-    }
-
-    /// Execute a `subscription` procedure with explicit HTTP headers.
-    pub async fn subscription_with_headers<I: Serialize, O: TestItem, E: DeserializeOwned>(
-        &self,
-        ctx: TCtx,
-        key: &str,
-        input: &I,
-        headers: &[(&str, &str)],
-    ) -> Result<Vec<O>, TestError<E>> {
-        self.start_subscription(ctx, key, input, headers)?
-            .try_collect()
-            .await
+        self.subscribe_by_key(ctx, key, input)?.try_collect().await
     }
 
     /// Open a subscription by path key without collecting it to completion.
@@ -632,18 +601,7 @@ impl<TCtx> TestCaller<TCtx> {
         key: &str,
         input: &I,
     ) -> Result<TestSubscription<O, E>, TestError<E>> {
-        self.start_subscription(ctx, key, input, &[])
-    }
-
-    /// Open a subscription by path key with explicit headers (including `Last-Event-ID`).
-    pub fn subscribe_by_key_with_headers<I: Serialize, O: TestItem, E: DeserializeOwned>(
-        &self,
-        ctx: TCtx,
-        key: &str,
-        input: &I,
-        headers: &[(&str, &str)],
-    ) -> Result<TestSubscription<O, E>, TestError<E>> {
-        self.start_subscription(ctx, key, input, headers)
+        self.start_subscription(ctx, key, input, None)
     }
 
     fn start_subscription<I: Serialize, O: TestItem, E: DeserializeOwned>(
@@ -651,10 +609,16 @@ impl<TCtx> TestCaller<TCtx> {
         ctx: TCtx,
         key: &str,
         input: &I,
-        headers: &[(&str, &str)],
+        call_last_event_id: Option<&str>,
     ) -> Result<TestSubscription<O, E>, TestError<E>> {
-        let started =
-            self.start_call(ctx, ProcedureKind::Subscription, key, input, headers, None)?;
+        let started = self.start_call(
+            ctx,
+            ProcedureKind::Subscription,
+            key,
+            input,
+            call_last_event_id,
+            None,
+        )?;
         Ok(TestSubscription {
             started: Some(started),
             marker: PhantomData,
@@ -667,10 +631,9 @@ impl<TCtx> TestCaller<TCtx> {
         expected_kind: ProcedureKind,
         key: &str,
         input: &I,
-        headers: &[(&str, &str)],
     ) -> Result<O, TestError<E>> {
         let frame = self
-            .start_call(ctx, expected_kind, key, input, headers, None)?
+            .start_call(ctx, expected_kind, key, input, None, None)?
             .finish_frame()
             .await;
         decode(&frame)
@@ -682,13 +645,20 @@ impl<TCtx> TestCaller<TCtx> {
         expected_kind: ProcedureKind,
         key: &str,
         input: &TInput,
-        headers: &[(&str, &str)],
+        call_last_event_id: Option<&str>,
         expected_etag: Option<String>,
     ) -> Result<Started, TestError<TError>> {
         let input_json = catch_unwind(AssertUnwindSafe(|| serde_json::to_string(input)))
             .map_err(|_| TestError::BadInput("test input serializer panicked".into()))?
             .map_err(|err| TestError::BadInput(err.to_string()))?;
-        self.start_call_json(ctx, expected_kind, key, input_json, headers, expected_etag)
+        self.start_call_json(
+            ctx,
+            expected_kind,
+            key,
+            input_json,
+            call_last_event_id,
+            expected_etag,
+        )
     }
 
     fn start_call_json<TError: DeserializeOwned>(
@@ -697,7 +667,7 @@ impl<TCtx> TestCaller<TCtx> {
         expected_kind: ProcedureKind,
         key: &str,
         input_json: String,
-        headers: &[(&str, &str)],
+        call_last_event_id: Option<&str>,
         expected_etag: Option<String>,
     ) -> Result<Started, TestError<TError>> {
         let procedure = self
@@ -712,17 +682,13 @@ impl<TCtx> TestCaller<TCtx> {
             });
         }
 
-        let parsed_ctx = parse_headers(procedure, headers)?;
+        let prepared = self.prepare_call(procedure, call_last_event_id)?;
 
         let policy = procedure.policy();
         let permit = rspc_protocol::admit(expected_kind, policy, None)
             .map_err(|_| TestError::Unavailable)?;
 
-        let mut stream = procedure.exec_with_context_header(
-            ctx,
-            crate::DynInput::new_json(input_json),
-            parsed_ctx,
-        );
+        let mut stream = prepared.exec(ctx, crate::DynInput::new_json(input_json));
         let limit = policy
             .response_limit
             .unwrap_or(Some(rspc_protocol::DEFAULT_RESPONSE_LIMIT));
@@ -738,21 +704,27 @@ impl<TCtx> TestCaller<TCtx> {
             _permit: permit,
         })
     }
-}
 
-/// Validate `Last-Event-ID` (`PROTOCOL.md` RESUME-03) and the declared context headers.
-fn parse_headers<TCtx, E>(
-    procedure: &rspc_procedure::Procedure<TCtx>,
-    headers: &[(&str, &str)],
-) -> Result<rspc_procedure::ParsedContextHeaders, TestError<E>> {
-    let lookup = SliceHeaderLookup(headers);
-    let last_event_id = rspc_procedure::parse_last_event_id(&lookup, procedure.is_resumable())
-        .map_err(|msg| TestError::BadInput(msg.to_owned()))?;
-    let mut parsed = procedure
-        .parse_context_header(&lookup)
-        .map_err(map_context_header_failure)?;
-    parsed.last_event_id = last_event_id;
-    Ok(parsed)
+    fn prepare_call<E>(
+        &self,
+        procedure: &rspc_procedure::Procedure<TCtx>,
+        call_last_event_id: Option<&str>,
+    ) -> Result<PreparedCall<TCtx>, TestError<E>> {
+        let declared = procedure.context();
+        let typed = self
+            .typed_context
+            .iter()
+            .filter(|(k, _)| declared.iter().any(|entry| entry.spec.key == **k))
+            .map(|(k, v)| (*k, v.as_str()));
+        let raw = self
+            .raw_context
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()));
+        let last_event_id = call_last_event_id.or(self.last_event_id.as_deref());
+        procedure
+            .prepare(typed.chain(raw), last_event_id)
+            .map_err(map_prepare_error)
+    }
 }
 
 struct Started {
@@ -806,6 +778,20 @@ fn decode<O: DeserializeOwned, E: DeserializeOwned>(frame: &Frame) -> Result<O, 
                 .map_err(invalid)?
                 .message,
         ),
+        Outcome::BadContext(_) => {
+            #[derive(Deserialize)]
+            struct BadContextFrame {
+                key: Option<String>,
+                reason: ContextErrorReason,
+                message: String,
+            }
+            let parsed = serde_json::from_str::<BadContextFrame>(&frame.json).map_err(invalid)?;
+            TestError::BadContext {
+                key: parsed.key,
+                reason: parsed.reason,
+                message: parsed.message,
+            }
+        }
         Outcome::Timeout => TestError::Timeout,
         Outcome::Unavailable => TestError::Unavailable,
         Outcome::Internal | Outcome::Done => TestError::Internal(
@@ -817,25 +803,22 @@ fn decode<O: DeserializeOwned, E: DeserializeOwned>(frame: &Frame) -> Result<O, 
     })
 }
 
-fn map_context_header_failure<E>(failure: ContextHeaderFailure) -> TestError<E> {
-    match failure {
-        ContextHeaderFailure::Rejected(err) => {
-            if err.status() >= 500 {
-                TestError::Internal(format!(
-                    "context header parser returned {}: {}",
-                    err.status(),
-                    err.message()
-                ))
-            } else {
-                TestError::ContextHeader {
-                    status: err.status().max(400),
-                    message: err.message().to_string(),
-                }
-            }
-        }
-        ContextHeaderFailure::Panicked(payload) => TestError::Internal(format!(
-            "context header parser panicked: {}",
+fn map_prepare_error<E>(err: PrepareError) -> TestError<E> {
+    match err {
+        PrepareError::BadContext {
+            key,
+            reason,
+            message,
+        } => TestError::BadContext {
+            key: key.map(str::to_owned),
+            reason,
+            message: message.into_owned(),
+        },
+        PrepareError::BadResume(msg) => TestError::BadInput(msg.to_owned()),
+        PrepareError::ParserPanicked { key, payload } => TestError::Internal(format!(
+            "call context parser for '{key}' panicked: {}",
             format_panic(payload.as_ref())
         )),
+        PrepareError::Internal(msg) => TestError::Internal(msg.to_owned()),
     }
 }

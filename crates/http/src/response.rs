@@ -1,10 +1,9 @@
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
-use rspc_procedure::{
-    ContextHeaderFailure, DynOutput, ProcedureError, ProcedureKind, RegisteredContextHeader,
-};
+use rspc_procedure::{ContextEntry, DynOutput, ProcedureError, ProcedureKind};
 use rspc_protocol::{Encoder, Frame, Outcome};
 pub use rspc_protocol::{format_panic, format_procedure_error};
-use serde::Serialize;
+
+use crate::HttpMapping;
 
 /// `Content-Type` header for unary JSON responses (`RES-01`).
 pub const JSON_CONTENT_TYPE: &str = "application/json";
@@ -22,14 +21,8 @@ const METHOD_NOT_ALLOWED_JSON: &str =
 const UNSUPPORTED_MEDIA_TYPE_JSON: &str = r#"{"type":"failure","code":"UnsupportedMediaType","message":"content-type must be application/json"}"#;
 const PAYLOAD_TOO_LARGE_JSON: &str =
     r#"{"type":"failure","code":"PayloadTooLarge","message":"request body too large"}"#;
-
-#[derive(Serialize)]
-struct FailureEnvelope<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    code: &'static str,
-    message: &'a str,
-}
+const FORBIDDEN_JSON: &str =
+    r#"{"type":"failure","code":"Forbidden","message":"request forbidden"}"#;
 
 fn json_response(
     is_head: bool,
@@ -98,6 +91,11 @@ pub fn payload_too_large_response() -> Response<Vec<u8>> {
     )
 }
 
+/// Build a `403 Forbidden` JSON response (for example, disallowed browser Origin or missing upload header).
+pub fn forbidden_response() -> Response<Vec<u8>> {
+    json_response(false, StatusCode::FORBIDDEN, None, FORBIDDEN_JSON)
+}
+
 /// Build a `400 BadInput` JSON response (`IN-02`, `IN-06`, `IN-07`).
 pub fn bad_input_response(message: &str) -> Response<Vec<u8>> {
     frame_response(Frame::bad_input(message))
@@ -130,6 +128,7 @@ pub fn frame_response(frame: Frame) -> Response<Vec<u8>> {
             StatusCode::from_u16(s).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY)
         }
         Outcome::BadInput => StatusCode::BAD_REQUEST,
+        Outcome::BadContext(s) => StatusCode::from_u16(s).unwrap_or(StatusCode::BAD_REQUEST),
         Outcome::Timeout => StatusCode::GATEWAY_TIMEOUT,
         Outcome::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
         Outcome::Internal => StatusCode::INTERNAL_SERVER_ERROR,
@@ -147,52 +146,6 @@ pub fn frame_response(frame: Frame) -> Response<Vec<u8>> {
         resp.headers_mut().insert(header::ETAG, val);
     }
     resp
-}
-
-/// Build a `ContextHeader` failure response (`PROTOCOL.md` CTX-03, CTX-04, ENV-04, ENV-06).
-///
-/// Parser errors with status `>= 500` and caught panics become constant `500 Internal` responses
-/// with details returned in `log_error` only.
-pub fn context_header_error_response(
-    failure: ContextHeaderFailure,
-) -> (Response<Vec<u8>>, Option<String>) {
-    match failure {
-        ContextHeaderFailure::Rejected(err) => {
-            let raw_status = err.status();
-            if raw_status >= 500 {
-                return (
-                    internal_error_response(),
-                    Some(format!(
-                        "context header parser returned {raw_status}: {}",
-                        err.message()
-                    )),
-                );
-            }
-            let status = if (400..=499).contains(&raw_status) {
-                StatusCode::from_u16(raw_status).unwrap_or(StatusCode::BAD_REQUEST)
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            let bytes = serde_json::to_vec(&FailureEnvelope {
-                kind: "failure",
-                code: "ContextHeader",
-                message: err.message(),
-            })
-            .unwrap_or_else(|_| {
-                r#"{"type":"failure","code":"ContextHeader","message":"invalid context header"}"#
-                    .as_bytes()
-                    .to_vec()
-            });
-            (json_response(false, status, None, bytes), None)
-        }
-        ContextHeaderFailure::Panicked(payload) => (
-            internal_error_response(),
-            Some(format!(
-                "context header parser panicked: {}",
-                format_panic(payload.as_ref())
-            )),
-        ),
-    }
 }
 
 /// Merge `names` into `Vary`, keeping existing entries and skipping case-insensitive duplicates.
@@ -219,11 +172,12 @@ pub(crate) fn append_vary<'a>(headers: &mut HeaderMap, names: impl IntoIterator<
 }
 
 /// Apply `Cache-Control: private, no-store` (and `Vary` on `GET`) to non-SSE responses of
-/// procedures that declare context header (`PROTOCOL.md` CTX-05).
+/// procedures or routes that declare [`rspc_procedure::CallContext`] (`PROTOCOL.md` CTX-05).
 pub fn apply_context_headers(
     headers: &mut HeaderMap,
     method: &Method,
-    contexts: &[RegisteredContextHeader],
+    mapping: &HttpMapping,
+    contexts: &[ContextEntry],
 ) {
     if contexts.is_empty() {
         return;
@@ -233,7 +187,7 @@ pub fn apply_context_headers(
         HeaderValue::from_static(JSON_PRIVATE_CACHE_CONTROL),
     );
     if method == Method::GET {
-        append_vary(headers, contexts.iter().map(|ctx| ctx.spec.header));
+        append_vary(headers, mapping.header_names_for(contexts));
     }
 }
 

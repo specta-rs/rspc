@@ -1,3 +1,4 @@
+import type { ContextIds, ContextSelection } from "@rspc/client";
 import type { DataTag, InfiniteData } from "@tanstack/query-core";
 
 export type RspcPathKey = readonly unknown[];
@@ -22,26 +23,33 @@ export type TaggedInfiniteQueryKey<TOutput, TPageParam, TError> = DataTag<
 
 export type TaggedStreamedQueryKey<TData, TError> = DataTag<RspcStreamedQueryKey, TData, TError>;
 
+/**
+ * How the calling view serves the procedure, or `true` for an explicit `skipToken`. Without it a key
+ * matches every identity.
+ */
+export type RspcKeyContext = ContextSelection | true;
+
 export function buildPathKey(baseKey: readonly unknown[], path: readonly string[]): RspcPathKey {
   return [...baseKey, ...path];
 }
 
 function buildKeyMeta(
   type: "query" | "infinite" | "subscription" | "streamed",
-  input?: unknown,
-  skipped?: boolean,
-  context?: Record<string, string | null>,
+  input: unknown,
+  context?: RspcKeyContext,
 ): Record<string, unknown> {
-  if (skipped) {
-    return { type, skipped: true };
-  }
+  if (context === true) return { type, skipped: true };
   const meta: Record<string, unknown> = { type };
-  if (input !== undefined && input !== null) {
-    meta.input = input;
+  // Named in the key so a query that stays idle explains itself in devtools. The rest of the
+  // key (input and known context IDs) stays so `initialData` never leaks across inputs or tenants.
+  if (context?.idle) {
+    meta.skipped = true;
+    if (context.waitingFor.length) meta.waitingFor = context.waitingFor;
+    if (context.absent.length) meta.absent = context.absent;
   }
-  if (context !== undefined) {
-    meta.context = context;
-  }
+  if (context?.unbound.length) meta.unbound = context.unbound;
+  if (input !== undefined && input !== null) meta.input = input;
+  if (context?.ids) meta.context = context.ids;
   return meta;
 }
 
@@ -49,10 +57,9 @@ export function buildQueryKey<TOutput, TError>(
   baseKey: readonly unknown[],
   path: readonly string[],
   input?: unknown,
-  skipped?: boolean,
-  context?: Record<string, string | null>,
+  context?: RspcKeyContext,
 ): TaggedQueryKey<TOutput, TError> {
-  const meta = buildKeyMeta("query", input, skipped, context);
+  const meta = buildKeyMeta("query", input, context);
   return [...baseKey, ...path, meta] as unknown as TaggedQueryKey<TOutput, TError>;
 }
 
@@ -60,11 +67,10 @@ export function buildInfiniteQueryKey<TOutput, TPageParam, TError>(
   baseKey: readonly unknown[],
   path: readonly string[],
   input?: unknown,
-  skipped?: boolean,
-  context?: Record<string, string | null>,
+  context?: RspcKeyContext,
   page?: { initialPageParam: TPageParam; pagerKey?: string },
 ): TaggedInfiniteQueryKey<TOutput, TPageParam, TError> {
-  const meta = buildKeyMeta("infinite", input, skipped, context);
+  const meta = buildKeyMeta("infinite", input, context);
   if (page) meta.page = page;
   return [...baseKey, ...path, meta] as unknown as TaggedInfiniteQueryKey<
     TOutput,
@@ -74,44 +80,49 @@ export function buildInfiniteQueryKey<TOutput, TPageParam, TError>(
 }
 
 // Vue Query copies arrays and plain objects. A frozen instance keeps its
-// identity through that copy. Only the type and public IDs serialize.
+// identity through that copy. Only the type and projected public IDs serialize.
 class MutationMarker {
   readonly type = "mutation";
-  declare readonly context?: Record<string, string | null>;
+  declare readonly context?: ContextIds;
+  declare readonly waitingFor?: readonly string[];
+  declare readonly absent?: readonly string[];
+  declare readonly unbound?: readonly string[];
 
-  constructor(context?: Record<string, string | null>) {
-    if (context) this.context = Object.freeze({ ...context });
+  constructor({ ids, waitingFor, absent, unbound }: ContextSelection) {
+    if (ids) this.context = Object.freeze({ ...ids });
+    for (const [state, keys] of Object.entries({ waitingFor, absent, unbound })) {
+      if (keys.length) Object.assign(this, { [state]: Object.freeze([...keys]) });
+    }
+    Object.freeze(this);
   }
 }
 
 export function buildMutationKey(
   baseKey: readonly unknown[],
   path: readonly string[],
-  context?: Record<string, string | null>,
+  context: ContextSelection,
 ): RspcMutationKey {
-  return [...baseKey, ...path, Object.freeze(new MutationMarker(context))];
+  return [...baseKey, ...path, new MutationMarker(context)];
 }
 
 export function buildSubscriptionKey(
   baseKey: readonly unknown[],
   path: readonly string[],
   input?: unknown,
-  context?: Record<string, string | null>,
+  context?: RspcKeyContext,
 ): RspcSubscriptionKey {
-  const meta = buildKeyMeta("subscription", input, false, context);
-  return [...baseKey, ...path, meta];
+  return [...baseKey, ...path, buildKeyMeta("subscription", input, context)];
 }
 
 export function buildStreamedQueryKey<TData, TError>(
   baseKey: readonly unknown[],
   path: readonly string[],
   input?: unknown,
-  skipped?: boolean,
-  context?: Record<string, string | null>,
+  context?: RspcKeyContext,
   reducerKey?: string,
 ): TaggedStreamedQueryKey<TData, TError> {
-  const meta = buildKeyMeta("streamed", input, skipped, context);
+  const meta = buildKeyMeta("streamed", input, context);
   // Even default history must miss legacy entries that could hold any accumulator.
-  if (!skipped) meta.reducerKey = reducerKey ?? null;
+  if (context !== true) meta.reducerKey = reducerKey ?? null;
   return [...baseKey, ...path, meta] as unknown as TaggedStreamedQueryKey<TData, TError>;
 }

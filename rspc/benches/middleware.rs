@@ -13,8 +13,7 @@ use std::{
 use futures_executor::block_on;
 use futures_util::{FutureExt, StreamExt, stream};
 use rspc::{
-    CallOutcome, ContextHeader, ContextHeaderError, Procedure, ProcedureBuilder, Procedures,
-    ResolverOutput, Router,
+    CallContext, CallOutcome, Procedure, ProcedureBuilder, Procedures, ResolverOutput, Router,
     middleware::{Layer, StreamObserver},
 };
 use rspc_protocol::{Call, Outcome};
@@ -125,10 +124,10 @@ fn mixed(depth: usize) -> Procedures<u32> {
 }
 
 struct Required;
-impl ContextHeader for Required {
+impl CallContext for Required {
     const KEY: &'static str = "tenant";
-    const HEADER: &'static str = "x-tenant";
-    fn parse(_: &str) -> Result<Self, ContextHeaderError> {
+    const SENSITIVE: bool = false;
+    fn parse(_: &str) -> Result<Self, &'static str> {
         Ok(Self)
     }
 }

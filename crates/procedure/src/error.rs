@@ -5,6 +5,8 @@ use serde::{
     ser::{Error, SerializeStruct},
 };
 
+use crate::PrepareError;
+
 // TODO: Discuss the stability guanrantees of the error handling system. Variant is fixed, message is not.
 
 /// TODO
@@ -15,6 +17,8 @@ pub enum ProcedureError {
     Deserialize(DeserializeError),
     /// Attempting to downcast a value failed.
     Downcast(DowncastError),
+    /// Call context or resume position preparation failed before execution.
+    Preparation(PrepareError),
     /// An error occurred while running the procedure.
     Resolver(ResolverError),
     /// A typed error returned by a procedure middleware (`PROTOCOL.md` `middleware_error`).
@@ -33,6 +37,7 @@ impl ProcedureError {
             ProcedureError::NotFound => "NotFound",
             ProcedureError::Deserialize(_) => "Deserialize",
             ProcedureError::Downcast(_) => "Downcast",
+            ProcedureError::Preparation(_) => "Preparation",
             ProcedureError::Resolver(_) => "Resolver",
             ProcedureError::Middleware(_) => "Middleware",
             ProcedureError::Unwind(_) => "ResolverPanic",
@@ -46,6 +51,11 @@ impl ProcedureError {
             ProcedureError::NotFound => "procedure not found".into(),
             ProcedureError::Deserialize(err) => err.0.to_string().into(),
             ProcedureError::Downcast(err) => err.to_string().into(),
+            ProcedureError::Preparation(PrepareError::BadContext { message, .. }) => {
+                message.clone()
+            }
+            ProcedureError::Preparation(PrepareError::BadResume(msg)) => (*msg).into(),
+            ProcedureError::Preparation(_) => "internal error".into(),
             ProcedureError::Resolver(err) | ProcedureError::Middleware(err)
                 if err.status() >= 500 =>
             {
@@ -65,6 +75,12 @@ impl ProcedureError {
             //     .map(Into::into)
             //     .unwrap_or("serializer error".into()),
         }
+    }
+}
+
+impl From<PrepareError> for ProcedureError {
+    fn from(err: PrepareError) -> Self {
+        ProcedureError::Preparation(err)
     }
 }
 
@@ -93,6 +109,7 @@ impl fmt::Debug for ProcedureError {
             Self::NotFound => write!(f, "NotFound"),
             Self::Deserialize(err) => write!(f, "Deserialize({err:?})"),
             Self::Downcast(err) => write!(f, "Downcast({err:?})"),
+            Self::Preparation(err) => write!(f, "Preparation({err:?})"),
             Self::Resolver(err) => write!(f, "Resolver({err:?})"),
             Self::Middleware(err) => write!(f, "Middleware({err:?})"),
             Self::Unwind(err) => write!(f, "ResolverPanic({err:?})"),

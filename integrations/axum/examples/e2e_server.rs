@@ -14,44 +14,35 @@ use axum::http::request::Parts;
 use futures_core::Stream;
 use futures_util::stream;
 use rspc::{
-    ContextHeader, ContextHeaderError, Error, LastEventId, Procedure, ProcedureError,
-    ResolverError, Router, Tag, Tracked, middleware::Layer,
+    CallContext, Error, LastEventId, Procedure, ProcedureError, ResolverError, Router, Tag,
+    Tracked, middleware::Layer,
 };
-use rspc_axum::Endpoint;
+use rspc_axum::{Endpoint, HttpContext};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tokio::net::TcpListener;
 
 struct AuthContext(String);
 
-impl ContextHeader for AuthContext {
+impl CallContext for AuthContext {
     const KEY: &'static str = "auth";
-    const HEADER: &'static str = "authorization";
 
-    fn parse(raw: &str) -> Result<Self, ContextHeaderError> {
-        let Some(token) = raw.strip_prefix("Bearer ") else {
-            return Err(ContextHeaderError::unauthorized("expected Bearer token"));
-        };
-        if token.is_empty() {
-            return Err(ContextHeaderError::unauthorized("empty Bearer token"));
-        }
-        Ok(Self(token.to_string()))
+    fn parse(raw: &str) -> Result<Self, &'static str> {
+        Ok(Self(raw.to_string()))
     }
 }
 
 struct TenantContext(String);
 
-impl ContextHeader for TenantContext {
+impl CallContext for TenantContext {
     const KEY: &'static str = "tenant";
-    const HEADER: &'static str = "x-tenant-id";
+    const SENSITIVE: bool = false;
 
-    fn parse(raw: &str) -> Result<Self, ContextHeaderError> {
+    fn parse(raw: &str) -> Result<Self, &'static str> {
         if raw.starts_with("org_") {
             Ok(Self(raw.to_string()))
         } else {
-            Err(ContextHeaderError::bad_request(
-                "tenant id must start with org_",
-            ))
+            Err("tenant id must start with org_")
         }
     }
 }
@@ -354,7 +345,12 @@ async fn main() {
         .nest("ctx", ctx_routes);
 
     let (procedures, _) = router.build().unwrap();
-    let app = Endpoint::new(procedures, |parts: Parts| Ctx {
+    let routes = HttpContext::new()
+        .bearer::<AuthContext>()
+        .header::<TenantContext>("x-tenant-id")
+        .bind(procedures)
+        .unwrap();
+    let app = Endpoint::new(routes, |parts: Parts| Ctx {
         auth: parts
             .headers
             .get("authorization")

@@ -662,65 +662,36 @@ async fn sse_overflow_resync_and_faulty_changelog_handling() {
 async fn rfc9110_and_protocol_conformance_matrix() {
     // Traceability: [HTTP-01] [CTX-01] [FRESH-01] [FRESH-02] [FRESH-03] [FRESH-04] [FRESH-05]
     // [FRESH-06] [FRESH-07] [FRESH-08] [FRESH-09] [FRESH-10]
-    struct BadEtagHeader;
-    impl rspc::ContextHeader for BadEtagHeader {
-        const KEY: &'static str = "bad_etag";
-        const HEADER: &'static str = "x-rspc-etag";
-        fn parse(_: &str) -> Result<Self, rspc::ContextHeaderError> {
+    struct ReservedHeaderCtx;
+    impl rspc::CallContext for ReservedHeaderCtx {
+        const KEY: &'static str = "reserved";
+        const SENSITIVE: bool = false;
+        fn parse(_: &str) -> Result<Self, &'static str> {
             Ok(Self)
         }
     }
-    struct BadLastEventIdHeader;
-    impl rspc::ContextHeader for BadLastEventIdHeader {
-        const KEY: &'static str = "bad_last_id";
-        const HEADER: &'static str = "last-event-id";
-        fn parse(_: &str) -> Result<Self, rspc::ContextHeaderError> {
-            Ok(Self)
-        }
-    }
-    struct BadTraceIdHeader;
-    impl rspc::ContextHeader for BadTraceIdHeader {
-        const KEY: &'static str = "bad_trace_id";
-        const HEADER: &'static str = "x-rspc-trace-id";
-        fn parse(_: &str) -> Result<Self, rspc::ContextHeaderError> {
-            Ok(Self)
-        }
-    }
-    async fn ok_mw(_: (), _: BadEtagHeader) -> Result<(), String> {
-        Ok(())
-    }
-    async fn ok_mw2(_: (), _: BadLastEventIdHeader) -> Result<(), String> {
-        Ok(())
-    }
-    async fn ok_mw3(_: (), _: BadTraceIdHeader) -> Result<(), String> {
+    async fn ok_mw(_: (), _: ReservedHeaderCtx) -> Result<(), String> {
         Ok(())
     }
     async fn noop(_: ()) -> Result<(), String> {
         Ok(())
     }
 
-    // 1. [CTX-01] Protocol-owned headers x-rspc-etag, last-event-id, x-rspc-trace-id are reserved.
-    assert!(
-        Router::<()>::new()
-            .then(ok_mw)
-            .query("a", noop)
-            .build()
-            .is_err()
-    );
-    assert!(
-        Router::<()>::new()
-            .then(ok_mw2)
-            .query("b", noop)
-            .build()
-            .is_err()
-    );
-    assert!(
-        Router::<()>::new()
-            .then(ok_mw3)
-            .query("c", noop)
-            .build()
-            .is_err()
-    );
+    // 1. [CTX-01] Protocol-owned headers x-rspc-etag, last-event-id, x-rspc-trace-id are reserved on HttpContext.
+    let (reserved_procs, _) = Router::<()>::new()
+        .then(ok_mw)
+        .query("a", noop)
+        .build()
+        .unwrap();
+    for reserved in ["x-rspc-etag", "last-event-id", "x-rspc-trace-id"] {
+        assert!(
+            rspc_axum::HttpContext::new()
+                .header::<ReservedHeaderCtx>(reserved)
+                .bind(reserved_procs.clone())
+                .is_err(),
+            "expected {reserved} to be rejected"
+        );
+    }
 
     // 2. Scoped freshness query + RFC 9110 header checks + change_feed private headers + Last-Event-ID replay.
     let todos = sample_todos(2);

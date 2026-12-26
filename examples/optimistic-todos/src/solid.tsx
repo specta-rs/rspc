@@ -46,7 +46,7 @@ export function TodoApp(props: { api: Api }) {
     event.preventDefault();
     const field = event.currentTarget.elements.namedItem("title") as HTMLInputElement;
     if (!field.value) return;
-    void create.mutate({ input: { title: field.value } });
+    void create.mutate({ title: field.value });
     field.value = "";
   }
 
@@ -69,15 +69,13 @@ export function TodoApp(props: { api: Api }) {
                   type="checkbox"
                   checked={todo().done}
                   disabled={todo().id < 0}
-                  onChange={() =>
-                    void toggle.mutate({ input: { id: todo().id, done: !todo().done } })
-                  }
+                  onChange={() => void toggle.mutate({ id: todo().id, done: !todo().done })}
                 />
                 <span>{todo().title}</span>
                 <button
                   type="button"
                   disabled={todo().id < 0}
-                  onClick={() => void remove.mutate({ input: { id: todo().id } })}
+                  onClick={() => void remove.mutate({ id: todo().id })}
                 >
                   Delete
                 </button>

@@ -10,6 +10,7 @@ axum = "0.8"
 futures-core.workspace = true
 rspc = { path = "../../rspc", features = ["typescript"] }
 rspc-axum = { path = "../../integrations/axum" }
+rspc-http = { path = "../../crates/http", features = ["typescript"] }
 serde = { workspace = true, features = ["derive"] }
 specta = { workspace = true, features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync"] }

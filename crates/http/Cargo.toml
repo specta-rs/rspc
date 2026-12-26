@@ -14,16 +14,24 @@ categories = ["web-programming", "network-programming"]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
+[features]
+default = []
+router = ["dep:rspc"]
+typescript = ["router", "rspc/typescript", "dep:specta-typescript"]
+
 [dependencies]
 http = "1"
+rspc = { version = "0.5.0-alpha.0", path = "../../rspc", optional = true }
 rspc-procedure = { version = "0.5.0-alpha.0", path = "../procedure" }
 rspc-protocol = { version = "0.5.0-alpha.0", path = "../protocol" }
+specta-typescript = { workspace = true, optional = true }
 percent-encoding = "2"
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std", "raw_value"] }
 
 [dev-dependencies]
 serde = { workspace = true, features = ["derive", "std"] }
+specta = { workspace = true, features = ["derive"] }
 
 [lints]
 workspace = true

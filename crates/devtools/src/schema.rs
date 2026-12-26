@@ -6,8 +6,7 @@ use rspc_procedure::{ConcurrencyLimit, ProcedurePolicy, Procedures};
 use serde_json::{Value, json};
 
 use crate::types::{
-    ContextHeaderMetadata, DevtoolsSchema, PolicyMetadata, ProcedureSchema, SourceLocation,
-    kind_str,
+    CallContextMetadata, DevtoolsSchema, PolicyMetadata, ProcedureSchema, SourceLocation, kind_str,
 };
 
 /// Build a machine-readable Draft 2020-12 JSON Schema catalog for every procedure in `types`.
@@ -94,13 +93,13 @@ fn convert_procedure(
 ) -> ProcedureSchema {
     let middleware_error_schema = converter.alternatives(&info.middleware_errors);
 
-    let context_header = info
-        .context_headers
+    let context = info
+        .context
         .iter()
-        .map(|spec| ContextHeaderMetadata {
+        .map(|spec| CallContextMetadata {
             key: spec.key.to_string(),
-            header: spec.header.to_string(),
             required: spec.required,
+            sensitive: spec.sensitive,
         })
         .collect();
 
@@ -116,7 +115,7 @@ fn convert_procedure(
         input_schema: converter.schema(&info.input),
         output_schema: converter.schema(&info.output),
         error_schema: converter.schema(&info.error),
-        context_header,
+        context,
         middleware_error_schema,
     }
 }

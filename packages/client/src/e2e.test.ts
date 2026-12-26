@@ -5,12 +5,11 @@ import {
   type AuthError,
   type ContextE2eProcedures,
   type E2eProcedures,
-  e2eContextHeaders,
+  e2eContext,
   setupE2eServer,
 } from "../test/e2e-server";
 import {
   type Client,
-  contextHeader,
   createClient,
   httpTransport,
   isRspcError,
@@ -18,6 +17,7 @@ import {
   RspcFrameworkError,
   RspcMiddlewareError,
   u64,
+  withContext,
 } from "./index";
 import { subscriptions } from "./sse";
 
@@ -77,27 +77,40 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
 
   it("distinguishes HTTP admission from middleware with the same status", async () => {
     const client = createClient<ContextE2eProcedures>({
-      contextHeaders: e2eContextHeaders,
+      context: e2eContext,
       transport: httpTransport({ url: server.url, subscriptions: subscriptions() }),
     });
-    const update = (value: string) =>
-      client.ctx.update.outcome(
-        { name: "Ada" },
-        {
-          context: {
-            auth: contextHeader("auth", { id: "alice", value: () => value }),
-          },
-        },
-      );
-    await expect(update("invalid")).resolves.toMatchObject({
+    // Raw bearer framing rejected on server when non-Bearer Authorization arrives:
+    const badTransport = httpTransport({ url: server.url, headers: { authorization: "invalid" } });
+    await expect(
+      createClient<{
+        ctx: {
+          update: {
+            kind: "mutation";
+            input: { name: string };
+            output: string;
+            error: AppError;
+            middlewareError: AuthError;
+          };
+        };
+      }>({
+        transport: badTransport,
+      }).ctx.update.outcome({ name: "Ada" }),
+    ).resolves.toMatchObject({
       write: "rejected",
-      failure: { kind: "framework", code: "ContextHeader", status: 401 },
+      failure: { kind: "framework", code: "BadContext", status: 401, reason: "invalid" },
     });
-    await expect(update("Bearer expired")).resolves.toMatchObject({
+
+    const update = (token: string) =>
+      withContext(client, {
+        auth: { id: "alice", value: () => token },
+      }).ctx.update.outcome({ name: "Ada" });
+
+    await expect(update("expired")).resolves.toMatchObject({
       write: "unknown",
       failure: { kind: "middleware", error: { code: "Expired" }, status: 401 },
     });
-    await expect(update("Bearer alice")).resolves.toMatchObject({
+    await expect(update("alice")).resolves.toMatchObject({
       write: "acknowledged",
       result: { data: "alice:Ada" },
     });
@@ -296,67 +309,47 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
     await expectStreamDropped(client, beforeDrops);
   });
 
-  it("executes ContextHeader queries, mutations, SSE subscriptions, ContextHeader failures, and RspcMiddlewareError against real Rust server", async () => {
-    const client = createClient<ContextE2eProcedures>({
-      contextHeaders: e2eContextHeaders,
+  it("executes CallContext queries, mutations, SSE subscriptions, BadContext failures, and RspcMiddlewareError against real Rust server", async () => {
+    const root = createClient<ContextE2eProcedures>({
+      context: e2eContext,
       transport: httpTransport({
         url: server.url,
-        // Verify static headers matching contextHeaders are stripped before sending!
-        headers: { Authorization: "Bearer SMUGGLED_SHOULD_BE_STRIPPED" },
         subscriptions: subscriptions(),
       }),
     });
 
-    const alice = contextHeader("auth", {
+    const alice = {
       id: "user_alice",
-      value: async () => "Bearer alice",
-    });
-    const acme = contextHeader("tenant", "org_acme");
+      value: async () => "alice",
+    };
 
-    expect(
-      await client.ctx.profile.query(null, {
-        context: { auth: alice, tenant: acme },
-      }),
-    ).toBe("alice@org_acme");
+    const aliceAcme = withContext(root, { auth: alice, tenant: "org_acme" });
+    const aliceAnonTenant = withContext(root, { auth: alice, tenant: null });
 
-    expect(
-      await client.ctx.profile.query(null, {
-        context: { auth: alice, tenant: null },
-      }),
-    ).toBe("alice@default");
+    expect(await aliceAcme.ctx.profile.query()).toBe("alice@org_acme");
+    expect(await aliceAnonTenant.ctx.profile.query()).toBe("alice@default");
+    expect(await aliceAnonTenant.ctx.update.mutate({ name: "hello" })).toBe("alice:hello");
 
-    expect(await client.ctx.update.mutate({ name: "hello" }, { context: { auth: alice } })).toBe(
-      "alice:hello",
-    );
-
-    // Invalid optional tenant header -> server 400 ContextHeader failure
+    // Invalid optional tenant header -> server 400 BadContext failure
     try {
-      await client.ctx.profile.query(null, {
-        context: {
-          auth: alice,
-          tenant: contextHeader("tenant", "bad_prefix"),
-        },
-      });
-      expect.unreachable("bad tenant should fail with ContextHeader");
+      await withContext(root, { auth: alice, tenant: "bad_prefix" }).ctx.profile.query();
+      expect.unreachable("bad tenant should fail with BadContext");
     } catch (err) {
       expect(err).toBeInstanceOf(RspcFrameworkError);
       if (err instanceof RspcFrameworkError) {
-        expect(err.code).toBe("ContextHeader");
+        expect(err.code).toBe("BadContext");
         expect(err.status).toBe(400);
+        expect(err.reason).toBe("invalid");
+        expect(err.key).toBe("tenant");
       }
     }
 
     // Middleware error with 403 status -> RspcMiddlewareError
     try {
-      await client.ctx.profile.query(null, {
-        context: {
-          auth: contextHeader("auth", {
-            id: "u_forbid",
-            value: async () => "Bearer forbidden",
-          }),
-          tenant: null,
-        },
-      });
+      await withContext(root, {
+        auth: { id: "u_forbid", value: async () => "forbidden" },
+        tenant: null,
+      }).ctx.profile.query();
       expect.unreachable("forbidden token should fail with middleware error");
     } catch (err) {
       expect(err).toBeInstanceOf(RspcMiddlewareError);
@@ -371,26 +364,19 @@ describe("E2E: @rspc/client against real rspc-axum server", () => {
     // Only accepted subscriptions report that streaming started.
     const items: string[] = [];
     await new Promise<void>((resolve, reject) => {
-      client.ctx.stream.subscribe(2, {
-        context: { auth: alice },
+      aliceAnonTenant.ctx.stream.subscribe(2, {
         onData: (v) => items.push(v),
         onComplete: () => resolve(),
         onError: (e) => reject(e),
       });
     });
     expect(items).toEqual(["alice-0", "alice-1"]);
-    expect(
-      await Array.fromAsync(client.ctx.stream.iterate(2, { context: { auth: alice } })),
-    ).toEqual(items);
+    expect(await Array.fromAsync(aliceAnonTenant.ctx.stream.iterate(2))).toEqual(items);
 
     const sseMwErr = await new Promise<unknown>((resolve, reject) => {
-      client.ctx.stream.subscribe(2, {
-        context: {
-          auth: contextHeader("auth", {
-            id: "u_exp",
-            value: async () => "Bearer expired",
-          }),
-        },
+      withContext(root, {
+        auth: { id: "u_exp", value: async () => "expired" },
+      }).ctx.stream.subscribe(2, {
         onStarted: () => reject(new Error("expired token opened SSE")),
         onError: resolve,
       });

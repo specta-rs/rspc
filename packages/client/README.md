@@ -28,10 +28,10 @@ The [HTTP protocol](../../PROTOCOL.md#7-order-of-checks) determines what the
 client can prove about execution.
 
 - **Rejected** means the handler never ran. Examples include local input
-  preparation, a failed header provider, cancellation before dispatch and an
+  preparation, missing call context, a failed provider, cancellation before dispatch and an
   HTTP admission failure with its matching code and status. This covers
   `NotFound`, `MethodNotAllowed`, `UnsupportedMediaType`, `PayloadTooLarge`,
-  `BadInput`, `ContextHeader` and `Unavailable`.
+  `BadInput`, `BadContext` and `Unavailable`.
 - **Acknowledged** means the procedure reported success. The application owns
   database commit semantics. Optional reads may fail independently. Protocol
   v3 buffers the reply, so the client needs the complete primary envelope.
@@ -39,7 +39,8 @@ client can prove about execution.
   timeout, internal failure, and domain or middleware errors. Application
   errors carry no rollback guarantee. Custom transports, including wrappers
   around HTTP and Tauri IPC, can confirm success by resolving. Once invoked,
-  their failures leave the write unknown even if they throw a familiar code.
+  their failures leave the write unknown even if they throw a familiar code. A
+  call context provider that fails still rejects the write on every transport.
 
 `WriteOutcome` and `WriteFailure` are exported types. Narrow `failure.kind`
 separately from `write`. The usual `domain`, `middleware`, `framework` and
@@ -50,6 +51,40 @@ abort value, which may be a primitive. Keep these diagnostics private.
 
 The client never replays a mutation. Retrying safely requires an independent
 application guarantee such as an idempotency key.
+
+## Call context
+
+Procedures can take typed values besides their input, such as a session or the
+active workspace. Bind them once with `withContext`:
+
+```ts
+import { createClient, httpTransport, withContext } from "@rspc/client";
+
+import { rpc, type Procedures } from "./bindings";
+
+const root = createClient<Procedures>({ ...rpc, transport: httpTransport({ url: "/rspc" }) });
+const session = withContext(root, {
+  session: { id: user.id, value: ({ signal }) => getToken({ signal }) },
+});
+const workspace = withContext(session, { organization: "org_1" });
+await workspace.projects.list.query();
+```
+
+Providers return the raw value. The transport decides how it travels: HTTP uses
+the header the server's `HttpPlan` maps the key to and adds `Bearer` where
+configured, Tauri sends a field of its request. Passing such a header through
+`headers` fails with a hint to use `withContext`. Failures have the code
+`BadContext`, a `reason`, and the `key` they are about. A custom transport calls
+`opts.context?.resolve(signal)` to get the values by key.
+
+`null` means known to be absent: optional keys are called anonymously. A
+provider that returns no value rejects the call and never does that.
+
+Mutations take exactly their input. A unit input takes no argument, and
+`Option<T>` needs an explicit `null`: `rename.mutate(null)`.
+
+The [TanStack Query adapter](../tanstack-query/README.md#bind-context-once-per-identity)
+explains loading and signed-out states.
 
 ## Converting wire values
 

@@ -9,13 +9,12 @@ use std::{
 
 use futures_util::future::BoxFuture;
 use rspc_procedure::{
-    DynInput, ParsedContextHeaders, ProcedureError, ProcedureKind, ResolverError, State,
+    DynInput, ParsedContext, PrepareError, ProcedureError, ProcedureKind, ResolverError, State,
 };
 use specta::{Type, Types as SpectaTypes, datatype::DataType};
 
 use crate::{
-    ContextHeaderError, Error, Failure, Fault, FreshnessScope, FromContextHeader, Internal,
-    ProcedureMeta, ResolverInput,
+    ContextArg, Error, Failure, Fault, FreshnessScope, Internal, ProcedureMeta, ResolverInput,
 };
 
 type CallFuture<T = Opaque> = BoxFuture<'static, Result<LayerOutput<T>, DownstreamError>>;
@@ -81,8 +80,6 @@ pub enum DownstreamErrorKind {
     Domain,
     /// Produced by an inner middleware [`Layer`] (`middleware_error` envelope).
     Middleware,
-    /// Produced by missing/invalid context header extraction.
-    ContextHeader,
 }
 
 /// Opaque error returned by [`LayerNext::exec`] inside [`Layer::around`].
@@ -122,11 +119,11 @@ impl DownstreamError {
             inner,
         }
     }
-    fn header(err: ContextHeaderError) -> Self {
-        let error = ResolverError::from_value(err.message().to_string()).with_status(err.status());
+    fn internal(msg: &'static str) -> Self {
         Self {
-            kind: DownstreamErrorKind::ContextHeader,
-            ..Self::middleware(error)
+            kind: DownstreamErrorKind::Internal,
+            status: 500,
+            inner: ProcedureError::Preparation(PrepareError::Internal(msg)),
         }
     }
     fn own<E: Failure>(err: E) -> Self {
@@ -193,7 +190,7 @@ impl<E: Failure> From<DownstreamError> for LayerError<E> {
 /// Continuation passed to [`Layer::around`].
 pub struct LayerNext<TNextCtx> {
     next: Continuation<TNextCtx>,
-    parsed: ParsedContextHeaders,
+    parsed: ParsedContext,
 }
 
 impl<TNextCtx> fmt::Debug for LayerNext<TNextCtx> {
@@ -254,11 +251,11 @@ impl<C, N, H, E> LayerExec<C, N, H, E> {
 
 type Signature<C, N, H, E> = fn(C, H) -> Result<N, E>;
 
-/// Typed, procedure-error-independent middleware layer with optional [`crate::ContextHeader`]
+/// Typed, procedure-error-independent middleware layer with optional [`crate::CallContext`]
 /// extraction and its own typed middleware error `TErr`.
 ///
 /// A [`Layer`] has a concrete return type independent
-/// of procedure input, output, or domain error types — write `pub fn authed() -> Layer<Ctx,
+/// of procedure input, output, or domain error types: write `pub fn authed() -> Layer<Ctx,
 /// AuthedCtx, AuthToken, AuthError>` once and attach it to any query, mutation, or subscription
 /// via [`crate::ProcedureBuilder::with`].
 pub struct Layer<C, N = C, H = (), E = Infallible, F = LayerExec<C, N, H, E>> {
@@ -282,11 +279,11 @@ impl<C, N, H, E, F> Layer<C, N, H, E, F> {
     }
 }
 
-impl<TCtx, TNextCtx, THeader, TErr> Layer<TCtx, TNextCtx, THeader, TErr>
+impl<TCtx, TNextCtx, TContext, TErr> Layer<TCtx, TNextCtx, TContext, TErr>
 where
     TCtx: Send + 'static,
     TNextCtx: Send + 'static,
-    THeader: FromContextHeader,
+    TContext: ContextArg,
     TErr: Failure + Send + 'static,
 {
     fn context(run: LayerRun<TCtx, TNextCtx>) -> Self {
@@ -300,17 +297,17 @@ where
         }
     }
 
-    /// Common form: transform `(ctx, context_header)` into `Result<TNextCtx, TErr>`.
+    /// Common form: transform `(ctx, call_context)` into `Result<TNextCtx, TErr>`.
     ///
     /// Public errors short-circuit with a typed `middleware_error` envelope.
     /// A private [`Fault`] produces a fixed `Internal` failure.
     pub fn map<F, Fut>(func: F) -> Self
     where
-        F: Fn(TCtx, THeader) -> Fut + Send + Sync + 'static,
+        F: Fn(TCtx, TContext) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<TNextCtx, TErr>> + Send + 'static,
     {
-        Self::around(move |ctx, header, _, next| {
-            let mapped = func(ctx, header);
+        Self::around(move |ctx, call_ctx, _, next| {
+            let mapped = func(ctx, call_ctx);
             async move {
                 let ctx = mapped.await?;
                 Ok(next.exec(ctx).await?)
@@ -322,7 +319,7 @@ where
     /// through downstream errors via `?` or return `TErr`.
     pub fn around<F, Fut>(func: F) -> Self
     where
-        F: Fn(TCtx, THeader, ProcedureMeta, LayerNext<TNextCtx>) -> Fut + Send + Sync + 'static,
+        F: Fn(TCtx, TContext, ProcedureMeta, LayerNext<TNextCtx>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<LayerOutput, LayerError<TErr>>> + Send + 'static,
     {
         let func = Arc::new(func);
@@ -330,8 +327,9 @@ where
             move |ctx, meta, mut parsed, next| {
                 let func = func.clone();
                 Box::pin(async move {
-                    let header = THeader::extract(&mut parsed).map_err(DownstreamError::header)?;
-                    func(ctx, header, meta, LayerNext { next, parsed })
+                    let call_ctx =
+                        TContext::extract(&mut parsed).map_err(DownstreamError::internal)?;
+                    func(ctx, call_ctx, meta, LayerNext { next, parsed })
                         .await
                         .map_err(LayerError::erase)
                 })
@@ -353,13 +351,12 @@ pub(crate) fn error_type<E: Failure>(types: &mut SpectaTypes) -> Option<DataType
     (TypeId::of::<E::Public>() != TypeId::of::<Infallible>()).then(|| E::Public::definition(types))
 }
 
-type Continuation<C> = Box<dyn FnOnce(C, ParsedContextHeaders) -> CallFuture + Send>;
-pub(crate) type ContextLayer<C, N> = Arc<
-    dyn Fn(C, ProcedureMeta, ParsedContextHeaders, Continuation<N>) -> CallFuture + Send + Sync,
->;
+type Continuation<C> = Box<dyn FnOnce(C, ParsedContext) -> CallFuture + Send>;
+pub(crate) type ContextLayer<C, N> =
+    Arc<dyn Fn(C, ProcedureMeta, ParsedContext, Continuation<N>) -> CallFuture + Send + Sync>;
 
 type Deferred<C> =
-    Box<dyn FnOnce(ProcedureMeta, ParsedContextHeaders, Continuation<C>) -> CallFuture + Send>;
+    Box<dyn FnOnce(ProcedureMeta, ParsedContext, Continuation<C>) -> CallFuture + Send>;
 
 /// Router and procedure context layers share a single continuation. Only the
 /// innermost continuation receives the input and starts the typed chain.
@@ -402,12 +399,7 @@ pub enum Chain<C, I, R> {
     InvalidOrder,
 }
 
-type ContextHandler<C, R> = dyn Fn(
-        Root<C>,
-        DynInput,
-        ProcedureMeta,
-        ParsedContextHeaders,
-    ) -> Result<CallFuture<R>, ProcedureError>
+type ContextHandler<C, R> = dyn Fn(Root<C>, DynInput, ProcedureMeta, ParsedContext) -> Result<CallFuture<R>, ProcedureError>
     + Send
     + Sync;
 
@@ -417,7 +409,7 @@ impl<C: Send + 'static, I: ResolverInput, R: Send + 'static> Chain<C, I, R> {
         root: Root<C>,
         input: DynInput,
         meta: ProcedureMeta,
-        parsed: ParsedContextHeaders,
+        parsed: ParsedContext,
     ) -> Result<CallFuture<R>, ProcedureError> {
         let handler = match self {
             Self::Typed(handler) => handler,
@@ -474,6 +466,13 @@ impl<C: Send + 'static, I: ResolverInput, R: Send + 'static> Chain<C, I, R> {
             })
         }))
     }
+}
+
+/// Convert a typed middleware or route-authenticator error into the wire [`ProcedureError`]
+/// produced by [`Layer::map`] (`middleware_error` for public errors, `Internal` for private faults).
+#[doc(hidden)]
+pub fn rejection<E: Failure>(err: E) -> ProcedureError {
+    ProcedureError::Middleware(into_middleware_resolver_error(err))
 }
 
 fn into_middleware_resolver_error<E: Failure>(err: E) -> ResolverError {

@@ -1,9 +1,4 @@
-import {
-  type ChangeFeedEvent,
-  extractContextIds,
-  type Procedure,
-  type RspcError,
-} from "@rspc/client";
+import { type ChangeFeedEvent, type Procedure, type RspcError } from "@rspc/client";
 import { hashKey, type Mutation, type QueryClient, replaceEqualDeep } from "@tanstack/query-core";
 import {
   createEffect,
@@ -45,7 +40,7 @@ import {
   type TaggedSubscriptionState,
   UTILS_CLIENT,
 } from "./subscription";
-import type { ProcedureTypes, SubscribeArgs, SubscriptionProcedureUtils } from "./types";
+import type { ProcedureTypes, SubscribeArgs, SubscriptionCalls } from "./types";
 
 export type {
   ChangeFeedProcedureUtils,
@@ -91,13 +86,10 @@ export function createChangeFeed(
   const resolvedRoot = createMemo(() => resolved().root);
   const resolvedKey = createMemo(() => {
     const { runtime, baseKey, path } = resolved();
-    return resolvedOpts().enabled === false
+    const sel = runtime.context.select(path);
+    return resolvedOpts().enabled === false || sel.idle
       ? null
-      : hashKey([
-          baseKey,
-          path,
-          extractContextIds(runtime.resolveContext(path, undefined, true)) ?? null,
-        ]);
+      : hashKey([baseKey, path, sel.ids ?? null]);
   });
 
   // Validate synchronously at setup time so missing freshness engines fail immediately.
@@ -174,9 +166,9 @@ export function createChangeFeed(
  * `reconnect: false`. Normal completion and other failures are terminal by default.
  * The result's fields are reactive getters, so don't destructure them.
  */
-export function createSubscription<P extends Procedure, B = unknown>(
-  procedure: SubscriptionProcedureUtils<P, B> | (() => SubscriptionProcedureUtils<P, B>),
-  options: () => SubscribeArgs<P, B>[0],
+export function createSubscription<P extends Procedure>(
+  procedure: SubscriptionCalls<P> | (() => SubscriptionCalls<P>),
+  options: () => SubscribeArgs<P>[0],
 ): SubscriptionState<ProcedureTypes<P>["output"], ProcedureTypes<P>["error"]> {
   // Utils are callable proxies too. Only an accessor lacks the client symbol.
   const proc = createMemo(
@@ -267,8 +259,8 @@ export interface CreatePendingViewOptions {
  *
  * A call stops being applied as soon as `data` reflects it, which can be well before its mutation
  * settles, and is rolled back if the mutation fails. Reducers therefore need not be idempotent.
- * Nothing is written to the query cache. Calls made through another `withContext` identity or
- * with a per-call `context` are not shown.
+ * Nothing is written to the query cache. Calls made through another `withContext` identity are not
+ * shown.
  *
  * All three arguments are tracked, so `rules` can read an accessor for a changing client view.
  * The view shows a call at once even when `mutate` runs inside an `action`.

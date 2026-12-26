@@ -5,7 +5,7 @@ use std::time::Duration;
 #[cfg(feature = "typescript")]
 use rspc::Typescript;
 use rspc::{
-    ContextHeader, Cursor, CursorInitial, Deps, Freshness, FreshnessScope, Procedures,
+    CallContext, Cursor, CursorInitial, Deps, Freshness, FreshnessScope, Procedures,
     ResolvedCursor, Router, RouterBuildError, Tag, Types, cursor, query,
 };
 use serde::{Deserialize, Serialize};
@@ -106,11 +106,11 @@ struct UnrenamedStruct {
     first_name: String,
 }
 
-struct TenantHeader(String);
-impl ContextHeader for TenantHeader {
+struct TenantId(String);
+impl CallContext for TenantId {
     const KEY: &'static str = "tenant";
-    const HEADER: &'static str = "x-tenant-id";
-    fn parse(v: &str) -> Result<Self, rspc::ContextHeaderError> {
+    const SENSITIVE: bool = false;
+    fn parse(v: &str) -> Result<Self, &'static str> {
         Ok(Self(v.to_owned()))
     }
 }
@@ -238,7 +238,7 @@ fn contract_hash_changes_on_wire_shape_context_or_cursor_changes() {
     }));
     let with_ctx = router_hash(
         Router::<()>::new()
-            .then(|_: (), _: TenantHeader| async { Ok::<_, String>(()) })
+            .then(|_: (), _: TenantId| async { Ok::<_, String>(()) })
             .query("u", unrenamed),
     );
     let plain_list = router_hash(Router::<()>::new().query("list", ser_page));

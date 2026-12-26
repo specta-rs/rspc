@@ -38,7 +38,7 @@ const {
   error: error3,
   data: data3,
 } = useMutation(() => utils.setMessage.mutationOptions());
-void mutate({ input: "Hello!" });
+void mutate("Hello!");
 assert<RspcError<AppError> | null>(error3);
 assert<string | undefined>(data3);
 

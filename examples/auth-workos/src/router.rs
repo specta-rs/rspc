@@ -6,13 +6,14 @@ use std::{
 };
 
 use futures_util::stream;
-use rspc::{Error, Procedure, ProcedureError, ResolverError, Router, Types};
+use rspc::{Error, Procedure, ProcedureError, ResolverError, Router};
+use rspc_http::{HttpContext, HttpPlan};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use crate::auth::{
-    WorkOsIdentity, WorkOsVerifier, optional_workos_auth, require_org_match, require_permission,
-    require_workos_auth,
+    WorkOsAccessToken, WorkOsIdentity, WorkOsOrg, WorkOsVerifier, optional_workos_auth,
+    require_org_match, require_permission, require_workos_auth,
 };
 
 #[derive(Clone)]
@@ -161,8 +162,18 @@ pub fn build_router() -> Router<AppCtx> {
         .nest("projects", projects)
 }
 
-pub fn export_bindings(path: impl AsRef<Path>, types: &Types) -> Result<(), String> {
-    rspc::Typescript::default()
-        .export_to(path, types)
+/// The router and how its call context travels over HTTP. Endpoint, CORS and TypeScript all
+/// derive from this one plan.
+pub fn http_plan() -> HttpPlan<AppCtx> {
+    let router = build_router().compile().expect("valid WorkOS router");
+    HttpContext::new()
+        .bearer::<WorkOsAccessToken>()
+        .header::<WorkOsOrg>("x-organization-id")
+        .compile(router)
+        .expect("valid HTTP context")
+}
+
+pub fn export_bindings(path: impl AsRef<Path>, plan: &HttpPlan<AppCtx>) -> Result<(), String> {
+    plan.export_typescript_to(&rspc::Typescript::default(), path)
         .map_err(|err| err.to_string())
 }

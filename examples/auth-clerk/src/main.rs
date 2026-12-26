@@ -1,12 +1,9 @@
 use std::{net::SocketAddr, path::PathBuf};
 
-use axum::{
-    http::{Method, header},
-    routing::get,
-};
+use axum::{http::Method, routing::get};
 use example_auth_clerk::{
     auth::ClerkVerifier,
-    router::{AppCtx, build_router, export_bindings},
+    router::{AppCtx, export_bindings, http_plan},
 };
 use rspc_axum::Endpoint;
 use tower_http::cors::{Any, CorsLayer};
@@ -29,9 +26,9 @@ async fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(4001);
 
-    let (procedures, types) = build_router().build().expect("valid Clerk example router");
+    let plan = http_plan();
     let bindings_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web/src/bindings.ts");
-    export_bindings(&bindings_path, &types).expect("export TypeScript bindings");
+    export_bindings(&bindings_path, &plan).expect("export TypeScript bindings");
 
     let verifier = ClerkVerifier::new(jwks_url, issuer, authorized_parties);
     let ctx = AppCtx {
@@ -39,16 +36,17 @@ async fn main() {
         bios: Default::default(),
     };
 
-    // Allow `authorization` and `content-type` for browser cross-origin calls.
+    // `request_headers` lists what the plan accepts, so CORS cannot drift from the router.
     // Restrict `allow_origin` to your frontend origin in production!
     let cors = CorsLayer::new()
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        .allow_headers(plan.request_headers())
         .allow_origin(Any);
 
+    let (routes, _) = plan.bind();
     let app = axum::Router::new()
-        .route("/", get(|| async { "rspc + Clerk ContextHeader example" }))
-        .merge(Endpoint::new(procedures, move |()| ctx.clone()).mount("/rspc"))
+        .route("/", get(|| async { "rspc + Clerk CallContext example" }))
+        .merge(Endpoint::new(routes, move |()| ctx.clone()).mount("/rspc"))
         .layer(cors);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));

@@ -16,12 +16,12 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-file-typescript = ["dep:rspc", "dep:specta", "dep:specta-typescript"]
-download = ["dep:serde"]
-upload = ["dep:async-stream", "dep:memchr", "dep:multer", "dep:serde"]
+file-typescript = ["dep:rspc", "rspc/typescript", "dep:specta", "dep:specta-typescript"]
+download = ["dep:rspc", "dep:serde"]
+upload = ["dep:rspc", "dep:async-stream", "dep:memchr", "dep:multer", "dep:serde"]
 
 [dependencies]
-rspc = { version = "0.5.0-alpha.0", path = "../../rspc", optional = true, features = ["typescript"] }
+rspc = { version = "0.5.0-alpha.0", path = "../../rspc", optional = true }
 specta = { workspace = true, optional = true }
 specta-typescript = { workspace = true, optional = true }
 async-stream = { version = "0.3", optional = true }

@@ -8,6 +8,8 @@ use axum::{
 };
 use futures_util::{StreamExt, stream};
 use rspc_axum::download::{Download, Limits, route};
+use serde::Serialize;
+use specta::Type;
 use std::{
     io,
     sync::{
@@ -17,6 +19,17 @@ use std::{
     time::Duration,
 };
 use tower::ServiceExt;
+
+#[derive(Serialize, Type)]
+struct Denied;
+impl rspc::Error for Denied {
+    fn into_procedure_error(self) -> rspc::ProcedureError {
+        rspc::ResolverError::from_value(self).into()
+    }
+    fn http_status(&self) -> u16 {
+        403
+    }
+}
 
 struct Guard(Arc<AtomicUsize>);
 impl Drop for Guard {
@@ -33,9 +46,9 @@ fn operation(active: Arc<AtomicUsize>, polls: Arc<AtomicUsize>) -> MethodRouter 
             timeout: Duration::from_millis(100),
             allowed_origin: Some("https://app.test".parse().unwrap()),
         },
-        move |headers| async move {
+        move |(), headers| async move {
             if !headers.contains_key("authorization") {
-                return Err("Denied");
+                return Err(Denied);
             }
             active.fetch_add(1, SeqCst);
             Ok(Guard(active))
@@ -196,7 +209,7 @@ async fn rejects_before_streaming() {
     let mut req = request("ok");
     req.headers_mut()
         .insert("origin", "https://other.test".parse().unwrap());
-    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), 400);
+    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), 403);
     let mut req = request("ok");
     req.headers_mut()
         .insert("content-type", "text/plain".parse().unwrap());

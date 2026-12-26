@@ -6,12 +6,14 @@ use std::{
 };
 
 use futures_util::stream;
-use rspc::{Error, ProcedureError, ResolverError, Router, Tag, Types, mutation, query};
+use rspc::{Error, ProcedureError, ResolverError, Router, Tag, mutation, query};
+use rspc_http::{HttpContext, HttpPlan};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
 use crate::auth::{
-    ClerkUser, ClerkVerifier, optional_clerk_auth, require_clerk_auth, require_clerk_org,
+    ClerkSessionToken, ClerkUser, ClerkVerifier, optional_clerk_auth, require_clerk_auth,
+    require_clerk_org,
 };
 
 #[derive(Clone)]
@@ -167,8 +169,17 @@ pub fn build_router() -> Router<AppCtx> {
         .nest("org", organization().query("members", members))
 }
 
-pub fn export_bindings(path: impl AsRef<Path>, types: &Types) -> Result<(), String> {
-    rspc::Typescript::default()
-        .export_to(path, types)
+/// The router and how its call context travels over HTTP. Endpoint, CORS and TypeScript all
+/// derive from this one plan.
+pub fn http_plan() -> HttpPlan<AppCtx> {
+    let router = build_router().compile().expect("valid Clerk router");
+    HttpContext::new()
+        .bearer::<ClerkSessionToken>()
+        .compile(router)
+        .expect("valid HTTP context")
+}
+
+pub fn export_bindings(path: impl AsRef<Path>, plan: &HttpPlan<AppCtx>) -> Result<(), String> {
+    plan.export_typescript_to(&rspc::Typescript::default(), path)
         .map_err(|err| err.to_string())
 }

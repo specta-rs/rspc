@@ -2,27 +2,27 @@ use super::{
     Chain, Layer, MiddlewareErrorTypeFn, Transform, error_type,
     layer::{LayerExec, LayerRun},
 };
-use crate::{Extension, Failure, FromContextHeader, procedure::SetupHook};
-use rspc_procedure::RegisteredContextHeader;
+use crate::{ContextArg, Extension, Failure, procedure::SetupHook};
+use rspc_procedure::ContextEntry;
 
 #[derive(Default)]
 pub struct LayerMeta {
     pub(crate) scope_layers: usize,
     pub(crate) setup: Vec<SetupHook>,
-    pub(crate) headers: Vec<RegisteredContextHeader>,
+    pub(crate) contexts: Vec<ContextEntry>,
     pub(crate) errors: Vec<MiddlewareErrorTypeFn>,
 }
 
 impl LayerMeta {
-    pub(crate) fn context<H: FromContextHeader, E: Failure, C, N>(
+    pub(crate) fn context<H: ContextArg, E: Failure, C, N>(
         &mut self,
         layer: &LayerExec<C, N, H, E>,
         setup: Vec<SetupHook>,
     ) {
         self.prepend(setup);
-        if let Some(header) = H::registration() {
-            self.headers.insert(0, header);
-        }
+        let mut entries = Vec::new();
+        H::entries(&mut entries);
+        self.contexts.splice(..0, entries);
         self.errors.insert(0, error_type::<E>);
         self.scope_layers += usize::from(layer.binds_scope());
     }
@@ -51,7 +51,7 @@ where
     I: crate::ResolverInput,
     R: Send + 'static,
     N: Send + 'static,
-    H: FromContextHeader,
+    H: ContextArg,
     E: Failure + Send,
 {
     type TNextCtx = N;

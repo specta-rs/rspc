@@ -132,9 +132,7 @@ describe("@rspc/tanstack-query/react usePendingView", () => {
 
     await render(<Todos api={api} into={view} />);
     const write = server.hold("create");
-    await run(() =>
-      mutate({ ...api.todos.create.mutationOptions(), onSuccess }, { input: { title: "c" } }),
-    );
+    await run(() => mutate({ ...api.todos.create.mutationOptions(), onSuccess }, { title: "c" }));
     await run(write);
     expect(qc.isMutating()).toBe(1);
     await run(() => done.resolve());
@@ -205,7 +203,7 @@ describe("@rspc/tanstack-query/react usePendingView", () => {
     await render(<Rows />, fresh.qc);
     const slowWrite = (slow.write = Promise.withResolvers<void>());
     const slowCount = (slow.count = Promise.withResolvers<void>());
-    await run(() => startMutation(fresh.qc, fresh.utils.add.mutationOptions(), { input: "b" }));
+    await run(() => startMutation(fresh.qc, fresh.utils.add.mutationOptions(), "b"));
     expect(inline.at(-1)).toBe("a b?");
     // One response carries both the write and the list; only the count is still on its way.
     await run(() => slowWrite.resolve());
@@ -228,12 +226,10 @@ describe("@rspc/tanstack-query/react usePendingView", () => {
     const read = server.hold("list");
     const done = Promise.withResolvers<void>();
     const onSuccess = async () => {
-      await qc.invalidateQueries({ queryKey: api.todos.pathKey() });
+      await qc.invalidateQueries(api.todos.pathFilter());
       await done.promise;
     };
-    await run(() =>
-      mutate({ ...api.todos.create.mutationOptions(), onSuccess }, { input: { title: "c" } }),
-    );
+    await run(() => mutate({ ...api.todos.create.mutationOptions(), onSuccess }, { title: "c" }));
     await run(write);
     expect(view.at(-1)).toBe("1:a 2:b tmp:c");
     await run(read);
@@ -244,10 +240,10 @@ describe("@rspc/tanstack-query/react usePendingView", () => {
 
     // Nothing brings the list up to date: the row goes with its mutation until the next refetch.
     write = server.hold("create");
-    await run(() => mutate(api.todos.create.mutationOptions(), { input: { title: "d" } }));
+    await run(() => mutate(api.todos.create.mutationOptions(), { title: "d" }));
     await run(write);
     expect(view.slice(3)).toEqual(["1:a 2:b 100:c", "1:a 2:b 100:c tmp:d", "1:a 2:b 100:c"]);
-    await run(() => qc.invalidateQueries({ queryKey: api.todos.pathKey() }));
+    await run(() => qc.invalidateQueries(api.todos.pathFilter()));
     expect(view.at(-1)).toBe("1:a 2:b 100:c 101:d");
   });
 
@@ -288,8 +284,8 @@ describe("@rspc/tanstack-query/react usePendingView", () => {
     const second = server.hold("rename");
     const before = Date.now();
     await run(() => {
-      void mutate(scoped, { input: { id: 1, title: "x" } });
-      void mutate(scoped, { input: { id: 1, title: "y" } });
+      void mutate(scoped, { id: 1, title: "x" });
+      void mutate(scoped, { id: 1, title: "y" });
     });
     expect(view.at(-1)).toBe("1:y 2:b");
     const [running, queued] = intents.slice(-2);
@@ -309,7 +305,7 @@ describe("@rspc/tanstack-query/react usePendingView", () => {
 
     // Offline: the write is queued, shown as such, and sent on reconnect.
     onlineManager.setOnline(false);
-    await run(() => mutate(api.todos.create.mutationOptions(), { input: { title: "o" } }));
+    await run(() => mutate(api.todos.create.mutationOptions(), { title: "o" }));
     expect(view.at(-1)).toBe("1:y 2:b tmp:o(queued)");
     const write = server.hold("create");
     await run(() => onlineManager.setOnline(true));
@@ -350,14 +346,12 @@ describe("@rspc/tanstack-query/react usePendingView", () => {
     expect([acme, globex, switching]).toEqual([loaded, loaded, loaded]);
 
     const write = server.hold("create");
-    const { create, rename } = server.utils("acme").todos;
+    const { create } = server.utils("acme").todos;
+    const anonRename = server.utils(null).todos.rename;
     await run(() => {
-      void mutate(create.mutationOptions(), { input: { title: "acme-only" } });
-      // A per-call identity override is not part of the key, so no view claims it.
-      void mutate(rename.mutationOptions(), {
-        input: { id: 1, title: "override" },
-        context: { org: null },
-      });
+      void mutate(create.mutationOptions(), { title: "acme-only" });
+      // A write from another context view (`org: null`) is not claimed by acme or globex.
+      void mutate(anonRename.mutationOptions(), { id: 1, title: "override" });
     });
     expect(acme.at(-1)).toBe("1:a 2:b tmp:acme-only");
     expect(globex).toEqual(loaded);
@@ -395,7 +389,7 @@ describe("@rspc/tanstack-query/react usePendingView", () => {
     const firstRead = server.hold("list");
     const write = server.hold("create");
     await render(<Both />);
-    await run(() => mutate(api.todos.create.mutationOptions(), { input: { title: "n" } }));
+    await run(() => mutate(api.todos.create.mutationOptions(), { title: "n" }));
     expect(strict).toEqual(["loading"]);
     expect(eager).toEqual(["", "tmp:n"]);
 
@@ -479,7 +473,7 @@ describe("@rspc/tanstack-query/react usePendingView", () => {
     expect(pages.at(-1)).toBe("1:a 2:b | 3:c");
 
     const write = server.hold("rename");
-    await run(() => mutate(api.todos.rename.mutationOptions(), { input: { id: 3, title: "z" } }));
+    await run(() => mutate(api.todos.rename.mutationOptions(), { id: 3, title: "z" }));
     expect([detail, pages, flat, suspended].map((seen) => seen.at(-1))).toEqual([
       "3:z",
       "1:a 2:b | 3:z",
@@ -487,7 +481,7 @@ describe("@rspc/tanstack-query/react usePendingView", () => {
       "1:a 2:b 3:z",
     ]);
     await run(write);
-    await run(() => mutate(api.todos.remove.mutationOptions(), { input: { id: 3 } }));
+    await run(() => mutate(api.todos.remove.mutationOptions(), { id: 3 }));
     expect(detail).toEqual(["loading", "3:c", "3:z", "gone"]);
     expect(pages).toEqual(["loading", "1:a 2:b", "1:a 2:b | 3:c", "1:a 2:b | 3:z", "1:a 2:b"]);
     expect(flat).toEqual(["loading", "1:a 2:b", "1:a 2:b 3:c", "1:a 2:b 3:z", "1:a 2:b"]);
@@ -515,7 +509,7 @@ describe("@rspc/tanstack-query/react usePendingView", () => {
     await render(<App />);
 
     // Two calls share one variables object. Each is handed off when its own read lands.
-    const variables = { input: { title: "twin" } };
+    const variables = { title: "twin" };
     const firstWrite = server.hold("create");
     const secondWrite = server.hold("create");
     await run(() => {
@@ -563,7 +557,7 @@ describe("@rspc/tanstack-query/react usePendingView", () => {
     expect(views.at(-1)).toBe(data);
 
     const write = server.hold("toggle");
-    await run(() => mutate(api.todos.toggle.mutationOptions(), { input: { id: 1, done: true } }));
+    await run(() => mutate(api.todos.toggle.mutationOptions(), { id: 1, done: true }));
     const shown = views.at(-1)!;
     expect(show(shown)).toBe("1:a+ 2:b");
     expect(shown[1]).toBe(data[1]);
@@ -629,8 +623,8 @@ function usePendingViewTypeChecks(api: TodoApi) {
     [
       api.todos.clear,
       (rows, { input }) => {
-        // A procedure without input can be called with no variables at all.
-        expectTypeOf(input).toEqualTypeOf<null | undefined>();
+        // A procedure without input takes void.
+        expectTypeOf(input).toEqualTypeOf<void>();
         return rows;
       },
     ],

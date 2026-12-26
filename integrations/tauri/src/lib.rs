@@ -15,8 +15,11 @@ use std::{
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
-use rspc_procedure::{ConcurrencyLimiter, DynInput, ProcedureKind, Procedures};
-use rspc_protocol::{Call, Frame, Outcome};
+use rspc_procedure::{
+    ConcurrencyLimiter, ContextErrorReason, DynInput, MAX_CONTEXT_ENTRIES, ProcedureKind,
+    Procedures,
+};
+use rspc_protocol::{Call, Frame};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tauri::{
@@ -102,10 +105,11 @@ where
                 input,
                 kind: requested,
                 last_event_id,
+                context,
             } => {
                 let id = (window.label().to_owned(), channel.id());
                 let Some(procedure) = self.procedures.get(path.as_str()) else {
-                    return CommandResult::reject(404, "NotFound", "procedure not found");
+                    return CommandResult::reject("NotFound", "procedure not found");
                 };
                 let kind = procedure.kind();
                 let expected = match kind {
@@ -116,8 +120,7 @@ where
                 if requested != expected {
                     return CommandResult::failed(Frame::bad_input("wrong procedure kind"));
                 }
-                let mut headers = rspc_procedure::ParsedContextHeaders::default();
-                headers.last_event_id = match last_event_id {
+                let last_event_id = match last_event_id.as_ref() {
                     None => None,
                     Some(serde_json::Value::String(_)) if !procedure.is_resumable() => {
                         return CommandResult::failed(Frame::bad_input(
@@ -125,21 +128,66 @@ where
                         ));
                     }
                     Some(serde_json::Value::String(id))
-                        if rspc_procedure::is_valid_event_id(&id) =>
+                        if rspc_procedure::is_valid_event_id(id) =>
                     {
-                        Some(id.into())
+                        Some(id.as_str())
                     }
                     Some(_) => {
                         return CommandResult::failed(Frame::bad_input("invalid Last-Event-ID"));
                     }
                 };
-                if !procedure.context_headers().is_empty() {
-                    return CommandResult::reject(
-                        400,
-                        "ContextHeader",
-                        "HTTP ContextHeader is not supported on the Tauri transport",
-                    );
+                let mut pairs: Vec<(&str, &str)> = Vec::new();
+                if let Some(ctx_val) = context.as_ref() {
+                    let Some(map) = ctx_val.as_object() else {
+                        return CommandResult::failed(Frame::bad_context(
+                            400,
+                            None,
+                            ContextErrorReason::Invalid,
+                            "context must be a JSON object",
+                        ));
+                    };
+                    if map.len() > MAX_CONTEXT_ENTRIES {
+                        return CommandResult::failed(Frame::bad_context(
+                            400,
+                            None,
+                            ContextErrorReason::TooLarge,
+                            "too many context entries",
+                        ));
+                    }
+                    pairs.reserve(map.len());
+                    for (k, v) in map {
+                        match v.as_str() {
+                            Some(s) => pairs.push((k.as_str(), s)),
+                            None => {
+                                let known = procedure
+                                    .context()
+                                    .iter()
+                                    .find(|e| e.spec.key == k.as_str())
+                                    .map(|e| e.spec.key);
+                                return CommandResult::failed(match known {
+                                    Some(key) => Frame::bad_context(
+                                        400,
+                                        Some(key),
+                                        ContextErrorReason::Invalid,
+                                        &format!("invalid context '{key}': expected string"),
+                                    ),
+                                    None => Frame::bad_context(
+                                        400,
+                                        None,
+                                        ContextErrorReason::Unknown,
+                                        "unknown context key",
+                                    ),
+                                });
+                            }
+                        }
+                    }
                 }
+                let prepared = match procedure.prepare(pairs, last_event_id) {
+                    Ok(prepared) => prepared,
+                    Err(err) => {
+                        return CommandResult::failed(Frame::from_prepare_error(err, |_, _| 400));
+                    }
+                };
 
                 let policy = procedure.policy();
                 let supervised =
@@ -160,8 +208,7 @@ where
                 };
                 let json =
                     input.map_or_else(|| "null".to_owned(), |raw| Box::<str>::from(raw).into());
-                let mut stream =
-                    procedure.exec_with_context_header(ctx, DynInput::new_json(json), headers);
+                let mut stream = prepared.exec(ctx, DynInput::new_json(json));
                 if let Some(err) = stream.take_immediate_error() {
                     return CommandResult::failed(Frame::error(err, limit));
                 }
@@ -320,17 +367,21 @@ enum Request {
             skip_serializing_if = "Option::is_none"
         )]
         last_event_id: Option<serde_json::Value>,
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present_value",
+            skip_serializing_if = "Option::is_none"
+        )]
+        context: Option<serde_json::Value>,
     },
     /// Abort a running task
     /// You must provide the ID of the Tauri channel provided when the task was started.
     Abort(u32),
 }
 
-/// Keep the dispatch status outside the canonical envelope. Sending a
-/// RawValue preserves numeric precision and never invokes user serializers.
+/// Sending a RawValue preserves numeric precision and never invokes user serializers.
 #[derive(Serialize)]
 struct WireFrame {
-    status: u16,
     #[serde(rename = "eventId", skip_serializing_if = "Option::is_none")]
     event_id: Option<String>,
     envelope: Box<RawValue>,
@@ -341,17 +392,7 @@ impl From<Frame> for WireFrame {
         if let Some(message) = &frame.log_error {
             tracing::error!(target: "rspc::tauri", "{message}");
         }
-        let status = match frame.outcome {
-            Outcome::Ok | Outcome::Done => 200,
-            Outcome::Domain => 422,
-            Outcome::Middleware(status) => status,
-            Outcome::BadInput => 400,
-            Outcome::Internal => 500,
-            Outcome::Timeout => 504,
-            Outcome::Unavailable => 503,
-        };
         Self {
-            status,
             event_id: frame.event_id,
             envelope: RawValue::from_string(frame.json).unwrap_or_default(),
         }
@@ -371,14 +412,13 @@ impl CommandResult {
             frame: frame.into(),
         }
     }
-    fn reject(status: u16, code: &str, message: &str) -> Self {
+    fn reject(code: &str, message: &str) -> Self {
         let envelope = serde_json::value::to_raw_value(
             &serde_json::json!({"type":"failure","code":code,"message":message}),
         )
         .unwrap_or_default();
         Self::Failed {
             frame: WireFrame {
-                status,
                 event_id: None,
                 envelope,
             },

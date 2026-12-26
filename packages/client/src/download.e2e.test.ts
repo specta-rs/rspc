@@ -2,13 +2,38 @@ import { expect, expectTypeOf, it } from "vitest";
 
 import { files } from "../test/download";
 import { setupRustServer } from "../test/rust-server";
-import { createDownload, type Procedures, RspcTransportError } from "./index";
+import {
+  createClient,
+  createDownload,
+  httpTransport,
+  type Procedures,
+  RspcTransportError,
+  withContext,
+} from "./index";
 
 type Photo = NonNullable<typeof files.photo.$types>;
-const fromRoute = (baseUrl: string) => createDownload(files.photo, { baseUrl });
+type FileClientProcedures = {
+  ping: { kind: "query"; input: null; output: null; error: never; context: { session: "secret" } };
+};
+
+const sessionContext = {
+  keys: { session: { secret: true, http: "authorization", bearer: true } },
+  procedures: [[["ping"], { session: true }]] as const,
+};
+
+const viewFor = (baseUrl: string, token: string) =>
+  withContext(
+    createClient<FileClientProcedures>({
+      transport: httpTransport({ url: `${baseUrl}/rspc` }),
+      context: sessionContext,
+    }),
+    { session: { id: token, value: () => token } },
+  );
+
+const fromRoute = (baseUrl: string, token = "test") =>
+  createDownload(viewFor(baseUrl, token), files.photo, { baseUrl });
 let download: ReturnType<typeof fromRoute>;
 let url: string;
-const headers = { authorization: "test" };
 setupRustServer({
   packageName: "rspc-axum",
   target: "--example",
@@ -25,7 +50,7 @@ it("streams a typed, non-UTF-8 attachment outside the JSON procedure graph", asy
   expectTypeOf<{ photo: Photo }>().not.toExtend<Procedures>();
   expect(files.photo.maxBytes).toBe(1024);
   expectTypeOf(download).parameter(0).toEqualTypeOf<string>();
-  const result = await download("photo", { headers });
+  const result = await download("photo");
   expect(result).toMatchObject({
     ok: true,
     filename: "photo.png",
@@ -38,24 +63,39 @@ it("streams a typed, non-UTF-8 attachment outside the JSON procedure graph", asy
   );
 });
 
-it("decodes typed pre-header errors", async () => {
-  expect(await download("photo")).toMatchObject({
+it("decodes typed pre-header errors and rejects missing context", async () => {
+  const denied = fromRoute(url, "wrong");
+  expect(await denied("photo")).toMatchObject({
     ok: false,
     error: { kind: "middleware", status: 403, error: "Denied" },
   });
-  const result = await download("missing", { headers });
+
+  // Unauthenticated raw route fails with BadContext 401 on the server.
+  const rawDownload = createDownload<Photo>(`${url}${files.photo.path}`, files.photo.maxBytes);
+  expect(await rawDownload("photo")).toMatchObject({
+    ok: false,
+    error: {
+      kind: "framework",
+      code: "BadContext",
+      status: 401,
+      reason: "missing",
+      key: "session",
+    },
+  });
+
+  const result = await download("missing");
   if (result.ok || result.error.kind !== "domain") throw new Error("expected domain error");
   expectTypeOf(result.error.error).toEqualTypeOf<"NotFound">();
   expect(result.error.error).toBe("NotFound");
 });
 
 it("rejects known and streamed sizes beyond the consumer limit", async () => {
-  const limited = createDownload(files.photo, { baseUrl: url, maxBytes: 4 });
-  expect(await limited("photo", { headers })).toMatchObject({
+  const limited = createDownload(viewFor(url, "test"), files.photo, { baseUrl: url, maxBytes: 4 });
+  expect(await limited("photo")).toMatchObject({
     ok: false,
     error: { kind: "transport" },
   });
-  const result = await limited("unknown", { headers });
+  const result = await limited("unknown");
   if (!result.ok) throw result.error;
   await expect(new Response(result.stream).arrayBuffer()).rejects.toBeInstanceOf(
     RspcTransportError,
@@ -63,7 +103,7 @@ it("rejects known and streamed sizes beyond the consumer limit", async () => {
 });
 
 it("fails reading after the first bytes on producer failure", async () => {
-  const result = await download("error", { headers });
+  const result = await download("error");
   if (!result.ok) throw result.error;
   const reader = result.stream.getReader();
   expect((await reader.read()).value).toEqual(new Uint8Array([0, 255, 254]));
@@ -73,13 +113,12 @@ it("fails reading after the first bytes on producer failure", async () => {
 it.each(["abort", "cancel"])("%s releases the only permit during an idle read", async (action) => {
   const controller = new AbortController();
   const result = await download("idle", {
-    headers,
     signal: controller.signal,
   });
   if (!result.ok) throw result.error;
   const reader = result.stream.getReader();
   expect((await reader.read()).done).toBe(false);
-  expect(await download("missing", { headers })).toMatchObject({
+  expect(await download("missing")).toMatchObject({
     ok: false,
     error: { code: "Unavailable" },
   });
@@ -92,6 +131,6 @@ it.each(["abort", "cancel"])("%s releases the only permit during an idle read", 
     expect((await next).done).toBe(true);
   }
   await expect
-    .poll(() => download("missing", { headers }))
+    .poll(() => download("missing"))
     .toMatchObject({ ok: false, error: { kind: "domain" } });
 });

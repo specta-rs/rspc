@@ -1,13 +1,13 @@
 {
-  "client/unary": { "maxGzipBytes": 8800 },
+  "client/unary": { "maxGzipBytes": 9400 },
   "client/subscriptions": { "maxGzipBytes": 12000 },
-  "tq/plain-only": { "maxGzipBytes": 6000 },
-  "tq/plain": { "maxGzipBytes": 13800 },
-  "tq/plain+react": { "maxGzipBytes": 14800 },
-  "tq/plain+solid": { "maxGzipBytes": 14800 },
-  "tq/plain+react-view": { "maxGzipBytes": 14600 },
-  "tq/plain+solid-view": { "maxGzipBytes": 14600 },
+  "tq/plain-only": { "maxGzipBytes": 7000 },
+  "tq/plain": { "maxGzipBytes": 14600 },
+  "tq/plain+react": { "maxGzipBytes": 15600 },
+  "tq/plain+solid": { "maxGzipBytes": 15600 },
+  "tq/plain+react-view": { "maxGzipBytes": 15400 },
+  "tq/plain+solid-view": { "maxGzipBytes": 15400 },
   "tq/freshness+react": { "maxGzipBytes": 29200 },
   "tq/freshness+solid": { "maxGzipBytes": 28800 },
-  "tauri/client": { "maxGzipBytes": 7600 }
+  "tauri/client": { "maxGzipBytes": 8600 }
 }

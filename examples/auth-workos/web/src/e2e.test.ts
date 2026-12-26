@@ -5,14 +5,13 @@ import {
   RspcMiddlewareError,
   withContext,
 } from "@rspc/client";
-import { createTanstackQueryUtils } from "@rspc/tanstack-query";
-import { MutationObserver, QueryClient } from "@tanstack/react-query";
-import { describe, expect, it } from "vitest";
+import { MutationObserver, onlineManager, QueryClient } from "@tanstack/react-query";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { setupRustServer } from "../../../../packages/client/test/rust-server";
 import type { AppError, WorkOsAuthError } from "./bindings";
 import { createWorkOsRspc } from "./rspc";
-import { workosAuthContext, workosOrgContext } from "./workos-auth";
+import { dropPausedWrites, type WorkOsAuthLike, workosContext } from "./workos-auth";
 
 interface HarnessInfo {
   url: string;
@@ -55,7 +54,12 @@ async function rejection<T extends Error>(
   return expect.unreachable(message);
 }
 
-describe("E2E: WorkOS AuthKit RS256 JWKS + Multi-Key ContextHeader + RBAC + TanStack Query", () => {
+afterEach(() => {
+  onlineManager.setOnline(true);
+  vi.restoreAllMocks();
+});
+
+describe("E2E: WorkOS AuthKit RS256 JWKS + Multi-Key CallContext + RBAC + TanStack Query", () => {
   it("verifies WorkOS JWTs, enforces RBAC permissions and org matching, rotates keys, and isolates workspace caches", async () => {
     const { client, rspc } = createWorkOsRspc(harness.url);
     const queryClient = new QueryClient();
@@ -65,64 +69,61 @@ describe("E2E: WorkOS AuthKit RS256 JWKS + Multi-Key ContextHeader + RBAC + TanS
 
     // 2. Optional auth: anonymous vs signed-in admin cached independently.
     const anonCatalog = await queryClient.fetchQuery(
-      rspc.catalog.list.queryOptions({ context: { workosAuth: null } }),
+      withContext(rspc, { workosAuth: null }).catalog.list.queryOptions(),
     );
     expect(anonCatalog).toEqual({ viewer_id: null, tier: "anonymous" });
 
+    // What `workosContext(useAuth())` returns for a signed-in user.
+    const signedIn = (
+      id: string,
+      getAccessToken: () => Promise<string>,
+      organizationId?: string,
+    ) => {
+      const auth = workosContext({
+        isLoading: false,
+        user: { id },
+        organizationId,
+        getAccessToken,
+      });
+      if (!auth) throw new Error("expected a signed-in user");
+      return { workosAuth: auth };
+    };
+    const [acme, beta] = [{ organization: "org_01ACME" }, { organization: "org_01BETA" }];
     let aliceOrgAToken = harness.tokens.aliceAdminOrgA;
-    const aliceOrgAAuth = workosAuthContext(
-      "user_01ALICE",
-      async () => aliceOrgAToken,
-      "org_01ACME",
-    );
-    const aliceOrgBAuth = workosAuthContext(
+    const aliceA = signedIn("user_01ALICE", async () => aliceOrgAToken, "org_01ACME");
+    const aliceB = signedIn(
       "user_01ALICE",
       async () => harness.tokens.aliceAdminOrgB,
       "org_01BETA",
     );
-    const bobReadonlyAuth = workosAuthContext(
-      "user_01BOB",
-      async () => harness.tokens.bobReadonlyOrgA,
-      "org_01ACME",
-    );
-    const orgA = workosOrgContext("org_01ACME");
-    const orgB = workosOrgContext("org_01BETA");
+    const bob = signedIn("user_01BOB", async () => harness.tokens.bobReadonlyOrgA, "org_01ACME");
 
-    const acme = { workosAuth: aliceOrgAAuth, organization: orgA };
-    const beta = { workosAuth: aliceOrgBAuth, organization: orgB };
-    const session = withContext(client, { workosAuth: aliceOrgAAuth });
-    const workspace = createTanstackQueryUtils(withContext(session, { organization: orgA }));
+    const session = withContext(rspc, aliceA);
+    const workspace = withContext(session, acme);
+    const betaWorkspace = withContext(rspc, { ...aliceB, ...beta });
     expect(workspace.public.status.queryKey()).toEqual(rspc.public.status.queryKey());
-    expect(workspace.me.session.queryKey()).toEqual(
-      createTanstackQueryUtils(session).me.session.queryKey(),
-    );
-    const fetchSession = (workosAuth: typeof aliceOrgAAuth) =>
-      queryClient.fetchQuery(workspace.me.session.queryOptions({ context: { workosAuth } }));
+    expect(workspace.me.session.queryKey()).toEqual(session.me.session.queryKey());
 
     const adminCatalog = await queryClient.fetchQuery(workspace.catalog.list.queryOptions());
     expect(adminCatalog).toEqual({ viewer_id: "user_01ALICE", tier: "admin" });
 
     // 3. Session query: org-scoped cache identity + token refresh without cache key thrashing.
-    const sess1 = await fetchSession(aliceOrgAAuth);
+    const sess1 = await queryClient.fetchQuery(session.me.session.queryOptions());
     expect(sess1.session_id).toBe("session_01ALICE_A");
     expect(sess1.org_id).toBe("org_01ACME");
 
-    const sessOrgB = await fetchSession(aliceOrgBAuth);
+    const sessOrgB = await queryClient.fetchQuery(betaWorkspace.me.session.queryOptions());
     expect(sessOrgB.org_id).toBe("org_01BETA");
 
     aliceOrgAToken = harness.tokens.aliceAdminOrgARefreshed;
-    await queryClient.invalidateQueries(rspc.me.session.pathFilter());
+    await queryClient.invalidateQueries(session.me.session.pathFilter());
     const sess2 = await queryClient.fetchQuery(workspace.me.session.queryOptions());
     expect(sess2.session_id).toBe("session_01ALICE_A_REFRESH");
 
-    // 4. Multi-key ContextHeader (`workosAuth` + `organization`) + RBAC write permission!
-    const createMut = new MutationObserver(
-      queryClient,
-      workspace.projects.create.mutationOptions(),
-    );
-    const projA = await createMut.mutate({
-      input: { name: "Acme Platform" },
-    });
+    // 4. Two context keys (`workosAuth` + `organization`) + RBAC write permission!
+    const create = (view: typeof betaWorkspace, name: string) =>
+      new MutationObserver(queryClient, view.projects.create.mutationOptions()).mutate({ name });
+    const projA = await create(workspace, "Acme Platform");
     expect(projA).toEqual({
       id: "proj_1",
       org_id: "org_01ACME",
@@ -130,24 +131,18 @@ describe("E2E: WorkOS AuthKit RS256 JWKS + Multi-Key ContextHeader + RBAC + TanS
       created_by: "user_01ALICE",
     });
 
-    const projB = await createMut.mutate({
-      input: { name: "Beta Lab" },
-      context: beta,
-    });
+    const projB = await create(betaWorkspace, "Beta Lab");
     expect(projB.org_id).toBe("org_01BETA");
 
     // Same user switching organizations gets completely isolated TanStack Query cache entries!
     const listA = await queryClient.fetchQuery(workspace.projects.list.queryOptions());
-    const listB = await queryClient.fetchQuery(rspc.projects.list.queryOptions({ context: beta }));
+    const listB = await queryClient.fetchQuery(betaWorkspace.projects.list.queryOptions());
     expect(listA.map((p) => p.name)).toEqual(["Acme Platform"]);
     expect(listB.map((p) => p.name)).toEqual(["Beta Lab"]);
 
     // 5. WorkOS RBAC: Bob lacks `projects:write` -> 403 MissingPermission middleware error!
     const denied = await rejection(
-      createMut.mutate({
-        input: { name: "Unauthorized" },
-        context: { workosAuth: bobReadonlyAuth, organization: orgA },
-      }),
+      create(withContext(rspc, { ...bob, ...acme }), "Unauthorized"),
       RspcMiddlewareError<WorkOsAuthError>,
       "viewer without projects:write must fail with 403",
     );
@@ -159,32 +154,29 @@ describe("E2E: WorkOS AuthKit RS256 JWKS + Multi-Key ContextHeader + RBAC + TanS
 
     // 6. Org mismatch: Alice's org_A JWT paired with org_B header -> 403 OrganizationMismatch!
     const mismatch = await rejection(
-      client.projects.list.query(null, {
-        context: { workosAuth: aliceOrgAAuth, organization: orgB },
-      }),
+      withContext(client, { ...aliceA, ...beta }).projects.list.query(),
       RspcMiddlewareError<WorkOsAuthError>,
       "mismatched org header must fail with 403",
     );
     expect(mismatch.status).toBe(403);
     expect(mismatch.error).toEqual({ code: "OrganizationMismatch" });
 
-    // 7. Invalid `x-organization-id` format -> 400 ContextHeader BEFORE ctx_fn!
+    // 7. Invalid organization format -> 400 BadContext BEFORE ctx_fn, naming the key.
     const framework = await rejection(
-      client.projects.list.query(null, {
-        context: {
-          workosAuth: aliceOrgAAuth,
-          organization: workosOrgContext("bad_org"),
-        },
-      }),
+      withContext(client, { ...aliceA, organization: "bad_org" }).projects.list.query(),
       RspcFrameworkError,
-      "bad org header must fail with 400 ContextHeader",
+      "a malformed organization must fail with 400",
     );
-    expect(framework.code).toBe("ContextHeader");
-    expect(framework.status).toBe(400);
+    expect(framework).toMatchObject({
+      code: "BadContext",
+      reason: "invalid",
+      key: "organization",
+      status: 400,
+    });
 
     // 8. Domain error (`EmptyProjectName`) stays cleanly separated on `kind === "domain"`.
     const domain = await rejection(
-      createMut.mutate({ input: { name: "   " }, context: acme }),
+      create(workspace, "   "),
       RspcDomainError<AppError>,
       "blank name must fail with domain error",
     );
@@ -196,11 +188,10 @@ describe("E2E: WorkOS AuthKit RS256 JWKS + Multi-Key ContextHeader + RBAC + TanS
       ["wrongSig", harness.tokens.wrongSig, "InvalidToken"],
     ] as const) {
       const rejected = await rejection(
-        client.me.session.query(null, {
-          context: {
-            workosAuth: workosAuthContext(`u_${label}`, async () => token),
-          },
-        }),
+        withContext(
+          client,
+          signedIn(`u_${label}`, async () => token),
+        ).me.session.query(),
         RspcMiddlewareError<WorkOsAuthError>,
         `${label} must fail`,
       );
@@ -210,23 +201,76 @@ describe("E2E: WorkOS AuthKit RS256 JWKS + Multi-Key ContextHeader + RBAC + TanS
 
     // 10. Key rotation: publish `workos-key-2` -> automatic JWKS refresh on kid miss!
     await fetch(harness.rotateUrl, { method: "POST" });
-    const rotatedSess = await client.me.session.query(null, {
-      context: {
-        workosAuth: workosAuthContext("user_01ALICE", async () => harness.tokens.aliceRotated),
-      },
-    });
+    const rotated = signedIn("user_01ALICE", async () => harness.tokens.aliceRotated);
+    const rotatedSess = await withContext(client, rotated).me.session.query();
     expect(rotatedSess.session_id).toBe("session_01ALICE_ROT");
 
     // 11. Multi-key authenticated SSE subscription.
     const events: string[] = [];
     await new Promise<void>((resolveSub, rejectSub) => {
-      client.projects.events.subscribe(2, {
-        context: acme,
+      withContext(client, { ...aliceA, ...acme }).projects.events.subscribe(2, {
         onData: (ev) => events.push(ev),
         onComplete: () => resolveSub(),
         onError: (e) => rejectSub(e),
       });
     });
     expect(events).toEqual(["org_01ACME:user_01ALICE:event-0", "org_01ACME:user_01ALICE:event-1"]);
+  });
+
+  it("sends a paused write only while the session that issued it is still active", async () => {
+    const { rspc } = createWorkOsRspc(harness.url);
+    const signedIn = (id: string, token: string): WorkOsAuthLike => ({
+      isLoading: false,
+      user: { id },
+      organizationId: "org_01ACME",
+      getAccessToken: async () => token,
+    });
+    const alice = signedIn("user_01ALICE", harness.tokens.aliceAdminOrgA);
+    const bob = signedIn("user_01BOB", harness.tokens.bobReadonlyOrgA);
+    const signedOut: WorkOsAuthLike = { ...alice, user: null };
+    let current = alice;
+    const queryClient = new QueryClient();
+    const requests = vi.spyOn(globalThis, "fetch");
+    const pause = async () => {
+      current = alice;
+      onlineManager.setOnline(false);
+      const api = withContext(rspc, {
+        workosAuth: workosContext(alice, () => current),
+        organization: "org_01ACME",
+      });
+      const observer = new MutationObserver(queryClient, api.projects.create.mutationOptions());
+      const write = observer.mutate({ name: "Written offline" }).then(
+        ({ created_by }) => created_by,
+        (error) => error,
+      );
+      await vi.waitFor(() => expect(observer.getCurrentResult().isPaused).toBe(true));
+      return { write };
+    };
+    const reconnect = async () => {
+      onlineManager.setOnline(true);
+      await queryClient.resumePausedMutations();
+    };
+
+    // Still Alice: the write goes out as hers.
+    const resumed = await pause();
+    await reconnect();
+    expect(await resumed.write).toBe("user_01ALICE");
+    expect(requests).toHaveBeenCalledOnce();
+
+    // Bob took over the tab. AuthKit would now hand out his token.
+    requests.mockClear();
+    const switched = await pause();
+    current = bob;
+    await reconnect();
+    expect(await switched.write).toMatchObject({ write: "rejected", code: "BadContext" });
+
+    // On sign-out the app drops what is still waiting, so nothing is left to resume.
+    await pause();
+    expect(queryClient.isMutating()).toBe(1);
+    current = signedOut;
+    dropPausedWrites(queryClient);
+    expect(queryClient.isMutating()).toBe(0);
+    await reconnect();
+    expect(requests).not.toHaveBeenCalled();
   });
 });

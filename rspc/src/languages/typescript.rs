@@ -59,6 +59,15 @@ pub enum BigIntExportBehavior {
     BigInt,
 }
 
+/// HTTP transport binding for one [`crate::CallContext`] key, attached by `rspc-http` when
+/// exporting TypeScript bindings from an HTTP plan.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpContextBinding {
+    pub header: String,
+    pub bearer: bool,
+}
+
 /// TypeScript bindings exporter for an rspc [`Types`] graph.
 ///
 /// By default, [`Typescript::export`] and [`Typescript::export_to`] use direction-aware serde
@@ -82,6 +91,7 @@ pub struct Typescript {
     generate_source_maps: bool,
     bigint: BigIntExportBehavior,
     lossless_floats: bool,
+    http_context: Option<BTreeMap<String, HttpContextBinding>>,
 }
 
 impl Default for Typescript {
@@ -92,6 +102,7 @@ impl Default for Typescript {
             generate_source_maps: false,
             bigint: BigIntExportBehavior::Fail,
             lossless_floats: false,
+            http_context: None,
         }
     }
 }
@@ -146,6 +157,26 @@ impl Typescript {
         self
     }
 
+    /// Attach resolved HTTP header and bearer bindings from an `rspc-http` plan.
+    #[doc(hidden)]
+    pub fn with_http_context(mut self, bindings: BTreeMap<String, HttpContextBinding>) -> Self {
+        self.http_context = Some(bindings);
+        self
+    }
+
+    fn manifest_runtime(&self, manifest: &OperationManifest) -> serde_json::Value {
+        match &self.http_context {
+            Some(bindings) => {
+                let map: BTreeMap<String, (String, bool)> = bindings
+                    .iter()
+                    .map(|(k, b)| (k.clone(), (b.header.clone(), b.bearer)))
+                    .collect();
+                manifest.runtime_with_http_context(Some(&map))
+            }
+            None => manifest.runtime(),
+        }
+    }
+
     pub fn export_to(&self, path: impl AsRef<Path>, types: &Types) -> Result<(), ExportError> {
         self.export_to_inner(path.as_ref(), &wire_types(types)?, Resolved, None)
     }
@@ -160,7 +191,7 @@ impl Typescript {
             path.as_ref(),
             &manifest.0,
             Resolved,
-            Some(manifest.runtime()),
+            Some(self.manifest_runtime(manifest)),
         )
     }
 
@@ -179,7 +210,7 @@ impl Typescript {
 
     /// Like [Self::export_manifest_to], returning the generated file as a string.
     pub fn export_manifest(&self, manifest: &OperationManifest) -> Result<String, ExportError> {
-        self.export_inner(&manifest.0, Resolved, Some(manifest.runtime()))
+        self.export_inner(&manifest.0, Resolved, Some(self.manifest_runtime(manifest)))
     }
 
     pub fn export_with_format(
@@ -266,12 +297,17 @@ impl Typescript {
         let d_ts_map_path = parent.join(&d_ts_map_file_name);
 
         let header = self.inner.header.clone();
+        let http_context = self.http_context.clone();
         let d_ts_out = Arc::new(Mutex::new(None::<(String, String)>));
         let d_ts_out_clone = d_ts_out.clone();
 
         let exporter = self.inner.clone().framework_runtime(move |mut fw| {
-            let metadata =
-                RuntimeMetadata::collect(&procedures, contract_hash.clone(), freshness_enabled);
+            let metadata = RuntimeMetadata::collect(
+                &procedures,
+                contract_hash.clone(),
+                freshness_enabled,
+                http_context.as_ref(),
+            );
             let mut out = render_types_block(&mut fw)?;
             out += &format!("export type {{ Procedures }} from './{stem}_t';");
             metadata.render(
@@ -300,12 +336,6 @@ impl Typescript {
                 })?;
             }
             let imports = render_imports(&fw, &referenced, &stem);
-            if !metadata.headers.is_empty() {
-                d_ts_file += "import type { ContextHeaderValue } from \"@rspc/client\";\n";
-                if imports.is_empty() {
-                    d_ts_file.push('\n');
-                }
-            }
             d_ts_file += &imports;
 
             generate_bindings(&mut d_ts_file, &fw, &procedures, |rendered| {
@@ -339,14 +369,15 @@ impl Typescript {
     ) -> Exporter {
         let contract_hash = crate::manifest::contract_hash_of(types);
         let freshness_enabled = types.freshness_enabled;
+        let http_context = self.http_context.clone();
         self.inner.clone().framework_runtime(move |mut fw| {
-            let metadata =
-                RuntimeMetadata::collect(&procedures, contract_hash.clone(), freshness_enabled);
-            let mut out = String::new();
-            if !metadata.headers.is_empty() {
-                out += "import type { ContextHeaderValue } from \"@rspc/client\";\n\n";
-            }
-            out += &render_types_block(&mut fw)?;
+            let metadata = RuntimeMetadata::collect(
+                &procedures,
+                contract_hash.clone(),
+                freshness_enabled,
+                http_context.as_ref(),
+            );
+            let mut out = render_types_block(&mut fw)?;
             generate_bindings(&mut out, &fw, &procedures, |_| {})?;
             metadata.render(&mut out, manifest.as_ref(), "Procedures");
             Ok(Cow::Owned(out))
@@ -471,8 +502,8 @@ struct RenderedProcedure<'a> {
 struct RuntimeMetadata<'a> {
     contract_hash: String,
     freshness_enabled: bool,
-    headers: BTreeMap<&'static str, &'static str>,
-    context: Vec<(Vec<&'a str>, Vec<(&'static str, bool)>)>,
+    context_keys: BTreeMap<&'static str, serde_json::Value>,
+    context_procedures: Vec<(Vec<&'a str>, BTreeMap<&'static str, bool>)>,
     queries: Vec<Vec<&'a str>>,
     mutations: Vec<Vec<&'a str>>,
     non_invalidating: Vec<Vec<&'a str>>,
@@ -481,24 +512,37 @@ struct RuntimeMetadata<'a> {
 }
 
 impl<'a> RuntimeMetadata<'a> {
-    fn collect(tree: &'a ProcedureTree, contract_hash: String, freshness_enabled: bool) -> Self {
+    fn collect(
+        tree: &'a ProcedureTree,
+        contract_hash: String,
+        freshness_enabled: bool,
+        http_context: Option<&BTreeMap<String, HttpContextBinding>>,
+    ) -> Self {
         let mut metadata = Self {
             contract_hash,
             freshness_enabled,
             ..Self::default()
         };
         visit_procedures(tree, &mut Vec::new(), &mut |path, ty| {
-            metadata
-                .headers
-                .extend(ty.context_headers.iter().map(|h| (h.key, h.header)));
-            if !ty.context_headers.is_empty() {
-                metadata.context.push((
-                    path.to_vec(),
-                    ty.context_headers
-                        .iter()
-                        .map(|h| (h.key, h.required))
-                        .collect(),
-                ));
+            for spec in &ty.context {
+                metadata.context_keys.entry(spec.key).or_insert_with(|| {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("secret".into(), json!(spec.sensitive));
+                    if let Some(binding) = http_context.and_then(|m| m.get(spec.key)) {
+                        obj.insert("http".into(), json!(binding.header));
+                        if binding.bearer {
+                            obj.insert("bearer".into(), json!(true));
+                        }
+                    }
+                    let mut val = serde_json::Value::Object(obj);
+                    val.sort_all_objects();
+                    val
+                });
+            }
+            if !ty.context.is_empty() {
+                let reqs: BTreeMap<&'static str, bool> =
+                    ty.context.iter().map(|s| (s.key, s.required)).collect();
+                metadata.context_procedures.push((path.to_vec(), reqs));
             }
             match ty.kind {
                 ProcedureKind::Mutation if !ty.invalidates => {
@@ -547,17 +591,6 @@ impl<'a> RuntimeMetadata<'a> {
             );
             return;
         }
-        if !self.headers.is_empty() {
-            *out += "\n\nexport const contextHeaders = {\n";
-            for (key, header) in &self.headers {
-                *out += "\t";
-                push_ts_property_key(out, key);
-                *out += ": ";
-                *out += &serde_json::to_string(header).unwrap_or_else(|_| format!("\"{header}\""));
-                *out += ",\n";
-            }
-            *out += "} as const;";
-        }
         let has_sfm = !self.queries.is_empty() || !self.mutations.is_empty();
         let has_freshness = self.has_freshness();
         *out += "\n\nexport const rpc = {\n";
@@ -565,10 +598,18 @@ impl<'a> RuntimeMetadata<'a> {
         if self.freshness_enabled {
             *out += "\tfeatures: { freshness: true },\n";
         }
-        if !self.headers.is_empty() {
+        if !self.context_keys.is_empty() {
+            *out += "\tcontext: {\n\t\tkeys: {\n";
+            for (key, meta) in &self.context_keys {
+                *out += "\t\t\t";
+                push_ts_property_key(out, key);
+                *out += ": ";
+                *out += &meta.to_string();
+                *out += ",\n";
+            }
             *out += &format!(
-                "\tcontextHeaders,\n\tprocedureContext: {},\n",
-                json!(self.context)
+                "\t\t}},\n\t\tprocedures: {},\n\t}},\n",
+                json!(self.context_procedures)
             );
         }
         if has_sfm {
@@ -658,21 +699,19 @@ fn generate_bindings(
                     *out += ", error: ";
                     *out += &error;
 
-                    if !procedure_type.context_headers.is_empty() {
+                    if !procedure_type.context.is_empty() {
                         *out += ", context: { ";
-                        for (idx, spec) in procedure_type.context_headers.iter().enumerate() {
+                        for (idx, spec) in procedure_type.context.iter().enumerate() {
                             if idx > 0 {
                                 *out += "; ";
                             }
                             push_ts_property_key(out, spec.key);
-                            *out += ": ContextHeaderValue<";
-                            let quoted_key = serde_json::to_string(spec.key)
-                                .unwrap_or_else(|_| format!("\"{}\"", spec.key));
-                            *out += &quoted_key;
-                            *out += ">";
-                            if !spec.required {
-                                *out += " | null";
-                            }
+                            *out += if spec.required { ": " } else { "?: " };
+                            *out += if spec.sensitive {
+                                r#""secret""#
+                            } else {
+                                r#""public""#
+                            };
                         }
                         *out += " }";
                     }

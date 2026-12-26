@@ -395,8 +395,7 @@ fn rejects_context_checks_inside_typed_transforms_and_refines_nested_scopes() {
     )
     .unwrap();
     let res =
-        block_on(refined.query_by_key_fresh::<_, (), String>((), "inner.read", &(), None, &[]))
-            .unwrap();
+        block_on(refined.query_by_key_fresh::<_, (), String>((), "inner.read", &(), None)).unwrap();
     let rspc::testing::QueryFreshResult::Data { fresh, .. } = res else {
         panic!("expected data");
     };

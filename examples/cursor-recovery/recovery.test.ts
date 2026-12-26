@@ -1,32 +1,30 @@
 import {
-  contextHeader,
+  type ContextProvider,
   createClient,
   type FetchLike,
   httpTransport,
   RspcTransportError,
+  withContext,
 } from "@rspc/client";
 import { subscriptions } from "@rspc/client/sse";
 import { expect, it } from "vitest";
 
 import { setupRustServer } from "../../packages/client/test/rust-server";
-import { contextHeaders, type Procedures, type Watch } from "./bindings";
+import { type Procedures, rpc, type Watch } from "./bindings";
 import { counterFeed } from "./recovery";
 
 const server = setupRustServer({ packageName: "example-cursor-recovery" });
 
 function client(fetch?: FetchLike) {
   return createClient<Procedures>({
-    contextHeaders,
+    ...rpc,
     transport: httpTransport({ url: server.url, fetch, subscriptions: subscriptions() }),
   });
 }
 
-function viewer(id = "ada") {
+function viewer(id = "ada"): ContextProvider {
   let revision = 0;
-  return contextHeader("auth", {
-    id,
-    value: async () => `Bearer ${id}:${++revision}`,
-  });
+  return { id, value: async () => `${id}:${++revision}` };
 }
 
 function watchInput(target: string): Watch {
@@ -81,12 +79,12 @@ it("resumes a truncated frame after applying the previous one once, with fresh h
   const stop = new AbortController();
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
-  const writer = { context: { auth: viewer() } };
+  const writer = withContext(api, { auth: viewer() });
   const run = feed.follow(stop.signal, async ({ value, cursor }) => {
     if (value === 0) {
       // Both writes land between snapshot and subscribe.
-      await api.increment.mutate(room, writer);
-      await api.increment.mutate(room, writer);
+      await writer.increment.mutate(room);
+      await writer.increment.mutate(room);
     }
     if (value === 1) {
       firstCursor = cursor;
@@ -102,7 +100,7 @@ it("resumes a truncated frame after applying the previous one once, with fresh h
     release.resolve();
     await expect.poll(() => feed.current?.value).toBe(2);
     // Still live after replay.
-    await api.increment.mutate(room, writer);
+    await writer.increment.mutate(room);
     await expect.poll(() => feed.current?.value).toBe(3);
     expect(applied).toEqual([0, 1, 2, 3]);
     expect(watches).toHaveLength(2);
@@ -136,7 +134,7 @@ it("resnapshots after the retained window expires and tails from the replacement
     return fetch(target, init);
   });
   const feed = counterFeed(api, room, viewer());
-  const writer = { context: { auth: viewer() } };
+  const writer = withContext(api, { auth: viewer() });
   const stop = new AbortController();
   const snapshots: string[] = [];
   const applied: number[] = [];
@@ -144,9 +142,9 @@ it("resnapshots after the retained window expires and tails from the replacement
     applied.push(value);
     if (value === 0 || value === 3) snapshots.push(cursor);
     if (value === 0) {
-      for (let i = 0; i < 3; i++) await api.increment.mutate(room, writer);
+      for (let i = 0; i < 3; i++) await writer.increment.mutate(room);
     }
-    if (value === 3) await api.increment.mutate(room, writer);
+    if (value === 3) await writer.increment.mutate(room);
   });
   try {
     await expect.poll(() => feed.current?.value).toBe(4);
@@ -162,6 +160,7 @@ it("leaves a failed event unapplied and retries it only on explicit restart", as
   const room = "failure";
   const api = client();
   const auth = viewer();
+  const writer = withContext(api, { auth });
   const feed = counterFeed(api, room, auth);
   const stop = new AbortController();
   const failure = new RspcTransportError("application failed", {
@@ -172,8 +171,8 @@ it("leaves a failed event unapplied and retries it only on explicit restart", as
     feed.follow(stop.signal, async ({ value }) => {
       seen.push(value);
       if (value === 0) {
-        await api.increment.mutate(room, { context: { auth } });
-        await api.increment.mutate(room, { context: { auth } });
+        await writer.increment.mutate(room);
+        await writer.increment.mutate(room);
       } else throw failure;
     }),
   ).rejects.toBe(failure);
@@ -220,18 +219,15 @@ it("cancels backoff and discards the old checkpoint when switching viewer or roo
 
 it("rejects foreign cursors even if a caller bypasses the feed", async () => {
   const api = client();
-  const { cursor } = await api.snapshot.query("private", {
-    context: { auth: viewer() },
-  });
+  const { cursor } = await withContext(api, { auth: viewer() }).snapshot.query("private");
   for (const [room, id] of [
     ["private", "bea"],
     ["different", "ada"],
   ] as const) {
     const error = await new Promise((resolve, reject) => {
-      api.watch.subscribe(
+      withContext(api, { auth: viewer(id) }).watch.subscribe(
         { room, after: cursor },
         {
-          context: { auth: viewer(id) },
           onData: reject,
           onError: resolve,
           onComplete: reject,

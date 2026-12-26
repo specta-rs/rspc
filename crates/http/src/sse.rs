@@ -1,9 +1,9 @@
 use http::{HeaderMap, HeaderName, HeaderValue, Method, header};
-use rspc_procedure::{DynOutput, ProcedureError};
+use rspc_procedure::{ContextEntry, DynOutput, ProcedureError};
 
 use rspc_protocol::{Encoder, Frame};
 
-use crate::response::append_vary;
+use crate::{HttpMapping, response::append_vary};
 
 /// `Content-Type` header for SSE subscription responses (`SSE-01`).
 pub const SSE_CONTENT_TYPE: &str = "text/event-stream";
@@ -48,6 +48,24 @@ pub fn apply_resumable_sse_headers(headers: &mut HeaderMap, method: &Method) {
     apply_private_sse_headers(headers);
     if method == Method::GET {
         append_vary(headers, ["Last-Event-ID"]);
+    }
+}
+
+/// Apply private anti-buffering headers (`Cache-Control: private, no-store, no-transform`) and
+/// `Vary` on `GET` to SSE streams of procedures declaring [`rspc_procedure::CallContext`]
+/// (`PROTOCOL.md` CTX-05, SSE-01).
+pub fn apply_context_sse_headers(
+    headers: &mut HeaderMap,
+    method: &Method,
+    mapping: &HttpMapping,
+    contexts: &[ContextEntry],
+) {
+    if contexts.is_empty() {
+        return;
+    }
+    apply_private_sse_headers(headers);
+    if method == Method::GET {
+        append_vary(headers, mapping.header_names_for(contexts));
     }
 }
 

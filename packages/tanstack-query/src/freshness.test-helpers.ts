@@ -2,7 +2,6 @@ import {
   type ChangeEvent,
   type ChangeFeedEvent,
   type ClientOptions,
-  type ContextHeaderValue,
   createClient,
   type FetchLike,
   httpTransport,
@@ -215,14 +214,14 @@ export function assertScopeInvariants(
 
 export type LiveFeedTestProcedures = {
   changes: ChangeFeedTestProcedure & {
-    context: { auth: ContextHeaderValue<"auth"> };
+    context: { auth: "secret" };
   };
   count: {
     kind: "query";
     input: null;
     output: number;
     error: string;
-    context: { auth: ContextHeaderValue<"auth"> };
+    context: { auth: "secret" };
   };
 };
 
@@ -281,11 +280,13 @@ export function createLiveFeedHarness() {
     );
   };
   const client = createClient<LiveFeedTestProcedures>({
-    contextHeaders: { auth: "authorization" },
-    procedureContext: [
-      [["changes"], [["auth", true]]],
-      [["count"], [["auth", true]]],
-    ],
+    context: {
+      keys: { auth: { secret: true, http: "authorization", bearer: true } },
+      procedures: [
+        [["changes"], { auth: true }],
+        [["count"], { auth: true }],
+      ],
+    },
     features: { freshness: true },
     transport: httpTransport({
       url: "http://test/rpc",

@@ -1,8 +1,7 @@
 import { types } from "node:util";
 
 import {
-  type ContextHeaderValue,
-  contextHeader,
+  type ContextProvider,
   createClient,
   type CursorDescriptor,
   type FetchLike,
@@ -629,7 +628,7 @@ describe("pending() optimistic mutation selector", () => {
     input: I;
     output: O;
     error: AppError;
-    context: { auth: ContextHeaderValue<"auth"> | null };
+    context: { auth?: "secret" };
   };
   type PendingProcs = {
     todos: {
@@ -649,8 +648,10 @@ describe("pending() optimistic mutation selector", () => {
     let closed = false;
     const makeClient = () =>
       createClient<PendingProcs>({
-        contextHeaders: { auth: "authorization" },
-        procedureContext: ["list", "add", "clear"].map((k) => [["todos", k], [["auth", false]]]),
+        context: {
+          keys: { auth: { secret: true, http: "authorization", bearer: true } },
+          procedures: ["list", "add", "clear"].map((k) => [["todos", k], { auth: false }]),
+        },
         transport: httpTransport({
           url: "http://test/rpc",
           fetch: async () => {
@@ -665,7 +666,7 @@ describe("pending() optimistic mutation selector", () => {
     const view = (root: ReturnType<typeof makeClient>, id: string | null, tok?: string) =>
       createTanstackQueryUtils(
         withContext(root, {
-          auth: id === null ? null : contextHeader("auth", { id, value: () => tok ?? id }),
+          auth: id === null ? null : { id, value: () => tok ?? id },
         }),
       );
     const [alice1, aliceRotated, aliceNewClient, bob, anon] = [
@@ -684,25 +685,21 @@ describe("pending() optimistic mutation selector", () => {
       new MutationObserver(
         qc,
         alice1.todos.add.mutationOptions({ rspc: { headers: { "Idempotency-Key": "k1" } } }),
-      ).mutate({ input: { title: "milk" } }),
+      ).mutate({ title: "milk" }),
       new MutationObserver(qc, alice1.todos.add.mutationOptions()).mutate({
-        input: { title: "milk" },
+        title: "milk",
       }),
       new MutationObserver(qc, alice1.todos.clear.mutationOptions()).mutate(),
       new MutationObserver(qc, bob.todos.add.mutationOptions()).mutate({
-        input: { title: "bob-only" },
-      }),
-      new MutationObserver(qc, alice1.todos.add.mutationOptions()).mutate({
-        input: { title: "per-call-override" },
-        context: { auth: contextHeader("auth", "bob") },
+        title: "bob-only",
       }),
       new MutationObserver(qc, anon.todos.add.mutationOptions()).mutate({
-        input: { title: "anon-only" },
+        title: "anon-only",
       }),
       new MutationObserver(qc, {
         mutationKey: alice1.todos.add.mutationKey(),
         mutationFn: () => forgedGate.promise,
-      }).mutate({ input: { title: "forged" } } as never),
+      }).mutate({ title: "forged" } as never),
       (() => {
         const addOpts = alice1.todos.add.mutationOptions();
         const splicedKey = [
@@ -712,14 +709,14 @@ describe("pending() optimistic mutation selector", () => {
         return new MutationObserver(qc, {
           mutationKey: splicedKey,
           mutationFn: addOpts.mutationFn,
-        }).mutate({ input: { title: "spliced" } });
+        }).mutate({ title: "spliced" });
       })(),
       (() => {
         const addOpts = alice1.todos.add.mutationOptions();
         return new MutationObserver(qc, {
           mutationKey: [1n, ...addOpts.mutationKey],
           mutationFn: addOpts.mutationFn,
-        }).mutate({ input: { title: "bigint-spliced" } });
+        }).mutate({ title: "bigint-spliced" });
       })(),
       new MutationObserver(qc, {
         mutationKey: ["foreign", 42n],
@@ -731,7 +728,7 @@ describe("pending() optimistic mutation selector", () => {
     let pPaused!: Promise<unknown>;
     try {
       pPaused = new MutationObserver(qc, alice1.todos.add.mutationOptions()).mutate({
-        input: { title: "offline" },
+        title: "offline",
       });
       const sel1 = pending({ add: alice1.todos.add, clear: alice1.todos.clear });
       const items = selectPending(qc, sel1);
@@ -797,7 +794,7 @@ describe("pending() optimistic mutation selector", () => {
           expectTypeOf(item.input).toEqualTypeOf<{ title: string }>();
         } else {
           expectTypeOf(item.kind).toEqualTypeOf<"clear">();
-          expectTypeOf(item.input).toEqualTypeOf<null | undefined>();
+          expectTypeOf(item.input).toEqualTypeOf<void>();
         }
         expectTypeOf(item.seq).toEqualTypeOf<number>();
         expectTypeOf(item.paused).toEqualTypeOf<boolean>();
@@ -813,7 +810,8 @@ describe("mutationOptions() — RspcMutationError write certainty + freshness/SF
   type PaymentError = { code: "CardDeclined"; reason: string };
   type AuthMwError = { code: "Unauthorized" };
   type CaptureResult = { txId: string; status: "captured" };
-  type AuthContext = { auth: ContextHeaderValue<"auth"> };
+  type AuthContext = { auth: "secret" };
+  type AuthBound = { auth: ContextProvider };
   type AuthQuery<O> = { kind: "query"; input: null; output: O; error: never; context: AuthContext };
   type PaymentProcs = {
     payments: {
@@ -831,7 +829,7 @@ describe("mutationOptions() — RspcMutationError write certainty + freshness/SF
     };
   };
   const authRequired = (...names: string[]) =>
-    names.map((name) => [["payments", name], [["auth", true]]] as const);
+    names.map((name) => [["payments", name], { auth: true }] as const);
   const change = (from: number, tags: string[], evict: string[] = []) => ({
     scope: "u1",
     from: `e1:${from}`,
@@ -902,8 +900,10 @@ describe("mutationOptions() — RspcMutationError write certainty + freshness/SF
     let captureGate: PromiseWithResolvers<Response> | undefined;
 
     const root = createClient<PaymentProcs>({
-      contextHeaders: { auth: "authorization" },
-      procedureContext: authRequired("balance", "receipts", "secretToken", "capture"),
+      context: {
+        keys: { auth: { secret: true, http: "authorization", bearer: true } },
+        procedures: authRequired("balance", "receipts", "secretToken", "capture"),
+      },
       features: { freshness: true },
       freshness: {
         queries: Object.entries(reads).map(([name, read]) => ({
@@ -935,13 +935,13 @@ describe("mutationOptions() — RspcMutationError write certainty + freshness/SF
     });
 
     const view = withContext(root, {
-      auth: contextHeader("auth", {
+      auth: {
         id: "alice",
         value: () => {
           if (failAuthProvider) throw failAuthProvider;
-          return "Bearer alice";
+          return "alice";
         },
-      }),
+      },
     });
     const api = createTanstackQueryUtils(view, {
       freshness: freshness({ singleFlight: true }),
@@ -979,7 +979,7 @@ describe("mutationOptions() — RspcMutationError write certainty + freshness/SF
       ) => {
         mode = next;
         const err = await catchMutationError(
-          mut.mutate({ input: { amountCents: 100, idempotencyKey: `k${++seq}` } }),
+          mut.mutate({ amountCents: 100, idempotencyKey: `k${++seq}` }),
         );
         expect(err.write).toBe(write);
         expect(err).toBeInstanceOf(ctor);
@@ -997,7 +997,7 @@ describe("mutationOptions() — RspcMutationError write certainty + freshness/SF
       // 1. Acknowledged: 1-RTT SFM updates balance without GET, invalidates/refetches receipts, evicts inactive secretToken, and clears pending() after settlement.
       const gate = Promise.withResolvers<Response>();
       captureGate = gate;
-      const inflight = mut.mutate({ input: { amountCents: 300, idempotencyKey: "k0" } });
+      const inflight = mut.mutate({ amountCents: 300, idempotencyKey: "k0" });
       await vi.waitFor(() => expect(postBodies).toHaveLength(1));
       expect(selectPending()).toHaveLength(1);
       expect(selectPending()[0]).toMatchObject({
@@ -1051,18 +1051,22 @@ describe("mutationOptions() — RspcMutationError write certainty + freshness/SF
         freshness: freshness({ singleFlight: true }),
       });
       const rLocal = await catchMutationError(
-        new MutationObserver(qc, unboundApi.payments.capture.mutationOptions()).mutate({
-          input: { amountCents: 100, idempotencyKey: "k5" },
-        } as never),
+        new MutationObserver(
+          qc,
+          (
+            unboundApi.payments.capture.mutationOptions as unknown as () => ReturnType<
+              typeof api.payments.capture.mutationOptions
+            >
+          )(),
+        ).mutate({ amountCents: 100, idempotencyKey: "k5" }),
       );
-      expect(rLocal).toMatchObject({ write: "rejected", kind: "transport" });
-      expect(rLocal.kind === "transport" && rLocal.cause).toBeInstanceOf(TypeError);
+      expect(rLocal).toMatchObject({ write: "rejected", kind: "framework", code: "BadContext" });
 
       const rOwner = await catchMutationError(
         new MutationObserver(qc, {
           ...api.payments.capture.mutationOptions(),
           mutationKey: ["rspc", "foreign"],
-        }).mutate({ input: { amountCents: 100, idempotencyKey: "k6" } }),
+        }).mutate({ amountCents: 100, idempotencyKey: "k6" }),
       );
       expect(rOwner).toMatchObject({ write: "rejected", kind: "transport" });
       expect(rOwner).toBeInstanceOf(RspcTransportError);
@@ -1110,23 +1114,28 @@ describe("mutationOptions() — RspcMutationError write certainty + freshness/SF
       expect(fromProvider.message).toBe("shared frozen failure");
       expect(fromTransport.kind === "transport" && fromTransport.cause).toBe(frozenShared);
       // Direct custom-transport throw of the same frozen singleton also clones cleanly with write: "unknown".
-      const customApi = createTanstackQueryUtils(
-        createClient<PaymentProcs>({
-          contextHeaders: { auth: "authorization" },
-          transport: {
-            query: async () => {
-              throw frozenShared;
-            },
-            mutation: async () => {
-              throw frozenShared;
-            },
+      const customRoot = createClient<PaymentProcs>({
+        context: {
+          keys: { auth: { secret: true, http: "authorization", bearer: true } },
+          procedures: authRequired("balance", "receipts", "secretToken", "capture"),
+        },
+        transport: {
+          query: async () => {
+            throw frozenShared;
           },
-        }),
+          mutation: async () => {
+            throw frozenShared;
+          },
+        },
+      });
+      const customApi = createTanstackQueryUtils(
+        withContext(customRoot, { auth: { id: "alice", value: () => "alice" } }),
       );
       const fromCustom = await catchMutationError(
         new MutationObserver(qc, customApi.payments.capture.mutationOptions()).mutate({
-          input: { amountCents: 10, idempotencyKey: "k-frozen" },
-        } as never),
+          amountCents: 10,
+          idempotencyKey: "k-frozen",
+        }),
       );
       expect(fromCustom).not.toBe(frozenShared);
       expect(fromCustom).toBeInstanceOf(RspcTransportError);
@@ -1146,15 +1155,16 @@ describe("mutationOptions() — RspcMutationError write certainty + freshness/SF
         }),
       );
       mode = "retry-503-then-ok";
-      expect(
-        await retryMut.mutate({ input: { amountCents: 50, idempotencyKey: "k-retry" } }),
-      ).toEqual({ txId: "tx-retry", status: "captured" });
+      expect(await retryMut.mutate({ amountCents: 50, idempotencyKey: "k-retry" })).toEqual({
+        txId: "tx-retry",
+        status: "captured",
+      });
       expect(retryOnceAttempts).toBe(2);
 
       const postsBeforeDrop = postBodies.length;
       mode = "unknown-drop";
       const unretried = await catchMutationError(
-        retryMut.mutate({ input: { amountCents: 50, idempotencyKey: "k-noretry" } }),
+        retryMut.mutate({ amountCents: 50, idempotencyKey: "k-noretry" }),
       );
       expect(unretried.write).toBe("unknown");
       expect(postBodies.length).toBe(postsBeforeDrop + 1);
@@ -1164,7 +1174,7 @@ describe("mutationOptions() — RspcMutationError write certainty + freshness/SF
       const direct = await catchMutationError(
         api.payments.capture
           .mutationOptions()
-          .mutationFn({ input: { amountCents: 100, idempotencyKey: "k12" } }),
+          .mutationFn({ amountCents: 100, idempotencyKey: "k12" }),
       );
       expect(direct.write).toBe("rejected");
     } finally {
@@ -1176,8 +1186,10 @@ describe("mutationOptions() — RspcMutationError write certainty + freshness/SF
     let balance = 100;
     let mode: "ok" | "drop" | "503" = "ok";
     const root = createClient<PaymentProcs>({
-      contextHeaders: { auth: "authorization" },
-      procedureContext: authRequired("balance", "capture"),
+      context: {
+        keys: { auth: { secret: true, http: "authorization", bearer: true } },
+        procedures: authRequired("balance", "capture"),
+      },
       transport: httpTransport({
         url: "http://test/rpc",
         fetch: async (url) => {
@@ -1200,7 +1212,7 @@ describe("mutationOptions() — RspcMutationError write certainty + freshness/SF
       }),
     });
     const api = createTanstackQueryUtils(
-      withContext(root, { auth: contextHeader("auth", "alice") }),
+      withContext(root, { auth: { id: "alice", value: () => "alice" } }),
       { freshness: false },
     );
     const bOpts = api.payments.balance.queryOptions();
@@ -1209,22 +1221,20 @@ describe("mutationOptions() — RspcMutationError write certainty + freshness/SF
       await qc.fetchQuery(bOpts);
       const mut = new MutationObserver(qc, api.payments.capture.mutationOptions());
 
-      expect(await mut.mutate({ input: { amountCents: 50, idempotencyKey: "p1" } })).toEqual({
+      expect(await mut.mutate({ amountCents: 50, idempotencyKey: "p1" })).toEqual({
         txId: "tx-plain",
         status: "captured",
       });
       expect(qc.getQueryData(bOpts.queryKey)).toEqual({ cents: 50 });
 
       mode = "drop";
-      const lost = await catchMutationError(
-        mut.mutate({ input: { amountCents: 25, idempotencyKey: "p2" } }),
-      );
+      const lost = await catchMutationError(mut.mutate({ amountCents: 25, idempotencyKey: "p2" }));
       expect(lost.write).toBe("unknown");
       expect(qc.getQueryData(bOpts.queryKey)).toEqual({ cents: 25 });
 
       mode = "503";
       const rejected = await catchMutationError(
-        mut.mutate({ input: { amountCents: 10, idempotencyKey: "p3" } }),
+        mut.mutate({ amountCents: 10, idempotencyKey: "p3" }),
       );
       expect(rejected.write).toBe("rejected");
     } finally {
@@ -1234,7 +1244,7 @@ describe("mutationOptions() — RspcMutationError write certainty + freshness/SF
 
   it("types useMutation(mutationOptions()) with TData = Out and TError = RspcMutationError<Err, M>", () => {
     function useMutationErrorTypeCheck(
-      api: ReturnType<typeof createTanstackQueryUtils<PaymentProcs, AuthContext>>,
+      api: ReturnType<typeof createTanstackQueryUtils<PaymentProcs, AuthBound>>,
     ) {
       const m = useMutation(
         api.payments.capture.mutationOptions({
@@ -1282,7 +1292,9 @@ describe("unary-only clients on routers with subscriptions (RSC / server compone
     });
     const unaryApi = createTanstackQueryUtils(unaryClient);
     await expect(qc.fetchQuery(unaryApi.posts.list.queryOptions())).resolves.toEqual(["a"]);
-    expect(unaryApi.events.ticks.pathKey()).toEqual(["rspc", "events", "ticks"]);
+    expect(unaryApi.events.ticks.pathFilter()).toMatchObject({
+      queryKey: ["rspc", "events", "ticks"],
+    });
     expect(unaryApi.events.ticks.subscriptionKey({ input: 1 })).toBeDefined();
     expect(unaryApi.events.ticks.streamedQueryKey({ input: 1 })).toBeDefined();
 

@@ -24,21 +24,18 @@ the exact cursor used to reconnect.
 ## Follow one identity
 
 ```ts
-import { contextHeader, createClient, httpTransport } from "@rspc/client";
+import { createClient, httpTransport } from "@rspc/client";
 import { subscriptions } from "@rspc/client/sse";
 
-import { contextHeaders, type Procedures } from "./bindings";
+import { type Procedures, rpc } from "./bindings";
 import { counterFeed } from "./recovery";
 
 const client = createClient<Procedures>({
-  contextHeaders,
+  ...rpc,
   transport: httpTransport({ url, subscriptions: subscriptions() }),
 });
 let revision = 0;
-const auth = contextHeader("auth", {
-  id: "ada",
-  value: async () => `Bearer ada:${++revision}`,
-});
+const auth = { id: "ada", value: async () => `ada:${++revision}` };
 const feed = counterFeed(client, "lobby", auth);
 // Abort this signal on sign-out or a room change, then discard the feed.
 async function followLobby(signal: AbortSignal) {

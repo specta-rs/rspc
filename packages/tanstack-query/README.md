@@ -50,49 +50,75 @@ useQuery(utils.post.byId.queryOptions({ input: { id: 1 } }));
 
 ## Bind context once per identity
 
-Pass the generated `rpc` object to the root client. It contains each procedure’s
-header requirements, even on routers without single-flight reads. Regenerate
-older bindings before using `withContext`.
+Pass the generated `rpc` object to the root client. It lists the context every
+procedure takes. `withContext` derives a view of the utils (or of a client)
+whose calls carry the values you bind:
 
 ```ts
-import { contextHeader, createClient, httpTransport, withContext } from "@rspc/client";
+import { createClient, httpTransport, withContext } from "@rspc/client";
 import { createTanstackQueryUtils } from "@rspc/tanstack-query";
 
 import { rpc, type Procedures } from "./bindings";
 
-const root = createClient<Procedures>({ ...rpc, transport: httpTransport({ url: "/rspc" }) });
-const workosAuth = contextHeader("workosAuth", {
-  id: JSON.stringify([userId, orgId]),
-  value: async ({ signal }) => `Bearer ${await tokenFor(userId, orgId, signal)}`,
-});
-const session = withContext(root, { workosAuth });
-const workspace = withContext(session, { organization: contextHeader("organization", orgId) });
-const api = createTanstackQueryUtils(workspace);
+const client = createClient<Procedures>({ ...rpc, transport: httpTransport({ url: "/rspc" }) });
+const api = createTanstackQueryUtils(client);
 
-api.public.status.queryKey(); // identical to the root key
-api.me.session.queryOptions(); // only workosAuth
-api.catalog.list.queryOptions({ context: { workosAuth: null } }); // anonymous
-api.projects.list.queryOptions(); // both headers
-const create = useMutation(api.projects.create.mutationOptions());
-const onSave = (name: string) => create.mutate({ input: { name } });
+const session = withContext(api, {
+  workosAuth: {
+    id: JSON.stringify([userId, orgId]),
+    value: ({ signal }) => tokenFor(userId, orgId, signal),
+  },
+});
+const workspace = withContext(session, { organization: orgId });
+
+workspace.public.status.queryKey(); // identical to the root key
+workspace.me.session.queryOptions(); // only workosAuth
+workspace.projects.list.queryOptions(); // both
+const create = useMutation(workspace.projects.create.mutationOptions());
+const onSave = (name: string) => create.mutate({ name });
 ```
 
-Each view snapshots its bindings and shares the transport and write tracking
-with its siblings. Later bindings and call overrides win. An `undefined` entry
-inherits the previous value. A nullable binding satisfies only procedures that
-allow absence. Pass any missing keys in `context`. Use `skipToken` while loading.
-Path filters still span all identities. Keep `.at()` descriptors on the same
-view as `.execute()`.
+A secret takes a provider. Its `id` goes into cache keys and its `value` runs
+for every attempt. A key with `SENSITIVE = false` in Rust also takes the plain
+value. What you bind says what you know:
+
+| Binding                 | Meaning       | Optional key     | Required key  |
+| ----------------------- | ------------- | ---------------- | ------------- |
+| nothing                 | you forgot it | compile error    | compile error |
+| `undefined`             | not known yet | waits            | waits         |
+| `null`                  | known absent  | runs anonymously | stays idle    |
+| provider or plain value | known         | runs             | runs          |
+
+Auth libraries use the same three states, so one view serves a whole component.
+See the [Clerk example](../../examples/auth-clerk/web/src/App.tsx).
+
+- **Waiting.** Queries and subscriptions stay idle, and mutations reject with
+  `write: "rejected"`. The query key contains `waitingFor: ["workosAuth"]`, so
+  devtools show why a query does not start. A view that may wait does not
+  type-check in `useSuspenseQuery`. A key that is always `null` where a
+  procedure requires it is a compile error.
+- **Later bindings win**, including `undefined`. A view that switches to an
+  unknown workspace waits and never keeps using the previous one.
+- **Query and mutation keys** contain only the IDs a procedure declares. Public
+  data has one cache entry, and loading or switching an unrelated key never
+  resets a mutation in flight. Pending views follow the same rule: declare the
+  workspace on `projects.create` and its drafts stay in that workspace.
+- **Path filters** match the identity of their view and public entries. Use the
+  root utils to match every identity: `api.projects.pathFilter()`. Filters accept
+  views with unbound keys, exact keys do not.
+- A provider that returns no value rejects the call, also for an optional key.
+  Bind `null` to call anonymously.
 
 Use only nonsecret IDs. The application’s `tokenFor` must resolve a fresh token
 for the captured account and organization on every attempt and reject if that
 owner is no longer available. An ambient getter that silently follows a login
 switch can send a queued write as the wrong user. Both TanStack Query cache
 keys and single-flight refresh compatibility match by canonical public `id`, so
-recreating `contextHeader(...)` closures across React renders keeps single-flight
-working, while distinct permission scopes must use distinct public `id`s (for
-example `"alice:admin"` vs `"alice:viewer"`). In React, memoize the view and use
-`createRspcContext<Procedures, typeof bindings>()` for a provider with those bindings.
+you can derive views and providers again on every render, while distinct
+permission scopes must use distinct public `id`s (for example `"alice:admin"`
+vs `"alice:viewer"`).
+Use `createRspcContext<Procedures, { workosAuth: ContextProvider }>()` for a React
+provider whose client already has bindings.
 For SSR, derive a view and create a fresh `QueryClient` per request. Recreate
 providers locally with matching IDs to hydrate query data.
 
@@ -100,6 +126,14 @@ Query options capture the JSON input, context providers and per-call transport
 overrides when you build them. Rebuild the options to change any of these.
 Each fetch still resolves fresh provider values with its own abort signal.
 Use the returned `queryKey` for lookups to reuse the same prepared input.
+
+To act on a tenant that is only known when the user clicks, derive the view in a
+component per row, or call the client directly and reconcile with a root filter:
+
+```ts
+await withContext(client, { organization }).tenants.suspend.mutate({ reason });
+await queryClient.invalidateQueries(api.tenants.pathFilter());
+```
 
 ## Wire codecs and hydration
 
@@ -180,14 +214,17 @@ TanStack mutation context skips this integration.
   error leaves the mutation successful. See
   [advanced cache patterns](../../docs/advanced-cache-patterns.md) for
   create → navigate and multi-tenant logout guidance.
-- Mutation keys include all public IDs bound to the issuing view, even when a
-  procedure sends fewer headers. Overrides in mutation
-  variables affect dispatch and invalidation. Use a distinct view to give a
-  different owner its own mutation key. A paused write can run only through
-  its original view, operation and headers object. Vue Query can copy options
-  safely. A JSON round trip loses proof of ownership, so restored writes fail
-  even with matching IDs or broad defaults. Keep headers and variables immutable.
-  Sign-out, cache eviction and dropping queued writes are application policy.
+- A paused write resumes after re-renders as long as the client, operation,
+  declared context IDs and per-call header values are equal. New objects are
+  fine. It always runs through the provider that issued it, not the latest one,
+  so that provider must be bound to its session: compare the active account with
+  the one it was created for and return `null` if they differ. See
+  `getFreshToken` in the [Clerk](../../examples/auth-clerk/web/src/clerk-auth.ts)
+  and [WorkOS](../../examples/auth-workos/web/src/workos-auth.ts) examples, which
+  also drop paused writes on sign-out. That remains application policy, like
+  cache eviction. Vue Query can copy options safely. A JSON round trip loses
+  proof of ownership, so restored writes fail even with matching IDs or broad
+  defaults. Keep variables immutable.
   Persist writes only under an explicit application policy that stores encoded
   input, operation version and exact owner, then verifies them against locally
   rebuilt providers before issuing a new call. A shared client cannot detect
@@ -284,10 +321,10 @@ generated bindings. Opting out of SFM alone grants no exemption.
 
 For authenticated queries, single-flight compatibility follows the exact same
 canonical public `id` contract as TanStack Query cache keys (matching each
-declared context header key and its public `id`, including explicit `null` vs
-absent, on the same client root and `baseKey`). Recreating
-`contextHeader(key, { id, value })` in React (for example when Clerk returns a
-new `getToken` reference) never breaks single-flight refresh; distinct
+declared context key and its public `id`, including explicit `null` vs
+absent, on the same client root and `baseKey`). A new provider object in React
+(for example when Clerk returns a new `getToken` reference) never breaks
+single-flight refresh; distinct
 permission scopes must use distinct public `id`s (such as `"alice:admin"` vs
 `"alice:viewer"`), as in the [Clerk example](../../examples/auth-clerk/web/src/App.tsx).
 Matching explicit `null` values also work.
@@ -378,8 +415,8 @@ const todos = createPendingView(
   mutation settles and comes back with the next refetch.
 - **Identity.** A view shows only the calls issued through its own
   `withContext` identity, matched by value across recreated views and token
-  rotations. Calls with a per-call `context`, a wrapped `mutationFn` or a
-  custom `mutationKey` are not shown.
+  rotations. Calls with a wrapped `mutationFn` or a custom `mutationKey` are not
+  shown.
 - **Overlapping writes.** Put writes to the same entity in one TanStack
   `scope: { id }`: each lands before the next one is sent, and the view moves
   from one to the next without a gap. A read that overlaps an unscoped write

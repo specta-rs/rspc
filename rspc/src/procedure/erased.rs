@@ -1,7 +1,7 @@
 use std::{panic::Location, time::Duration};
 
 use rspc_procedure::{
-    DynInput, ParsedContextHeaders, ProcedureStream, StreamFreshness,
+    DynInput, ParsedContext, ProcedureStream, StreamFreshness,
     freshness::{
         __private::{push_static_evict, push_static_read, push_static_write},
         CursorStepper, DEFAULT_MAX_TAGS, Deps, FreshnessRuntime,
@@ -10,12 +10,11 @@ use rspc_procedure::{
 use specta::{Types as SpectaTypes, datatype::DataType};
 
 use crate::{
-    Failure, FromContextHeader, ProcedureKind, ProcedureMeta,
+    ContextArg, Failure, ProcedureKind, ProcedureMeta,
     middleware::{LayerExec, LayerMeta, LayerRun, Root},
 };
 
-type Handler<C> =
-    Box<dyn Fn(Root<C>, DynInput, ParsedContextHeaders) -> ProcedureStream + Send + Sync>;
+type Handler<C> = Box<dyn Fn(Root<C>, DynInput, ParsedContext) -> ProcedureStream + Send + Sync>;
 
 #[derive(Default)]
 pub(crate) struct ErasedFreshness {
@@ -104,7 +103,7 @@ pub struct ErasedProcedure<TCtx> {
 // TODO: `Debug`, `PartialEq`, `Eq`, `Hash`
 
 impl<C: Send + 'static> ErasedProcedure<C> {
-    pub(crate) fn wrap<B: Send + 'static, H: FromContextHeader, E: Failure + Send>(
+    pub(crate) fn wrap<B: Send + 'static, H: ContextArg, E: Failure + Send>(
         mut self,
         layer: &LayerExec<B, C, H, E>,
         setup: Vec<super::SetupHook>,

@@ -23,10 +23,10 @@ use axum::http::request::Parts;
 use futures_core::Stream;
 use futures_util::stream;
 use rspc::{
-    ContextHeader, ContextHeaderError, Error, Procedure, ProcedureError, ProcedureKind,
-    ProcedureStream, ResolverError, Router,
+    CallContext, Error, Procedure, ProcedureError, ProcedureKind, ProcedureStream, ResolverError,
+    Router,
 };
-use rspc_axum::{Endpoint, SingleFlight};
+use rspc_axum::{Endpoint, HttpContext, SingleFlight};
 use rspc_procedure::Procedure as LowLevelProcedure;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -2062,24 +2062,14 @@ async fn observer_and_trace_id_header_cover_all_outcomes_and_panicking_observer(
 }
 
 struct AuthHeader(String);
-impl ContextHeader for AuthHeader {
+impl CallContext for AuthHeader {
     const KEY: &'static str = "auth";
-    const HEADER: &'static str = "authorization";
 
-    fn parse(raw: &str) -> Result<Self, ContextHeaderError> {
-        if raw == "Bearer panic" {
+    fn parse(raw: &str) -> Result<Self, &'static str> {
+        if raw == "panic" {
             panic!("TOP_SECRET_CTX_PANIC");
         }
-        if raw == "Bearer internal500" {
-            return Err(ContextHeaderError::new(500, "TOP_SECRET_CTX_500"));
-        }
-        let Some(token) = raw.strip_prefix("Bearer ") else {
-            return Err(ContextHeaderError::unauthorized("expected Bearer token"));
-        };
-        if token.is_empty() {
-            return Err(ContextHeaderError::unauthorized("empty Bearer token"));
-        }
-        Ok(Self(token.to_string()))
+        Ok(Self(raw.to_string()))
     }
 }
 
@@ -2090,15 +2080,15 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
     use std::{convert::Infallible, sync::Mutex};
 
     struct TenantHeader(String);
-    impl ContextHeader for TenantHeader {
+    impl CallContext for TenantHeader {
         const KEY: &'static str = "tenant";
-        const HEADER: &'static str = "x-tenant-id";
+        const SENSITIVE: bool = false;
 
-        fn parse(raw: &str) -> Result<Self, ContextHeaderError> {
+        fn parse(raw: &str) -> Result<Self, &'static str> {
             if raw.starts_with("t_") {
                 Ok(Self(raw.to_string()))
             } else {
-                Err(ContextHeaderError::bad_request("invalid tenant prefix"))
+                Err("invalid tenant prefix")
             }
         }
     }
@@ -2178,8 +2168,13 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
         );
 
     let (procs, _) = router.build().unwrap();
+    let routes = HttpContext::new()
+        .bearer::<AuthHeader>()
+        .header::<TenantHeader>("x-tenant-id")
+        .bind(procs)
+        .unwrap();
     let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
-    let app = Endpoint::new(procs, move |()| {
+    let app = Endpoint::new(routes, move |()| {
         ctx_fn_calls_c.fetch_add(1, Ordering::SeqCst);
     })
     .observer(Arc::clone(&observer) as Arc<dyn CallObserver>)
@@ -2187,7 +2182,7 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
 
     let addr = serve(app).await;
 
-    // 1. CTX-02 & CTX-03: missing required header -> 401 ContextHeader BEFORE ctx_fn runs!
+    // 1. CTX-02 & CTX-03: missing required Bearer header -> 401 BadContext BEFORE ctx_fn runs!
     // Query param, body, and cookie attempts must all be ignored.
     let res = send_raw(
         addr,
@@ -2198,7 +2193,9 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
     assert_eq!(res.header("cache-control"), Some("private, no-store"));
     assert_eq!(res.header("vary"), Some("authorization, x-tenant-id"));
     assert_eq!(res.json()["type"], "failure");
-    assert_eq!(res.json()["code"], "ContextHeader");
+    assert_eq!(res.json()["code"], "BadContext");
+    assert_eq!(res.json()["reason"], "missing");
+    assert_eq!(res.json()["key"], "auth");
     assert_eq!(ctx_fn_calls.load(Ordering::SeqCst), 0);
 
     // POST body smuggling ignored too; POST gets `private, no-store` and no `Vary`.
@@ -2207,41 +2204,42 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
     assert_eq!(res.status, 401);
     assert_eq!(res.header("cache-control"), Some("private, no-store"));
     assert_eq!(res.header("vary"), None);
-    assert_eq!(res.json()["code"], "ContextHeader");
+    assert_eq!(res.json()["code"], "BadContext");
     assert_eq!(ctx_fn_calls.load(Ordering::SeqCst), 0);
 
-    // 2. Duplicate header -> 400 ContextHeader before ctx_fn!
+    // 2. Duplicate header -> 400 BadContext before ctx_fn!
     let res = send_raw(
         addr,
         "GET /rspc/ctx.profile HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\nConnection: close\r\n\r\n",
     )
     .await;
     assert_eq!(res.status, 400);
-    assert_eq!(res.json()["code"], "ContextHeader");
+    assert_eq!(res.json()["code"], "BadContext");
+    assert_eq!(res.json()["reason"], "duplicate");
     assert_eq!(ctx_fn_calls.load(Ordering::SeqCst), 0);
 
-    // 3. Optional header invalid -> 400 ContextHeader (never degrades to None, no raw echo!)
+    // 3. Optional header invalid -> 400 BadContext (never degrades to None, no raw echo!)
     let res = send_raw(
         addr,
         "GET /rspc/ctx.profile HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer alice\r\nX-Tenant-Id: SECRET_BAD_TENANT\r\nConnection: close\r\n\r\n",
     )
     .await;
     assert_eq!(res.status, 400);
-    assert_eq!(res.json()["code"], "ContextHeader");
+    assert_eq!(res.json()["code"], "BadContext");
+    assert_eq!(res.json()["reason"], "invalid");
+    assert_eq!(res.json()["key"], "tenant");
     assert!(!String::from_utf8_lossy(&res.body).contains("SECRET_BAD_TENANT"));
     assert_eq!(ctx_fn_calls.load(Ordering::SeqCst), 0);
 
-    // 4. Parser returning 500 or panicking -> 500 Internal with NO secret leak!
-    for user in ["internal500", "panic"] {
-        let res = get_as(addr, "ctx.profile", user).await;
-        assert_eq!(res.status, 500);
-        assert_eq!(res.header("cache-control"), Some("private, no-store"));
-        assert_eq!(
-            res.json(),
-            json!({ "type": "failure", "code": "Internal", "message": "internal server error" })
-        );
-        assert!(!String::from_utf8_lossy(&res.body).contains("TOP_SECRET"));
-    }
+    // 4. Parser panicking -> 500 Internal with NO secret leak!
+    let res = get_as(addr, "ctx.profile", "panic").await;
+    assert_eq!(res.status, 500);
+    assert_eq!(res.header("cache-control"), Some("private, no-store"));
+    assert_eq!(
+        res.json(),
+        json!({ "type": "failure", "code": "Internal", "message": "internal server error" })
+    );
+    assert!(!String::from_utf8_lossy(&res.body).contains("TOP_SECRET"));
     assert_eq!(ctx_fn_calls.load(Ordering::SeqCst), 0);
 
     // 5. Valid headers -> 200 OK with private, no-store + Vary
@@ -2269,11 +2267,15 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
     assert_eq!(res.status, 500);
     assert_eq!(res.json()["code"], "Internal");
 
-    // 7. Subscription: only open SSE after authentication succeeds
+    // 7. Subscription: only open SSE after authentication succeeds; contextual SSE is private + Vary on GET (Probe 13)
     let res = get_as(addr, "ctx.stream", "alice").await;
     assert_eq!(res.status, 200);
     assert_eq!(res.header("content-type"), Some("text/event-stream"));
-    assert_eq!(res.header("cache-control"), Some("no-cache, no-transform"));
+    assert_eq!(
+        res.header("cache-control"),
+        Some("private, no-store, no-transform")
+    );
+    assert_eq!(res.header("vary"), Some("authorization"));
     assert_eq!(
         std::str::from_utf8(&res.body).unwrap(),
         "data: {\"type\":\"ok\",\"data\":\"hi:alice\"}\n\ndata: {\"type\":\"done\"}\n\n"
@@ -2289,10 +2291,10 @@ async fn ctx_01_to_05_and_middleware_error_http_sse_and_observer() {
         json!({"type":"middleware_error","error":{"code":"Expired"}})
     );
 
-    // 8. CallObserver observed ContextHeader and MiddlewareError with exact statuses!
+    // 8. CallObserver observed BadContext and MiddlewareError with exact statuses!
     let events = observer.0.lock().unwrap().clone();
     assert!(events.iter().any(|e| e.key == "ctx.profile"
-        && e.outcome == CallOutcome::ContextHeader
+        && e.outcome == CallOutcome::BadContext
         && e.http_status == Some(401)));
     assert!(events.iter().any(|e| e.key == "ctx.profile"
         && e.outcome == CallOutcome::MiddlewareError
@@ -2721,10 +2723,10 @@ async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
     use rspc::middleware::Layer;
 
     struct Account(String);
-    impl ContextHeader for Account {
+    impl CallContext for Account {
         const KEY: &'static str = "account";
-        const HEADER: &'static str = "x-account";
-        fn parse(value: &str) -> Result<Self, ContextHeaderError> {
+        const SENSITIVE: bool = false;
+        fn parse(value: &str) -> Result<Self, &'static str> {
             Ok(Self(value.to_owned()))
         }
     }
@@ -2770,21 +2772,22 @@ async fn single_flight_reauthorizes_each_query_and_requires_declared_headers() {
         .mutation("unscoped", |ctx, deps: rspc::Deps| write(ctx, deps))
         .build()
         .unwrap();
+    let routes = HttpContext::new()
+        .header::<Account>("x-account")
+        .bind(procedures)
+        .unwrap();
     let extractions = Arc::new(AtomicUsize::new(0));
     let checks = Arc::new(AtomicUsize::new(0));
     let extracted = extractions.clone();
     let seen = checks.clone();
-    let (app, shutdown) = Endpoint::new(
-        procedures,
-        move |method: axum::http::Method, parts: Parts| {
-            assert_eq!(method, "POST");
-            extracted.fetch_add(1, Ordering::SeqCst);
-            Identity {
-                cookie: parts.headers["cookie"].to_str().unwrap().to_owned(),
-                checks: seen.clone(),
-            }
-        },
-    )
+    let (app, shutdown) = Endpoint::new(routes, move |method: axum::http::Method, parts: Parts| {
+        assert_eq!(method, "POST");
+        extracted.fetch_add(1, Ordering::SeqCst);
+        Identity {
+            cookie: parts.headers["cookie"].to_str().unwrap().to_owned(),
+            checks: seen.clone(),
+        }
+    })
     .supervise_mutations(true)
     .mount_with_shutdown("/rpc");
     let addr = serve(app).await;

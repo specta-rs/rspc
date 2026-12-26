@@ -115,7 +115,7 @@ describe("resumable subscriptions (@rspc/client)", () => {
     for (const bad of ["", " 1", "1 ", "a b", "a\nb", "a,b", "a\0b", "é", "x".repeat(1025)]) {
       const err = await run(client, { lastEventId: bad });
       expect(err, `bad id ${JSON.stringify(bad)}`).toBeInstanceOf(RspcFrameworkError);
-      expect(err).toMatchObject({ kind: "framework", code: "BadInput", status: 0 });
+      expect(err).toMatchObject({ kind: "framework", code: "BadInput", status: undefined });
     }
     expect(fetch).not.toHaveBeenCalled();
   });

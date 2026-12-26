@@ -1,4 +1,3 @@
-import { type Bindings, type ContextResolver, contextResolver } from "./bindings";
 import {
   codecAt,
   type DecodedProcedures,
@@ -9,11 +8,23 @@ import {
   requireSubscriptions,
   subscribe,
 } from "./codec";
+import {
+  type ContextBindable,
+  type ContextBindings,
+  type ContextView,
+  contextView,
+  type RouterContext,
+  type TransportContext,
+  type ViewType,
+  viewRuntimeKey,
+} from "./context";
 import { isRspcError, type RspcMutationError } from "./error";
-import { dynamicHeadersKey, requiredContextKey } from "./http-kit";
+import { dynamicHeadersKey } from "./http-kit";
 import { compileManifest, type OperationDescriptor, type OperationManifest } from "./manifest";
 import {
+  type AttemptPhase,
   attemptKey,
+  mutationAttempt,
   stampMutationError,
   type TrackedOptions,
   WriteAttempt,
@@ -24,14 +35,13 @@ import { subscriptionIterator } from "./stream";
 import type {
   CallOptions,
   ChangeEvent,
-  ContextBindings,
-  ContextField,
+  ContextRequired,
   CursorDescriptor,
   CursorEntry,
   FreshnessMetadata,
   FreshQueryOptions,
-  HasProcedureContext,
   HasSubscriptions,
+  IdleContext,
   InfiniteRefreshPage,
   IterateOptions,
   inferProcedureContext,
@@ -39,7 +49,6 @@ import type {
   MutationCallOptions,
   MutationResult,
   Procedure,
-  ProcedureContext,
   ProcedureKind,
   Procedures,
   QueryResult,
@@ -55,6 +64,8 @@ import type {
   SubscriptionOptions,
   SubscriptionsRequired,
   Transport,
+  TransportSubscriptionOptions,
+  UnboundContext,
   Unsubscribable,
 } from "./types";
 
@@ -65,12 +76,39 @@ export {
   u64,
   type WireCodec,
 } from "./codec";
-export * from "./context";
+export {
+  type ContextBindable,
+  type ContextBinding,
+  type ContextBindings,
+  type ContextIds,
+  type ContextKey,
+  type ContextProvider,
+  type ContextSelection,
+  type ContextValueArgs,
+  type ContextView,
+  type RouterContext,
+  type TransportContext,
+  type ViewRuntime,
+  viewRuntimeKey,
+  type ViewType,
+  withContext,
+} from "./context";
 export * from "./download";
 export * from "./error";
 export * from "./http";
-export type { OperationDescriptor, OperationManifest } from "./manifest";
-export type { WriteFailure, WriteOutcome } from "./outcome";
+export type {
+  OperationContextDescriptor,
+  OperationDescriptor,
+  OperationManifest,
+} from "./manifest";
+export {
+  type AttemptPhase,
+  mutationAttempt,
+  stampMutationError,
+  type WriteAttempt,
+  type WriteFailure,
+  type WriteOutcome,
+} from "./outcome";
 export {
   decodeEnvelope,
   mutationResult,
@@ -86,49 +124,37 @@ export type ProcedureWithKind<V extends ProcedureKind> = Omit<Procedure, "kind">
 
 type IsAny<T> = 0 extends 1 & T ? true : false;
 
-type Resolver<P extends Procedure, B, Options, Result> =
-  ContextField<P, B> extends { context: unknown }
-    ? (
-        input: null extends P["input"] ? P["input"] | undefined : P["input"],
-        opts: Options & ContextField<P, B>,
-      ) => Result
-    : IsAny<P["input"]> extends true
-      ? (input?: any, opts?: Options & ContextField<P, B>) => Result
-      : null extends P["input"]
-        ? (input?: P["input"], opts?: Options & ContextField<P, B>) => Result
-        : (input: P["input"], opts?: Options & ContextField<P, B>) => Result;
+type Resolver<P extends Procedure, Options, Result> =
+  IsAny<P["input"]> extends true
+    ? (input?: any, opts?: Options) => Result
+    : null extends P["input"]
+      ? (input?: P["input"], opts?: Options) => Result
+      : (input: P["input"], opts?: Options) => Result;
 
-type UnaryResolver<P extends Procedure, B> = Resolver<
-  P,
-  B,
-  Omit<CallOptions, "context" | "contextHeaders">,
-  Promise<P["output"]>
->;
+// Strict mutation inputs: unit `()` (`null`) accepts `void` only (rejecting `mutate(null)` and
+// accidental `onClick={mutate}`); `Option<T>` (`T | null`) requires explicit `mutate(null)`.
+type MutationInput<P extends Procedure> =
+  IsAny<P["input"]> extends true ? any : [P["input"]] extends [null] ? void : P["input"];
 
-type SubscriptionResolver<P extends Procedure, B> = Resolver<
-  P,
-  B,
-  ResumeGated<
-    P,
-    Omit<
-      SubscriptionOptions<P["output"], P["error"], inferProcedureMiddlewareError<P>>,
-      "context" | "contextHeaders"
-    >
-  >,
-  Unsubscribable
->;
+type MutationResolver<P extends Procedure, Options, Result> =
+  IsAny<P["input"]> extends true
+    ? (input?: any, opts?: Options) => Result
+    : [P["input"]] extends [null]
+      ? (input?: void, opts?: Options) => Result
+      : (input: P["input"], opts?: Options) => Result;
+
+type UnaryResolver<P extends Procedure> = Resolver<P, CallOptions, Promise<P["output"]>>;
 
 declare const descriptor: unique symbol;
-type Context<P extends Procedure> =
-  HasProcedureContext<P> extends true ? inferProcedureContext<P> : unknown;
+// A write can refresh only reads whose keys it declares too, optional or not.
+type Context<P extends Procedure> = Required<inferProcedureContext<P>>;
 
 /** Pass the object returned by this client's .at() directly to .execute(). */
 export type QueryRequest<Output, C = unknown> = RefreshRequest & {
   readonly [descriptor]: (context: C) => Output;
 };
 
-type ExecuteOptions<P extends Procedure, R, B> = Omit<CallOptions, "context" | "contextHeaders"> &
-  SingleFlightOptions & { refresh?: R } & ContextField<P, B>;
+type ExecuteOptions<R> = CallOptions & SingleFlightOptions & { refresh?: R };
 
 type ExecuteResult<
   P extends Procedure,
@@ -139,48 +165,60 @@ type ExecuteResult<
   };
 };
 
-type Execute<P extends Procedure, B> = <
+type Execute<P extends Procedure> = <
   const R extends readonly QueryRequest<unknown, Context<P>>[] = [],
 >(
-  input: P["input"],
-  options: ExecuteOptions<P, R, B>,
+  input: MutationInput<P>,
+  options: ExecuteOptions<R>,
 ) => Promise<ExecuteResult<P, R>>;
 
-type Outcome<P extends Procedure, B> = <
+type Outcome<P extends Procedure> = <
   const R extends readonly QueryRequest<unknown, Context<P>>[] = [],
 >(
-  input: P["input"],
-  ...args: ContextField<P, B> extends { context: unknown }
-    ? [options: ExecuteOptions<P, R, B>]
-    : [options?: ExecuteOptions<P, R, B>]
+  ...args: IsAny<P["input"]> extends true
+    ? [input?: any, options?: ExecuteOptions<R>]
+    : [P["input"]] extends [null]
+      ? [input?: void, options?: ExecuteOptions<R>]
+      : [input: P["input"], options?: ExecuteOptions<R>]
 ) => Promise<WriteOutcome<ExecuteResult<P, R>, P["error"], inferProcedureMiddlewareError<P>>>;
+
+interface QueryCalls<P extends Procedure> {
+  query: UnaryResolver<P>;
+}
+interface MutationCalls<P extends Procedure> {
+  mutate: MutationResolver<P, CallOptions, Promise<P["output"]>>;
+  execute: Execute<P>;
+  outcome: Outcome<P>;
+}
+interface SubscriptionCalls<P extends Procedure> {
+  subscribe: Resolver<
+    P,
+    ResumeGated<P, SubscriptionOptions<P["output"], P["error"], inferProcedureMiddlewareError<P>>>,
+    Unsubscribable
+  >;
+  iterate: Resolver<P, ResumeGated<P, IterateOptions>, SubscriptionIterator<P["output"]>>;
+}
+
+// An imperative client cannot wait for a value, so any idle or unbound key blocks the call.
+type Callable<P extends Procedure, B, Calls> = [UnboundContext<P, B> | IdleContext<P, B>] extends [
+  never,
+]
+  ? Calls
+  : Record<keyof Calls, ContextRequired<UnboundContext<P, B> | IdleContext<P, B>>>;
 
 export type ProcedureProxyMethods<
   P extends Procedure,
   B = unknown,
   Sub extends boolean = true,
 > = P["kind"] extends "query"
-  ? {
-      query: UnaryResolver<P, B>;
+  ? Callable<P, B, QueryCalls<P>> & {
       at: (input: P["input"]) => QueryRequest<P["output"], Context<P>>;
     }
   : P["kind"] extends "mutation"
-    ? {
-        mutate: UnaryResolver<P, B>;
-        execute: Execute<P, B>;
-        outcome: Outcome<P, B>;
-      }
+    ? Callable<P, B, MutationCalls<P>>
     : P["kind"] extends "subscription"
       ? Sub extends true
-        ? {
-            subscribe: SubscriptionResolver<P, B>;
-            iterate: Resolver<
-              P,
-              B,
-              ResumeGated<P, Omit<IterateOptions, "context" | "contextHeaders">>,
-              SubscriptionIterator<P["output"]>
-            >;
-          }
+        ? Callable<P, B, SubscriptionCalls<P>>
         : Record<"subscribe" | "iterate", (error: SubscriptionsRequired) => never>
       : never;
 
@@ -192,39 +230,15 @@ type ClientProceduresProxy<P extends Procedures, B, Sub extends boolean> = {
       : never;
 };
 
-declare const clientTypes: unique symbol;
+interface ClientView<P extends Procedures, Sub extends boolean> extends ViewType {
+  readonly view: Client<P, this["bindings"], Sub>;
+}
+
 export type Client<
   P extends Procedures,
   B = unknown,
   Sub extends boolean = true,
-> = ClientProceduresProxy<P, B, Sub> & {
-  readonly [clientTypes]: readonly [P, B, Sub];
-};
-
-type ValueAt<T, K> = K extends keyof T ? T[K] : undefined;
-type WithFallback<Value, Previous> =
-  | Exclude<Value, undefined>
-  | (undefined extends Value ? Previous : never);
-
-// Distribute over alternative bindings so a possible null override stays visible.
-type MergeBindings<Prev, Next> = Next extends unknown
-  ? {
-      [K in keyof Prev | keyof Next]: WithFallback<ValueAt<Next, K>, ValueAt<Prev, K>>;
-    }
-  : never;
-
-/** Derive an immutable view. Undefined inherits, null explicitly requests anonymous access. */
-export function withContext<
-  P extends Procedures,
-  B,
-  Sub extends boolean,
-  const Next extends ContextBindings<P>,
->(
-  client: Client<P, B, Sub>,
-  bindings: Next & Record<Exclude<keyof Next, RouterContextKeys<P>>, never>,
-): Client<P, MergeBindings<B, Next>, Sub> {
-  return clientRuntime(client).bind(bindings) as Client<P, MergeBindings<B, Next>, Sub>;
-}
+> = ClientProceduresProxy<P, B, Sub> & ContextBindable<P, B, ClientView<P, Sub>>;
 
 export type ClientOptions<
   P extends Procedures = Procedures,
@@ -238,8 +252,7 @@ export type ClientOptions<
         contractHash?: never;
         features?: never;
         cursors?: never;
-        procedureContext?: never;
-        contextHeaders?: never;
+        context?: never;
         singleFlight?: never;
         freshness?: never;
       }
@@ -251,22 +264,16 @@ export type ClientOptions<
         features?: RuntimeFeatures | undefined;
         /** Generated declarative pagination cursor descriptors (`rpc.cursors`). */
         cursors?: readonly CursorEntry[] | undefined;
-        procedureContext?: ProcedureContext;
         transport: T;
         /** Generated server eligibility metadata. Automatic refreshes require adapter opt-in. */
         singleFlight?: SingleFlight;
         /** Generated static freshness contract (`rpc.freshness`). */
         freshness?: FreshnessMetadata;
       } & ([RouterContextKeys<P>] extends [never]
-        ? {
-            contextHeaders?: Readonly<Record<string, string>> | undefined;
-          }
+        ? { context?: RouterContext | undefined }
         : {
-            /**
-             * Mapping from context header key to HTTP header name.
-             * Import `contextHeaders` from your generated bindings file.
-             */
-            contextHeaders: Readonly<Record<RouterContextKeys<P>, string>>;
+            /** Generated call context metadata (`rpc.context`). */
+            context: RouterContext;
           }))
   );
 
@@ -348,28 +355,36 @@ export interface ClientRuntime {
   readonly features: RuntimeFeatures | undefined;
   /** Look up a generated declarative pagination cursor descriptor by path segments. */
   cursorOf(path: readonly string[]): CursorDescriptor | undefined;
-  bind(bindings: Bindings): object;
-  /** Context header providers bound onto this client view via `withContext`. */
-  boundContext: ContextResolver["bound"];
-  /** Declared context header key -> HTTP header name map. */
-  readonly contextHeaders: Readonly<Record<string, string>> | undefined;
-  resolveContext: ContextResolver["resolve"];
+  /** Derive the runtime of a view with more context. */
+  bind(bindings: ContextBindings): ClientRuntime;
+  /** The client of this view. */
+  readonly client: object;
+  /** Values bound onto this view with `withContext`. Its calls send them. */
+  readonly context: ContextView;
   /** Reads take encoded input so a cache adapter can reuse the value it hashed. */
   encodeInput(path: readonly string[], input: unknown): unknown;
-  query: Transport["query"];
+  query(path: readonly string[], input: unknown, opts?: CallOptions): Promise<unknown>;
   queryFresh(
     path: readonly string[],
     input: unknown,
     opts?: FreshQueryOptions,
   ): Promise<QueryResult>;
-  subscription: NonNullable<Transport["subscription"]>;
+  subscription(
+    path: readonly string[],
+    input: unknown,
+    opts?: TransportSubscriptionOptions,
+  ): Unsubscribable;
   iterate(
     path: readonly string[],
     input: unknown,
     opts?: IterateOptions,
   ): SubscriptionIterator<unknown>;
   /** The mutation input is an application value. Refresh offers are already encoded. */
-  mutation: Transport["mutation"];
+  mutation(
+    path: readonly string[],
+    input: unknown,
+    opts?: MutationCallOptions,
+  ): Promise<MutationResult>;
   tryMutation(
     path: readonly string[],
     input: unknown,
@@ -421,46 +436,73 @@ export function createClient<
     contractHash,
     features,
     cursors,
-    contextHeaders,
+    context: metadata,
     singleFlight,
-    procedureContext,
     freshness,
   } = compiled ?? options;
-  // Per-procedure required context keys, so a provider resolving to null/undefined fails locally.
-  const requiredContext =
-    procedureContext &&
-    new Map(
-      procedureContext.map(([path, keys]) => [
-        JSON.stringify(path),
-        new Set(keys.flatMap(([key, required]) => (required ? [key] : []))),
-      ]),
-    );
-  const forward = <T extends CallOptions>(path: readonly string[], opts?: T) => {
-    const required = requiredContext?.get(JSON.stringify(path));
-    if (contextHeaders === undefined && required === undefined) return opts;
-    return { ...opts, ...(contextHeaders && { contextHeaders }), [requiredContextKey]: required };
-  };
   const cursorMap = cursors?.length
     ? new Map<string, CursorDescriptor>(cursors.map(([path, desc]) => [JSON.stringify(path), desc]))
     : undefined;
   const writes: ClientRuntime["writes"] = new WeakMap();
-  const root = view(contextResolver(procedureContext, contextHeaders));
-  return root;
+  const rootState = view(contextView(metadata));
+  return rootState.client as Client<DecodedProcedures<P, C>>;
 
-  function view(context: ContextResolver): Client<DecodedProcedures<P, C>> {
+  function view(context: ContextView): ClientRuntime {
     const descriptors = new WeakSet<RefreshRequest>();
+    const forward = <T extends CallOptions>(
+      path: readonly string[],
+      opts?: T,
+      attempt?: WriteAttempt,
+    ) => {
+      const bound = context.transport(path);
+      if (!bound) return opts;
+      if (!attempt) return { ...opts, context: bound };
+      // Only attribute a failure to `"provider"` before the first dispatch/resolution finishes.
+      // A retrying wrapper that invokes `resolve()` a second time stays `"unknown"`.
+      // Restore the phase from before the first resolve: after a failed one it is `"provider"`,
+      // and keeping that would report a later dispatched write as `"rejected"`.
+      let before: AttemptPhase | undefined;
+      const tracked: TransportContext = {
+        ...bound,
+        async resolve(signal) {
+          const track = !attempt.dispatched && !attempt.contextResolved;
+          before ??= attempt.phase;
+          if (track) attempt.phase = "provider";
+          const values = await bound.resolve(signal);
+          attempt.contextResolved = true;
+          if (track) attempt.phase = before;
+          return values;
+        },
+      };
+      return { ...opts, context: tracked };
+    };
+    // Missing context fails asynchronously like any other call that could not be sent.
+    const send = <T extends CallOptions, R>(
+      path: readonly string[],
+      opts: T | undefined,
+      run: (opts: ReturnType<typeof forward<T>>) => Promise<R>,
+    ): Promise<R> => {
+      let forwarded: ReturnType<typeof forward<T>>;
+      try {
+        forwarded = forward(path, opts);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+      return run(forwarded);
+    };
     const state: ClientRuntime = {
       operation: compiled?.operation,
       get root() {
-        return root;
+        return rootState.client;
+      },
+      get client() {
+        return client;
       },
       contractHash,
       features,
       cursorOf: (path) => cursorMap?.get(JSON.stringify(path)),
       bind: (bindings) => view(context.bind(bindings)),
-      boundContext: () => context.bound(),
-      contextHeaders,
-      resolveContext: (...args) => context.resolve(...args),
+      context,
       encodeInput(path, input) {
         const codec = codecAt(codecs, path)?.input;
         return codec && input !== undefined ? codec.encode(input) : input;
@@ -468,7 +510,7 @@ export function createClient<
       query(path, input, opts) {
         compiled?.operation(path, "query");
         const codec = codecAt(codecs, path);
-        const result = transport.query(path, input, forward(path, opts));
+        const result = send(path, opts, (call) => transport.query(path, input, call));
         return codec
           ? result.then(
               (data) => decode(codec.output, data),
@@ -481,11 +523,11 @@ export function createClient<
       queryFresh(path, input, opts) {
         compiled?.operation(path, "query");
         const codec = codecAt(codecs, path);
-        const raw = transport.queryFresh
-          ? transport.queryFresh(path, input, forward(path, opts))
-          : transport
-              .query(path, input, forward(path, opts))
-              .then((data): QueryResult => ({ data }));
+        const raw = send(path, opts, (call) =>
+          transport.queryFresh
+            ? transport.queryFresh(path, input, call)
+            : transport.query(path, input, call).then((data): QueryResult => ({ data })),
+        );
         return codec
           ? raw.then(
               (res): QueryResult =>
@@ -507,7 +549,14 @@ export function createClient<
       },
       subscription(path, input, opts) {
         compiled?.operation(path, "subscription");
-        return subscribe(transport, path, input, forward(path, opts), codecAt(codecs, path));
+        requireSubscriptions(transport);
+        let call: ReturnType<typeof forward<TransportSubscriptionOptions>>;
+        try {
+          call = forward(path, opts);
+        } catch (error) {
+          return failedSubscription(opts, error);
+        }
+        return subscribe(transport, path, input, call, codecAt(codecs, path));
       },
       async tryMutation(path, input, opts) {
         // oxlint-disable-next-line typescript/unbound-method -- compares transport identity
@@ -533,13 +582,14 @@ export function createClient<
       async mutation(path, input, opts) {
         compiled?.operation(path, "mutation");
         const wire = codecs && !opts?.signal?.aborted ? state.encodeInput(path, input) : input;
-        const attempt = (opts as TrackedOptions)?.[attemptKey];
+        // oxlint-disable-next-line typescript/unbound-method -- compares transport identity
+        const attempt = mutationAttempt(opts, transport.mutation);
+        const call = forward(path, opts, attempt);
         if (attempt) attempt.phase = "custom";
-        if (!codecs || opts?.signal?.aborted)
-          return transport.mutation(path, input, forward(path, opts));
+        if (!codecs || opts?.signal?.aborted) return transport.mutation(path, input, call);
         const codec = codecAt(codecs, path);
         const refresh = opts?.refresh;
-        const result = await transport.mutation(path, wire, forward(path, opts)).catch((error) => {
+        const result = await transport.mutation(path, wire, call).catch((error) => {
           if (
             attempt &&
             isRspcError(error) &&
@@ -588,17 +638,12 @@ export function createClient<
       writes,
     };
 
-    function resolve(target: readonly string[], callOpts?: TrackedOptions) {
-      const resolved = state.resolveContext(target, callOpts?.context);
-      return resolved === callOpts?.context ? callOpts : { ...callOpts, context: resolved };
-    }
     function execute(target: readonly string[], input: unknown, opts?: TrackedOptions) {
       const refresh = opts?.refresh?.slice() ?? [];
       const size = refresh.length;
       if (refresh.some((request) => !descriptors.has(request))) {
         throw new TypeError("Pass .at() results from this rspc client directly to refresh");
       }
-      opts = resolve(target, opts);
       if (opts?.refresh) opts = { ...opts, refresh };
       return state.mutation(target, input, opts).then((result) => {
         const slots = Array.from({ length: size });
@@ -628,7 +673,7 @@ export function createClient<
         throw new Error(`Invalid rspc client call at path "${path.join(".")}"`);
       }
       const target = path.slice(0, -1);
-      const [input, callOpts] = args as [unknown, MutationCallOptions?];
+      const [input, opts] = args as [unknown, MutationCallOptions?];
       if (method === "at") {
         state.operation?.(target, "query");
         const request = Object.freeze({
@@ -638,9 +683,8 @@ export function createClient<
         descriptors.add(request);
         return request;
       }
-      if (method === "execute") return execute(target, input, callOpts);
-      if (method === "outcome") return outcome(target, input, callOpts);
-      const opts = resolve(target, callOpts);
+      if (method === "execute") return execute(target, input, opts);
+      if (method === "outcome") return outcome(target, input, opts);
       if (method === "mutate")
         return state.mutation(target, input, opts).then((result) => result.data);
       let wire: unknown;
@@ -654,11 +698,15 @@ export function createClient<
       if (method === "iterate") return state.iterate(target, wire, opts);
       return state.subscription(target, wire, opts);
     });
-    return new Proxy(proxy, {
+    const client: object = new Proxy(proxy, {
       get(target, key) {
-        return key === runtime ? state : Reflect.get(target, key);
+        if (key === runtime) return state;
+        if (key === viewRuntimeKey)
+          return { context, bind: (next: ContextBindings) => state.bind(next).client };
+        return Reflect.get(target, key);
       },
     });
+    return state;
   }
 }
 export function traverseClient<P extends Procedure>(

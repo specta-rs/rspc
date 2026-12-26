@@ -50,12 +50,12 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-/// Context header requirement metadata exposed to devtools and agents.
+/// Transport-neutral call context requirement metadata exposed to devtools and agents.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
-pub struct ContextHeaderMetadata {
+pub struct CallContextMetadata {
     pub key: String,
-    pub header: String,
     pub required: bool,
+    pub sensitive: bool,
 }
 
 /// Introspection record for one procedure including JSON Schemas and source coordinates.
@@ -69,7 +69,7 @@ pub struct ProcedureSchema {
     pub output_schema: serde_json::Value,
     pub error_schema: serde_json::Value,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
-    pub context_header: Vec<ContextHeaderMetadata>,
+    pub context: Vec<CallContextMetadata>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub middleware_error_schema: Option<serde_json::Value>,
 }

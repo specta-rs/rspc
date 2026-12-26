@@ -1,8 +1,6 @@
 import {
   type ChangeEvent,
   type ChangeFeedEvent,
-  type ContextHeaderValue,
-  contextHeader,
   createClient,
   type FetchLike,
   httpTransport,
@@ -12,6 +10,7 @@ import {
   RspcDomainError,
   RspcFrameworkError,
   RspcTransportError,
+  withContext,
 } from "@rspc/client";
 import { subscriptions } from "@rspc/client/sse";
 import {
@@ -330,8 +329,8 @@ type SimProcedures = {
       output: string;
       error: string;
       context: {
-        auth: ContextHeaderValue<"auth">;
-        locale: ContextHeaderValue<"locale">;
+        auth: "secret";
+        locale: "public";
       };
     };
     bump: {
@@ -339,14 +338,14 @@ type SimProcedures = {
       input: number;
       output: { id: number; v: number };
       error: string;
-      context: { auth: ContextHeaderValue<"auth"> };
+      context: { auth: "secret" };
     };
     revoke: {
       kind: "mutation";
       input: null;
       output: null;
       error: string;
-      context: { auth: ContextHeaderValue<"auth"> };
+      context: { auth: "secret" };
     };
   };
 };
@@ -381,8 +380,8 @@ async function executeSchedule(
   schedule: SimSchedule,
   catalog: AssertionCatalog,
 ): Promise<Set<string>> {
-  const auth = contextHeader("auth", { id: "u1", value: () => "tok-1" });
-  const locale = contextHeader("locale", { id: "en", value: () => "en-US" });
+  const auth = { id: "u1", value: () => "tok-1" };
+  const locale = { id: "en", value: () => "en-US" };
   const visited = new Set<string>();
 
   let epochIdx = 0;
@@ -806,7 +805,17 @@ async function executeSchedule(
           }
         : {}),
       client: {
-        contextHeaders: { auth: "x-auth", locale: "x-locale" },
+        context: {
+          keys: {
+            auth: { secret: true, http: "x-auth" },
+            locale: { secret: false, http: "x-locale" },
+          },
+          procedures: [
+            [["items", "secret"], { auth: true, locale: true }],
+            [["items", "bump"], { auth: true }],
+            [["items", "revoke"], { auth: true }],
+          ],
+        },
         ...(schedule.enableSfm
           ? {
               singleFlight: {
@@ -834,7 +843,8 @@ async function executeSchedule(
       },
     });
 
-  const { client, utils, qc } = makeClientSetup(true);
+  const { client, utils: rootUtils, qc } = makeClientSetup(true);
+  const utils = withContext(rootUtils, { auth, locale });
   const store = getFreshnessStore(
     qc,
     (client as unknown as Record<symbol, never>)[Symbol.for("@rspc/client.runtime")],
@@ -843,9 +853,7 @@ async function executeSchedule(
 
   const item1Opts = utils.items.get.queryOptions({ input: 1 });
   const item2Opts = utils.items.get.queryOptions({ input: 2 });
-  const secretOpts = utils.items.secret.queryOptions({
-    context: { auth, locale },
-  });
+  const secretOpts = utils.items.secret.queryOptions();
   const listOpts = utils.items.list.infiniteQueryOptions({
     input: (cursor: number | null) => ({ cursor }),
     initialPageParam: null as number | null,
@@ -859,9 +867,10 @@ async function executeSchedule(
   // Hydrate SSR state BEFORE mounting observers (matching real browser SSR hydration!).
   if (schedule.startMode !== "empty") {
     const ssr = makeClientSetup();
-    await ssr.qc.fetchQuery(ssr.utils.items.get.queryOptions({ input: 1 }));
-    await ssr.qc.fetchQuery(ssr.utils.items.secret.queryOptions({ context: { auth, locale } }));
-    const ssrListOpts = ssr.utils.items.list.infiniteQueryOptions({
+    const ssrUtils = withContext(ssr.utils, { auth, locale });
+    await ssr.qc.fetchQuery(ssrUtils.items.get.queryOptions({ input: 1 }));
+    await ssr.qc.fetchQuery(ssrUtils.items.secret.queryOptions());
+    const ssrListOpts = ssrUtils.items.list.infiniteQueryOptions({
       input: (cursor: number | null) => ({ cursor }),
       initialPageParam: null as number | null,
       getNextPageParam: (last) => last.nextCursor,
@@ -1021,18 +1030,12 @@ async function executeSchedule(
   for (const step of schedule.ops) {
     switch (step.op) {
       case "local-bump":
-        await new MutationObserver(qc, utils.items.bump.mutationOptions()).mutate({
-          input: step.id,
-          context: { auth },
-        });
+        await new MutationObserver(qc, utils.items.bump.mutationOptions()).mutate(step.id);
         break;
       case "local-commit-err": {
         nextBumpFault = { kind: step.kind };
         try {
-          await new MutationObserver(qc, utils.items.bump.mutationOptions()).mutate({
-            input: step.id,
-            context: { auth },
-          });
+          await new MutationObserver(qc, utils.items.bump.mutationOptions()).mutate(step.id);
           catalog.always(
             "post-commit-error-must-reject",
             false,
@@ -1053,18 +1056,14 @@ async function executeSchedule(
       }
       case "local-revoke":
         if (!secretRevoked) {
-          await new MutationObserver(qc, utils.items.revoke.mutationOptions()).mutate({
-            context: { auth },
-          });
+          await new MutationObserver(qc, utils.items.revoke.mutationOptions()).mutate();
         }
         break;
       case "local-revoke-commit-err":
         if (!secretRevoked) {
           nextRevokeCommitErr = true;
           try {
-            await new MutationObserver(qc, utils.items.revoke.mutationOptions()).mutate({
-              context: { auth },
-            });
+            await new MutationObserver(qc, utils.items.revoke.mutationOptions()).mutate();
             catalog.always(
               "post-commit-revoke-error-must-reject",
               false,
@@ -1085,10 +1084,7 @@ async function executeSchedule(
       case "local-bump-stale-sfm": {
         staleSfmInjected = undefined;
         nextBumpFault = { kind: "stale-sfm", mode: step.mode };
-        await new MutationObserver(qc, utils.items.bump.mutationOptions()).mutate({
-          input: step.id,
-          context: { auth },
-        });
+        await new MutationObserver(qc, utils.items.bump.mutationOptions()).mutate(step.id);
         if (staleSfmInjected === "lagging") {
           catalog.sometimes("stale-sfm-slot-rejected-and-refetched", true);
         } else if (staleSfmInjected === "unversioned") {
@@ -1098,10 +1094,7 @@ async function executeSchedule(
       }
       case "local-bump-degraded-wildcard":
         nextBumpFault = { kind: "degraded-wildcard" };
-        await new MutationObserver(qc, utils.items.bump.mutationOptions()).mutate({
-          input: step.id,
-          context: { auth },
-        });
+        await new MutationObserver(qc, utils.items.bump.mutationOptions()).mutate(step.id);
         catalog.sometimes("degraded-wildcard-change-converged", true);
         break;
       case "remote-write":

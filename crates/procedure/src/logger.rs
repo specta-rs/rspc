@@ -11,8 +11,8 @@ pub enum CallOutcome {
     DomainError,
     /// A procedure middleware returned a typed middleware error (`middleware_error` envelope).
     MiddlewareError,
-    /// A declared context header was missing, duplicate, or rejected (`401`/`400 ContextHeader`).
-    ContextHeader,
+    /// A declared call context value was missing, unknown, duplicate, oversized, or invalid.
+    BadContext,
     /// Input failed validation or deserialization (`400 BadInput`).
     BadInput,
     /// Procedure exceeded its unary execution or subscription setup timeout (`504 Timeout`).
@@ -35,7 +35,7 @@ impl CallOutcome {
             Self::Ok => "ok",
             Self::DomainError => "domain_error",
             Self::MiddlewareError => "middleware_error",
-            Self::ContextHeader => "context_header",
+            Self::BadContext => "bad_context",
             Self::BadInput => "bad_input",
             Self::Timeout => "timeout",
             Self::Unavailable => "unavailable",

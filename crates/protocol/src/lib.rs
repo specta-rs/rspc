@@ -4,8 +4,8 @@
 #![forbid(unsafe_code)]
 
 use rspc_procedure::{
-    ConcurrencyLimit, ConcurrencyLimiter, ConcurrencyPermit, DynOutput, ProcedureError,
-    ProcedureKind, ProcedurePolicy, ProcedureStream, StreamFreshness,
+    ConcurrencyLimit, ConcurrencyLimiter, ConcurrencyPermit, ContextErrorReason, DynOutput,
+    PrepareError, ProcedureError, ProcedureKind, ProcedurePolicy, ProcedureStream, StreamFreshness,
     freshness::{
         ChangeEvent, ChangeLog, CollectedDeps, DEFAULT_CHANGE_BYTE_BUDGET, DEFAULT_MAX_TAGS, Deps,
         FreshnessRuntime, QueryFreshness, Revision, WILDCARD_TAG, collapse_change_to_budget,
@@ -54,6 +54,7 @@ pub enum Outcome {
     Domain,
     Middleware(u16),
     BadInput,
+    BadContext(u16),
     Internal,
     Timeout,
     Unavailable,
@@ -215,6 +216,54 @@ impl Frame {
         )
     }
 
+    pub fn bad_context(
+        status: u16,
+        key: Option<&'static str>,
+        reason: ContextErrorReason,
+        message: &str,
+    ) -> Self {
+        let status = if (400..=499).contains(&status) {
+            status
+        } else {
+            400
+        };
+        Self::new(
+            Outcome::BadContext(status),
+            serde_json::to_string(&BadContextEnvelope {
+                kind: "failure",
+                code: "BadContext",
+                reason,
+                key,
+                message,
+            })
+            .unwrap_or_else(|_| {
+                r#"{"type":"failure","code":"BadContext","reason":"invalid","message":"invalid context"}"#
+                    .into()
+            }),
+        )
+    }
+
+    /// Map a [`PrepareError`] to a wire [`Frame`] with transport-selected status code for
+    /// `BadContext` rejections (e.g. `401` for HTTP auth schemes, `400` otherwise).
+    pub fn from_prepare_error(
+        err: PrepareError,
+        status_for: impl FnOnce(Option<&'static str>, ContextErrorReason) -> u16,
+    ) -> Self {
+        match err {
+            PrepareError::BadContext {
+                key,
+                reason,
+                message,
+            } => Self::bad_context(status_for(key, reason), key, reason, &message),
+            PrepareError::BadResume(msg) => Self::bad_input(msg),
+            PrepareError::ParserPanicked { key, payload } => Self::internal(format!(
+                "call context parser for '{key}' panicked: {}",
+                format_panic(payload.as_ref())
+            )),
+            PrepareError::Internal(msg) => Self::internal(msg),
+        }
+    }
+
     pub fn error(err: ProcedureError, limit: Option<usize>) -> Self {
         catch_unwind(AssertUnwindSafe(|| Self::encode_error(err, limit))).unwrap_or_else(|panic| {
             Self::internal(format!(
@@ -227,6 +276,7 @@ impl Frame {
     fn encode_error(err: ProcedureError, limit: Option<usize>) -> Self {
         let (error, kind, label, outcome) = match err {
             ProcedureError::Deserialize(err) => return Self::bad_input(&err.to_string()),
+            ProcedureError::Preparation(err) => return Self::from_prepare_error(err, |_, _| 400),
             ProcedureError::Resolver(err) | ProcedureError::Middleware(err)
                 if err.status() >= 500 =>
             {
@@ -887,6 +937,17 @@ struct FailureEnvelope<'a> {
     #[serde(rename = "type")]
     kind: &'static str,
     code: &'static str,
+    message: &'a str,
+}
+
+#[derive(Serialize)]
+struct BadContextEnvelope<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    code: &'static str,
+    reason: ContextErrorReason,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    key: Option<&'static str>,
     message: &'a str,
 }
 

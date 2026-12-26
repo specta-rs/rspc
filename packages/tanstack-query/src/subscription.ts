@@ -2,7 +2,7 @@ import type { RspcError, SubscriptionObserver, Unsubscribable } from "@rspc/clie
 import { hashKey, type SkipToken, skipToken } from "@tanstack/query-core";
 
 /**
- * - `idle`: skipped with `skipToken`, nothing is connected.
+ * - `idle`: skipped with `skipToken` or waiting on idle context, nothing is connected.
  * - `connecting`: the request is open but the server has not started the stream.
  * - `active`: the stream started; `data` holds the latest value once one arrives.
  * - `complete`: the server ended the stream. `data` keeps the last value.
@@ -69,7 +69,6 @@ export type SubscribeOptions = Partial<SubscriptionObserver<unknown, unknown, un
   lastEventId?: string | undefined;
   onEventId?: ((id: string) => void) | undefined;
   input?: unknown;
-  context?: unknown;
   [key: string]: unknown;
 };
 
@@ -83,7 +82,7 @@ export const UTILS_CLIENT: unique symbol = Symbol.for("@rspc/tanstack-query/clie
 export interface SubscribableUtils {
   readonly [UTILS_CLIENT]?: unknown;
   subscribe(opts: SubscribeOptions): Unsubscribable;
-  subscriptionKey(opts: { input?: unknown; context?: unknown }): unknown;
+  subscriptionKey(opts: { input?: unknown }): unknown;
 }
 
 export function isSkipToken(value: unknown): value is SkipToken {
@@ -92,18 +91,15 @@ export function isSkipToken(value: unknown): value is SkipToken {
   return value === skipToken || typeof value === "symbol";
 }
 
-/** Stable identity for the subscription, or `null` when skipped. Changes resubscribe. */
+/** Stable identity for the subscription, or `null` when skipped or idle on context. Changes resubscribe. */
 export function subscriptionHash(
   procedure: SubscribableUtils,
   opts: SubscribeOptions | SkipToken | undefined,
 ): string | null {
   if (isSkipToken(opts)) return null;
-  return hashKey(
-    procedure.subscriptionKey({
-      input: opts?.input,
-      context: opts?.context,
-    }) as readonly unknown[],
-  );
+  const key = procedure.subscriptionKey({ input: opts?.input }) as readonly unknown[];
+  if ((key.at(-1) as { skipped?: boolean } | undefined)?.skipped) return null;
+  return hashKey(key);
 }
 
 /** Keep callback exceptions out of the transport, which would close the stream. */

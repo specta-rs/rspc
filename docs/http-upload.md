@@ -11,14 +11,28 @@ let config = Config {
     origin: Some("https://app.example".into()),
     ..Config::default()
 };
-let photos = upload::operation::<PhotoMeta, PhotoId, PhotoError>("/files/photos", config);
-let bindings = rspc_axum::FileBindings::default().upload("photos", &photos).export()?;
-std::fs::write("files.ts", bindings)?;
-let app = photos.mount(app, authenticate, begin_photo);
+let photos = upload::operation::<PhotoMeta, PhotoId, PhotoError>("/files/photos", config)
+    .context::<SessionToken, AuthError>();
+let files = rspc_axum::FileBindings::default().upload("photos", &photos);
+
+// One plan maps the context of procedures and file routes to headers.
+let plan = HttpContext::new()
+    .bearer::<SessionToken>()
+    .include_entries(&files.context_entries())
+    .include_uploads(true)
+    .compile(router.compile()?)?;
+let cors = CorsLayer::new().allow_headers(plan.request_headers());
+std::fs::write("files.ts", files.export_with(plan.mapping())?)?;
+let app = photos.mount_with(app, plan.mapping(), authenticate, begin_photo);
 ```
 
-- `authenticate(HeaderMap)` runs before any body read. Return a principal or
-  a `ContextHeaderParseError` with a safe public message. Configure an exact
+- `authenticate(SessionToken, HeaderMap)` runs before any body read. Its first
+  argument is the same call context a middleware function takes: a type
+  implementing `CallContext`, `Option` of one, a tuple, or `()`. Return a
+  principal or the error of your auth middleware, which reaches the client as
+  the same `middleware_error`. Without `.context::<C, E>()` an operation takes no
+  context and authentication cannot fail. `mount` and `export` replace
+  `mount_with` and `export_with` when no key is sensitive. Configure an exact
   browser origin and restrict CORS preflight to trusted origins. By default
   only clients without an Origin header are accepted. All clients must send
   `X-Rspc-Upload: 1`.
@@ -42,29 +56,29 @@ framing. The parser bounds outstanding input to the metadata limit plus
 limit on reads and writes and a 120 second overall deadline through commit.
 
 ```ts
-import { createUpload } from "@rspc/client";
+import { createUpload, withContext } from "@rspc/client";
 
 import { files } from "./files";
 
-const upload = createUpload(files.photos, { baseUrl });
-const photo = await upload({ album: 42 }, file, {
-  headers: { Authorization: `Bearer ${token}` },
-  signal,
-});
+const session = withContext(client, { session: { id: user.id, value: getToken } });
+const upload = createUpload(session, files.photos, { baseUrl });
+const photo = await upload({ album: 42 }, file, { signal });
 ```
 
 Enable `file-typescript` to generate a standalone module from the same
 declarations you mount. Derive `specta::Type` for the metadata, result and
 public error. A build step can export without mounting or opening storage.
-Chain `.download("photo", &photo)` before `.export()` to include both routes.
+Chain `.download("photo", &photo)` before exporting to include both routes.
 Use unique names and static absolute paths containing URL-safe segments.
 The base URL can include an outer mount prefix. The generated `maxBytes`
 describes the file limit. The server enforces all limits including framing.
 The RPC manifest and RPC OpenAPI exporter cover only the JSON router.
-Supply authorization headers explicitly for file calls.
+An operation without call context takes no view: `createUpload(files.photos)`.
+The view resolves the raw session value, and the generated route adds the
+`Bearer` prefix. `withContext` only accepts keys that some procedure of the
+router declares, so a key used by file routes alone cannot be bound.
 
-Fetch
-sets the multipart boundary for a JSON text field named `meta` followed by
+Fetch sets the multipart boundary for a JSON text field named `meta` followed by
 one `file` Blob. Responses use the existing unary JSON envelopes and error
 classes. The helper sends one request with redirects disabled. It has no IPC,
 JSON cache, batching, refresh or replay path.

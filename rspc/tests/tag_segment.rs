@@ -84,10 +84,9 @@ fn wire_tags<T: serde::Serialize + serde::de::DeserializeOwned>(
     (query, id): (&str, T),
     (mutation, input): (&str, T),
 ) -> (Vec<String>, Vec<String>) {
-    let read =
-        block_on(caller.query_by_key_fresh::<_, T, String>((), query, &id, None, &[])).unwrap();
+    let read = block_on(caller.query_by_key_fresh::<_, T, String>((), query, &id, None)).unwrap();
     let write =
-        block_on(caller.mutation_by_key_fresh::<_, T, String>((), mutation, &input, &[])).unwrap();
+        block_on(caller.mutation_by_key_fresh::<_, T, String>((), mutation, &input)).unwrap();
     (
         read.fresh().unwrap().tags.clone(),
         write.change.unwrap().tags,
@@ -118,7 +117,7 @@ fn downstream_newtype_tags_reach_the_wire() {
     assert_eq!(writes, ["ShopTag/Post/news%2Ftoday"]);
 
     let all =
-        block_on(caller.query_by_key_fresh::<_, u64, String>((), "posts", &(), None, &[])).unwrap();
+        block_on(caller.query_by_key_fresh::<_, u64, String>((), "posts", &(), None)).unwrap();
     assert!(tags_hit(&all.fresh().unwrap().tags, &writes));
     assert!(!tags_hit(&read, &writes));
 }

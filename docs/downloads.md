@@ -15,12 +15,18 @@ let photo = download::operation::<PhotoId, PhotoError, Denied>(
         timeout: std::time::Duration::from_secs(30),
         allowed_origin: Some("https://app.example".parse()?),
     },
-);
-let bindings = rspc_axum::FileBindings::default().download("photo", &photo).export()?;
-std::fs::write("files.ts", bindings)?;
-let app = photo.mount(
+)
+.context::<SessionToken>();
+let files = rspc_axum::FileBindings::default().download("photo", &photo);
+let plan = HttpContext::new()
+    .bearer::<SessionToken>()
+    .include_entries(&files.context_entries())
+    .compile(router.compile()?)?;
+std::fs::write("files.ts", files.export_with(plan.mapping())?)?;
+let app = photo.mount_with(
     app,
-    authorize, // HeaderMap -> Future<Result<User, Denied>>
+    plan.mapping(),
+    authorize, // (SessionToken, HeaderMap) -> Future<Result<User, Denied>>
     open_photo, // (Arc<User>, PhotoId) -> Future<Result<Download, PhotoError>>
 );
 ```
@@ -33,12 +39,13 @@ for combined export and base URL handling. File routes are independent of
 the RPC manifest, RPC OpenAPI export, IPC, cache keys and refreshes.
 
 ```ts
-import { createDownload } from "@rspc/client";
+import { createDownload, withContext } from "@rspc/client";
 
 import { files } from "./files";
 
-const download = createDownload(files.photo, { baseUrl });
-const result = await download(id, { headers: { authorization }, signal });
+const session = withContext(client, { session: { id: user.id, value: getToken } });
+const download = createDownload(session, files.photo, { baseUrl });
+const result = await download(id, { signal });
 if (!result.ok) throw result.error;
 await result.stream.pipeTo(destination);
 ```
@@ -47,10 +54,11 @@ await result.stream.pipeTo(destination);
   If present, Origin must match exactly. For cross-origin browser clients,
   configure CORS on the application and expose Content-Disposition and
   Content-Encoding. Disable response compression on this route.
-- The operation acquires a slot and authorizes from headers before reading
-  input. Check access to the specific resource and open it in the second
+- The operation acquires a slot and authorizes from call context and headers
+  before reading input. Check access to the specific resource and open it in the second
   callback. Both callbacks return **public** errors. Authorization failures
-  use 403 middleware envelopes and open failures use 422 domain envelopes.
+  use middleware envelopes with the status of the error, as in procedures, and
+  open failures use 422 domain envelopes. A disallowed origin gets 403 `Forbidden`.
   Input envelopes and error responses are capped at 64 KiB each.
 - Return a filename of 1–255 ASCII letters, digits, underscores or hyphens
   with spaces and periods allowed inside. Use a concrete media type without

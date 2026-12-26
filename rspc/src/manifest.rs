@@ -31,7 +31,7 @@ impl Types {
 
 impl OperationManifest {
     /// Artifact schema version, independent of the transport protocol.
-    pub const SCHEMA_VERSION: u32 = 2;
+    pub const SCHEMA_VERSION: u32 = 3;
 
     /// Inputs use Deserialize. Outputs, domain errors and middleware errors use Serialize.
     /// Operations are ordered lexicographically by path segments.
@@ -76,15 +76,36 @@ impl OperationManifest {
 
     /// Small, deterministic client projection. The type graph and source locations stay in tooling.
     pub fn runtime(&self) -> Value {
+        self.runtime_with_http_context(None)
+    }
+
+    /// Like [`Self::runtime`], enriching declared context entries with HTTP header/bearer bindings
+    /// resolved by an `rspc-http` plan.
+    #[doc(hidden)]
+    pub fn runtime_with_http_context(
+        &self,
+        http_context: Option<&BTreeMap<String, (String, bool)>>,
+    ) -> Value {
         let mut operations = Vec::new();
         visit_procedures(&self.0.procedures, &mut Vec::new(), &mut |path, op| {
             let mut descriptor = json!({ "path": path, "kind": kind_str(op.kind) });
-            if !op.context_headers.is_empty() {
+            if !op.context.is_empty() {
                 descriptor["context"] = op
-                    .context_headers
+                    .context
                     .iter()
                     .map(|spec| {
-                        json!({ "key": spec.key, "header": spec.header, "required": spec.required })
+                        let mut entry = json!({
+                            "key": spec.key,
+                            "required": spec.required,
+                            "secret": spec.sensitive,
+                        });
+                        if let Some((header, bearer)) = http_context.and_then(|m| m.get(spec.key)) {
+                            entry["http"] = json!(header);
+                            if *bearer {
+                                entry["bearer"] = json!(true);
+                            }
+                        }
+                        entry
                     })
                     .collect();
             }
@@ -197,14 +218,14 @@ fn canonical_operation(path: &[String], op: &ProcedureType, types: &SpectaTypes)
         .collect();
     let middleware_errors: Vec<Value> = mw.into_values().collect();
 
-    let ctx_map: BTreeMap<&str, bool> = op
-        .context_headers
+    let ctx_map: BTreeMap<&str, (bool, bool)> = op
+        .context
         .iter()
-        .map(|s| (s.key, s.required))
+        .map(|s| (s.key, (s.required, s.sensitive)))
         .collect();
     let context: Vec<Value> = ctx_map
         .into_iter()
-        .map(|(k, req)| json!([k, req]))
+        .map(|(k, (req, sens))| json!([k, req, sens]))
         .collect();
 
     let cursor = op.cursor.as_ref().map(|c| {

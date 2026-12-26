@@ -1,8 +1,7 @@
 use futures_util::{Stream, stream};
-use rspc::ContextHeader;
 use serde_json::{Value, json};
 
-use super::{Api, Domain, Node, Tenant, fixture, node_body, node_get, parameter};
+use super::{Api, Domain, Node, TENANT_HEADER, fixture, node_body, node_get, parameter};
 
 const PATH: &str = "/api/rpc/users.events";
 
@@ -95,7 +94,7 @@ async fn get_and_post_stream_typed_items_then_one_terminal_frame() {
     assert_eq!(parameter(get, "input")["required"], true);
     for method in ["get", "post"] {
         let params = &path[method];
-        assert_eq!(parameter(params, Tenant::HEADER)["required"], true);
+        assert_eq!(parameter(params, TENANT_HEADER)["required"], true);
         let parameters = params["parameters"].as_array().unwrap();
         assert!(!parameters.iter().any(|p| p["name"] == "x-rspc-etag"));
     }

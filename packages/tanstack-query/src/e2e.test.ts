@@ -2,7 +2,6 @@ import { createConnection, createServer } from "node:net";
 
 import {
   type ChangeFeedEvent,
-  contextHeader,
   createClient,
   httpTransport,
   isRspcError,
@@ -11,6 +10,7 @@ import {
   RspcFrameworkError,
   RspcMiddlewareError,
   RspcTransportError,
+  withContext,
 } from "@rspc/client";
 import { subscriptions } from "@rspc/client/sse";
 import { MutationObserver, QueryClient, QueryObserver } from "@tanstack/query-core";
@@ -21,7 +21,7 @@ import {
   type AuthError,
   type ContextE2eProcedures,
   type E2eProcedures,
-  e2eContextHeaders,
+  e2eContext,
   setupE2eServer,
 } from "../../client/test/e2e-server";
 import { setupRustServer } from "../../client/test/rust-server";
@@ -162,19 +162,19 @@ describe("E2E: @rspc/tanstack-query + QueryClient against real rspc-axum server"
           },
         }),
       );
-      await expect(mutation.mutate({ input: { name: "" } })).rejects.toMatchObject({
+      await expect(mutation.mutate({ name: "" })).rejects.toMatchObject({
         kind: "domain",
       });
       expect(reads).toBe(0);
       for (const page of pages) expect(cache.getQueryState(page)?.isInvalidated).toBe(false);
-      await mutation.mutate({ input: { name: "Ada" } });
+      await mutation.mutate({ name: "Ada" });
       expect(reads).toBe(1);
       expect(seen).toEqual(["Ada"]);
       for (const page of pages) expect(cache.getQueryState(page)?.isInvalidated).toBe(true);
       expect(cache.getQueryData(opts.queryKey)?.name).toBe("user-7");
       expect(cache.getQueryState(otherOpts.queryKey)?.isInvalidated).toBe(false);
       unsubscribe();
-      await mutation.mutate({ input: { name: "Grace" } });
+      await mutation.mutate({ name: "Grace" });
       expect(cache.getQueryState(opts.queryKey)?.isInvalidated).toBe(true);
       expect(reads).toBe(1);
     } finally {
@@ -206,13 +206,13 @@ describe("E2E: @rspc/tanstack-query + QueryClient against real rspc-axum server"
 
     // MutationObserver + typed domain error
     const mut = new MutationObserver(queryClient, rspc.users.create.mutationOptions());
-    expect(await mut.mutate({ input: { name: "Grace" } })).toEqual({
+    expect(await mut.mutate({ name: "Grace" })).toEqual({
       id: 7,
       name: "Grace",
     });
 
     try {
-      await mut.mutate({ input: { name: "" } });
+      await mut.mutate({ name: "" });
       expect.unreachable("should fail with domain error");
     } catch (err) {
       expect(err instanceof RspcError && err.kind === "domain").toBe(true);
@@ -240,51 +240,37 @@ describe("E2E: @rspc/tanstack-query + QueryClient against real rspc-axum server"
     ]);
   });
 
-  it("isolates TanStack Query caches by ContextHeader identity and propagates real RspcMiddlewareError", async () => {
-    const client = createClient<ContextE2eProcedures>({
-      contextHeaders: e2eContextHeaders,
+  it("isolates TanStack Query caches by CallContext identity and propagates real RspcMiddlewareError", async () => {
+    const root = createClient<ContextE2eProcedures>({
+      context: e2eContext,
       transport: httpTransport({ url: server.url, subscriptions: subscriptions() }),
     });
-    const rspc = createTanstackQueryUtils(client);
+    const rspc = createTanstackQueryUtils(root);
     const queryClient = new QueryClient();
 
-    const alice = contextHeader("auth", {
-      id: "user_alice",
-      value: async () => "Bearer alice",
+    const alice = withContext(rspc, {
+      auth: { id: "user_alice", value: async () => "alice" },
+      tenant: "org_a",
     });
-    const bob = contextHeader("auth", {
-      id: "user_bob",
-      value: async () => "Bearer bob",
+    const bob = withContext(rspc, {
+      auth: { id: "user_bob", value: async () => "bob" },
+      tenant: null,
     });
 
-    const pAlice = await queryClient.fetchQuery(
-      rspc.ctx.profile.queryOptions({
-        context: { auth: alice, tenant: contextHeader("tenant", "org_a") },
-      }),
-    );
-    const pBob = await queryClient.fetchQuery(
-      rspc.ctx.profile.queryOptions({
-        context: { auth: bob, tenant: null },
-      }),
-    );
+    const pAlice = await queryClient.fetchQuery(alice.ctx.profile.queryOptions());
+    const pBob = await queryClient.fetchQuery(bob.ctx.profile.queryOptions());
     expect(pAlice).toBe("alice@org_a");
     expect(pBob).toBe("bob@default");
 
-    const mut = new MutationObserver(queryClient, rspc.ctx.update.mutationOptions());
-    expect(await mut.mutate({ input: { name: "Ada" }, context: { auth: alice } })).toBe(
-      "alice:Ada",
-    );
+    const mut = new MutationObserver(queryClient, alice.ctx.update.mutationOptions());
+    expect(await mut.mutate({ name: "Ada" })).toBe("alice:Ada");
 
+    const expired = withContext(rspc, {
+      auth: { id: "u_exp", value: async () => "expired" },
+    });
+    const expiredMut = new MutationObserver(queryClient, expired.ctx.update.mutationOptions());
     try {
-      await mut.mutate({
-        input: { name: "Ada" },
-        context: {
-          auth: contextHeader("auth", {
-            id: "u_exp",
-            value: async () => "Bearer expired",
-          }),
-        },
-      });
+      await expiredMut.mutate({ name: "Ada" });
       expect.unreachable("should fail with middleware error");
     } catch (err) {
       expect(err).toBeInstanceOf(RspcMiddlewareError);
@@ -478,9 +464,7 @@ describe("E2E: Transactional ChangeLog, post-commit errors, LIM-02, SFM watermar
       const happy = await new MutationObserver(
         cacheA,
         utilsA.items.txUpdate.mutationOptions(),
-      ).mutate({
-        input: 1,
-      });
+      ).mutate(1);
       expect(happy).toEqual({ item: { id: 1, v: 2 }, record_calls: 0 });
       expect(cacheA.getQueryData(item1AOpts.queryKey)).toEqual({ id: 1, v: 2 });
       expect(cacheA.getQueryData(countAOpts.queryKey)).toBe(3);
@@ -500,7 +484,7 @@ describe("E2E: Transactional ChangeLog, post-commit errors, LIM-02, SFM watermar
         await new MutationObserver(
           cacheA,
           utilsA.items.txCommitThenDomainErr.mutationOptions(),
-        ).mutate({ input: 1 });
+        ).mutate(1);
         expect.unreachable("expected post-commit RspcDomainError");
       } catch (err) {
         expect(err).toBeInstanceOf(RspcDomainError);
@@ -520,7 +504,7 @@ describe("E2E: Transactional ChangeLog, post-commit errors, LIM-02, SFM watermar
       //    `err.change` AND reconciles both Client A and Client B!
       try {
         await new MutationObserver(cacheA, utilsA.items.txCommitThenLim02.mutationOptions()).mutate(
-          { input: 1 },
+          1,
         );
         expect.unreachable("expected post-commit LIM-02 RspcFrameworkError");
       } catch (err) {
@@ -559,28 +543,20 @@ describe("E2E: Transactional ChangeLog, post-commit errors, LIM-02, SFM watermar
       );
 
       // 6. Self-healing fallbacks: forgotten `mark_committed()` + malformed rev wildcard both converge!
-      await new MutationObserver(cacheA, utilsA.items.txForgotMark.mutationOptions()).mutate({
-        input: 1,
-      });
+      await new MutationObserver(cacheA, utilsA.items.txForgotMark.mutationOptions()).mutate(1);
       await waitForCondition(() => cacheA.getQueryData(item1AOpts.queryKey)?.v === 5);
       await waitForCondition(() => cacheB.getQueryData(item1BOpts.queryKey)?.v === 5);
 
-      await new MutationObserver(cacheA, utilsA.items.txBadRev.mutationOptions()).mutate({
-        input: 1,
-      });
+      await new MutationObserver(cacheA, utilsA.items.txBadRev.mutationOptions()).mutate(1);
       await waitForCondition(() => cacheA.getQueryData(item1AOpts.queryKey)?.v === 6);
       await waitForCondition(() => cacheB.getQueryData(item1BOpts.queryKey)?.v === 6);
 
       // 7. Lagging SFM watermark guard: when server `head()` lags on the 2 inline versioned SFM
       //    reads (items.get & items.count), Axum skips both stale slots and Client A falls back
       //    to normal GET refetches cleanly!
-      await new MutationObserver(cacheA, utilsA.items.setLagHeadReads.mutationOptions()).mutate({
-        input: 2,
-      });
+      await new MutationObserver(cacheA, utilsA.items.setLagHeadReads.mutationOptions()).mutate(2);
       requestsA.length = 0;
-      await new MutationObserver(cacheA, utilsA.items.txUpdate.mutationOptions()).mutate({
-        input: 1,
-      });
+      await new MutationObserver(cacheA, utilsA.items.txUpdate.mutationOptions()).mutate(1);
       await waitForCondition(() => cacheA.getQueryData(item1AOpts.queryKey)?.v === 7);
       await waitForCondition(() => cacheA.getQueryData(countAOpts.queryKey) === 8);
       expect(requestsA.some((r) => r.startsWith("GET") && r.includes("items.get"))).toBe(true);
@@ -650,7 +626,7 @@ describe("E2E: Transactional ChangeLog, post-commit errors, LIM-02, SFM watermar
       const before = await cache.fetchQuery(opts);
       dropNextPost = true;
       await expect(
-        new MutationObserver(cache, utils.items.txUpdate.mutationOptions()).mutate({ input: 1 }),
+        new MutationObserver(cache, utils.items.txUpdate.mutationOptions()).mutate(1),
       ).rejects.toBeInstanceOf(RspcTransportError);
       expect(cache.getQueryData(opts.queryKey)?.v).toBe(before.v + 1);
     } finally {

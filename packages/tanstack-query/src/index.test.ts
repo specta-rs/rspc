@@ -1,6 +1,6 @@
 import {
-  type ContextHeaderValue,
-  contextHeader,
+  type ContextProvider,
+  type ContextRequired,
   createClient,
   type FetchLike,
   httpTransport,
@@ -25,6 +25,7 @@ import {
   MutationObserver,
   onlineManager,
   QueryClient,
+  type QueryFilters,
   QueryObserver,
   type SkipToken,
   skipToken,
@@ -171,7 +172,7 @@ describe("@rspc/tanstack-query runtime behavior", () => {
     const mutOpts = rspc.newsletter.subscribe.mutationOptions();
     expect(mutOpts.mutationKey).toEqual(["rspc", "newsletter", "subscribe", { type: "mutation" }]);
     const observer = new MutationObserver(queryClient, mutOpts);
-    expect(await observer.mutate({ input: { email: "ada@example.com" } })).toBe(true);
+    expect(await observer.mutate({ email: "ada@example.com" })).toBe(true);
     expect(seenUrls).toEqual(["http://test/rspc/newsletter.subscribe"]);
 
     // N3: typo or non-util call throws a clear error instead of returning undefined silently
@@ -431,11 +432,11 @@ describe("@rspc/tanstack-query runtime behavior", () => {
     const queryClient = new QueryClient();
     const observer = new MutationObserver(queryClient, rspc.users.create.mutationOptions());
 
-    const created = await observer.mutate({ input: { name: "Ada" } });
+    const created = await observer.mutate({ name: "Ada" });
     expect(created).toEqual({ id: 9, name: "Ada" });
 
     try {
-      await observer.mutate({ input: { name: "" } });
+      await observer.mutate({ name: "" });
       expect.unreachable("should fail");
     } catch (err) {
       expect(isRspcError<AppError>(err) && err.kind === "domain").toBe(true);
@@ -448,7 +449,7 @@ describe("@rspc/tanstack-query runtime behavior", () => {
     const tenantA = createTanstackQueryUtils(client, { baseKey: ["tenant-a"] });
     const tenantB = createTanstackQueryUtils(client, { baseKey: ["tenant-b"] });
 
-    expect(tenantA.pathKey()).toEqual(["tenant-a"]);
+    expect(tenantA.pathFilter()).toEqual({ queryKey: ["tenant-a"] });
     expect(tenantA.users.get.queryKey({ input: { id: 1 } })).toEqual([
       "tenant-a",
       "users",
@@ -697,21 +698,29 @@ function useTypeChecks(
   );
   expectTypeOf(siq.data).toEqualTypeOf<InfiniteData<PostPage, string | null>>();
 
-  // Mutation with uniform `{ input }` variables (and 0-arg `mutate()` for unit/nullable inputs)
+  // Mutation variables are the input itself. Unit inputs take none, `Option<T>` needs a choice.
   const m1 = useMutation(rspc.users.create.mutationOptions());
+  m1.mutate({ name: "Ada" });
+  // @ts-expect-error the input is not wrapped
   m1.mutate({ input: { name: "Ada" } });
+  // @ts-expect-error a required input cannot be omitted
+  m1.mutate();
   expectTypeOf(m1.data).toEqualTypeOf<User | undefined>();
   expectTypeOf(m1.error).toEqualTypeOf<RspcMutationError<AppError> | null>();
 
   const m2 = useMutation(rspc.users.reset.mutationOptions());
   m2.mutate();
-  m2.mutate({ input: null });
+  // @ts-expect-error a unit input takes no variables, so `onClick={m2.mutate}` does not compile
+  m2.mutate({} as MouseEvent);
+  // @ts-expect-error not even an explicit null
+  m2.mutate(null);
   expectTypeOf(m2.data).toEqualTypeOf<boolean | undefined>();
 
   const m3 = useMutation(rspc.users.maybeUpdate.mutationOptions());
+  // @ts-expect-error a nullable input is never omitted by accident
   m3.mutate();
-  m3.mutate({ input: null });
-  m3.mutate({ input: { note: "hi" } });
+  m3.mutate(null);
+  m3.mutate({ note: "hi" });
 
   // @ts-expect-error a history key cannot claim a scalar cache value
   rspc.events.ticks.streamedQueryKey<number>({ input: 5 });
@@ -762,7 +771,7 @@ type AuthProcedure<Kind, Input = null, Output = string> = {
   input: Input;
   output: Output;
   error: AppError;
-  context: { auth: ContextHeaderValue<"auth"> };
+  context: { auth: "secret" };
   middlewareError: AuthMwError;
 };
 
@@ -779,10 +788,7 @@ type ContextTestProcedures = {
       input: null;
       output: string;
       error: AppError;
-      context: {
-        auth: ContextHeaderValue<"auth">;
-        tenant: ContextHeaderValue<"tenant"> | null;
-      };
+      context: { auth: "secret"; tenant?: "public" };
       middlewareError: AuthMwError;
     };
     feed: AuthProcedure<"query", { cursor: string | null }, PostPage>;
@@ -792,12 +798,24 @@ type ContextTestProcedures = {
   };
 };
 
-const testContextHeaders = {
-  auth: "authorization",
-  tenant: "x-tenant-id",
+const testContext = {
+  keys: {
+    auth: { secret: true, http: "authorization" },
+    tenant: { secret: false, http: "x-tenant-id" },
+  },
+  procedures: [
+    [["ctx", "profile"], { auth: true, tenant: false }],
+    [["ctx", "feed"], { auth: true }],
+    [["ctx", "stream"], { auth: true }],
+    [["ctx", "update"], { auth: true }],
+    [["ctx", "ping"], { auth: true }],
+  ],
 } as const;
 
-describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
+/** A provider whose value is its ID unless given. */
+const identity = (id: string, value: ContextProvider["value"] = () => id) => ({ id, value });
+
+describe("@rspc/tanstack-query call context & RspcMiddlewareError", () => {
   it("uses the prepared input, headers and provider for streamed reductions", async () => {
     const fetch = vi.fn<FetchLike>(
       async () =>
@@ -805,27 +823,27 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
           headers: { "Content-Type": "text/event-stream" },
         }),
     );
-    const stream = createTanstackQueryUtils(
+    const api = createTanstackQueryUtils(
       createClient<{
         stream: AuthProcedure<"subscription", { ids: number[] }, number>;
       }>({
-        contextHeaders: testContextHeaders,
+        context: { keys: testContext.keys, procedures: [[["stream"], { auth: true }]] },
         transport: httpTransport({ url: "/rpc", fetch, subscriptions: subscriptions() }),
       }),
-    ).stream;
+    );
     const input = { ids: [1] };
-    const context = { auth: contextHeader("auth", "alice") };
+    const bindings = { auth: identity("alice") };
+    const { stream } = withContext(api, bindings);
     const headers: [string, string][] = [["x-role", "reader"]];
     const options = stream.streamedQueryOptions({
       input,
-      context,
       rspc: { method: "POST", headers },
       initialValue: 1,
       reducerKey: "sum-1",
       reducer: (a, b) => a + b,
     });
     input.ids.push(2);
-    context.auth = contextHeader("auth", "bob");
+    bindings.auth = identity("bob");
     headers[0][1] = "editor";
     expect(options.queryKey.at(-1)).toEqual({
       type: "streamed",
@@ -844,38 +862,31 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
 
   it("preserves provider exceptions as local causes on TanStack unary calls", async () => {
     const cause = new Error("provider failed");
-    const auth = contextHeader("auth", {
-      id: "alice",
-      value() {
-        throw cause;
-      },
+    const auth = identity("alice", () => {
+      throw cause;
     });
     const fetch = vi.fn();
-    const api = createTanstackQueryUtils(
+    const root = createTanstackQueryUtils(
       createClient<ContextTestProcedures>({
-        contextHeaders: testContextHeaders,
+        context: testContext,
         transport: httpTransport({ url: "/rpc", fetch, subscriptions: subscriptions() }),
       }),
     );
+    const api = withContext(root, { auth, tenant: null });
     const cache = freshCache();
     const expected = { kind: "transport", cause };
-    await expect(
-      cache.fetchQuery(api.ctx.profile.queryOptions({ context: { auth, tenant: null } })),
-    ).rejects.toMatchObject(expected);
+    await expect(cache.fetchQuery(api.ctx.profile.queryOptions())).rejects.toMatchObject(expected);
     await expect(
       cache.fetchInfiniteQuery(
         api.ctx.feed.infiniteQueryOptions({
           input: () => ({ cursor: null }),
           initialPageParam: null,
           getNextPageParam: () => undefined,
-          context: { auth },
         }),
       ),
     ).rejects.toMatchObject(expected);
     await expect(
-      new MutationObserver(cache, api.ctx.ping.mutationOptions()).mutate({
-        context: { auth },
-      }),
+      new MutationObserver(cache, api.ctx.ping.mutationOptions()).mutate(),
     ).rejects.toMatchObject(expected);
     expect(fetch).not.toHaveBeenCalled();
     cache.clear();
@@ -951,7 +962,7 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
     },
   );
 
-  it("keys caches by identity id (never tokens), rotates value() on refetch, supports skipToken, and unpacks mutation variables", async () => {
+  it("keys caches by identity id (never tokens), rotates value() on refetch, supports skipToken, and passes mutation inputs verbatim", async () => {
     let tokenSeq = 0;
     const seenAuthHeaders: (string | null)[] = [];
     const valueSpy = vi.fn(async () => {
@@ -998,27 +1009,20 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
     };
 
     const client = createClient<ContextTestProcedures>({
-      contextHeaders: testContextHeaders,
+      context: testContext,
       transport: httpTransport({ url: "/rspc", fetch: mockFetch, subscriptions: subscriptions() }),
     });
     const rspc = createTanstackQueryUtils(client);
     const queryClient = new QueryClient();
 
-    const aliceAuth = contextHeader("auth", {
-      id: "user_alice",
-      value: valueSpy,
+    const alice = withContext(rspc, { auth: identity("user_alice", valueSpy), tenant: "org_1" });
+    const bob = withContext(rspc, {
+      auth: identity("user_bob", async () => "Bearer bob-tok"),
+      tenant: null,
     });
-    const bobAuth = contextHeader("auth", {
-      id: "user_bob",
-      value: async () => "Bearer bob-tok",
-    });
-    const org1 = contextHeader("tenant", "org_1");
-
-    const aliceOpts = { context: { auth: aliceAuth, tenant: org1 } };
-    const bobOpts = { context: { auth: bobAuth, tenant: null } };
 
     // Key construction MUST embed stable ids and MUST NOT call value()!
-    const aliceKey = rspc.ctx.profile.queryKey(aliceOpts);
+    const aliceKey = alice.ctx.profile.queryKey();
     expect(aliceKey).toEqual([
       "rspc",
       "ctx",
@@ -1028,32 +1032,25 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
     expect(valueSpy).not.toHaveBeenCalled();
 
     // Cache isolation across identities: Alice and Bob cache separately in one QueryClient!
-    const alice1 = await queryClient.fetchQuery(rspc.ctx.profile.queryOptions(aliceOpts));
-    const bob1 = await queryClient.fetchQuery(rspc.ctx.profile.queryOptions(bobOpts));
+    const alice1 = await queryClient.fetchQuery(alice.ctx.profile.queryOptions());
+    const bob1 = await queryClient.fetchQuery(bob.ctx.profile.queryOptions());
     expect(alice1).toBe("Bearer token-1:org_1");
     expect(bob1).toBe("Bearer bob-tok:none");
-    expect(queryClient.getQueryData(rspc.ctx.profile.queryKey(aliceOpts))).toBe(
-      "Bearer token-1:org_1",
-    );
-    expect(queryClient.getQueryData(rspc.ctx.profile.queryKey(bobOpts))).toBe(
-      "Bearer bob-tok:none",
-    );
+    expect(queryClient.getQueryData(alice.ctx.profile.queryKey())).toBe("Bearer token-1:org_1");
+    expect(queryClient.getQueryData(bob.ctx.profile.queryKey())).toBe("Bearer bob-tok:none");
 
-    // Invalidating via pathFilter invalidates across ALL identities and calls fresh value()!
+    // Invalidating via the root's pathFilter covers ALL identities and calls fresh value()!
     await queryClient.invalidateQueries(rspc.ctx.pathFilter());
-    const alice2 = await queryClient.fetchQuery(rspc.ctx.profile.queryOptions(aliceOpts));
+    const alice2 = await queryClient.fetchQuery(alice.ctx.profile.queryOptions());
     expect(alice2).toBe("Bearer token-2:org_1");
     expect(valueSpy).toHaveBeenCalledTimes(2);
 
-    // Native queryOptions(skipToken) skips fetch without requiring context!
-    const skipped = rspc.ctx.profile.queryOptions(skipToken);
+    const skipped = alice.ctx.profile.queryOptions(skipToken);
     expect(skipped.queryFn).toBe(skipToken);
     expect(skipped.queryKey).toEqual(["rspc", "ctx", "profile", { type: "query", skipped: true }]);
 
     // streamedQueryKey & streamedQueryOptions embed context ids without calling value()
-    const streamKey = rspc.ctx.stream.streamedQueryKey({
-      context: { auth: aliceAuth },
-    });
+    const streamKey = alice.ctx.stream.streamedQueryKey();
     expect(streamKey).toEqual([
       "rspc",
       "ctx",
@@ -1062,7 +1059,7 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
     ]);
     expect(valueSpy).toHaveBeenCalledTimes(2);
 
-    const skippedStream = rspc.ctx.stream.streamedQueryOptions(skipToken);
+    const skippedStream = alice.ctx.stream.streamedQueryOptions(skipToken);
     expect(skippedStream.queryFn).toBe(skipToken);
     expect(skippedStream.queryKey).toEqual([
       "rspc",
@@ -1072,16 +1069,12 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
     ]);
 
     // Middleware error surfaces as RspcMiddlewareError
-    const forbiddenAuth = contextHeader("auth", {
-      id: "user_forbidden",
-      value: async () => "Bearer forbidden",
+    const forbidden = withContext(rspc, {
+      auth: identity("user_forbidden", async () => "Bearer forbidden"),
+      tenant: null,
     });
     try {
-      await queryClient.fetchQuery(
-        rspc.ctx.profile.queryOptions({
-          context: { auth: forbiddenAuth, tenant: null },
-        }),
-      );
+      await queryClient.fetchQuery(forbidden.ctx.profile.queryOptions());
       expect.unreachable("should reject with middleware error");
     } catch (err) {
       expect(err).toBeInstanceOf(RspcMiddlewareError);
@@ -1091,26 +1084,19 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
       }
     }
 
-    // Mutation with { input, context } and unit-input { context } shorthand
-    const updateMut = new MutationObserver(queryClient, rspc.ctx.update.mutationOptions());
-    expect(
-      await updateMut.mutate({
-        input: { name: "Grace" },
-        context: { auth: bobAuth },
-      }),
-    ).toBe("Bearer bob-tok:Grace");
-
-    const pingMut = new MutationObserver(queryClient, rspc.ctx.ping.mutationOptions());
-    expect(await pingMut.mutate({ context: { auth: bobAuth } })).toBe("pong:Bearer bob-tok");
+    const updateMut = new MutationObserver(queryClient, bob.ctx.update.mutationOptions());
+    expect(await updateMut.mutate({ name: "Grace" })).toBe("Bearer bob-tok:Grace");
+    const pingMut = new MutationObserver(queryClient, bob.ctx.ping.mutationOptions());
+    expect(await pingMut.mutate()).toBe("pong:Bearer bob-tok");
 
     // Context-free mutation whose input happens to have `{ input, context: { auth: null } }`
     // is passed through untouched with zero shape guessing!
     const echoMut = new MutationObserver(queryClient, rspc.publicEchoEnvelope.mutationOptions());
     const trickyPayload = { input: "hello", context: { auth: null } } as const;
-    expect(await echoMut.mutate({ input: trickyPayload })).toEqual(trickyPayload);
+    expect(await echoMut.mutate(trickyPayload)).toEqual(trickyPayload);
   });
 
-  it("enforces compile-time ContextHeader + RspcMiddlewareError types with @tanstack/react-query v5", () => {
+  it("enforces compile-time context + RspcMiddlewareError types with @tanstack/react-query v5", () => {
     expect(typeof useCtxTypeChecks).toBe("function");
   });
 });
@@ -1118,123 +1104,98 @@ describe("@rspc/tanstack-query ContextHeader & RspcMiddlewareError", () => {
 // Compile-time check only — never executes React hooks outside a component.
 function useCtxTypeChecks(
   rspc: ReturnType<typeof createTanstackQueryUtils<ContextTestProcedures>>,
-  auth: ContextHeaderValue<"auth">,
-  maybeAuth: ContextHeaderValue<"auth"> | undefined,
+  auth: ContextProvider,
+  maybeAuth: ContextProvider | undefined,
+  maybeTenant: string | null | undefined,
+  cache: QueryClient,
 ) {
-  // Active context -> RspcError<AppError, AuthMwError> | null, compatible with useSuspenseQuery
-  const q = useQuery(
-    rspc.ctx.profile.queryOptions({
-      context: { auth, tenant: null },
-    }),
-  );
+  const ready = withContext(rspc, { auth, tenant: null });
+  const loading = withContext(rspc, { auth: maybeAuth, tenant: null });
+  const session = withContext(rspc, { auth });
+
+  // A definite view -> RspcError<AppError, AuthMwError> | null, compatible with useSuspenseQuery
+  const q = useQuery(ready.ctx.profile.queryOptions());
   expectTypeOf(q.data).toEqualTypeOf<string | undefined>();
   expectTypeOf(q.error).toEqualTypeOf<RspcError<AppError, AuthMwError> | null>();
-
-  const sq = useSuspenseQuery(
-    rspc.ctx.profile.queryOptions({
-      context: { auth, tenant: null },
-    }),
-  );
+  const sq = useSuspenseQuery(ready.ctx.profile.queryOptions());
   expectTypeOf(sq.data).toEqualTypeOf<string>();
 
-  // Single-expression opts | skipToken works in useQuery and preserves `select` inference
-  const skippedQ = useQuery(
-    rspc.ctx.profile.queryOptions(
-      maybeAuth
-        ? {
-            context: { auth: maybeAuth, tenant: null },
-            select: (s) => s.length,
-            staleTime: 60_000,
-          }
-        : skipToken,
-    ),
+  // A view that may still wait works in useQuery and preserves `select` inference
+  const waiting = useQuery(
+    loading.ctx.profile.queryOptions({ select: (s) => s.length, staleTime: 60_000 }),
   );
-  expectTypeOf(skippedQ.data).toEqualTypeOf<number | undefined>();
-  expectTypeOf(skippedQ.error).toEqualTypeOf<RspcError<AppError, AuthMwError> | null>();
+  expectTypeOf(waiting.data).toEqualTypeOf<number | undefined>();
+  expectTypeOf(waiting.error).toEqualTypeOf<RspcError<AppError, AuthMwError> | null>();
+  useQuery(withContext(session, { tenant: maybeTenant }).ctx.profile.queryOptions());
 
-  useSuspenseQuery(
-    // @ts-expect-error useSuspenseQuery rejects skipToken
-    rspc.ctx.profile.queryOptions(skipToken),
-  );
+  // @ts-expect-error a view that may wait cannot suspend
+  useSuspenseQuery(loading.ctx.profile.queryOptions());
+  // @ts-expect-error useSuspenseQuery rejects skipToken
+  useSuspenseQuery(ready.ctx.profile.queryOptions(skipToken));
+  // Public procedures do not care
+  useSuspenseQuery(loading.publicInfo.queryOptions());
 
-  useSuspenseQuery(
-    // @ts-expect-error useSuspenseQuery rejects conditional opts | skipToken
-    rspc.ctx.profile.queryOptions(
-      maybeAuth ? { context: { auth: maybeAuth, tenant: null } } : skipToken,
-    ),
-  );
+  expectTypeOf(rspc.ctx.profile.queryOptions).toEqualTypeOf<ContextRequired<"auth" | "tenant">>();
+  // @ts-expect-error auth and tenant were never bound
+  rspc.ctx.profile.queryOptions();
+  // @ts-expect-error an optional key still needs an explicit choice
+  session.ctx.profile.queryOptions();
+  // @ts-expect-error exact keys identify one entry
+  session.ctx.profile.queryKey();
+  // @ts-expect-error a plain token could leak into query keys
+  withContext(rspc, { auth: "Bearer raw" });
+  // @ts-expect-error a required key known to be absent can never be sent
+  withContext(rspc, { auth: null, tenant: null }).ctx.profile.queryOptions();
+  // @ts-expect-error there is no per-call context
+  ready.ctx.profile.queryOptions({ context: { auth } });
+  // Filters may stay partial
+  void cache.invalidateQueries(rspc.ctx.profile.queryFilter());
+  void cache.invalidateQueries(session.ctx.profile.pathFilter());
 
-  // @ts-expect-error context does not accept skipToken — use queryOptions(auth ? { context } : skipToken)
-  rspc.ctx.profile.queryOptions({ context: skipToken });
-
-  // @ts-expect-error missing context on context-requiring queryOptions
-  rspc.ctx.profile.queryOptions({});
-
-  // Infinite query: supports opts | skipToken; context rejects skipToken
-  const skippedInf = useInfiniteQuery(
-    rspc.ctx.feed.infiniteQueryOptions(
-      maybeAuth
-        ? {
-            input: (cursor: string | null) => ({ cursor }),
-            context: { auth: maybeAuth },
-            initialPageParam: null as string | null,
-            getNextPageParam: (p) => p.nextCursor,
-          }
-        : skipToken,
-    ),
-  );
-  expectTypeOf(skippedInf.data).toEqualTypeOf<InfiniteData<PostPage, string | null> | undefined>();
-  rspc.ctx.feed.infiniteQueryOptions(skipToken);
-  rspc.ctx.feed.infiniteQueryOptions({
+  // Infinite queries behave the same
+  const pager = {
     input: (cursor: string | null) => ({ cursor }),
     initialPageParam: null as string | null,
-    getNextPageParam: () => undefined,
-    // @ts-expect-error context does not accept skipToken on infiniteQueryOptions
-    context: skipToken,
+    getNextPageParam: (p: PostPage) => p.nextCursor,
+  };
+  const waitingInf = useInfiniteQuery(loading.ctx.feed.infiniteQueryOptions(pager));
+  expectTypeOf(waitingInf.data).toEqualTypeOf<InfiniteData<PostPage, string | null> | undefined>();
+  useSuspenseInfiniteQuery(ready.ctx.feed.infiniteQueryOptions(pager));
+  // @ts-expect-error a view that may wait cannot suspend
+  useSuspenseInfiniteQuery(loading.ctx.feed.infiniteQueryOptions(pager));
+  ready.ctx.feed.infiniteQueryOptions(skipToken);
+  // @ts-expect-error auth was never bound
+  rspc.ctx.feed.infiniteQueryOptions(pager);
+
+  // Mutations take the input itself
+  const mUpdate = useMutation(ready.ctx.update.mutationOptions());
+  mUpdate.mutate({ name: "Ada" });
+  expectTypeOf(mUpdate.error).toEqualTypeOf<RspcMutationError<AppError, AuthMwError> | null>();
+  const mPing = useMutation(loading.ctx.ping.mutationOptions());
+  mPing.mutate();
+  // @ts-expect-error auth was never bound
+  rspc.ctx.update.mutationOptions();
+  ready.ctx.update.mutationOptions({
+    onMutate: (input) => ({ was: input.name }),
+    onError: (_error, input, result) => {
+      expectTypeOf(input).toEqualTypeOf<{ name: string }>();
+      expectTypeOf(result?.was).toEqualTypeOf<string | undefined>();
+    },
   });
 
-  // @ts-expect-error context is disallowed on mutationOptions (pass at mutate time instead)
-  rspc.ctx.update.mutationOptions({ context: { auth } });
-
-  // @ts-expect-error context is disallowed on procedure without context header
-  rspc.publicInfo.queryOptions({ context: { auth } });
-
-  // Mutations require { input, context } (and optional input for unit procedures)
-  const mUpdate = useMutation(rspc.ctx.update.mutationOptions());
-  mUpdate.mutate({ input: { name: "Ada" }, context: { auth } });
-  expectTypeOf(mUpdate.error).toEqualTypeOf<RspcMutationError<AppError, AuthMwError> | null>();
-
-  const mPing = useMutation(rspc.ctx.ping.mutationOptions());
-  mPing.mutate({ context: { auth } });
-
-  // Streamed query options with ContextHeader thread RspcError<AppError, AuthMwError> and require context
-  const sqStream = useQuery(rspc.ctx.stream.streamedQueryOptions({ context: { auth } }));
+  // Streamed queries and subscriptions
+  const sqStream = useQuery(ready.ctx.stream.streamedQueryOptions());
   expectTypeOf(sqStream.data).toEqualTypeOf<string[] | undefined>();
   expectTypeOf(sqStream.error).toEqualTypeOf<RspcError<AppError, AuthMwError> | null>();
-
-  const sqStreamSkipped = useQuery(
-    rspc.ctx.stream.streamedQueryOptions(maybeAuth ? { context: { auth: maybeAuth } } : skipToken),
-  );
-  expectTypeOf(sqStreamSkipped.data).toEqualTypeOf<string[] | undefined>();
-
-  useSuspenseQuery(
-    // @ts-expect-error useSuspenseQuery rejects skipToken for streamedQueryOptions
-    rspc.ctx.stream.streamedQueryOptions(skipToken),
-  );
-
-  // @ts-expect-error context does not accept skipToken on streamedQueryOptions
-  rspc.ctx.stream.streamedQueryOptions({ context: skipToken });
-
-  // @ts-expect-error missing context on context-requiring streamedQueryOptions
-  rspc.ctx.stream.streamedQueryOptions({});
-
-  // subscribe accepts opts | skipToken, but rejects context: skipToken
-  rspc.ctx.stream.subscribe(skipToken);
-  rspc.ctx.stream.subscribe(
-    maybeAuth ? { context: { auth: maybeAuth }, onData: () => {} } : skipToken,
-  );
-  // @ts-expect-error context does not accept skipToken on subscribe
-  rspc.ctx.stream.subscribe({ context: skipToken });
+  useSuspenseQuery(ready.ctx.stream.streamedQueryOptions());
+  // @ts-expect-error a view that may wait cannot suspend
+  useSuspenseQuery(loading.ctx.stream.streamedQueryOptions());
+  // @ts-expect-error auth was never bound
+  rspc.ctx.stream.streamedQueryOptions();
+  // @ts-expect-error auth was never bound
+  rspc.ctx.stream.subscribe();
+  ready.ctx.stream.subscribe(skipToken);
+  loading.ctx.stream.subscribe({ onData: () => {} });
 }
 
 describe("server-directed invalidation", () => {
@@ -1319,7 +1280,7 @@ describe("server-directed invalidation", () => {
 
   it("matches public and same-user queries and skips missing or different identities", async () => {
     const client = createClient<ContextTestProcedures>({
-      contextHeaders: testContextHeaders,
+      context: testContext,
       freshness: {
         queries: [
           { path: ["publicInfo"], reads: ["Public"] },
@@ -1335,24 +1296,17 @@ describe("server-directed invalidation", () => {
     });
     const cache = new QueryClient();
     const rspc = createTanstackQueryUtils(client, { freshness: freshness() });
-    const auth = contextHeader("auth", "alice");
-    const feed = (user: typeof auth) =>
-      rspc.ctx.feed.queryKey({
-        input: { cursor: null },
-        context: { auth: user },
-      });
-    const stale = [rspc.publicInfo.queryKey(), feed(auth)];
+    const alice = withContext(rspc, { auth: identity("alice"), tenant: null });
+    const feed = (view: Pick<typeof alice, "ctx">) =>
+      view.ctx.feed.queryKey({ input: { cursor: null } });
+    const stale = [rspc.publicInfo.queryKey(), feed(alice)];
     const fresh = [
-      feed(contextHeader("auth", "bob")),
-      rspc.ctx.profile.queryKey({ context: { auth, tenant: null } }),
-      rspc.ctx.profile.queryKey({
-        context: { auth, tenant: contextHeader("tenant", "org_1") },
-      }),
+      feed(withContext(alice, { auth: identity("bob") })),
+      alice.ctx.profile.queryKey(),
+      withContext(alice, { tenant: "org_1" }).ctx.profile.queryKey(),
     ];
     const { staleInvalidated, freshInvalidated } = await runInvalidation(cache, stale, fresh, () =>
-      new MutationObserver(cache, rspc.ctx.ping.mutationOptions()).mutate({
-        context: { auth },
-      }),
+      new MutationObserver(cache, alice.ctx.ping.mutationOptions()).mutate(),
     );
     expect(staleInvalidated).toEqual(stale.map(() => true));
     expect(freshInvalidated).toEqual(fresh.map(() => false));
@@ -1421,7 +1375,7 @@ describe("single-flight cache reconciliation", () => {
       ).mutate();
     const subscribe = () =>
       new MutationObserver(cache, api.newsletter.subscribe.mutationOptions()).mutate({
-        input: { email: "user@example.org" },
+        email: "user@example.org",
       });
     return { writes, cache, key, stop, write, subscribe };
   }
@@ -1594,7 +1548,7 @@ describe("single-flight cache reconciliation", () => {
     const response = Promise.withResolvers<Response>();
     const reads: unknown[] = [];
     const client = createClient<ContextTestProcedures>({
-      contextHeaders: testContextHeaders,
+      context: testContext,
       freshness: {
         queries: [{ path: ["ctx", "feed"], reads: ["Feed"] }],
       },
@@ -1624,11 +1578,11 @@ describe("single-flight cache reconciliation", () => {
         },
       }),
     });
-    const api = createTanstackQueryUtils(client, {
+    const root = createTanstackQueryUtils(client, {
       freshness: freshness({ singleFlight: true }),
-    }).ctx;
-    const auth = contextHeader("auth", { id: "alice", value: () => "first" });
-    const context = { auth };
+    });
+    const bindings = { auth: identity("alice", () => "first") };
+    const api = withContext(root, bindings).ctx;
     const input = { cursor: "original" };
     const getInput = vi.fn(() => input);
     const rspc = {
@@ -1639,31 +1593,26 @@ describe("single-flight cache reconciliation", () => {
       get input() {
         return getInput();
       },
-      context,
       rspc,
     });
     input.cursor = "changed";
-    context.auth = contextHeader("auth", {
-      id: "alice",
-      value: () => "second",
-    });
+    bindings.auth = identity("alice", () => "second");
     rspc.headers.set("x-role", "other");
     rspc.method = "POST";
     const original = { cursor: "original" };
-    expect(options.queryKey).toEqual(api.feed.queryKey({ input: original, context: { auth } }));
+    expect(options.queryKey).toEqual(api.feed.queryKey({ input: original }));
     const cache = freshCache();
     await cache.fetchQuery(options);
     const observer = new QueryObserver(cache, options);
     const stop = observer.subscribe(() => {});
     try {
-      const pending = new MutationObserver(cache, api.ping.mutationOptions()).mutate({
-        context: { auth },
-      });
+      const pending = new MutationObserver(cache, api.ping.mutationOptions()).mutate();
       const request = { path: ["ctx", "feed"], input: original };
       expect(await posted.promise).toEqual({ input: null, refresh: [request] });
       // Same public ID and cache key with a recreated provider (e.g. Clerk getToken re-render):
       // SFM still applies inline in 1 RTT without issuing a redundant refetch.
-      observer.setOptions(api.feed.queryOptions({ input: original, context }));
+      const recreated = withContext(root, bindings).ctx.feed;
+      observer.setOptions(recreated.queryOptions({ input: original }));
       response.resolve(
         jsonResponse({
           type: "ok",
@@ -1701,7 +1650,7 @@ describe("single-flight cache reconciliation", () => {
     const make = () =>
       createClient<ContextTestProcedures>({
         transport,
-        contextHeaders: testContextHeaders,
+        context: testContext,
         singleFlight: {
           queries: [
             ["ctx", "feed"],
@@ -1711,39 +1660,35 @@ describe("single-flight cache reconciliation", () => {
         },
       });
     const client = make();
-    const api = createTanstackQueryUtils(client, {
-      freshness: freshness({ singleFlight: true }),
-    });
+    const utils = (from = client, inline = true) =>
+      createTanstackQueryUtils(from, { freshness: freshness({ singleFlight: inline }) });
     const cache = freshCache();
-    const makeAuth = (id = "same") => contextHeader("auth", { id, value: () => `token:${id}` });
-    const auth = makeAuth();
-    const feed = { input: { cursor: null }, context: { auth } };
+    const same = (value = "same") => identity("same", () => value);
+    const api = withContext(utils(), { auth: same(), tenant: null });
+    const feed = { input: { cursor: null } };
     const mount = async (options: ReturnType<typeof api.ctx.feed.queryOptions>) => {
       const stop = new QueryObserver(cache, options).subscribe(() => {});
       await cache.fetchQuery(options);
       return stop;
     };
-    const ping = (provider = auth, disabled = false) =>
+    const ping = (auth = same(), inline = true) =>
       new MutationObserver(
         cache,
-        createTanstackQueryUtils(client, {
-          freshness: freshness({ singleFlight: !disabled }),
-        }).ctx.ping.mutationOptions(),
-      ).mutate({ context: { auth: provider } });
+        withContext(utils(client, inline), { auth }).ctx.ping.mutationOptions(),
+      ).mutate();
     const stop = await mount(api.ctx.feed.queryOptions(feed));
     await ping();
     // Recreated provider with same public ID stays SFM-eligible.
-    await ping(makeAuth("same"));
+    await ping(same("rotated"));
     // Distinct public ID (e.g. different user or permission scope) is excluded from SFM.
-    await ping(makeAuth("other"));
-    await ping(auth, true);
+    await ping(identity("other"));
+    await ping(same(), false);
     stop();
-    // Query with explicit `tenant: null` is NOT eligible when mutation omits `tenant`.
-    const stopProfile = new QueryObserver(
-      cache,
-      api.ctx.profile.queryOptions({ context: { auth, tenant: null } }),
-    ).subscribe(() => {});
-    await cache.fetchQuery(api.ctx.profile.queryOptions({ context: { auth, tenant: null } }));
+    // Query with explicit `tenant: null` is NOT eligible when the mutation does not declare it.
+    const stopProfile = new QueryObserver(cache, api.ctx.profile.queryOptions()).subscribe(
+      () => {},
+    );
+    await cache.fetchQuery(api.ctx.profile.queryOptions());
     await ping();
     stopProfile();
     for (const options of [
@@ -1752,9 +1697,7 @@ describe("single-flight cache reconciliation", () => {
         ...feed,
         rspc: { headers: { "x-role": "other" } },
       }),
-      createTanstackQueryUtils(make(), {
-        freshness: freshness({ singleFlight: true }),
-      }).ctx.feed.queryOptions(feed),
+      withContext(utils(make()), { auth: same() }).ctx.feed.queryOptions(feed),
     ]) {
       const unmount = await mount(options);
       await ping();
@@ -1851,7 +1794,7 @@ it("keeps the final server value after shuffled commits, replies and delayed ref
         [0, 1, 2].map(async (id) => {
           await jitter();
           await new MutationObserver(cache, api.users.create.mutationOptions()).mutate({
-            input: { name: `${round}-${id}` },
+            name: `${round}-${id}`,
           });
         }),
       );
@@ -2233,21 +2176,10 @@ describe("infinite query fetchNextPage invalidation", () => {
   });
 });
 
-describe("bound context", () => {
+describe("context views", () => {
   function root(fetch: FetchLike, withSingleFlight = false) {
-    const auth = [["auth", true]] as const;
     return createClient<ContextTestProcedures>({
-      contextHeaders: testContextHeaders,
-      procedureContext: [
-        [
-          ["ctx", "profile"],
-          [...auth, ["tenant", false]],
-        ],
-        [["ctx", "feed"], auth],
-        [["ctx", "stream"], auth],
-        [["ctx", "update"], auth],
-        [["ctx", "ping"], auth],
-      ],
+      context: testContext,
       ...(withSingleFlight
         ? {
             freshness: { queries: [{ path: ["ctx", "feed"], reads: ["Feed"] }] },
@@ -2261,31 +2193,36 @@ describe("bound context", () => {
     });
   }
 
-  it("projects a snapshot before keys and dispatch, including explicit null and undefined", async () => {
+  it("binds clients and utils alike, and reads see only the keys they declare", async () => {
     const requests: Headers[] = [];
     const client = root(async (_, init) => {
       requests.push(new Headers(init?.headers));
       return jsonResponse({ type: "ok", data: "done" });
     });
     const value = vi.fn(() => "secret");
-    const bindings = { auth: contextHeader("auth", { id: "alice", value }) };
-    const session = withContext(client, bindings);
-    const view = withContext(session, {
-      tenant: contextHeader("tenant", "org"),
-    });
-    const api = createTanstackQueryUtils(view);
-    const unbound = createTanstackQueryUtils(client);
+    const bindings = { auth: identity("alice", value) };
+    const config = { baseKey: ["app"] };
+    const unbound = createTanstackQueryUtils(client, config);
+    const api = withContext(withContext(unbound, bindings), { tenant: "org" });
+    const viaClient = createTanstackQueryUtils(
+      withContext(client, { ...bindings, tenant: "org" }),
+      config,
+    );
+    // A namespace can be bound on its own.
+    const nested = withContext(unbound.ctx, { ...bindings, tenant: "org" });
     const cache = freshCache();
-    bindings.auth = contextHeader("auth", "bob");
-    const opts = api.ctx.profile.queryOptions({
-      context: { auth: undefined, tenant: null },
-    });
-    expect(opts.queryKey.at(-1)).toEqual({
-      type: "query",
-      context: { auth: "alice", tenant: null },
-    });
+    bindings.auth = identity("bob");
+    const opts = api.ctx.profile.queryOptions();
+    expect(opts.queryKey).toEqual([
+      "app",
+      "ctx",
+      "profile",
+      { type: "query", context: { auth: "alice", tenant: "org" } },
+    ]);
+    expect(viaClient.ctx.profile.queryKey()).toEqual(opts.queryKey);
+    expect(nested.profile.queryKey()).toEqual(opts.queryKey);
     expect(api.publicInfo.queryKey()).toEqual(unbound.publicInfo.queryKey());
-    expect(api.ctx.profile.queryFilter().queryKey).toEqual(api.ctx.profile.queryOptions().queryKey);
+    expect(api.ctx.profile.queryFilter().queryKey).toEqual(opts.queryKey);
     for (const key of [
       api.ctx.stream.subscriptionKey(),
       api.ctx.stream.streamedQueryOptions().queryKey,
@@ -2293,47 +2230,150 @@ describe("bound context", () => {
     ]) {
       expect(key.at(-1)).toHaveProperty("context", { auth: "alice" });
     }
-    expect(api.ctx.ping.mutationKey().at(-1)).toMatchObject({
-      context: { auth: "alice", tenant: "org" },
-    });
+    // A write sees only the keys it declares too, so an unrelated key cannot reset it.
+    expect(api.ctx.ping.mutationKey().at(-1)).toMatchObject({ context: { auth: "alice" } });
+    expect(api.ctx.ping.mutationKey().at(-1)).not.toHaveProperty("context.tenant");
     expect(value).not.toHaveBeenCalled();
-    await view.publicInfo.query();
+    await cache.fetchQuery(api.publicInfo.queryOptions());
     await cache.fetchQuery(opts);
-    await view.ctx.profile.query();
-    await new MutationObserver(cache, api.ctx.ping.mutationOptions()).mutate({
-      context: bindings,
-    });
+    await new MutationObserver(cache, api.ctx.ping.mutationOptions()).mutate();
     expect(requests.map((h) => [h.get("authorization"), h.get("x-tenant-id")])).toEqual([
       [null, null],
-      ["secret", null],
       ["secret", "org"],
-      ["bob", null],
+      ["secret", null],
     ]);
-    expect(value).toHaveBeenCalledTimes(2);
     expect(value).toHaveBeenCalledWith({ signal: expect.any(AbortSignal) });
+    // Untyped callers get the same answer at runtime, but never a synchronous throw.
+    const options = (unbound.ctx.profile as any).queryOptions();
+    expect(options.queryKey.at(-1)).toMatchObject({ unbound: ["auth", "tenant"] });
+    await expect(cache.fetchQuery(options)).rejects.toThrow(/"auth" is not bound/);
     cache.clear();
   });
 
-  it("keeps pending inputs on the issuing tenant even for a mutation that only sends auth", async () => {
-    const response = Promise.withResolvers<Response>();
-    const session = withContext(
-      root(() => response.promise),
-      { auth: contextHeader("auth", "alice") },
-    );
-    const view = (org: string) =>
-      createTanstackQueryUtils(withContext(session, { tenant: contextHeader("tenant", org) }));
-    const client = freshCache();
-    const intents = (org: string) => {
-      const { filters, select } = pendingMutations({ update: view(org).ctx.update });
-      return client.getMutationCache().findAll(filters).map(select);
+  it("waits while a value is not known and names it in the key", async () => {
+    const fetch = vi.fn<FetchLike>(async () => jsonResponse({ type: "ok", data: "done" }));
+    const utils = createTanstackQueryUtils(root(fetch));
+    const auth = undefined as ContextProvider | undefined;
+    const loading = withContext(utils, { auth, tenant: "org" });
+    const cache = freshCache();
+    const observed = [
+      loading.ctx.profile.queryOptions(),
+      loading.ctx.feed.queryOptions({ input: { cursor: "a" } }),
+      loading.ctx.stream.streamedQueryOptions(),
+    ];
+    const stops = observed.map((options) => {
+      expect(options.queryFn).toBe(skipToken);
+      return new QueryObserver(cache, options as any).subscribe(() => {});
+    });
+    expect(observed[0].queryKey.at(-1)).toEqual({
+      type: "query",
+      context: { tenant: "org" },
+      skipped: true,
+      waitingFor: ["auth"],
+    });
+    const pager = {
+      input: (cursor: string | null) => ({ cursor }),
+      initialPageParam: null as string | null,
+      getNextPageParam: () => undefined,
     };
-    const observer = new MutationObserver(client, view("a").ctx.update.mutationOptions());
-    const write = observer.mutate({ input: { name: "private draft" } });
+    const infinite = loading.ctx.feed.infiniteQueryOptions(pager);
+    expect(infinite).toMatchObject({ queryFn: skipToken, initialPageParam: null });
+    // Different inputs keep different entries, or one would show the other's initial data.
+    const seeded = (cursor: string) =>
+      loading.ctx.feed.queryOptions({
+        input: { cursor },
+        initialData: { items: [cursor], nextCursor: null },
+      });
+    const shown = ["x", "y"].map(
+      (cursor) => new QueryObserver(cache, seeded(cursor)).getCurrentResult().data?.items,
+    );
+    expect(shown).toEqual([["x"], ["y"]]);
+
+    loading.ctx.stream.subscribe({ onError: () => expect.unreachable() }).unsubscribe();
+    await expect(
+      new MutationObserver(cache, loading.ctx.ping.mutationOptions()).mutate(),
+    ).rejects.toMatchObject({ write: "rejected", code: "BadContext", key: "auth" });
+    // Public procedures and known keys do not wait.
+    await cache.fetchQuery(loading.publicInfo.queryOptions());
+    expect(fetch).toHaveBeenCalledOnce();
+
+    // Once the value is known, the same component moves to the real entry.
+    const ready = withContext(loading, { auth: identity("alice") }).ctx.profile.queryOptions();
+    const observer = new QueryObserver(cache, loading.ctx.profile.queryOptions());
+    const stop = observer.subscribe(() => {});
+    observer.setOptions(ready);
+    await vi.waitFor(() => expect(observer.getCurrentResult().data).toBe("done"));
+    stop();
+    for (const end of stops) end();
+    cache.clear();
+  });
+
+  it("scopes path filters to the identity of their view", () => {
+    const utils = createTanstackQueryUtils(root(async () => jsonResponse({ type: "ok", data: 1 })));
+    const view = (id: string, tenant: string | null | undefined) =>
+      withContext(utils, { auth: identity(id), tenant });
+    const cache = freshCache();
+    for (const id of ["alice", "bob"]) {
+      for (const tenant of ["o1", "o2"]) {
+        const { profile, feed } = view(id, tenant).ctx;
+        cache.setQueryData(profile.queryKey(), `${id}@${tenant}`);
+        cache.setQueryData(feed.queryKey({ input: { cursor: null } }), {
+          items: [id],
+          nextCursor: null,
+        });
+      }
+    }
+    cache.setQueryData(utils.publicInfo.queryKey(), "public");
+    const matched = (filter: QueryFilters) =>
+      cache
+        .getQueryCache()
+        .findAll(filter)
+        .map((q) => {
+          const data = q.state.data as string | { items: string[] };
+          return typeof data === "string" ? data : `feed:${data.items[0]}`;
+        })
+        .toSorted();
+
+    expect(matched(utils.pathFilter())).toHaveLength(7);
+    const alice = ["alice@o1", "alice@o2", "feed:alice"];
+    const session = withContext(utils, { auth: identity("alice") });
+    expect(matched(session.ctx.pathFilter())).toEqual(alice);
+    expect(matched(session.pathFilter())).toEqual([...alice, "public"]);
+    expect(matched(view("alice", "o1").ctx.pathFilter())).toEqual(["alice@o1", "feed:alice"]);
+    expect(matched(session.ctx.profile.queryFilter())).toEqual(["alice@o1", "alice@o2"]);
+    // An unknown tenant matches no tenant's entries, rather than all of them.
+    expect(matched(view("alice", undefined).ctx.pathFilter())).toEqual(["feed:alice"]);
+    expect(matched(view("alice", undefined).ctx.profile.queryFilter())).toEqual([]);
+    // Other filters still apply, and an own predicate narrows further.
+    const none = { predicate: () => false };
+    expect(matched(session.pathFilter(none))).toEqual([]);
+    expect(matched(session.pathFilter({ stale: true }))).toEqual([]);
+    cache.clear();
+  });
+
+  it("scopes pending inputs to the context the mutation declares", async () => {
+    const response = Promise.withResolvers<Response>();
+    const unboundClient = root(() => response.promise);
+    const view = (user: string, tenant: string) =>
+      createTanstackQueryUtils(withContext(unboundClient, { auth: identity(user), tenant }));
+    const client = freshCache();
+    const intents = (user: string, tenant: string) => {
+      const { filters, select } = pendingMutations({ update: view(user, tenant).ctx.update });
+      return client
+        .getMutationCache()
+        .findAll(filters)
+        .map((m) => select(m).input.name);
+    };
+    const observer = new MutationObserver(client, view("alice", "a").ctx.update.mutationOptions());
+    const write = observer.mutate({ name: "private draft" });
     try {
-      expect(intents("b")).toEqual([]);
-      observer.setOptions(view("b").ctx.update.mutationOptions());
-      expect(intents("b")).toEqual([]);
-      expect(intents("a").map((i) => i.input.name)).toEqual(["private draft"]);
+      // `update` declares only `auth`, so another user never sees the draft...
+      expect(intents("bob", "a")).toEqual([]);
+      expect(intents("alice", "a")).toEqual(["private draft"]);
+      // ...and switching the unrelated tenant neither hides nor detaches the write.
+      observer.setOptions(view("alice", "b").ctx.update.mutationOptions());
+      expect(observer.getCurrentResult().isPending).toBe(true);
+      expect(intents("alice", "b")).toEqual(["private draft"]);
     } finally {
       response.resolve(jsonResponse({ type: "ok", data: "done" }));
       await write;
@@ -2348,7 +2388,7 @@ describe("bound context", () => {
         data: new Headers(init?.headers).get("authorization"),
       }),
     );
-    const view = withContext(client, { auth: contextHeader("auth", "alice") });
+    const view = withContext(client, { auth: identity("alice") });
     const options = createTanstackQueryUtils(view).ctx.ping.mutationOptions();
     const scope = effectScope();
     const cache = new VueQueryClient();
@@ -2364,11 +2404,7 @@ describe("bound context", () => {
   it("rejects a marker from another operation on the same view", async () => {
     const fetch = vi.fn();
     const client = root(fetch);
-    // @ts-expect-error auth is required everywhere on this router
-    expect(() => withContext(client, { auth: null })).toThrow("never optional");
-    const api = createTanstackQueryUtils(
-      withContext(client, { auth: contextHeader("auth", "alice") }),
-    );
+    const api = createTanstackQueryUtils(withContext(client, { auth: identity("alice") }));
     const cache = freshCache();
     const observer = new MutationObserver(cache, {
       ...api.ctx.ping.mutationOptions(),
@@ -2387,10 +2423,7 @@ describe("bound context", () => {
     const api = (id: string) =>
       createTanstackQueryUtils(
         withContext(client, {
-          auth: contextHeader("auth", {
-            id,
-            value: async () => `secret ${id}`,
-          }),
+          auth: identity(id, async () => `secret ${id}`),
           tenant: null,
         }),
       );
@@ -2420,7 +2453,7 @@ describe("bound context", () => {
         writes.push({ ...JSON.parse(String(init.body)), resolve }),
       );
     }, true);
-    const auth = contextHeader("auth", "alice");
+    const auth = identity("alice");
     const cache = freshCache();
     const policy = { freshness: freshness({ singleFlight: true }) };
     const api = createTanstackQueryUtils(withContext(client, { auth }), policy);
@@ -2460,15 +2493,15 @@ describe("bound context", () => {
       writes[1].resolve(reply());
       await first;
       expect(cache.getQueryData(query.queryKey)).toBe("refetched");
-      // Recreated contextHeader with the same public ID stays SFM-eligible.
-      const recreated = write(contextHeader("auth", { id: "alice", value: () => "alice-v2" }));
+      // A recreated provider with the same public ID stays SFM-eligible.
+      const recreated = write(identity("alice", () => "alice-v2"));
       await vi.waitFor(() => expect(writes).toHaveLength(4));
       expect(writes[3]?.refresh).toEqual([{ path: ["ctx", "feed"], input }]);
       writes[3].resolve(reply());
       await recreated;
       expect(cache.getQueryData(query.queryKey)).toBe("inline");
       // Distinct public ID (different user or permission scope) is NOT eligible for Alice's query.
-      const distinct = write(contextHeader("auth", { id: "alice:viewer", value: () => "viewer" }));
+      const distinct = write(identity("alice:viewer", () => "viewer"));
       await vi.waitFor(() => expect(writes).toHaveLength(5));
       expect(writes[4]?.refresh).toBeUndefined();
       writes[4].resolve(jsonResponse({ type: "ok", data: "saved" }));
@@ -2480,7 +2513,7 @@ describe("bound context", () => {
   });
 
   it.each(["alice", "bob"])(
-    "pins paused writes to the original view and rejects restored defaults for %s",
+    "resumes paused writes through the issuing provider and rejects restored defaults for %s",
     async (id) => {
       const sent: string[] = [];
       const client = root(async (_, init) => {
@@ -2490,7 +2523,7 @@ describe("bound context", () => {
       const options = (userId: string, token: string) =>
         createTanstackQueryUtils(
           withContext(client, {
-            auth: contextHeader("auth", { id: userId, value: () => token }),
+            auth: identity(userId, () => token),
           }),
         ).ctx.update.mutationOptions<undefined>();
       const original = options("alice", "original");
@@ -2500,28 +2533,22 @@ describe("bound context", () => {
       onlineManager.setOnline(false);
       try {
         const observer = new MutationObserver(cache, original);
-        const pending = observer.mutate({ input: { name: "private" } });
+        const pending = observer.mutate({ name: "private" });
         await vi.waitFor(() => expect(observer.getCurrentResult().isPaused).toBe(true));
         const payload = JSON.stringify(dehydrate(cache));
         expect(payload).not.toContain("original");
         restored.setMutationDefaults([], { mutationFn: next.mutationFn });
         hydrate(restored, JSON.parse(payload));
         observer.setOptions(next);
-        // Different IDs detach the observer. Equal IDs replace the function,
-        // so the original marker must still reject the new provider.
-        const check = (async () => {
-          if (id === "alice") {
-            await expect(pending).rejects.toThrow("original rspc client");
-          } else {
-            await expect(pending).resolves.toBe("saved");
-          }
-        })();
+        // Different IDs detach the observer. Equal IDs replace the function, which still sends
+        // through the runtime that issued the write.
         onlineManager.setOnline(true);
-        await Promise.all([check, cache.resumePausedMutations(), restored.resumePausedMutations()]);
+        await Promise.all([cache.resumePausedMutations(), restored.resumePausedMutations()]);
+        await expect(pending).resolves.toBe("saved");
         expect(restored.getMutationCache().getAll()[0]?.state.error).toMatchObject({
           kind: "transport",
         });
-        expect(sent).toEqual(id === "alice" ? [] : ["original"]);
+        expect(sent).toEqual(["original"]);
       } finally {
         onlineManager.setOnline(true);
         cache.clear();
@@ -2606,7 +2633,7 @@ it("shares encoded inputs across keys, dispatch and offers and hydrates checked 
     vi.unstubAllGlobals();
   });
   const write = new MutationObserver(cache, api.write.mutationOptions());
-  expect(await write.mutate({ input: id })).toBe("123");
+  expect(await write.mutate(id)).toBe("123");
   expect(cache.getQueryData(opts.queryKey)).toBe(123n);
   expect(reads).toEqual([String(id)]);
 
@@ -2622,7 +2649,7 @@ it("shares encoded inputs across keys, dispatch and offers and hydrates checked 
   restored.clear();
 
   vi.stubGlobal("reportError", vi.fn());
-  expect(await write.mutate({ input: id })).toBe("123");
+  expect(await write.mutate(id)).toBe("123");
   expect(cache.getQueryData(opts.queryKey)).toBe(2n);
   expect(reads).toEqual([String(id), String(id)]);
   expect(offers).toEqual([
@@ -2686,9 +2713,9 @@ describe("mutation settlement: reconnect deadlocks, per-read interruption, and l
       await qc.fetchQuery(qOpts);
       const mkMut = () =>
         new MutationObserver(qc, { ...api.inc.mutationOptions(), scope: { id: "count" } });
-      const p1 = mkMut().mutate({ input: 1 });
+      const p1 = mkMut().mutate(1);
       await get1Failed.promise;
-      const p2 = mkMut().mutate({ input: 2 });
+      const p2 = mkMut().mutate(2);
       await new Promise((r) => setTimeout(r, 25));
       onlineManager.setOnline(true);
       focusManager.setFocused(true);
@@ -2761,18 +2788,16 @@ describe("mutation settlement: reconnect deadlocks, per-read interruption, and l
     try {
       await Promise.all([qc.fetchQuery(fastOpts), qc.fetchQuery(slowOpts)]);
       let settled = false;
-      const write1 = new MutationObserver(qc, api.write.mutationOptions())
-        .mutate({ input: "v2" })
-        .then(
-          () => ((settled = true), undefined),
-          (err) => ((settled = true), err),
-        );
+      const write1 = new MutationObserver(qc, api.write.mutationOptions()).mutate("v2").then(
+        () => ((settled = true), undefined),
+        (err) => ((settled = true), err),
+      );
       await Promise.all([vi.waitFor(() => expect(fastFailed).toBe(true)), slow1Started.promise]);
       await new Promise((r) => setTimeout(r, 25));
       expect(settled).toBe(false);
 
       // Overlapping write cancels & restarts `slow`; write1 must still wait for the replacement fetch.
-      const write2 = new MutationObserver(qc, api.write.mutationOptions()).mutate({ input: "v3" });
+      const write2 = new MutationObserver(qc, api.write.mutationOptions()).mutate("v3");
       await vi.waitFor(() => expect(slowCount).toBe(3));
       slow1.resolve(jsonResponse({ type: "ok", data: "slow-v2-stale" }));
       await new Promise((r) => setTimeout(r, 25));
@@ -2817,7 +2842,7 @@ describe("mutation settlement: reconnect deadlocks, per-read interruption, and l
       await qc.fetchQuery(qOpts);
       const start = Date.now();
       await expect(
-        new MutationObserver(qc, api.save.mutationOptions()).mutate({ input: "next" }),
+        new MutationObserver(qc, api.save.mutationOptions()).mutate("next"),
       ).rejects.toBeInstanceOf(RspcTransportError);
       expect(Date.now() - start).toBeLessThan(1_000);
       expect(gets).toBe(2);
@@ -2834,7 +2859,7 @@ describe("mutation settlement: reconnect deadlocks, per-read interruption, and l
       output: O;
       error: { code: "Invalid" };
       middlewareError: { code: "Denied" };
-      context: { auth: ContextHeaderValue<"auth"> };
+      context: { auth: "secret" };
     };
     type P = {
       item: AuthProc<"query", null, string>;
@@ -2846,12 +2871,14 @@ describe("mutation settlement: reconnect deadlocks, per-read interruption, and l
     let aliceValue = "a1";
     const getLog: string[] = [];
     const root = createClient<P>({
-      contextHeaders: { auth: "authorization" },
-      procedureContext: [
-        [["item"], [["auth", true]]],
-        [["save"], [["auth", true]]],
-        [["ping"], [["auth", true]]],
-      ],
+      context: {
+        keys: testContext.keys,
+        procedures: [
+          [["item"], { auth: true }],
+          [["save"], { auth: true }],
+          [["ping"], { auth: true }],
+        ],
+      },
       singleFlight: { queries: [], mutations: [], nonInvalidatingMutations: [["ping"]] },
       transport: httpTransport({
         url: "http://test/rpc",
@@ -2876,15 +2903,12 @@ describe("mutation settlement: reconnect deadlocks, per-read interruption, and l
       }),
     });
     const aliceView = withContext(root, {
-      auth: contextHeader("auth", {
-        id: "alice",
-        value: () => {
-          if (failAuth) throw new Error("provider boom");
-          return "alice";
-        },
+      auth: identity("alice", () => {
+        if (failAuth) throw new Error("provider boom");
+        return "alice";
       }),
     });
-    const bobView = withContext(root, { auth: contextHeader("auth", "bob") });
+    const bobView = withContext(root, { auth: identity("bob") });
     const [aliceApi, bobApi, otherBaseApi] = [
       createTanstackQueryUtils(aliceView, { freshness: false, baseKey: ["app"] }),
       createTanstackQueryUtils(bobView, { freshness: false, baseKey: ["app"] }),
@@ -2897,8 +2921,7 @@ describe("mutation settlement: reconnect deadlocks, per-read interruption, and l
     const stops = [aOpts, bOpts, oOpts].map((o) => new QueryObserver(qc, o).subscribe(() => {}));
     try {
       await Promise.all([aOpts, bOpts, oOpts].map((o) => qc.fetchQuery(o)));
-      const runSave = () =>
-        new MutationObserver(qc, aliceApi.save.mutationOptions()).mutate({ input: "x" });
+      const runSave = () => new MutationObserver(qc, aliceApi.save.mutationOptions()).mutate("x");
 
       for (const [m, errCls, val] of [
         ["drop", RspcTransportError, "a2"],
@@ -2977,12 +3000,10 @@ describe("mutation settlement: reconnect deadlocks, per-read interruption, and l
         getGate = gate;
         getStarted = Promise.withResolvers<void>();
         let settled = false;
-        const p = new MutationObserver(vqc, api.save.mutationOptions())
-          .mutate({ input: nextVal })
-          .then(
-            (r) => ((settled = true), r),
-            (e) => ((settled = true), e),
-          );
+        const p = new MutationObserver(vqc, api.save.mutationOptions()).mutate(nextVal).then(
+          (r) => ((settled = true), r),
+          (e) => ((settled = true), e),
+        );
         await getStarted.promise;
         await new Promise((r) => setTimeout(r, 25));
         expect(settled).toBe(false);
@@ -2998,7 +3019,7 @@ describe("mutation settlement: reconnect deadlocks, per-read interruption, and l
       getGate = failGate;
       getStarted = Promise.withResolvers<void>();
       const start = Date.now();
-      const failing = new MutationObserver(vqc, api.save.mutationOptions()).mutate({ input: "v4" });
+      const failing = new MutationObserver(vqc, api.save.mutationOptions()).mutate("v4");
       await getStarted.promise;
       failGate.reject(new TypeError("still offline"));
       await expect(failing).rejects.toBeInstanceOf(RspcTransportError);

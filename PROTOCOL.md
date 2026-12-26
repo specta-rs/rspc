@@ -51,28 +51,33 @@ in RFC 2119. Each rule has a stable identifier.
 
 - **IPC-01** Clients invoke `plugin:rspc|handle_rpc` with a fresh channel and
   `req` shaped like `{"method":"requestV3","params":{"path":"users.get","kind":"query","input":7}}`.
+  Call context (Section 8) travels in the optional JSON object
+  `params.context`, which maps keys to raw string values, such as
+  `"context":{"clerkAuth":"eyJ..."}`. Clients omit it when no value is sent and
+  MUST reject a non-string value locally before serializing. The plugin MUST
+  tell an omitted `context` from a malformed one: `null`, any other non-object,
+  a non-string value and an undeclared key fail with `BadContext` (CTX-04).
   A resumable subscription MAY additionally include an optional string
   `"lastEventId"` inside `params`. Unknown request methods MUST be rejected
-  before dispatch. A mismatched kind MUST fail with `BadInput`. Before context
-  header checks, admission, and context construction, an explicit `null`,
+  before dispatch. A mismatched kind MUST fail with `BadInput`. Before call
+  context checks, admission, and context construction, an explicit `null`,
   non-string, invalid (RESUME-02), or disallowed `lastEventId` (on a query,
-  mutation, or non-resumable subscription) MUST fail with `400 BadInput`.
-  Procedures that declare HTTP context headers MUST fail with `ContextHeader`
-  before context construction. Clients MUST reject per-call HTTP headers and
-  context headers locally, and MUST reject invalid `lastEventId` locally with
-  `BadInput` (status `0`). IPC does not execute inline single-flight refreshes;
-  clients refetch from `change` metadata.
+  mutation, or non-resumable subscription) MUST fail with `BadInput`.
+  Clients MUST reject per-call HTTP headers and method overrides locally, and
+  MUST reject invalid `lastEventId` locally with `BadInput`. IPC does not
+  execute inline single-flight refreshes; clients refetch from `change`
+  metadata.
 - **IPC-02** The command returns `{"type":"started"}` or
   `{"type":"failed","frame":...}`. A failed start sends no channel messages.
   Each channel frame has the shape
-  `{"status":200,"envelope":{"type":"ok","data":7}}`, with an optional
-  top-level `"eventId":"..."` on tracked `ok` frames of a resumable subscription
-  (omitted on untracked items, terminal frames, and unary responses). The
-  per-frame `status` follows RES-01, with `200` for `done`. Clients MUST buffer
+  `{"envelope":{"type":"ok","data":7}}`, with an optional top-level `"eventId":"..."` on tracked `ok` frames of a resumable subscription
+  (omitted on untracked items, terminal frames, and unary responses). Frames
+  carry no HTTP status, so client errors received over IPC have no `status`.
+  Clients MUST buffer
   subscription frames arriving before the start acknowledgement (default cap:
   1,024 frames). On buffer overflow, the client reports a local `transport`
   error and sends one abort once registration succeeds. Typed input decoding
-  errors after registration are delivered as a single terminal `400 BadInput`
+  errors after registration are delivered as a single terminal `BadInput`
   channel frame.
 - **IPC-03** To cancel a call, clients send
   `{"method":"abort","params":<channel id>}`, which is acknowledged with
@@ -82,16 +87,16 @@ in RFC 2119. Each rule has a stable identifier.
 
 ### In-process calls
 
-The in-process test profile (`TestCaller`) passes context directly and accepts
-explicit header pairs without HTTP framing or network I/O. It decodes output
-values and domain errors into Rust types, surfaces middleware errors
+The in-process test profile (`TestCaller`) passes the server context directly
+and call context by key (`with_context::<C>(raw)`), without HTTP framing or
+network I/O. It decodes output values and domain errors into Rust types, surfaces middleware errors
 separately, enforces declared limits and `Last-Event-ID` validation (RESUME-02,
 RESUME-03), and retains local diagnostics for assertions. Dropping a unary call
 future drops the call; detached supervision and inline single-flight refreshes
 do not run.
 
-Subscriptions validate procedure registration, `Last-Event-ID` (via
-`.last_event_id(...)` or explicit headers), and context headers on creation.
+Subscriptions validate procedure registration, the resume position (via
+`.last_event_id(...)`), and call context on creation.
 The first poll runs context middleware, decodes typed input only if middleware
 continues, and runs setup. Setup errors, including `BadInput`, terminate the
 call. Polling drives the stream on demand, yielding `Some(Ok(item))` (decodable
@@ -117,8 +122,10 @@ These terms have fixed meanings throughout this document:
 - **Envelope**: one of the JSON objects defined in Section 4.
 - **Application code**: the context function, middleware, resolvers, and their
   input/output serialization logic.
-- **Context header**: typed per-call request metadata sent in an HTTP header
-  declared by a procedure's middleware chain.
+- **Call context**: typed values a caller attaches to a call, declared by a
+  procedure's middleware chain and named by a key. Each transport decides how
+  they travel. Not to be confused with the server context built by the context
+  function.
 - **Drop** (verb): stop a procedure, stop polling its future or stream, and run
   its destructors.
 
@@ -203,7 +210,8 @@ These terms have fixed meanings throughout this document:
   | `failure`          | `{"type":"failure","code":<C>,"message":<S>}` | The framework could not complete the call. |
   | `done`             | `{"type":"done"}`                             | The stream ended normally.                 |
 
-- **ENV-02** The server sends only the keys shown in ENV-01 plus the optional
+- **ENV-02** The server sends only the keys shown in ENV-01 plus the `reason`
+  and `key` fields of a `BadContext` failure (CTX-04) and the optional
   `ok`-envelope fields `refreshed` (SFM-04), `fresh` (FRESH-01), `unchanged`
   (FRESH-02), and `change` (FRESH-03). On `ok`, `data` MUST be present (even
   when `null`) unless `unchanged` is `true` (FRESH-02). On `error` and
@@ -220,7 +228,8 @@ These terms have fixed meanings throughout this document:
   | `UnsupportedMediaType` | `415`       | `content-type must be application/json` |
   | `PayloadTooLarge`      | `413`       | `request body too large`                |
   | `BadInput`             | `400`       | varies (ENV-05)                         |
-  | `ContextHeader`        | `400`–`499` | varies (CTX-04)                         |
+  | `BadContext`           | `400`/`401` | varies (CTX-04)                         |
+  | `Forbidden`            | `403`       | `request forbidden` (file transfers)    |
   | `Internal`             | `500`       | `internal server error`                 |
   | `Timeout`              | `504`       | `procedure timed out`                   |
   | `Unavailable`          | `503`       | `service unavailable`                   |
@@ -231,22 +240,24 @@ These terms have fixed meanings throughout this document:
   wire contract.
 - **ENV-06** `Internal` applies to these failures:
   - A context build failure.
-  - A panic in application code or a context header parser.
-  - A context header parser error or middleware error with status `>= 500`.
+  - A panic in application code or a call context parser.
+  - A middleware error with status `>= 500`.
   - A failure to serialize a value, domain error, or middleware error.
   - A serialized response or SSE frame exceeding the response limit (LIM-02).
   - An invalid emitted event ID (RESUME-02) or an event ID emitted by a
     non-resumable or unary procedure (RESUME-04).
   - A violation of unary cardinality (RES-02).
   - Any other failure that is not a domain error, middleware error,
-    `ContextHeader`, or `BadInput`.
+    `BadContext`, or `BadInput`.
 
   Its `message` is always the constant in ENV-04. Panic payloads, error
   sources, type names, and backtraces MUST NOT appear in any response; the
   server SHOULD log them locally.
 
 - **ENV-07** The `message` field is for humans only. Clients MUST NOT branch on
-  `message` text.
+  `message` text. `BadContext` envelopes additionally carry `reason` and, for a
+  declared key, `key` (CTX-04), so that a client can tell "sign in" from "pick a
+  workspace".
 
 ## 5. Query and mutation responses
 
@@ -347,9 +358,9 @@ fresh query data in the same response.
   index.
 - **SFM-03** Each inline read MUST execute a query with a fresh context cloned
   from a root context snapshot captured before mutation middleware ran (skip
-  reads if cloning fails). Every declared context header of the target query,
+  reads if cloning fails). Every declared context key of the target query,
   including optional ones, MUST also be declared by the mutation; the server
-  re-parses those headers from the same HTTP request and runs the query's
+  re-parses those values from the same HTTP request and runs the query's
   middleware, input checks, and limits. After matching, deduplication, and
   eligibility checks, the server attempts reads in offer order up to the
   smaller of the server limit and `maxReads`, bounded by the shorter of the
@@ -387,8 +398,9 @@ fresh query data in the same response.
   with `Content-Type: text/event-stream` and `X-Accel-Buffering: no` before
   polling the first item, using `Cache-Control: no-cache, no-transform` (or
   `Cache-Control: private, no-store, no-transform` when setting a cookie or
-  serving a resumable subscription; resumable `GET` streams also include
-  `Vary: Last-Event-ID` per RESUME-03). Once open, the HTTP status stays `200`.
+  serving a subscription that is resumable or declares call context). On `GET`,
+  `Vary` includes `Last-Event-ID` for a resumable subscription (RESUME-03) and
+  every header its call context can arrive in (CTX-05). Once open, the HTTP status stays `200`.
 - **SSE-02** Each ordinary subscription frame is `data: <envelope>\n\n`, with
   the JSON envelope on a single line. Ordinary subscriptions MUST NOT emit
   `event:`, `id:`, or `retry:` fields; the envelope `type` field alone
@@ -437,14 +449,14 @@ contract and cursor transport.
   normalizes event IDs. Event ID size is bounded independently of LIM-02.
 - **RESUME-03** On HTTP (`GET` and `POST`), clients supply the resume cursor in
   a single `Last-Event-ID` request header. At ORD-01 step 5a (after input
-  framing and before `ContextHeader`, admission, and context construction), the
+  framing and before call context, admission, and context construction), the
   server MUST reject duplicate `Last-Event-ID` headers, values failing
   RESUME-02, or any `Last-Event-ID` header sent to a query, mutation, or
   non-resumable subscription with `400 BadInput` without echoing the raw value.
   Resumable procedures MUST set `Cache-Control: private, no-store` on non-SSE
   responses, `Cache-Control: private, no-store, no-transform` on open SSE
   responses, and include `Last-Event-ID` in `Vary` on `GET`. `last-event-id` is
-  reserved in both `ContextHeader` (CTX-01) and `ResponseMeta` (RES-04).
+  reserved for call context (CTX-01) and `ResponseMeta` (RES-04).
 - **RESUME-04** On HTTP SSE, a tracked `ok` item emits
   `id: <event-id>\ndata: <envelope>\n\n`; untracked items and all terminal
   frames (`done`, `error`, `middleware_error`, `failure`) omit `id:`. On Tauri
@@ -454,7 +466,7 @@ contract and cursor transport.
   fixed `Internal` envelope (with no event ID) and drop the producer.
 - **RESUME-05** Clients MUST validate outgoing `lastEventId` locally against
   RESUME-02, rejecting invalid values with a local `BadInput` framework error
-  (status `0`) without dispatching a request. HTTP clients MUST strip any manual
+  (no `status`) without dispatching a request. HTTP clients MUST strip any manual
   `Last-Event-ID` header from transport or per-call `headers` before setting the
   authoritative `lastEventId` option. Clients MUST reject incoming frames with
   empty, whitespace-padded, malformed, oversized, duplicate `id:`, ID-only,
@@ -481,76 +493,120 @@ contract and cursor transport.
 - **ORD-01** For procedure calls, the server runs these checks in order and
   returns the first failure:
 
-  | Step | Check                                                | Failure                                     |
-  | ---- | ---------------------------------------------------- | ------------------------------------------- |
-  | 1    | Path matches a key (HTTP-01)                         | `404 NotFound`                              |
-  | 2    | Method permitted for the kind                        | `405 MethodNotAllowed`                      |
-  | 3    | `POST` content type (IN-03)                          | `415 UnsupportedMediaType`                  |
-  | 4    | `POST` body size (IN-05)                             | `413 PayloadTooLarge`                       |
-  | 5    | JSON and offer framing (IN-02, IN-04, IN-06, SFM-01) | `400 BadInput` or `413 PayloadTooLarge`     |
-  | 5a   | `Last-Event-ID` valid and allowed (RESUME-03)        | `400 BadInput`                              |
-  | 6    | Context headers valid (CTX-03)                       | `400`–`499 ContextHeader` or `500 Internal` |
-  | 7    | Context build succeeds                               | `500 Internal`                              |
-  | 8    | Context middleware continues (CORE-05)               | `middleware_error` or `500 Internal`        |
-  | 9    | Input deserializes (IN-07)                           | `400 BadInput`                              |
-  | 10   | Capture versioned query head (FRESH-01)              | `500 Internal`                              |
-  | 11   | Run typed layers and resolver or set up stream       | RES-01 to RES-03 or Sec. 6                  |
+  | Step | Check                                                | Failure                                 |
+  | ---- | ---------------------------------------------------- | --------------------------------------- |
+  | 1    | Path matches a key (HTTP-01)                         | `404 NotFound`                          |
+  | 2    | Method permitted for the kind                        | `405 MethodNotAllowed`                  |
+  | 3    | `POST` content type (IN-03)                          | `415 UnsupportedMediaType`              |
+  | 4    | `POST` body size (IN-05)                             | `413 PayloadTooLarge`                   |
+  | 5    | JSON and offer framing (IN-02, IN-04, IN-06, SFM-01) | `400 BadInput` or `413 PayloadTooLarge` |
+  | 5a   | `Last-Event-ID` valid and allowed (RESUME-03)        | `400 BadInput`                          |
+  | 6    | Call context valid (CTX-03)                          | CTX-04 or `500 Internal`                |
+  | 7    | Context build succeeds                               | `500 Internal`                          |
+  | 8    | Context middleware continues (CORE-05)               | `middleware_error` or `500 Internal`    |
+  | 9    | Input deserializes (IN-07)                           | `400 BadInput`                          |
+  | 10   | Capture versioned query head (FRESH-01)              | `500 Internal`                          |
+  | 11   | Run typed layers and resolver or set up stream       | RES-01 to RES-03 or Sec. 6              |
 
   During graceful shutdown, new requests are rejected immediately with
   `503 Unavailable` before step 1 (LIM-04).
 
 - **ORD-02** Steps 1 to 5a MUST NOT execute application code. Step 6 runs only
-  pure context header parsers and executes before mutation concurrency limits
+  pure call context parsers and executes before mutation concurrency limits
   and the context function.
-- **ORD-03** A panic in application code or a context header parser MUST NOT
+- **ORD-03** A panic in application code or a call context parser MUST NOT
   drop the connection without a response or crash the server; it MUST be
   converted into `Internal` (RES-01 or SSE-06).
 
-## 8. Context header
+## 8. Call context
 
-- **CTX-01** A procedure MAY declare zero or more context headers. Each context
-  header has a unique key within the procedure, a lowercase RFC 9110 header
-  name, and a required flag. Across a router, keys and header names map 1:1.
-  Router construction MUST reject invalid keys, invalid or uppercase header
-  names, and reserved header names (`cookie`, `set-cookie`, `content-type`,
-  `accept`, `rspc-protocol`, `x-rspc-etag`, `x-rspc-trace-id`, `last-event-id`,
-  Fetch forbidden headers, `proxy-*`, `sec-*`).
-- **CTX-02** Context headers travel exclusively in HTTP request headers. The
+Call context is transport-neutral. A declaration names a key, whether it is
+sensitive, and how to parse a raw value. It knows nothing about headers or
+authentication schemes. How values travel is configured per transport.
+
+- **CTX-01** A procedure MAY declare zero or more call context keys, each
+  required or optional. A key matches `[a-z][A-Za-z0-9]{0,63}`, is not a reserved
+  JavaScript identifier, and is unique across the router together with its
+  sensitivity. Router construction MUST reject invalid keys, a key taken twice in
+  one chain, and conflicting declarations of a key. Keys are sensitive unless
+  declared otherwise. Generated bindings record sensitivity, so that TypeScript
+  accepts only a provider with a separate public ID for a sensitive key and its
+  value cannot enter a cache key.
+- **CTX-02** Tauri IPC sends raw values by key (IPC-01). HTTP sends them
+  exclusively in request headers, as mapped by the server's `HttpPlan`. The
   server MUST NOT read them from query parameters, JSON bodies, or cookies.
-- **CTX-03** At ORD-01 step 6, the server inspects each declared context
-  header:
-  - Multiple occurrences or bytes outside RFC 9110 §5.5 field-value syntax
-    produce `400 ContextHeader`.
-  - An absent required header produces `401 ContextHeader`.
-  - An absent optional header supplies `None`.
-  - A present optional header is parsed normally; a parse failure produces
-    `ContextHeader` and MUST NOT degrade to `None`.
-- **CTX-04** A context header parser error with status `400`–`499` sends a
-  `failure` envelope with code `ContextHeader` and that HTTP status. Statuses
-  below `400` become `400`; statuses `>= 500` and caught panics become
-  `500 Internal` (ENV-06). Error messages MUST NOT echo the raw header value.
-- **CTX-05** Every non-SSE response for a procedure declaring context headers
-  MUST set `Cache-Control: private, no-store` and, on `GET`, include every
-  declared context header name in `Vary`. Active SSE responses follow SSE-01.
-- **CTX-06** A client MUST resolve transport headers and all non-null context
-  header providers concurrently (`Promise.all`) once per HTTP request, passing
-  the call's `AbortSignal` to each `value({ signal })` callback. The client
-  MUST strip every declared context header name from static and per-call
-  `headers` before applying resolved context headers. Inline single-flight
-  queries re-authorize against the received request headers; follow-up HTTP
-  fetches resolve providers again.
-- **CTX-07** If a context header `value()` callback throws or rejects on a
-  unary call, the client rethrows that error unchanged (or the abort reason if
-  aborted). If `value()` resolves to `null` or `undefined`, the client MUST
-  reject locally with `ContextHeader` (status `0`) without sending an HTTP
-  request when the called procedure declares that header as required, and MUST
-  omit the header otherwise. If `value()` resolves to an empty string or any
-  other non-string value, the client MUST reject locally with `ContextHeader`
-  (status `0`) without sending an HTTP request and without echoing the value in
-  the error message. A middleware rejection during subscription setup carries
-  its HTTP status (RES-03); a later `middleware_error` frame retains the open
-  stream's status `200` (SSE-01). Clients SHOULD inspect `kind === "middleware"`
-  and the typed error payload.
+
+  | Mapping    | Request header                  | Missing or invalid |
+  | ---------- | ------------------------------- | ------------------ |
+  | bearer     | `Authorization: Bearer <value>` | `401`              |
+  | API key    | a declared header               | `401`              |
+  | header     | a declared header               | `400`              |
+  | (unmapped) | `x-rspc-ctx-<kebab-key>`        | `400`              |
+
+  An unmapped `clerkAuth` travels in `x-rspc-ctx-clerk-auth`. A sensitive key
+  MUST be mapped explicitly, if only to its default header. Building the plan
+  MUST fail for an unmapped sensitive key, a mapping of an undeclared key, two
+  keys in one header, and a declared header name that is not a lowercase RFC 9110
+  token or is reserved (Fetch forbidden headers, `cookie`, `content-type`,
+  `accept`, `last-event-id`, conditional and cache headers, `proxy-*`, `sec-*`,
+  `x-rspc-*`). The plan also yields the header names for CORS and generated
+  bindings.
+
+- **CTX-03** At ORD-01 step 6, the server prepares every declared key:
+  - An absent required value is missing. An absent optional value supplies
+    `None`. An invalid optional value MUST NOT degrade to `None`.
+  - On every transport a value MUST be nonempty printable ASCII without
+    surrounding spaces and at most 16 KiB. A call MUST NOT carry more than 64
+    entries or 64 KiB of keys and values.
+  - `parse` receives the raw value. HTTP strips the case-insensitive `Bearer `
+    prefix of a bearer mapping first. A header without the prefix, or with the
+    prefix applied twice, is invalid.
+- **CTX-04** A failed check sends a `failure` envelope with code `BadContext`:
+
+  ```json
+  {
+    "type": "failure",
+    "code": "BadContext",
+    "reason": "missing",
+    "key": "clerkAuth",
+    "message": "missing required context 'clerkAuth'"
+  }
+  ```
+
+  `reason` is `missing`, `invalid`, `duplicate`, `unknown` or `too_large`. `key`
+  is present only if the failure concerns one declared key. An undeclared key
+  (`unknown`) omits it. Neither `key` nor `message` may echo undeclared key names
+  or values. On HTTP, `missing` and `invalid` have the status of the key's
+  mapping (CTX-02), and sensitivity does not affect it. All other reasons have
+  status `400`. IPC failures have no status. A panicking parser becomes
+  `Internal` (ENV-06). Parsers cannot choose a status, because verification
+  belongs in middleware.
+
+- **CTX-05** Every non-SSE HTTP response for a procedure declaring call context
+  MUST set `Cache-Control: private, no-store`, and every open SSE response
+  `Cache-Control: private, no-store, no-transform`. On `GET`, both MUST include
+  the header of every key the procedure declares in `Vary`.
+- **CTX-06** A client MUST resolve transport headers and the providers of all
+  declared keys concurrently once per attempt, passing the call's `AbortSignal`
+  to each `value({ signal })` callback. Providers return raw values. The client
+  frames a bearer value and MUST locally reject one that already carries the
+  prefix. If a transport or per-call header has the name of any key the router
+  declares, the client MUST reject the call locally with `BadContext`, even if
+  the procedure does not declare that key. Otherwise the server could see an
+  identity that the cache key does not contain. Inline single-flight queries
+  re-authorize against the received request headers; follow-up HTTP fetches
+  resolve providers again.
+- **CTX-07** If a `value()` callback throws or rejects on a unary call, the
+  client rethrows that error unchanged (or the abort reason if aborted). If it
+  resolves to `null`, `undefined` or an empty string, the client MUST reject
+  locally with `BadContext` (`missing`), also for an optional key. Omitting the
+  value would cache an anonymous result under the provider's ID. Only an explicit
+  `null` binding calls anonymously. A value that violates CTX-03 MUST be rejected
+  locally without echoing it. Calls that lack a binding reject like any other
+  call that could not be sent. They MUST NOT throw synchronously. A middleware
+  rejection during subscription setup carries its HTTP status (RES-03); a later
+  `middleware_error` frame retains the open stream's status `200` (SSE-01).
+  Clients SHOULD inspect `kind === "middleware"` and the typed error payload.
 
 ## 9. Cancellation, limits, and shutdown
 
@@ -609,7 +665,7 @@ contract and cursor transport.
   | ------------ | ------------------------------------------------------------------------------------------------------ | ---------------------------- |
   | `domain`     | `error` envelope                                                                                       | `error`, `status`            |
   | `middleware` | `middleware_error` envelope                                                                            | `error`, `status`            |
-  | `framework`  | `failure` envelope (or local `ContextHeader` validation failure per CTX-07)                            | `code`, `message`, `status`  |
+  | `framework`  | `failure` envelope (or local call context failure per CTX-07)                                          | `code`, `message`, `status`  |
   | `transport`  | `fetch` rejects; invalid envelope; unknown `type`; `done` outside a stream; incomplete stream (SSE-08) | `cause`, `status` (if known) |
 
 - **CLIENT-05** The envelope determines the error kind; the HTTP status is
@@ -793,7 +849,7 @@ envelope shape of plain RPC calls (procedures without freshness emit no
   (`rspc::freshness::change_feed()`) as an ordinary resumable subscription
   procedure (Section 6.1) on any router configured with a change log. The
   procedure inherits the router's normal middleware chain, authorization,
-  context headers, and `.freshness_scope(...)` selection, and works identically
+  call context, and `.freshness_scope(...)` selection, and works identically
   across every transport that supports subscriptions (HTTP SSE, Tauri IPC,
   in-process tests). The server MUST NOT trust a client-supplied scope without
   validation. Each connection MUST establish access (via middleware) and resolve

@@ -16,7 +16,7 @@
     html_favicon_url = "https://github.com/specta-rs/rspc/raw/main/.github/logo.png"
 )]
 
-mod context_header;
+mod context;
 mod dyn_input;
 mod dyn_output;
 mod error;
@@ -29,11 +29,10 @@ mod resume;
 mod state;
 mod stream;
 
-pub use context_header::{
-    ContextHeader, ContextHeaderFailure, ContextHeaderParseError, ContextHeaderParser,
-    ContextHeaderSpec, FromContextHeader, HeaderLookup, HeaderLookupResult, ParsedContextHeaders,
-    RegisteredContextHeader, is_reserved_header_name, is_valid_context_key, is_valid_field_value,
-    is_valid_header_name, parse_context_headers,
+pub use context::{
+    CallContext, ContextArg, ContextEntry, ContextErrorReason, ContextSpec, MAX_CONTEXT_BYTES,
+    MAX_CONTEXT_ENTRIES, MAX_CONTEXT_VALUE_BYTES, ParsedContext, PrepareError,
+    is_valid_context_key, is_valid_context_value,
 };
 pub use dyn_input::DynInput;
 pub use dyn_output::DynOutput;
@@ -41,10 +40,10 @@ pub use error::{DeserializeError, DowncastError, ProcedureError, ResolverError};
 pub use kind::ProcedureKind;
 pub use logger::{CallEvent, CallObserver, CallOutcome};
 pub use procedure::{
-    ConcurrencyLimit, ConcurrencyLimiter, ConcurrencyPermit, Procedure, ProcedureFreshness,
-    ProcedurePolicy,
+    ConcurrencyLimit, ConcurrencyLimiter, ConcurrencyPermit, PreparedCall, Procedure,
+    ProcedureFreshness, ProcedurePolicy,
 };
 pub use procedures::Procedures;
-pub use resume::{MAX_EVENT_ID_BYTES, is_valid_event_id, parse_last_event_id};
+pub use resume::{MAX_EVENT_ID_BYTES, is_valid_event_id, validate_last_event_id};
 pub use state::State;
 pub use stream::{ProcedureStream, ProcedureStreamMap, StreamFreshness};

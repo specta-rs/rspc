@@ -8,6 +8,8 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod context;
+mod plan;
 mod request;
 mod response;
 mod sse;
@@ -16,25 +18,34 @@ use std::time::Duration;
 
 use rspc_procedure::ProcedureError;
 
+pub use context::{
+    HeaderLookup, HeaderLookupResult, HeaderMapLookup, HttpContextBinding, HttpScheme,
+    default_header_name, is_reserved_header_name, is_valid_header_name,
+};
 pub use http;
+pub use plan::{
+    HttpContext, HttpContextError, HttpMapping, HttpRoutes, PrepareRejection, RSPC_UPLOAD_HEADER,
+};
+#[cfg(feature = "router")]
+pub use plan::{HttpContract, HttpPlan};
 pub use request::{
-    BodyReader, Candidate, CandidateAction, HeadDecision, HeaderMapLookup, MAX_REFRESH_CANDIDATES,
-    Post, RSPC_ETAG_HEADER, allowed_methods, classify_candidate, evaluate_head,
-    extract_last_event_id, extract_validator_etag, lookup_procedure, lookup_procedure_with_key,
-    matching_candidates, normalize_prefix, parse_query_param, procedure_path,
+    BodyReader, Candidate, CandidateAction, HeadDecision, MAX_REFRESH_CANDIDATES, Post,
+    RSPC_ETAG_HEADER, allowed_methods, classify_candidate, evaluate_head, extract_last_event_id,
+    extract_validator_etag, lookup_procedure, lookup_procedure_with_key, matching_candidates,
+    normalize_prefix, parse_query_param, procedure_path,
 };
 pub use response::{
     DEFAULT_REFRESH_OUTPUT_LIMIT, InfinitePageRefresh, JSON_CACHE_CONTROL, JSON_CONTENT_TYPE,
     JSON_PRIVATE_CACHE_CONTROL, RefreshBudget, UnaryCollector, UnaryStep, apply_context_headers,
-    apply_resumable_headers, bad_input_response, context_header_error_response, format_panic,
+    apply_resumable_headers, bad_input_response, forbidden_response, format_panic,
     format_procedure_error, frame_response, internal_error_response, method_not_allowed_response,
     not_found_response, payload_too_large_response, timeout_response, unavailable_response,
     unsupported_media_type_response,
 };
 pub use sse::{
     SSE_CACHE_CONTROL, SSE_CONTENT_TYPE, SSE_KEEPALIVE_COMMENT, SSE_PRIVATE_CACHE_CONTROL,
-    SSE_X_ACCEL_BUFFERING, SseFrame, SseFramer, apply_private_sse_headers,
-    apply_resumable_sse_headers, apply_sse_headers,
+    SSE_X_ACCEL_BUFFERING, SseFrame, SseFramer, apply_context_sse_headers,
+    apply_private_sse_headers, apply_resumable_sse_headers, apply_sse_headers,
 };
 
 /// Default maximum POST request body size: 2 MiB (`PROTOCOL.md` IN-05).
