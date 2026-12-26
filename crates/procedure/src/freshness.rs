@@ -122,10 +122,9 @@ pub mod __private {
     /// Bind the call's single effective freshness scope (precedence is resolved at build time).
     pub fn bind_scope(deps: &super::Deps, scope: super::FreshnessScope) {
         if let Some(ctx) = &deps.ctx {
-            debug_assert!(
-                ctx.scope.set(scope.into_string()).is_ok(),
-                "freshness scope already bound"
-            );
+            // Bind outside the assertion: `debug_assert!` does not evaluate its argument in release.
+            let bound = ctx.scope.set(scope.into_string());
+            debug_assert!(bound.is_ok(), "freshness scope already bound");
         }
     }
 

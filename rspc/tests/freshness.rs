@@ -2861,3 +2861,29 @@ fn in_router_change_feed_works_in_test_caller_with_resume_and_multi_scope() {
         ));
     });
 }
+
+/// The scope used to be bound inside `debug_assert!`, so a release build never bound it. CI runs
+/// this test with `--release`.
+#[test]
+fn the_freshness_scope_is_bound_in_every_build_profile() {
+    #[derive(Tag)]
+    enum ItemTag {
+        All,
+    }
+    let (procedures, _) = Router::<()>::new()
+        .freshness(Freshness::in_memory())
+        .freshness_scope(|()| FreshnessScope::new("org:acme").ok())
+        .query("scope", |(): (), (): (), deps: Deps| async move {
+            deps.read(ItemTag::All);
+            Ok::<_, String>(deps.scope().map(str::to_owned))
+        })
+        .build()
+        .unwrap();
+    let caller = TestCaller::from_procedures(procedures);
+    let read = caller.query_by_key_fresh::<_, Option<String>, String>((), "scope", &(), None);
+    let read = futures_executor::block_on(read).unwrap();
+    assert_eq!(read.data(), Some(&Some("org:acme".to_owned())));
+    let fresh = read.fresh().unwrap();
+    assert_eq!(fresh.scope.as_deref(), Some("org:acme"));
+    assert!(fresh.rev.is_some());
+}
