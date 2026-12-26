@@ -6,7 +6,10 @@ use std::{
 };
 
 use futures_util::stream;
-use rspc::{Error, Procedure, ProcedureError, ResolverError, Router};
+use rspc::{
+    Deps, Error, Freshness, FreshnessScope, Procedure, ProcedureError, ResolverError, Router, Tag,
+    change_feed, mutation, query,
+};
 use rspc_http::{HttpContext, HttpPlan};
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -71,6 +74,62 @@ pub struct CatalogResponse {
     pub tier: String,
 }
 
+#[derive(Tag)]
+enum ProjectTag {
+    List,
+    Id(String),
+}
+
+async fn list_projects(ctx: OrgScopedCtx) -> Result<Vec<Project>, AppError> {
+    let projects = ctx.projects.read().expect("projects lock");
+    Ok(projects.get(&ctx.org_id).cloned().unwrap_or_default())
+}
+
+async fn get_project(
+    ctx: OrgScopedCtx,
+    id: String,
+    deps: Deps,
+) -> Result<Option<Project>, AppError> {
+    let projects = ctx.projects.read().expect("projects lock");
+    let found = projects
+        .get(&ctx.org_id)
+        .and_then(|list| list.iter().find(|project| project.id == id));
+    deps.read(ProjectTag::Id(id));
+    Ok(found.cloned())
+}
+
+async fn create_project(
+    ctx: OrgScopedCtx,
+    input: CreateProjectInput,
+    deps: Deps,
+) -> Result<Project, AppError> {
+    let name = input.name.trim();
+    if name.is_empty() {
+        return Err(AppError::EmptyProjectName);
+    }
+    let mut projects = ctx.projects.write().expect("projects lock");
+    let entries = projects.entry(ctx.org_id.clone()).or_default();
+    let project = Project {
+        id: format!("proj_{}", entries.len() + 1),
+        org_id: ctx.org_id,
+        name: name.to_string(),
+        created_by: ctx.identity.user_id,
+    };
+    entries.push(project.clone());
+    deps.write_all([ProjectTag::List, ProjectTag::Id(project.id.clone())]);
+    Ok(project)
+}
+
+async fn project_events(
+    ctx: OrgScopedCtx,
+    count: u32,
+) -> Result<impl futures_util::Stream<Item = Result<String, AppError>>, AppError> {
+    let (org_id, user_id) = (ctx.org_id, ctx.identity.user_id);
+    Ok(stream::iter(
+        (0..count).map(move |i| Ok(format!("{org_id}:{user_id}:event-{i}"))),
+    ))
+}
+
 pub fn build_router() -> Router<AppCtx> {
     let public = Router::<AppCtx>::new().procedure(
         "status",
@@ -102,60 +161,28 @@ pub fn build_router() -> Router<AppCtx> {
             .query(|ctx: AuthedCtx, _: ()| async move { Ok(ctx.identity) }),
     );
 
-    let projects = Router::<AppCtx>::new()
-        .procedure(
-            "list",
-            Procedure::builder::<AppError>()
-                .with(require_workos_auth())
-                .with(require_org_match())
-                .query(|ctx: OrgScopedCtx, _: ()| async move {
-                    let list = ctx
-                        .projects
-                        .read()
-                        .ok()
-                        .and_then(|map| map.get(&ctx.org_id).cloned())
-                        .unwrap_or_default();
-                    Ok(list)
-                }),
-        )
+    // Every route below runs for one verified organization, which is also its freshness partition:
+    // a member of another organization can neither read these revisions nor hear about them.
+    let projects = Router::new()
+        .then(require_workos_auth)
+        .then(require_org_match)
+        .freshness_scope(|ctx: &OrgScopedCtx| {
+            FreshnessScope::new(format!("org:{}", ctx.org_id)).ok()
+        })
+        .single_flight(true)
+        .procedure("list", query(list_projects).reads([ProjectTag::List]))
+        .query("get", get_project)
         .procedure(
             "create",
-            Procedure::builder::<AppError>()
-                .with(require_workos_auth())
-                .with(require_permission("projects:write"))
-                .with(require_org_match())
-                .mutation(|ctx: OrgScopedCtx, input: CreateProjectInput| async move {
-                    let trimmed = input.name.trim();
-                    if trimmed.is_empty() {
-                        return Err(AppError::EmptyProjectName);
-                    }
-                    let mut map = ctx.projects.write().expect("projects lock");
-                    let entries = map.entry(ctx.org_id.clone()).or_default();
-                    let project = Project {
-                        id: format!("proj_{}", entries.len() + 1),
-                        org_id: ctx.org_id,
-                        name: trimmed.to_string(),
-                        created_by: ctx.identity.user_id,
-                    };
-                    entries.push(project.clone());
-                    Ok(project)
-                }),
+            mutation(create_project).with(require_permission("projects:write")),
         )
-        .procedure(
-            "events",
-            Procedure::builder::<AppError>()
-                .with(require_workos_auth())
-                .with(require_org_match())
-                .subscription(|ctx: OrgScopedCtx, count: u32| async move {
-                    let org_id = ctx.org_id;
-                    let user_id = ctx.identity.user_id;
-                    Ok(stream::iter((0..count).map(move |i| {
-                        Ok::<_, AppError>(format!("{org_id}:{user_id}:event-{i}"))
-                    })))
-                }),
-        );
+        .subscription("events", project_events)
+        .procedure("changes", change_feed());
 
     Router::<AppCtx>::new()
+        .freshness(Freshness::in_memory())
+        // Nothing outside the organization changes, so it needs no partition.
+        .freshness_scope(|_| None)
         .nest("public", public)
         .nest("catalog", catalog)
         .nest("me", me)

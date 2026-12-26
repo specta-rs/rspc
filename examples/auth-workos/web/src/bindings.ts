@@ -7,6 +7,15 @@ export type CatalogResponse = {
 	tier: string,
 };
 
+/**  Live freshness change-feed item yielded by [`change_feed()`]. */
+export type ChangeFeedEvent = { type: "ready"; scope: string; rev: string } | { type: "change"; event: {
+	scope?: string,
+	from?: string,
+	rev?: string,
+	tags?: string[],
+	evict?: string[],
+} } | { type: "resync"; scope: string; rev: string };
+
 export type CreateProjectInput = {
 	name: string,
 };
@@ -48,8 +57,10 @@ export type Procedures = {
 		session: { kind: "query", input: null, output: WorkOsIdentity, error: never, context: { workosAuth: "secret" }, middlewareError: WorkOsAuthError },
 	},
 	projects: {
+		changes: { kind: "subscription", input: null, output: ChangeFeedEvent, error: never, context: { workosAuth: "secret"; organization: "public" }, middlewareError: WorkOsAuthError, resumable: true },
 		create: { kind: "mutation", input: CreateProjectInput, output: Project, error: AppError, context: { workosAuth: "secret"; organization: "public" }, middlewareError: WorkOsAuthError },
 		events: { kind: "subscription", input: number, output: string, error: AppError, context: { workosAuth: "secret"; organization: "public" }, middlewareError: WorkOsAuthError },
+		get: { kind: "query", input: string, output: Project | null, error: AppError, context: { workosAuth: "secret"; organization: "public" }, middlewareError: WorkOsAuthError },
 		list: { kind: "query", input: null, output: Project[], error: AppError, context: { workosAuth: "secret"; organization: "public" }, middlewareError: WorkOsAuthError },
 	},
 	public: {
@@ -57,15 +68,20 @@ export type Procedures = {
 	},
 }
 
-export const contractHash = "v1-7ff6b6a84b168abdd3fb5b00" as const;
+export const contractHash = "v1-ebe538de0fca19d9c7218654" as const;
+export const httpPlanHash = "http-v1-b522bdfeae0859c8010f1b6a" as const;
 
 export const rpc = {
 	contractHash,
+	httpPlanHash,
+	features: { freshness: true },
 	context: {
 		keys: {
 			organization: {"http":"x-organization-id","secret":false},
 			workosAuth: {"bearer":true,"http":"authorization","secret":true},
 		},
-		procedures: [[["catalog","list"],{"workosAuth":false}],[["me","session"],{"workosAuth":true}],[["projects","create"],{"organization":true,"workosAuth":true}],[["projects","events"],{"organization":true,"workosAuth":true}],[["projects","list"],{"organization":true,"workosAuth":true}]],
+		procedures: [[["catalog","list"],{"workosAuth":false}],[["me","session"],{"workosAuth":true}],[["projects","changes"],{"organization":true,"workosAuth":true}],[["projects","create"],{"organization":true,"workosAuth":true}],[["projects","events"],{"organization":true,"workosAuth":true}],[["projects","get"],{"organization":true,"workosAuth":true}],[["projects","list"],{"organization":true,"workosAuth":true}]],
 	},
+	singleFlight: { queries: [["projects","get"],["projects","list"]], mutations: [["projects","create"]] },
+	freshness: { queries: [{"path":["projects","list"],"reads":["ProjectTag/List"]}] },
 } as const;

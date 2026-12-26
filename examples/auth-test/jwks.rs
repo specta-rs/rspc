@@ -7,7 +7,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
-use rsa::{RsaPrivateKey, pkcs8::EncodePrivateKey, traits::PublicKeyParts};
+use rsa::{PrivateKey, pkcs8::EncodePrivateKey, traits::PublicKeyParts};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -24,7 +24,7 @@ pub struct KeyPair {
 
 fn generate_rsa_key(kid: &str) -> KeyPair {
     let mut rng = rand::rng();
-    let private = RsaPrivateKey::new(&mut rng, 2048).expect("generate RSA-2048 key");
+    let private = PrivateKey::new(&mut rng, 2048).expect("generate RSA-2048 key");
     let pem = private
         .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
         .expect("encode PKCS8 PEM");

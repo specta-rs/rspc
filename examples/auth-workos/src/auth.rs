@@ -247,8 +247,8 @@ pub fn optional_workos_auth()
 /// Composable WorkOS RBAC layer enforcing a fine-grained permission from the JWT `permissions` claim.
 pub fn require_permission(
     permission: &'static str,
-) -> Layer<AuthedCtx, AuthedCtx, (), WorkOsAuthError> {
-    Layer::map(move |ctx: AuthedCtx, ()| async move {
+) -> Layer<OrgScopedCtx, OrgScopedCtx, (), WorkOsAuthError> {
+    Layer::map(move |ctx: OrgScopedCtx, ()| async move {
         if ctx.identity.permissions.iter().any(|p| p == permission) {
             Ok(ctx)
         } else {
