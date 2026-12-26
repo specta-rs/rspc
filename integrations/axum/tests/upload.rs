@@ -23,7 +23,7 @@ use tower::ServiceExt;
 const HEAD: &str = "--abc\r\nContent-Disposition: form-data; name=\"meta\"\r\n\r\n42\r\n--abc\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x\"\r\n\r\n";
 const END: &str = "\r\n--abc--\r\n";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum PanicAt {
     Authenticate,
     Begin,
@@ -131,25 +131,29 @@ async fn send(router: &Router, req: Request<Body>, status: u16) -> Value {
     json
 }
 
+fn single_permit_app(log: &Arc<Log>) -> Router {
+    app(
+        log,
+        Config {
+            concurrency: 1,
+            ..Config::default()
+        },
+    )
+}
+
 #[tokio::test]
 async fn callback_panics_return_fixed_internal_and_drop_unpublished_stages() {
-    for (at, staged) in [
-        (PanicAt::Authenticate, false),
-        (PanicAt::Begin, false),
-        (PanicAt::Write, true),
-        (PanicAt::Commit, true),
+    for at in [
+        PanicAt::Authenticate,
+        PanicAt::Begin,
+        PanicAt::Write,
+        PanicAt::Commit,
     ] {
         let log = Arc::new(Log {
             panic_at: Some(at),
             ..Log::default()
         });
-        let router = app(
-            &log,
-            Config {
-                concurrency: 1,
-                ..Config::default()
-            },
-        );
+        let router = single_permit_app(&log);
         // A second request also reaches the callback only if the permit was released.
         for attempt in 1..=2 {
             let reply = send(&router, request(format!("{HEAD}bytes{END}")), 500).await;
@@ -158,7 +162,10 @@ async fn callback_panics_return_fixed_internal_and_drop_unpublished_stages() {
                 json!({"type":"failure","code":"Internal","message":"internal server error"})
             );
             assert_eq!(log.commits.load(SeqCst), 0);
-            assert_eq!(log.discarded.load(SeqCst), if staged { attempt } else { 0 });
+            assert_eq!(
+                log.discarded.load(SeqCst),
+                if at >= PanicAt::Write { attempt } else { 0 }
+            );
         }
     }
 }
@@ -283,13 +290,7 @@ async fn invalid_end_or_limits_rollback_even_after_staging() {
 #[tokio::test(start_paused = true)]
 async fn clean_http_eof_is_required_and_cancellation_releases_the_permit() {
     let log = Arc::default();
-    let router = app(
-        &log,
-        Config {
-            concurrency: 1,
-            ..Config::default()
-        },
-    );
+    let router = single_permit_app(&log);
     let stalled = || {
         request(Body::from_stream(
             stream::iter([Ok::<_, io::Error>(format!("{HEAD}partial{END}"))])

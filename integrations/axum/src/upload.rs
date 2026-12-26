@@ -147,11 +147,15 @@ where
                 .ok_or_else(http::internal_error_response)?;
             Ok(http::frame_response(frame))
         };
-        let mut reply = match timeout(config.timeout, AssertUnwindSafe(run).catch_unwind()).await {
-            Err(_) => http::timeout_response(),
-            Ok(Err(_)) => http::internal_error_response(),
-            Ok(Ok(Ok(reply) | Err(reply))) => reply,
-        };
+        let mut reply = AssertUnwindSafe(async {
+            match timeout(config.timeout, run).await {
+                Err(_) => http::timeout_response(),
+                Ok(Ok(reply) | Err(reply)) => reply,
+            }
+        })
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| http::internal_error_response());
         reply.headers_mut().insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static(http::JSON_PRIVATE_CACHE_CONTROL),

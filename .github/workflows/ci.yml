@@ -43,7 +43,9 @@ jobs:
         run: cargo test -p rspc-protocol -p rspc-http
 
       - name: Test rspc
-        run: cargo test -p rspc --all-features
+        run: |
+          cargo test -p rspc --all-features
+          cargo test -p rspc --release --test freshness
 
       - name: Test rspc-axum
         run: cargo test -p rspc-axum

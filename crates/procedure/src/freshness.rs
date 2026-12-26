@@ -469,9 +469,6 @@ fn tags_json_bytes(tags: &[String]) -> usize {
 }
 
 fn widen_one_step(mut list: Vec<String>) -> Vec<String> {
-    if list.is_empty() || list.iter().any(|t| t == WILDCARD_TAG) {
-        return list;
-    }
     if list.len() > 1 {
         let next_cap = list.len() - 1;
         return normalize_and_collapse_tags(list, next_cap);
@@ -640,6 +637,53 @@ impl ChangeEvent {
             tags,
             evict,
             ..Self::default()
+        }
+    }
+
+    /// Merge two sequential committed/recorded change events into one bounded event.
+    /// Widens to an uncertified scope wildcard when scopes or revisions cannot merge cleanly.
+    pub fn merge(self, second: Self, max_tags: usize) -> Self {
+        let mut tags = self.tags;
+        tags.extend(second.tags);
+        let mut evict = self.evict;
+        evict.extend(second.evict);
+        let merged_revs = match (
+            self.rev.as_deref().and_then(Revision::parse),
+            second.from.as_deref().and_then(Revision::parse),
+            second.rev.as_deref().and_then(Revision::parse),
+        ) {
+            (Some(r1), Some(f2), Some(r2))
+                if self.scope == second.scope
+                    && r1.epoch == f2.epoch
+                    && f2.epoch == r2.epoch
+                    && r2.seq > f2.seq =>
+            {
+                if f2.seq == r1.seq {
+                    // Strictly adjacent: first.from -> second.rev has no missing intervening events.
+                    Some((self.from, second.rev))
+                } else if f2.seq > r1.seq {
+                    // Another writer committed in between; report `second.from` so clients that have
+                    // not seen the intervening revision detect the gap and self-heal.
+                    Some((second.from, second.rev))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        if let Some((from, rev)) = merged_revs {
+            let (tags, evict) =
+                collapse_change_to_budget(tags, evict, max_tags, DEFAULT_CHANGE_BYTE_BUDGET);
+            Self {
+                scope: self.scope,
+                from,
+                rev,
+                tags,
+                evict,
+            }
+        } else {
+            Self::wildcard(self.scope.or(second.scope), evict, max_tags)
         }
     }
 }
@@ -1397,10 +1441,9 @@ impl InMemoryChangeLog {
         tags: Vec<String>,
         evict: Vec<String>,
     ) -> Option<ChangeEvent> {
-        let tag_cap = tags.len().max(DEFAULT_MAX_TAGS);
-        let evict_cap = evict.len().max(DEFAULT_MAX_TAGS);
-        let tags = normalize_and_collapse_tags(tags, tag_cap);
-        let evict = normalize_and_collapse_tags(evict, evict_cap);
+        let max_tags = tags.len().max(evict.len()).max(DEFAULT_MAX_TAGS);
+        let (tags, evict) =
+            collapse_change_to_budget(tags, evict, max_tags, DEFAULT_CHANGE_BYTE_BUDGET);
         if tags.is_empty() && evict.is_empty() {
             return None;
         }
@@ -1575,10 +1618,22 @@ impl ChangeLog for InMemoryChangeLog {
         };
         let state = Arc::clone(&self.state);
         SubscriptionGuard::new(move || {
-            state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain_subscribers(&scope_owned, |e| e.id != id);
+            let removed = {
+                let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = state.subscribers.get_mut(&scope_owned).and_then(|list| {
+                    let pos = list.iter().position(|e| e.id == id)?;
+                    Some(list.remove(pos))
+                });
+                if state
+                    .subscribers
+                    .get(&scope_owned)
+                    .is_some_and(Vec::is_empty)
+                {
+                    state.subscribers.remove(&scope_owned);
+                }
+                entry
+            };
+            drop(removed);
         })
     }
 }
@@ -1801,7 +1856,7 @@ impl Deps {
             inner.prepared_evicts_len = 0;
 
             let change = match inner.committed_change.take() {
-                Some(prev) => merge_committed_events(prev, normalized, max_tags),
+                Some(prev) => prev.merge(normalized, max_tags),
                 None => normalized,
             };
             inner.committed_change = Some(change.clone());
@@ -1883,49 +1938,6 @@ fn normalize_committed_event(
         rev: event.rev,
         tags,
         evict,
-    }
-}
-
-fn merge_committed_events(first: ChangeEvent, second: ChangeEvent, max_tags: usize) -> ChangeEvent {
-    let mut tags = first.tags;
-    tags.extend(second.tags);
-    let mut evict = first.evict;
-    evict.extend(second.evict);
-    let same_scope = first.scope == second.scope;
-    let merged_revs = match (
-        first.rev.as_deref().and_then(Revision::parse),
-        second.from.as_deref().and_then(Revision::parse),
-        second.rev.as_deref().and_then(Revision::parse),
-    ) {
-        (Some(r1), Some(f2), Some(r2))
-            if same_scope && r1.epoch == f2.epoch && f2.epoch == r2.epoch && r2.seq > f2.seq =>
-        {
-            if f2.seq == r1.seq {
-                // Strictly adjacent: first.from -> second.rev has no missing intervening events.
-                Some((first.from, second.rev))
-            } else if f2.seq > r1.seq {
-                // Another writer committed in between; report `second.from` so clients that have
-                // not seen the intervening revision detect the gap and self-heal.
-                Some((second.from, second.rev))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-
-    if let Some((from, rev)) = merged_revs {
-        let (tags, evict) =
-            collapse_change_to_budget(tags, evict, max_tags, DEFAULT_CHANGE_BYTE_BUDGET);
-        ChangeEvent {
-            scope: first.scope,
-            from,
-            rev,
-            tags,
-            evict,
-        }
-    } else {
-        ChangeEvent::wildcard(first.scope.or(second.scope), evict, max_tags)
     }
 }
 
@@ -2087,6 +2099,23 @@ mod tests {
         assert_eq!(smaller.0, writes);
         assert_eq!(smaller.1, ["E"]);
         assert!(serde_json::to_vec(&smaller).unwrap().len() < exact);
+
+        // Out-of-band log writes obey the same 4,096-byte JSON tag-pair budget.
+        let log = InMemoryChangeLog::new();
+        let recorded = log
+            .record_sync(
+                "org:budget",
+                vec![],
+                vec![format!("Secret/{}", "\0".repeat(1_000))],
+            )
+            .unwrap();
+        assert_eq!(recorded.evict, ["Secret"]);
+        assert!(
+            serde_json::to_vec(&(recorded.tags, recorded.evict))
+                .unwrap()
+                .len()
+                <= DEFAULT_CHANGE_BYTE_BUDGET
+        );
     }
 
     #[test]

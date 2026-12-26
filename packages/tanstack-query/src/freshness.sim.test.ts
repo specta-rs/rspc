@@ -933,12 +933,8 @@ async function executeSchedule(
   let feedSub: { unsubscribe(): void } | undefined;
   const extraSubs: { unsubscribe(): void }[] = [];
 
-  const deliverControlFrame = async (idx: number) => {
-    if (!pendingControls.length) return;
-    // Enforce realistic TCP FIFO per SSE stream while allowing arbitrary interleaving across distinct streams!
-    const streamIds = [...new Set(pendingControls.map((c) => c.stream.streamId))];
-    const chosenStreamId = streamIds[idx % streamIds.length];
-    const pos = pendingControls.findIndex((c) => c.stream.streamId === chosenStreamId);
+  const deliverControlForStream = async (streamId: number) => {
+    const pos = pendingControls.findIndex((c) => c.stream.streamId === streamId);
     if (pos === -1) return;
     const ctrl = pendingControls.splice(pos, 1)[0];
     const phaseBefore = store.getScopePhase("org:sim");
@@ -951,6 +947,13 @@ async function executeSchedule(
     if (staleEpoch) {
       catalog.sometimes("seen-old-epoch-control-ignored", true);
     }
+  };
+
+  const deliverControlFrame = async (idx: number) => {
+    if (!pendingControls.length) return;
+    // Enforce realistic TCP FIFO per SSE stream while allowing arbitrary interleaving across distinct streams!
+    const streamIds = [...new Set(pendingControls.map((c) => c.stream.streamId))];
+    await deliverControlForStream(streamIds[idx % streamIds.length]);
   };
 
   const openFeed = async (drainNow: boolean) => {
@@ -1124,16 +1127,27 @@ async function executeSchedule(
         break;
       case "deliver-sse":
         if (queuedSse.length && activeStream && !activeStream.closed) {
-          // On a single TCP SSE stream, prior epoch resyncs on that stream precede newer-epoch changes.
-          const priorCtrlIdx = pendingControls.findIndex(
-            (c) => c.stream.streamId === activeStream!.streamId,
-          );
-          if (priorCtrlIdx !== -1 && pendingControls[priorCtrlIdx].kind === "resync") {
-            await deliverControlFrame(0);
-          }
           const ev = queuedSse.splice(step.pickIdx % queuedSse.length, 1)[0];
+          const [evEpStr, evSeqStr] = (ev.rev ?? "e0:0").split(":");
+          const evEpoch = Number(evEpStr.slice(1));
+          const evSeq = Number(evSeqStr);
+          // On a single TCP SSE stream, all prior-epoch frames and same-epoch resyncs precede changes.
+          const streamId = activeStream.streamId;
+          while (!activeStream.closed) {
+            const nextCtrl = pendingControls.find((c) => c.stream.streamId === streamId);
+            if (
+              !nextCtrl ||
+              !(
+                nextCtrl.epochIdx < evEpoch ||
+                (nextCtrl.kind === "resync" && nextCtrl.epochIdx <= evEpoch)
+              )
+            ) {
+              break;
+            }
+            await deliverControlForStream(streamId);
+          }
+          if (activeStream.closed) break;
           const sp = store.getScopePhase("org:sim");
-          const evSeq = Number((ev.rev ?? "e0:0").split(":")[1]);
           const inGap =
             ev.evict.length > 0 &&
             sp?.kind === "attached" &&

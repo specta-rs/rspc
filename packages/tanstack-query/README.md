@@ -210,15 +210,17 @@ the other feeds active.
 
 On first attachment, an infinite query contributes the oldest certified
 revision among its retained pages. As `maxPages` shifts the window, dropped
-pages no longer affect that minimum. A window with missing or incompatible
-page metadata has no shared revision or reusable validators.
+pages no longer affect that minimum (inline single-flight refreshes apply one
+conservative window certificate until a subsequent per-page read). A window
+with missing or incompatible page metadata has no shared revision or reusable
+validators.
 
 If changes arrive out of order, reconnect requests replay from before the
 oldest gap. The client tracks up to 32 ranges and merges ranges on overflow,
-so replay can repeat an eviction. When a same-epoch `resync` skips history
-that might contain an eviction, the client clears values it cannot verify
-through that history. This includes mounted queries with disabled or failed
-refetches. Active queries can then reload.
+so replay can repeat an eviction. When a `resync` or server epoch rotation
+abandons history that might contain an eviction, healthy active queries stay
+stale-while-revalidate during refetch and clear if the refetch fails or pauses,
+while disabled, static, or already-errored mounted queries clear immediately.
 
 ### Single-flight mutations
 

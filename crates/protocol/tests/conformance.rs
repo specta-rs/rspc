@@ -47,6 +47,40 @@ fn unary_requires_one_item_and_preserves_change_after_execution() {
         assert_eq!(frame.json.contains(r#""change""#), count >= 1);
         assert!(encoder.on_next(None).is_none());
     }
+
+    // With a changelog runtime, a multi-item unary mutation still preserves pending_change.
+    let log = std::sync::Arc::new(rspc_procedure::freshness::InMemoryChangeLog::new());
+    let runtime = rspc_procedure::freshness::FreshnessRuntime {
+        changelog: Some(rspc_procedure::freshness::SharedChangeLog::new(log)),
+        max_tags: rspc_procedure::freshness::DEFAULT_MAX_TAGS,
+    };
+    let deps = Deps::with_context(runtime.max_tags, runtime.changelog.clone());
+    rspc_procedure::freshness::__private::bind_scope(
+        &deps,
+        rspc_procedure::freshness::FreshnessScope::shared(),
+    );
+    rspc_procedure::freshness::__private::push_static_write(&deps, "Todos".into());
+    let mut encoder = Encoder::unary_with_freshness(
+        None,
+        ProcedureKind::Mutation,
+        Some(StreamFreshness {
+            deps,
+            runtime: Some(runtime),
+            max_age: None,
+        }),
+        None,
+    );
+    let mut value = 1;
+    assert!(
+        encoder
+            .on_next(Some(Ok(DynOutput::new_serialize(&mut value))))
+            .is_none()
+    );
+    let frame = encoder
+        .on_next(Some(Ok(DynOutput::new_serialize(&mut value))))
+        .unwrap();
+    assert_eq!(frame.outcome, Outcome::Internal);
+    assert!(frame.pending_change.is_some());
 }
 
 #[test]

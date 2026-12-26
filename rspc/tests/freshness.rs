@@ -469,26 +469,25 @@ fn user_scope(id: &u32) -> Option<FreshnessScope> {
 fn unary_freshness_includes_finish_observers_and_held_guards() {
     use rspc::{CallOutcome, ProcedureKind, middleware::StreamObserver};
 
-    struct Finish(Deps, ProcedureKind);
+    struct Finish(Deps, bool);
     impl StreamObserver for Finish {
         fn on_finish(&mut self, outcome: CallOutcome) {
             if outcome == CallOutcome::Ok {
-                match self.1 {
-                    ProcedureKind::Query => self.0.read(AppTag::Item(2)),
-                    ProcedureKind::Mutation => self.0.write(AppTag::Item(2)),
-                    ProcedureKind::Subscription => unreachable!(),
+                if self.1 {
+                    self.0.read(AppTag::Item(2))
+                } else {
+                    self.0.write(AppTag::Item(2))
                 }
             }
         }
     }
-
-    struct Held(Deps, ProcedureKind);
+    struct Held(Deps, bool);
     impl Drop for Held {
         fn drop(&mut self) {
-            match self.1 {
-                ProcedureKind::Query => self.0.unversioned(),
-                ProcedureKind::Mutation => self.0.evict(AppTag::Item(3)),
-                ProcedureKind::Subscription => unreachable!(),
+            if self.1 {
+                self.0.unversioned()
+            } else {
+                self.0.evict(AppTag::Item(3))
             }
         }
     }
@@ -501,11 +500,12 @@ fn unary_freshness_includes_finish_observers_and_held_guards() {
             .then(|| {
                 Layer::<()>::around(|ctx, _, meta, next| async move {
                     let deps = meta.deps().unwrap();
+                    let is_query = meta.kind() == ProcedureKind::Query;
                     Ok(next
                         .exec(ctx)
                         .await?
-                        .observe_stream(Finish(deps.clone(), meta.kind()))
-                        .hold(Held(deps, meta.kind())))
+                        .observe_stream(Finish(deps.clone(), is_query))
+                        .hold(Held(deps, is_query)))
                 })
             })
             .query("read", |(), deps: Deps| async move {

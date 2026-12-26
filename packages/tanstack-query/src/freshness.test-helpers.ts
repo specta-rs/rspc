@@ -84,6 +84,9 @@ export const freshOk = (
   scope = "s1",
 ): QueryResult => ({ data, fresh: { scope, rev, tags, etag } });
 
+export const pageOk = (cursor: number, rev: string, scope = "s1"): QueryResult =>
+  freshOk({ items: [cursor], nextCursor: cursor + 1 }, rev, ["Todo"], `p${cursor}`, scope);
+
 export const freshUnchanged = (
   rev: string,
   tags: string[],
