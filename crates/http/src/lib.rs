@@ -9,6 +9,7 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod context;
+mod host;
 mod plan;
 mod request;
 mod response;
@@ -22,6 +23,7 @@ pub use context::{
     HeaderLookup, HeaderLookupResult, HeaderMapLookup, HttpContextBinding, HttpScheme,
     default_header_name, is_reserved_header_name, is_valid_header_name,
 };
+pub use host::{HostDecision, HttpHost, ReadyCall, Rejection};
 pub use http;
 pub use plan::{
     HttpContext, HttpContextError, HttpMapping, HttpRoutes, PrepareRejection, RSPC_UPLOAD_HEADER,
@@ -29,17 +31,16 @@ pub use plan::{
 #[cfg(feature = "router")]
 pub use plan::{HttpContract, HttpPlan};
 pub use request::{
-    BodyReader, Candidate, CandidateAction, HeadDecision, MAX_REFRESH_CANDIDATES, Post,
-    RSPC_ETAG_HEADER, allowed_methods, classify_candidate, evaluate_head, extract_last_event_id,
-    extract_validator_etag, lookup_procedure, lookup_procedure_with_key, matching_candidates,
+    BodyReader, HeadDecision, Post, RSPC_ETAG_HEADER, allowed_methods, evaluate_head,
+    extract_last_event_id, extract_validator_etag, lookup_procedure, lookup_procedure_with_key,
     normalize_prefix, parse_query_param, procedure_path,
 };
 pub use response::{
-    DEFAULT_REFRESH_OUTPUT_LIMIT, InfinitePageRefresh, JSON_CACHE_CONTROL, JSON_CONTENT_TYPE,
-    JSON_PRIVATE_CACHE_CONTROL, RefreshBudget, UnaryCollector, UnaryStep, apply_context_headers,
-    apply_resumable_headers, bad_input_response, forbidden_response, format_panic,
-    format_procedure_error, frame_response, internal_error_response, method_not_allowed_response,
-    not_found_response, payload_too_large_response, timeout_response, unavailable_response,
+    JSON_CACHE_CONTROL, JSON_CONTENT_TYPE, JSON_PRIVATE_CACHE_CONTROL, UnaryCollector, UnaryStep,
+    apply_context_headers, apply_refreshed, apply_resumable_headers, bad_input_response,
+    forbidden_response, format_panic, format_procedure_error, frame_response,
+    internal_error_response, method_not_allowed_response, not_found_response,
+    payload_too_large_response, timeout_response, unavailable_response,
     unsupported_media_type_response,
 };
 pub use sse::{
@@ -51,7 +52,13 @@ pub use sse::{
 /// Default maximum POST request body size: 2 MiB (`PROTOCOL.md` IN-05).
 pub const DEFAULT_BODY_LIMIT: usize = 2 * 1024 * 1024;
 
-pub use rspc_protocol::{DEFAULT_MAX_CONCURRENT_MUTATIONS, DEFAULT_RESPONSE_LIMIT};
+pub use rspc_protocol::{
+    DEFAULT_MAX_CONCURRENT_MUTATIONS, DEFAULT_RESPONSE_LIMIT,
+    refresh::{
+        Candidate, CandidateAction, DEFAULT_REFRESH_OUTPUT_LIMIT, MAX_REFRESH_CANDIDATES,
+        RefreshBudget, classify_candidate, matching_candidates,
+    },
+};
 
 /// Default subscription setup deadline (`PROTOCOL.md` LIM-01).
 pub const DEFAULT_SUBSCRIPTION_SETUP_TIMEOUT: Duration = Duration::from_secs(15);

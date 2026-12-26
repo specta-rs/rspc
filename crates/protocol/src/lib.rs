@@ -3,6 +3,8 @@
 //! the wire. Drivers keep private diagnostics and confirmed freshness metadata.
 #![forbid(unsafe_code)]
 
+pub mod refresh;
+
 use rspc_procedure::{
     ConcurrencyLimit, ConcurrencyLimiter, ConcurrencyPermit, ContextErrorReason, DynOutput,
     PrepareError, ProcedureError, ProcedureKind, ProcedurePolicy, ProcedureStream, StreamFreshness,
@@ -79,6 +81,8 @@ pub struct Frame {
     pub data_json: Option<String>,
     /// Pending async mutation deps to record into a [`rspc_procedure::ChangeLog`] if present.
     pub pending_change: Option<Box<PendingChange>>,
+    /// The mutation asked for no inline reads ([`Deps::skip_single_flight`]).
+    pub skip_single_flight: bool,
     /// Private diagnostic. Never include this in a response.
     pub log_error: Option<String>,
     /// The bounded encoder stopped at its byte limit. A driver may have supplied
@@ -109,6 +113,7 @@ impl Frame {
             unchanged: false,
             data_json: None,
             pending_change: None,
+            skip_single_flight: false,
             log_error: None,
             limit_exceeded: false,
         }
@@ -129,6 +134,15 @@ impl Frame {
         };
         self.splice_change_json(&encoded);
         self.change = Some(change);
+    }
+
+    /// Add inline reads to a confirmed mutation (`PROTOCOL.md` SFM-04).
+    pub fn attach_refreshed(&mut self, reads: refresh::RefreshBudget) {
+        if self.outcome == Outcome::Ok {
+            let mut json = std::mem::take(&mut self.json).into_bytes();
+            reads.splice(&mut json);
+            self.json = String::from_utf8(json).unwrap_or_default();
+        }
     }
 
     fn splice_change_json(&mut self, encoded: &str) {
@@ -408,6 +422,7 @@ impl Frame {
                     change: None,
                 };
                 let mut frame = Self::encode(Outcome::Ok, "procedure output", &envelope, limit);
+                frame.skip_single_flight = collected.skip_single_flight;
                 attach_mutation_freshness(&mut frame, collected, fctx.stream.runtime, scope);
                 frame
             }

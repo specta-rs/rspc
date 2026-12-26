@@ -2,6 +2,7 @@ use std::{borrow::Cow, sync::Arc};
 
 use http::{HeaderMap, Method, Response, header, request::Parts};
 use rspc_procedure::{Procedure, ProcedureKind, Procedures};
+use rspc_protocol::refresh::{Candidate, MAX_REFRESH_CANDIDATES};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 
@@ -123,13 +124,7 @@ impl BodyReader {
                 return Err(payload_too_large_response());
             }
             if self.single_flight && max_reads > 0 && timeout_ms != Some(0) {
-                let items: Vec<&RawValue> = serde_json::from_str(raw.get()).map_err(|_| bad())?;
-                candidates = items
-                    .into_iter()
-                    .take(MAX_REFRESH_CANDIDATES)
-                    .enumerate()
-                    .filter_map(|(index, item)| Candidate::parse(index, item.get()))
-                    .collect();
+                candidates = Candidate::parse_all(raw.get()).ok_or_else(bad)?;
             }
             bytes
         } else {
@@ -149,9 +144,6 @@ impl BodyReader {
 
 const MAX_REFRESH_BYTES: usize = 8192;
 
-/// Maximum number of candidate positions inspected in one mutation (SFM-01).
-pub const MAX_REFRESH_CANDIDATES: usize = 32;
-
 #[derive(Debug)]
 pub struct Post {
     pub input: String,
@@ -160,206 +152,6 @@ pub struct Post {
     pub max_reads: usize,
     /// Optional client deadline for all follow-up work after the write.
     pub timeout_ms: Option<u64>,
-}
-
-#[derive(Debug, Clone)]
-pub struct Candidate {
-    pub index: usize,
-    pub path: Vec<String>,
-    pub input: String,
-    value: serde_json::Value,
-    /// Optional cached ETag for ordinary single-page SFM (`unchanged: true` shortcut).
-    pub etag: Option<String>,
-    /// Optional forwarded read tags (for dynamic/repo-tracked queries).
-    pub tags: Vec<String>,
-    /// Optional loaded page count for server-side cursor-chained infinite SFM.
-    pub pages: Option<usize>,
-    /// Optional per-page ETags for infinite SFM (`etags[i]` corresponds to page `i`).
-    pub etags: Vec<Option<String>>,
-}
-
-impl Candidate {
-    fn parse(index: usize, text: &str) -> Option<Self> {
-        #[derive(Deserialize)]
-        #[serde(deny_unknown_fields)]
-        struct Descriptor<'a> {
-            path: Vec<String>,
-            #[serde(borrow)]
-            input: &'a RawValue,
-            #[serde(default)]
-            etag: Option<String>,
-            #[serde(default)]
-            tags: Vec<String>,
-            #[serde(default)]
-            pages: Option<usize>,
-            #[serde(default)]
-            etags: Vec<Option<String>>,
-        }
-        if !text.starts_with('{') {
-            return None;
-        }
-        let Descriptor {
-            path,
-            input,
-            etag,
-            tags,
-            pages,
-            etags,
-        } = serde_json::from_str(text).ok()?;
-        if path.is_empty() || path.iter().any(String::is_empty) {
-            return None;
-        }
-        if pages == Some(0) {
-            return None;
-        }
-        let input = input.get().to_owned();
-        let value = serde_json::from_str(&input).ok()?;
-        if !unambiguous(&input, &value) {
-            return None;
-        }
-        Some(Self {
-            index,
-            path,
-            input,
-            value,
-            etag: etag.filter(|s| !s.is_empty()),
-            tags: tags.into_iter().filter(|s| !s.is_empty()).collect(),
-            pages,
-            etags,
-        })
-    }
-}
-
-// The JSON is already valid. A Value can silently collapse duplicate names
-// or round a number. Check the original tokens before trusting it for matching.
-fn unambiguous(raw: &str, value: &serde_json::Value) -> bool {
-    use serde_json::Value;
-
-    fn members(value: &Value) -> usize {
-        match value {
-            Value::Object(map) => map.len() + map.values().map(members).sum::<usize>(),
-            Value::Array(items) => items.iter().map(members).sum(),
-            _ => 0,
-        }
-    }
-
-    let mut count = 0;
-    let mut bytes = raw.bytes().enumerate().peekable();
-    while let Some((start, byte)) = bytes.next() {
-        match byte {
-            b'"' => {
-                while let Some((_, c)) = bytes.next() {
-                    match c {
-                        b'\\' => {
-                            bytes.next();
-                        }
-                        b'"' => break,
-                        _ => {}
-                    }
-                }
-            }
-            b':' => count += 1,
-            b'-' | b'0'..=b'9' => {
-                while bytes
-                    .next_if(|(_, c)| matches!(c, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'))
-                    .is_some()
-                {}
-                let end = bytes.peek().map_or(raw.len(), |(i, _)| *i);
-                let token = &raw[start..end];
-                let Ok(n) = token.parse::<serde_json::Number>() else {
-                    return false;
-                };
-                if n.to_string() != token
-                    || n.as_f64()
-                        .is_some_and(|v| v.abs() >= 9_007_199_254_740_992.0)
-                {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-    }
-    count == members(value)
-}
-
-/// Exhaustive policy decision for an SFM candidate against freshness events.
-///
-/// `Evict` is structurally evaluated before `Refresh`, making tag-over-evict bypasses impossible.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CandidateAction {
-    Evict,
-    Refresh,
-    Ignore,
-}
-
-/// Classify a single SFM candidate against freshness [`rspc_procedure::freshness::ChangeEvent`]
-/// tags and evictions.
-pub fn classify_candidate<TCtx>(
-    c: &Candidate,
-    change: Option<&rspc_procedure::freshness::ChangeEvent>,
-    procedures: &Procedures<TCtx>,
-) -> CandidateAction {
-    let Some(change) = change else {
-        return CandidateAction::Ignore;
-    };
-    let target = procedures.get(c.path.join(".").as_str());
-    // Eviction ALWAYS dominates freshness write tags.
-    if !change.evict.is_empty() {
-        if rspc_procedure::freshness::tags_hit(&c.tags, &change.evict) {
-            return CandidateAction::Evict;
-        }
-        if let Some(target) = target
-            && (target.canonical_path().is_empty() || target.canonical_path() == c.path.as_slice())
-            && rspc_procedure::freshness::tags_hit(
-                target.freshness().static_reads.as_ref(),
-                &change.evict,
-            )
-        {
-            return CandidateAction::Evict;
-        }
-    }
-    if change.tags.is_empty() {
-        return CandidateAction::Ignore;
-    }
-    let Some(target) = target else {
-        return CandidateAction::Ignore;
-    };
-    // Verify canonical segmented path equality so literal dots cannot collide.
-    if !target.canonical_path().is_empty() && target.canonical_path() != c.path.as_slice() {
-        return CandidateAction::Ignore;
-    }
-    let static_reads = target.freshness().static_reads.as_ref();
-    let tag_match = rspc_procedure::freshness::tags_hit(static_reads, &change.tags)
-        || rspc_procedure::freshness::tags_hit(&c.tags, &change.tags);
-    if tag_match {
-        CandidateAction::Refresh
-    } else {
-        CandidateAction::Ignore
-    }
-}
-
-/// Match SFM candidates against freshness [`rspc_procedure::freshness::ChangeEvent`] tags
-/// (against target static reads and candidate forwarded tags).
-///
-/// Evicted tags (`change.evict`) never trigger inline SFM refresh — clients remove evicted entries.
-#[deny(clippy::wildcard_enum_match_arm)]
-pub fn matching_candidates<'a, TCtx>(
-    candidates: &'a [Candidate],
-    change: Option<&'a rspc_procedure::freshness::ChangeEvent>,
-    procedures: &'a Procedures<TCtx>,
-) -> impl Iterator<Item = &'a Candidate> {
-    candidates.iter().enumerate().filter_map(move |(i, c)| {
-        let duplicate = candidates[..i]
-            .iter()
-            .any(|prev| prev.path == c.path && prev.value == c.value && prev.pages == c.pages);
-        if duplicate {
-            return None;
-        }
-        match classify_candidate(c, change, procedures) {
-            CandidateAction::Refresh => Some(c),
-            CandidateAction::Evict | CandidateAction::Ignore => None,
-        }
-    })
 }
 
 /// Extract and strictly validate the incoming `Last-Event-ID` header (`PROTOCOL.md` ORD-01 step 5a,

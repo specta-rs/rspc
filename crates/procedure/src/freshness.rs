@@ -1597,6 +1597,7 @@ struct DepsInner {
     evicts: Vec<String>,
     max_age: Option<Duration>,
     unversioned: bool,
+    skip_single_flight: bool,
     prepared_writes_len: usize,
     prepared_evicts_len: usize,
     committed_change: Option<ChangeEvent>,
@@ -1612,6 +1613,8 @@ pub struct CollectedDeps {
     pub evicts: Vec<String>,
     pub max_age: Option<Duration>,
     pub unversioned: bool,
+    /// The mutation asked for no inline single-flight reads ([`Deps::skip_single_flight`]).
+    pub skip_single_flight: bool,
     /// Already-committed transactional change registered via [`Deps::mark_committed`], if any.
     pub committed_change: Option<ChangeEvent>,
 }
@@ -1698,6 +1701,15 @@ impl Deps {
     /// `rev` instead of certifying stale data.
     pub fn unversioned(&self) {
         self.lock().unversioned = true;
+    }
+
+    /// Run no inline single-flight reads for this mutation, on any transport.
+    ///
+    /// Inline reads run with the credentials of the request that carried the mutation. A handler
+    /// that finds out at run time that it replaced them, for example by returning a new bearer
+    /// token, calls this so that no read answers for the previous identity.
+    pub fn skip_single_flight(&self) {
+        self.lock().skip_single_flight = true;
     }
 
     /// Non-destructively snapshot all un-committed static + dynamic `write` / `evict` tags into a
@@ -1796,6 +1808,7 @@ impl Deps {
             evicts,
             max_age: inner.max_age.take(),
             unversioned: inner.unversioned,
+            skip_single_flight: inner.skip_single_flight,
             committed_change: inner.committed_change.take(),
         }
     }

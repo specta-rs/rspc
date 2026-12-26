@@ -236,6 +236,11 @@ pub fn change_feed<TCtx: Send + 'static>()
 #[doc(hidden)]
 pub mod __private {
     pub use rspc_procedure::freshness::{__private::SealedTag, Tag, TagPath, TagSegment};
+
+    /// Wrap a raw collector for a write that runs outside the router, such as a file upload.
+    pub fn deps(inner: rspc_procedure::freshness::Deps) -> super::Deps {
+        super::Deps::from_raw(inner)
+    }
 }
 
 /// Request-scoped dependency recorder extracted by handlers (`async fn(ctx, input, deps: Deps)`)
@@ -315,6 +320,16 @@ impl Deps {
     /// Mark this query read as unversioned (e.g. read from a lagging replica) so `rev` is omitted.
     pub fn unversioned(&self) {
         self.0.unversioned();
+    }
+
+    /// Run no inline single-flight reads for this mutation, on any transport.
+    ///
+    /// Call it when a mutation replaces the caller's credentials and only the handler can tell,
+    /// for example because it returns a new bearer token. The change receipt is still sent, so
+    /// clients refetch with their new credentials. Mutations that always do this can be registered
+    /// with `.single_flight(false)`, and a response that sets a cookie never carries inline reads.
+    pub fn skip_single_flight(&self) {
+        self.0.skip_single_flight();
     }
 }
 

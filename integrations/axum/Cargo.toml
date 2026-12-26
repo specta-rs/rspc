@@ -35,7 +35,7 @@ axum = { version = "0.8.9", default-features = false, features = ["http1", "toki
 futures-core = { workspace = true }
 futures-util = { workspace = true, features = ["std"] }
 http-body-util = "0.1"
-serde_json = { workspace = true, features = ["std"] }
+serde_json = { workspace = true, features = ["std", "raw_value"] }
 tokio = { version = "1", default-features = false, features = ["macros", "rt", "sync", "time"] }
 tracing = { workspace = true }
 
@@ -44,6 +44,8 @@ name = "download_server"
 required-features = ["download"]
 
 [dev-dependencies]
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "service"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7.1", default-features = false, features = ["timeout", "compression-gzip"] }
 rspc = { path = "../../rspc" }

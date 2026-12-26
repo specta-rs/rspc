@@ -4,6 +4,7 @@ use axum::{
     body::{Body, to_bytes},
     http::Request as HttpRequest,
 };
+use futures_util::StreamExt;
 use rspc::{
     Fault, Procedure, Router, Tag, TestCaller, TestError, middleware::Layer, mutation, query,
 };
@@ -149,7 +150,7 @@ fn same_router_over_axum_tauri_and_test_caller() {
                 frames
             }
             CommandResult::Failed { frame } => vec![serde_json::to_value(frame).unwrap()],
-            CommandResult::Aborted => panic!("unexpected abort"),
+            CommandResult::Acked | CommandResult::Aborted => panic!("unexpected reply"),
         }
     };
     let request = |path: &str| {
@@ -326,6 +327,10 @@ fn closing_one_window_drops_its_idle_stream() {
             input: None,
             last_event_id: None,
             context: None,
+            window: None,
+            refresh: None,
+            max_reads: None,
+            timeout_ms: None,
         },
     );
     assert!(matches!(result, CommandResult::Started));
@@ -398,7 +403,7 @@ fn resumable_subscription_parity_and_last_event_id_validation() {
                 }
             }
             CommandResult::Failed { frame } => vec![serde_json::to_value(frame).unwrap()],
-            CommandResult::Aborted => panic!("unexpected abort"),
+            CommandResult::Acked | CommandResult::Aborted => panic!("unexpected reply"),
         }
     };
     let ok = |data: &str| json!({ "envelope": { "type": "ok", "data": data } });
@@ -628,7 +633,7 @@ fn call_context_object_wire_shape_validation_and_execution() {
         match handler.clone().handle_rpc(window.clone(), channel, req) {
             CommandResult::Started => rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
             CommandResult::Failed { frame } => serde_json::to_value(frame).unwrap(),
-            CommandResult::Aborted => panic!("unexpected abort"),
+            CommandResult::Acked | CommandResult::Aborted => panic!("unexpected reply"),
         }
     };
 
@@ -715,4 +720,154 @@ fn call_context_object_wire_shape_validation_and_execution() {
 
     // None of the failing context calls ran ctx_fn.
     assert_eq!(ctx_calls.load(Ordering::SeqCst), 2);
+}
+
+/// The same offers as over HTTP, answered by the same epilogue.
+#[test]
+fn a_mutation_returns_matched_offers_over_ipc() {
+    async fn create(_: (), (): (), deps: rspc::Deps) -> Result<u32, String> {
+        deps.write(TauriTag::Item);
+        Ok(9)
+    }
+    async fn rotate(_: (), (): (), deps: rspc::Deps) -> Result<u32, String> {
+        deps.write(TauriTag::Item);
+        deps.skip_single_flight();
+        Ok(9)
+    }
+    let (procedures, _) = Router::<()>::new()
+        .freshness(rspc::Freshness::in_memory())
+        .freshness_scope(|_| Some(rspc::FreshnessScope::shared()))
+        .single_flight(true)
+        .procedure("get", query(get).reads([TauriTag::Item]))
+        .mutation("create", create)
+        .mutation("rotate", rotate)
+        .build()
+        .unwrap();
+    let http: axum::Router = rspc_axum::Endpoint::new(&procedures, |()| ()).mount("/rspc");
+    let app = mock_app();
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let handler = Arc::new(RpcHandler::new(procedures, |_| (), 1));
+    let ipc = |kind: &str, path: &str, extra: Value| {
+        let mut params = json!({"kind": kind, "path": path, "input": null});
+        params
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        let req = serde_json::from_value(json!({"method":"requestV3","params":params})).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let channel = Channel::new(move |body| {
+            tx.send(body.deserialize::<Value>().unwrap()).unwrap();
+            Ok(())
+        });
+        let window = webview.as_ref().window();
+        let frame = match handler.clone().handle_rpc(window, channel, req) {
+            CommandResult::Failed { frame } => serde_json::to_value(frame).unwrap(),
+            _ => rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        };
+        frame["envelope"].clone()
+    };
+    let offers = json!([{"path": ["get"], "input": null}]);
+    let slots = |envelope: &Value| -> Vec<Value> {
+        envelope["refreshed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| json!([s["index"], s["data"]]))
+            .collect()
+    };
+    let expected = [json!([0, 7])];
+    let reply = ipc("mutation", "create", json!({"refresh": offers}));
+    assert_eq!(slots(&reply), expected);
+    let over_http = tauri::async_runtime::block_on(async {
+        let req = HttpRequest::post("/rspc/create")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"input": null, "refresh": offers}).to_string(),
+            ))
+            .unwrap();
+        let res = http.oneshot(req).await.unwrap();
+        serde_json::from_slice::<Value>(&to_bytes(res.into_body(), 8192).await.unwrap()).unwrap()
+    });
+    assert_eq!(slots(&over_http), expected);
+
+    // No opt-in, no reads, and none for a write that replaced its caller's credentials. Offers on
+    // a query are a client bug.
+    assert!(
+        ipc("mutation", "rotate", json!({"refresh": offers}))
+            .get("refreshed")
+            .is_none()
+    );
+    assert!(
+        ipc("mutation", "create", json!({}))
+            .get("refreshed")
+            .is_none()
+    );
+    assert_eq!(
+        ipc("query", "get", json!({"refresh": []}))["code"],
+        "BadInput"
+    );
+}
+
+#[test]
+fn a_subscription_never_outruns_its_window() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let polled = Arc::new(AtomicU32::new(0));
+    let count = polled.clone();
+    let (procedures, _) = Router::<()>::new()
+        .subscription("numbers", move |_: ()| {
+            let count = count.clone();
+            async move {
+                Ok::<_, String>(futures_util::stream::iter(0..100u32).map(move |n| {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    Ok::<_, String>(n)
+                }))
+            }
+        })
+        .build()
+        .unwrap();
+    let app = mock_app();
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let window = webview.as_ref().window();
+    let handler = Arc::new(RpcHandler::new(procedures, |_| (), 1));
+    let (tx, rx) = mpsc::channel();
+    let channel = Channel::new(move |body| {
+        tx.send(body.deserialize::<Value>().unwrap()).unwrap();
+        Ok(())
+    });
+    let id = channel.id();
+    let start = serde_json::from_value(json!({"method":"requestV3","params":{
+        "kind":"subscription","path":"numbers","input":null,"window":4
+    }}))
+    .unwrap();
+    let _ = handler.clone().handle_rpc(window.clone(), channel, start);
+    let mut seen = 0;
+    while seen < 100 {
+        for _ in 0..4 {
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        }
+        seen += 4;
+        if seen == 100 {
+            // The terminal frame needs no credit.
+            let done = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(done["envelope"]["type"], "done");
+            break;
+        }
+        // Nothing more arrives until the client acknowledges. One item waits for its credit.
+        assert!(rx.recv_timeout(Duration::from_millis(20)).is_err());
+        assert_eq!(polled.load(Ordering::SeqCst), seen + 1);
+        let ack = serde_json::from_value(json!({"method":"ack","params":{
+            "channel": id, "frames": 4
+        }}))
+        .unwrap();
+        let ack_channel = Channel::new(|_| Ok(()));
+        assert!(matches!(
+            handler.clone().handle_rpc(window.clone(), ack_channel, ack),
+            CommandResult::Acked
+        ));
+    }
+    assert!(handler.subscriptions().is_empty());
 }

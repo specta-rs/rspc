@@ -13,13 +13,20 @@ use std::{
     collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
+mod flow;
+
+use flow::{Credits, DEFAULT_WINDOW};
 use rspc_procedure::{
-    ConcurrencyLimiter, ContextErrorReason, DynInput, MAX_CONTEXT_ENTRIES, ProcedureKind,
-    Procedures,
+    ConcurrencyLimiter, ContextErrorReason, DynInput, MAX_CONTEXT_ENTRIES, Procedure,
+    ProcedureKind, Procedures,
 };
-use rspc_protocol::{Call, Frame};
+use rspc_protocol::{
+    Call, Frame, Outcome,
+    refresh::{Candidate, Epilogue, Read, ReadReply, RefreshBudget, RefreshLimits, is_versioned},
+};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use tauri::{
@@ -32,8 +39,17 @@ use tauri::{
 
 type CallId = (String, u32);
 
+/// Inline reads in flight across all calls, and the time one mutation spends on them. The same
+/// defaults as the HTTP endpoint.
+const MAX_CONCURRENT_READS: usize = 64;
+const REFRESH_TIMEOUT: Duration = Duration::from_millis(100);
+/// SFM-01 allowance for the serialized offers.
+const MAX_REFRESH_BYTES: usize = 8192;
+
 struct Subscription {
     handle: Option<JoinHandle<()>>,
+    /// Frames the webview is still prepared to take. Only subscriptions have one.
+    flow: Option<Arc<Credits>>,
     // Identifies this task's own entry, so a task whose id was reused by a
     // newer call cannot remove the newer subscription when it finishes.
     token: Arc<()>,
@@ -42,6 +58,7 @@ struct Subscription {
 struct RpcHandler<TCtxFn, TCtx> {
     subscriptions: Mutex<HashMap<CallId, Subscription>>,
     supervised_limit: Arc<ConcurrencyLimiter>,
+    refresh_limit: Arc<ConcurrencyLimiter>,
     ctx_fn: TCtxFn,
     procedures: Procedures<TCtx>,
 }
@@ -51,6 +68,7 @@ impl<F, C> RpcHandler<F, C> {
         Self {
             subscriptions: Mutex::default(),
             supervised_limit: Arc::new(ConcurrencyLimiter::new(max_mutations)),
+            refresh_limit: Arc::new(ConcurrencyLimiter::new(MAX_CONCURRENT_READS)),
             ctx_fn,
             procedures,
         }
@@ -60,6 +78,125 @@ impl<F, C> RpcHandler<F, C> {
         self.subscriptions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// What a mutation's request says about inline reads.
+struct Offers {
+    candidates: Vec<Candidate>,
+    max_reads: usize,
+    timeout: Duration,
+}
+
+impl Offers {
+    fn parse(
+        refresh: Option<Box<RawValue>>,
+        max_reads: Option<u64>,
+        timeout_ms: Option<u64>,
+        kind: ProcedureKind,
+    ) -> Result<Option<Self>, &'static str> {
+        let Some(refresh) = refresh else {
+            return if max_reads.or(timeout_ms).is_some() {
+                Err("read budgets require refresh offers")
+            } else {
+                Ok(None)
+            };
+        };
+        if kind != ProcedureKind::Mutation {
+            return Err("only mutations accept refresh offers");
+        }
+        if refresh.get().len() > MAX_REFRESH_BYTES {
+            return Err("refresh offers are too large");
+        }
+        let limits = RefreshLimits::default();
+        Ok(Some(Self {
+            candidates: Candidate::parse_all(refresh.get()).ok_or("refresh must be an array")?,
+            max_reads: max_reads.map_or(limits.max_reads, |n| {
+                usize::try_from(n).map_or(limits.max_reads, |n| n.min(limits.max_reads))
+            }),
+            timeout: timeout_ms.map_or(REFRESH_TIMEOUT, |ms| {
+                Duration::from_millis(ms).min(REFRESH_TIMEOUT)
+            }),
+        }))
+    }
+
+    fn enabled(&self) -> bool {
+        self.max_reads > 0 && !self.timeout.is_zero()
+    }
+}
+
+impl<F, C: Send + 'static> RpcHandler<F, C> {
+    /// Run the reads a committed mutation owes its caller through the shared epilogue. The root
+    /// context of each read is built anew, so nothing the mutation's middleware changed leaks in.
+    async fn refresh<R: tauri::Runtime>(
+        &self,
+        window: &Window<R>,
+        mutation: &Procedure<C>,
+        context: &[(String, String)],
+        offers: &Offers,
+        frame: &mut Frame,
+    ) where
+        F: Fn(Window<R>) -> C,
+    {
+        let limits = RefreshLimits {
+            max_reads: offers.max_reads,
+            ..RefreshLimits::default()
+        };
+        let read = |read: Read<'_, C>| {
+            let pairs = context
+                .iter()
+                .filter(|(key, _)| read.procedure.context().iter().any(|e| e.spec.key == key))
+                .map(|(key, value)| (key.as_str(), value.as_str()));
+            let policy = read.procedure.policy();
+            let limit = policy
+                .response_limit
+                .unwrap_or(Some(rspc_protocol::DEFAULT_RESPONSE_LIMIT));
+            let limit = limit.map_or(read.budget, |limit| limit.min(read.budget));
+            let timeout = policy.timeout.flatten();
+            let call = read.procedure.prepare(pairs, None).ok().and_then(|call| {
+                let ctx = catch_unwind(AssertUnwindSafe(|| (self.ctx_fn)(window.clone()))).ok()?;
+                let stream = call.exec(ctx, DynInput::new_json(read.input.into_owned()));
+                Some(Call::new_with_etag(
+                    stream,
+                    ProcedureKind::Query,
+                    Some(limit),
+                    read.etag,
+                ))
+            });
+            async move {
+                match call {
+                    Some(call) => call.unary(timeout.map(tokio::time::sleep)).await.into(),
+                    None => ReadReply::default(),
+                }
+            }
+        };
+        let limit = mutation
+            .policy()
+            .response_limit
+            .unwrap_or(Some(rspc_protocol::DEFAULT_RESPONSE_LIMIT));
+        let reads = Epilogue {
+            procedures: &self.procedures,
+            context: mutation.context(),
+            versioned: is_versioned(mutation),
+            change: frame.change.as_ref(),
+            candidates: &offers.candidates,
+            skip: frame.skip_single_flight,
+            limits,
+        }
+        .run(
+            RefreshBudget::new(frame.json.len(), limit, limits.response_limit),
+            || self.refresh_limit.try_acquire(),
+            read,
+            async {
+                tokio::time::sleep(offers.timeout).await;
+                "deadline"
+            },
+            |index, reason| {
+                tracing::debug!(target: "rspc::single_flight", index, reason, "single-flight read");
+            },
+        )
+        .await;
+        frame.attach_refreshed(reads);
     }
 }
 
@@ -106,6 +243,10 @@ where
                 kind: requested,
                 last_event_id,
                 context,
+                window: flow_size,
+                refresh,
+                max_reads,
+                timeout_ms,
             } => {
                 let id = (window.label().to_owned(), channel.id());
                 let Some(procedure) = self.procedures.get(path.as_str()) else {
@@ -120,6 +261,11 @@ where
                 if requested != expected {
                     return CommandResult::failed(Frame::bad_input("wrong procedure kind"));
                 }
+                let offers = match Offers::parse(refresh, max_reads, timeout_ms, kind) {
+                    Ok(offers) => offers
+                        .filter(|o| o.enabled() && procedure.policy().single_flight == Some(true)),
+                    Err(message) => return CommandResult::failed(Frame::bad_input(message)),
+                };
                 let last_event_id = match last_event_id.as_ref() {
                     None => None,
                     Some(serde_json::Value::String(_)) if !procedure.is_resumable() => {
@@ -182,6 +328,12 @@ where
                         }
                     }
                 }
+                // Inline reads authorize against the same raw values.
+                let raw_context: Vec<(String, String)> = offers
+                    .iter()
+                    .flat_map(|_| &pairs)
+                    .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+                    .collect();
                 let prepared = match procedure.prepare(pairs, last_event_id) {
                     Ok(prepared) => prepared,
                     Err(err) => {
@@ -203,7 +355,8 @@ where
                     .response_limit
                     .unwrap_or(Some(rspc_protocol::DEFAULT_RESPONSE_LIMIT));
                 let timeout = policy.timeout.flatten();
-                let Ok(ctx) = catch_unwind(AssertUnwindSafe(|| (self.ctx_fn)(window))) else {
+                let Ok(ctx) = catch_unwind(AssertUnwindSafe(|| (self.ctx_fn)(window.clone())))
+                else {
                     return CommandResult::failed(Frame::internal("context construction panicked"));
                 };
                 let json =
@@ -223,16 +376,34 @@ where
                     id: id.clone(),
                     token: token.clone(),
                 };
+                let flow = (kind == ProcedureKind::Subscription)
+                    .then(|| Arc::new(Credits::new(flow_size.unwrap_or(DEFAULT_WINDOW))));
+                let task_flow = flow.clone();
+                let mutation = offers.is_some().then(|| procedure.clone());
                 let handle = spawn(async move {
-                    let _permit = permit;
-                    if kind == ProcedureKind::Subscription {
+                    if let Some(flow) = task_flow {
                         while let Some(frame) = call.next_frame().await {
+                            // Without credit the procedure is not polled again, so it feels the
+                            // backpressure itself and no frame waits in the webview's queue.
+                            if frame.outcome == Outcome::Ok {
+                                flow.acquire().await;
+                            }
                             if !registration.send(&channel, frame) {
                                 break;
                             }
                         }
                     } else {
-                        let frame = call.unary(timeout.map(tokio::time::sleep)).await;
+                        let mut frame = call.unary(timeout.map(tokio::time::sleep)).await;
+                        // The write is over. Optional reads must not hold up the next one.
+                        drop(permit);
+                        if let (Some(offers), Some(mutation)) = (offers, mutation)
+                            && frame.outcome == Outcome::Ok
+                        {
+                            registration
+                                .owner
+                                .refresh(&window, &mutation, &raw_context, &offers, &mut frame)
+                                .await;
+                        }
                         registration.send(&channel, frame);
                     }
                     // Release the registration before closing the channel.
@@ -242,6 +413,7 @@ where
                     id,
                     Subscription {
                         handle: (!supervised).then_some(handle),
+                        flow,
                         token,
                     },
                 );
@@ -250,6 +422,17 @@ where
                     handle.abort()
                 }
                 CommandResult::Started
+            }
+            Request::Ack {
+                channel: id,
+                frames,
+            } => {
+                // The stream may have ended while the acknowledgement was on its way.
+                let id = (window.label().to_owned(), id);
+                if let Some(flow) = self.subscriptions().get(&id).and_then(|s| s.flow.clone()) {
+                    flow.grant(frames);
+                }
+                CommandResult::Acked
             }
             Request::Abort(id) => {
                 let old = self
@@ -373,7 +556,19 @@ enum Request {
             skip_serializing_if = "Option::is_none"
         )]
         context: Option<serde_json::Value>,
+        /// Frames of a subscription the client takes before it acknowledges any (IPC-04).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        window: Option<usize>,
+        /// Refresh offers of a mutation, in the same shape as over HTTP (SFM-01).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refresh: Option<Box<RawValue>>,
+        #[serde(default, rename = "maxReads", skip_serializing_if = "Option::is_none")]
+        max_reads: Option<u64>,
+        #[serde(default, rename = "timeoutMs", skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
+    /// The client consumed `frames` more frames of a subscription (IPC-04).
+    Ack { channel: u32, frames: usize },
     /// Abort a running task
     /// You must provide the ID of the Tauri channel provided when the task was started.
     Abort(u32),
@@ -404,6 +599,7 @@ impl From<Frame> for WireFrame {
 enum CommandResult {
     Started,
     Failed { frame: WireFrame },
+    Acked,
     Aborted,
 }
 impl CommandResult {
