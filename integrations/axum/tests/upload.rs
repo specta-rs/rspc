@@ -23,6 +23,14 @@ use tower::ServiceExt;
 const HEAD: &str = "--abc\r\nContent-Disposition: form-data; name=\"meta\"\r\n\r\n42\r\n--abc\r\nContent-Disposition: form-data; name=\"file\"; filename=\"x\"\r\n\r\n";
 const END: &str = "\r\n--abc--\r\n";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum PanicAt {
+    Authenticate,
+    Begin,
+    Write,
+    Commit,
+}
+
 #[derive(Default)]
 struct Log {
     writes: AtomicUsize,
@@ -32,6 +40,7 @@ struct Log {
     block: bool,
     fail_write: bool,
     stall_commit: bool,
+    panic_at: Option<PanicAt>,
 }
 
 struct Pending {
@@ -54,6 +63,7 @@ impl Stage for Pending {
     async fn write(&mut self, bytes: Bytes) -> Result<(), Error<Self::Error>> {
         self.log.writes.fetch_add(1, SeqCst);
         self.log.writing.notify_one();
+        assert_ne!(self.log.panic_at, Some(PanicAt::Write));
         if self.log.block {
             std::future::pending::<()>().await;
         }
@@ -65,6 +75,7 @@ impl Stage for Pending {
     }
 
     async fn commit(mut self) -> Result<Vec<u8>, Error<Self::Error>> {
+        assert_ne!(self.log.panic_at, Some(PanicAt::Commit));
         if self.log.stall_commit {
             std::future::pending::<()>().await;
         }
@@ -80,6 +91,7 @@ fn app(log: &Arc<Log>, config: Config) -> Router {
         upload::route(
             config,
             move |headers| {
+                assert_ne!(log.panic_at, Some(PanicAt::Authenticate));
                 let log = log.clone();
                 async move {
                     headers
@@ -90,6 +102,7 @@ fn app(log: &Arc<Log>, config: Config) -> Router {
             },
             |log, id: u32| async move {
                 assert_eq!(id, 42);
+                assert_ne!(log.panic_at, Some(PanicAt::Begin));
                 Ok(Pending {
                     log,
                     data: Some(vec![]),
@@ -116,6 +129,45 @@ async fn send(router: &Router, req: Request<Body>, status: u16) -> Value {
     let json: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(actual, status, "{json}");
     json
+}
+
+fn single_permit_app(log: &Arc<Log>) -> Router {
+    app(
+        log,
+        Config {
+            concurrency: 1,
+            ..Config::default()
+        },
+    )
+}
+
+#[tokio::test]
+async fn callback_panics_return_fixed_internal_and_drop_unpublished_stages() {
+    for at in [
+        PanicAt::Authenticate,
+        PanicAt::Begin,
+        PanicAt::Write,
+        PanicAt::Commit,
+    ] {
+        let log = Arc::new(Log {
+            panic_at: Some(at),
+            ..Log::default()
+        });
+        let router = single_permit_app(&log);
+        // A second request also reaches the callback only if the permit was released.
+        for attempt in 1..=2 {
+            let reply = send(&router, request(format!("{HEAD}bytes{END}")), 500).await;
+            assert_eq!(
+                reply,
+                json!({"type":"failure","code":"Internal","message":"internal server error"})
+            );
+            assert_eq!(log.commits.load(SeqCst), 0);
+            assert_eq!(
+                log.discarded.load(SeqCst),
+                if at >= PanicAt::Write { attempt } else { 0 }
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -238,13 +290,7 @@ async fn invalid_end_or_limits_rollback_even_after_staging() {
 #[tokio::test(start_paused = true)]
 async fn clean_http_eof_is_required_and_cancellation_releases_the_permit() {
     let log = Arc::default();
-    let router = app(
-        &log,
-        Config {
-            concurrency: 1,
-            ..Config::default()
-        },
-    );
+    let router = single_permit_app(&log);
     let stalled = || {
         request(Body::from_stream(
             stream::iter([Ok::<_, io::Error>(format!("{HEAD}partial{END}"))])

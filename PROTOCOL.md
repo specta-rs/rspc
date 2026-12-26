@@ -21,6 +21,10 @@ in RFC 2119. Each rule has a stable identifier.
   completes with `ok` (or after a transactional commit; see FRESH-03). A failed
   or skipped optional refresh MUST preserve the original write outcome and its
   metadata.
+  For a single successful unary value, the server serializes the value while
+  it is available and finalizes freshness after the producer reaches EOF.
+  This includes dependencies recorded synchronously by finish observers and
+  held guards during that final poll, even if the data exceeds LIM-02.
 - **CORE-03** Once started, a subscription emits zero or more `ok` items and at
   most one terminal outcome. Normal exhaustion emits `done`. The first error or
   failure terminates the stream; the server MUST NOT emit `done` after it.
@@ -739,6 +743,11 @@ envelope shape of plain RPC calls (procedures without freshness emit no
   server MUST omit `scope`, `from` and `rev`, widen `tags` to `["*"]` and
   preserve evictions. An event cannot establish a scope for the call.
 
+  The server budgets 4,096 UTF-8 bytes for the compact JSON pair
+  `[tags, evict]`, counting escaping and delimiters and treating an omitted
+  list as `[]`. It widens tags to ancestor paths or `"*"` until the pair fits.
+  This budget excludes the scope, revisions and envelope fields.
+
   When a versioned mutation (carrying `change.scope` and `change.rev`) runs
   single-flight refresh reads (SFM), both server and client MUST skip inline
   slots whose `fresh` metadata is unversioned, from a different scope or epoch,
@@ -807,7 +816,9 @@ envelope shape of plain RPC calls (procedures without freshness emit no
   reading head or replaying missed events, deduplicating overlapping sequence
   numbers so no committed event is dropped. Clients resume from a previously
   received revision using the standard subscription `Last-Event-ID` resume
-  cursor (Section 6.1).
+  cursor (Section 6.1). If an in-memory change listener unwinds, the server
+  unregisters that listener and continues delivering the current event and
+  queued events to the remaining listeners in order.
 - **FRESH-10** A change-feed subscription yields standard `ok` data frames
   carrying a tagged `ChangeFeedEvent` payload, accompanied by an event ID
   (`id: <rev>` on SSE; `eventId` on IPC) whenever `<rev>` is non-empty:

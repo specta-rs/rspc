@@ -10,7 +10,7 @@ use rspc_procedure::{CallOutcome, ProcedureError};
 
 use super::LayerOutput;
 
-/// Observes the resolver's stream before encoding. A transport's [crate::CallObserver]
+/// Observes each resolver item before encoding. A transport's [crate::CallObserver]
 /// reports delivery failures such as oversized frames separately.
 pub trait StreamObserver: Send + 'static {
     /// Return a scope guard for this poll only. It can borrow the observer and
@@ -21,6 +21,8 @@ pub trait StreamObserver: Send + 'static {
     fn on_item(&mut self) {}
 
     /// Called once on EOF, first error, panic during polling, or early drop.
+    /// On unary EOF, this hook and held guards run before freshness is finalized.
+    /// Record any final [crate::Deps] synchronously here. A detached task may run too late.
     fn on_finish(&mut self, outcome: CallOutcome);
 }
 

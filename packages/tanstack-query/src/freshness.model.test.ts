@@ -3,13 +3,17 @@ import { describe, expect, it } from "vitest";
 
 import {
   assertNever,
+  classifyQueryEffects,
   type CommittedMeta,
   computeReconnectAfter,
   conditionalEtagFor,
   EMPTY_SCOPE_MACHINE,
+  MAX_GAP_RANGES,
   reduceScope,
   type ScopeEffect,
+  type ScopeEvent,
   type ScopeMachineState,
+  type ScopeReduction,
   transitionEvictCommitted,
   transitionManualWrite,
 } from "./freshness-machine";
@@ -137,11 +141,10 @@ const revBelow = (rev: string | undefined, ep: string, seq: number) => {
 
 function applyClientEffects(
   client: ModelClient,
-  nextMachine: ScopeMachineState,
-  nextEpochGen: number,
-  effects: readonly ScopeEffect[],
+  res: ScopeReduction,
   server: ModelServer,
   clearOnAuthError: boolean,
+  exclude?: "todo" | "secret",
 ): ModelClient {
   let { todoVal, todoRev, todoHydrated, secretVal, secretRev, secretMeta } = client;
   const curHead = headRev(server);
@@ -151,12 +154,20 @@ function applyClientEffects(
     secretMeta = transitionEvictCommitted({ committed: secretMeta });
   };
   const resyncResources = (below?: { epoch: string; seq: number }) => {
-    if (todoVal !== undefined && (!below || revBelow(todoRev, below.epoch, below.seq))) {
+    if (
+      exclude !== "todo" &&
+      todoVal !== undefined &&
+      (!below || revBelow(todoRev, below.epoch, below.seq))
+    ) {
       todoVal = `t:${server.todoVer}`;
       todoRev = curHead;
       todoHydrated = false;
     }
-    if (secretVal !== undefined && (!below || revBelow(secretRev, below.epoch, below.seq))) {
+    if (
+      exclude !== "secret" &&
+      secretVal !== undefined &&
+      (!below || revBelow(secretRev, below.epoch, below.seq))
+    ) {
       if (!server.secretRevoked) {
         secretVal = "s:ok";
         secretRev = curHead;
@@ -166,25 +177,33 @@ function applyClientEffects(
     }
   };
 
-  for (const eff of effects) {
+  for (const eff of res.effects) {
     switch (eff.kind) {
       case "duplicate":
         break;
       case "evict":
-        if (eff.tags.includes("Secret")) evictSecret();
+        if (exclude !== "secret" && eff.tags.includes("Secret")) evictSecret();
         break;
       case "invalidate-tags":
-        if (eff.tags.includes("Todo") && todoVal !== undefined) {
+        if (exclude !== "todo" && eff.tags.includes("Todo") && todoVal !== undefined) {
           todoVal = `t:${server.todoVer}`;
           todoRev = curHead;
           todoHydrated = false;
         }
         break;
       case "resync-all":
+        if (
+          exclude !== "secret" &&
+          eff.clearBelow &&
+          (eff.clearBelow === "all" ||
+            revBelow(secretRev, eff.clearBelow.epoch, eff.clearBelow.seq))
+        ) {
+          evictSecret();
+        }
         resyncResources();
         break;
       case "resync-hydrated":
-        if (todoHydrated && todoVal !== undefined) {
+        if (exclude !== "todo" && todoHydrated && todoVal !== undefined) {
           todoVal = `t:${server.todoVer}`;
           todoRev = curHead;
           todoHydrated = false;
@@ -199,8 +218,8 @@ function applyClientEffects(
   }
   return {
     ...client,
-    machine: nextMachine,
-    epochGen: nextEpochGen,
+    machine: res.nextMachine,
+    epochGen: res.nextEpochGen,
     todoVal,
     todoRev,
     todoHydrated,
@@ -217,7 +236,7 @@ function applyClientEffects(
  */
 function canonicalFingerprint(s: ModelState): string {
   const phase = s.client.machine.phase;
-  const conn = s.client.machine.conn;
+  const conn = s.client.machine.connections[0];
   const gens: number[] = [s.client.epochGen];
   if (phase) {
     gens.push(phase.epochGen, phase.establishedByStartGen);
@@ -266,7 +285,8 @@ function canonicalFingerprint(s: ModelState): string {
     .map((c) => `${connTag(c.connId)}:${c.kind[0]}:${c.rev}`)
     .join(";");
 
-  return `${s.server.epochIdx},${s.server.seq},${s.server.secretRevoked ? 1 : 0}|${phaseStr}|${connStr}|${todoSt},${s.client.todoRev ?? "-"},${s.client.todoHydrated ? 1 : 0},${s.client.secretVal ?? "-"},${s.client.secretRev ?? "-"},${s.client.secretMeta.kind[0]}|${qParts.join(";")}|${sseStr}|${ctrlStr}`;
+  const revokedAt = s.server.history.find((e) => e.evict.includes("Secret"))?.rev;
+  return `${s.server.epochIdx},${s.server.seq},${revokedAt ?? (s.server.secretRevoked ? "retired" : "-")}|${phaseStr}|${connStr}|${todoSt},${s.client.todoRev ?? "-"},${s.client.todoHydrated ? 1 : 0},${s.client.secretVal ?? "-"},${s.client.secretRev ?? "-"},${s.client.secretMeta.kind[0]}|${qParts.join(";")}|${sseStr}|${ctrlStr}`;
 }
 
 function checkAllSafetyAndLivenessInvariants(
@@ -282,7 +302,7 @@ function checkAllSafetyAndLivenessInvariants(
   }
 
   const currentEp = epochName(server.epochIdx);
-  const activeConn = client.machine.conn;
+  const activeConn = client.machine.connections[0];
   const phase = client.machine.phase;
 
   const activeControlPending =
@@ -311,6 +331,14 @@ function checkAllSafetyAndLivenessInvariants(
       const reconnectAfter = computeReconnectAfter(phase);
       const gapFrom = phase.gapRanges[0].from;
       expect(reconnectAfter).toBe(`${phase.epoch}:${Math.min(phase.appliedSeq, gapFrom)}`);
+      if (client.secretVal !== undefined) {
+        const revokedAt = server.history.find((e) => e.evict.includes("Secret"))?.rev;
+        const seq = Number(revokedAt?.split(":")[1]);
+        expect(
+          phase.gapRanges.some((g) => g.from < seq && seq <= g.to),
+          trace(),
+        ).toBe(true);
+      }
     } else {
       expect(client.secretVal, `Revoked secret survived!\nTrace:\n  ${trace()}`).toBeUndefined();
     }
@@ -352,68 +380,23 @@ function checkAllSafetyAndLivenessInvariants(
 }
 
 function makeInitialState(mode: StartMode): ModelState {
-  const baseServer: ModelServer = {
-    epochIdx: 0,
-    seq: 0,
-    todoVer: 0,
-    secretRevoked: false,
-    history: [],
-  };
-  if (mode === "ssr-plain") {
-    return {
-      server: baseServer,
-      client: {
-        machine: EMPTY_SCOPE_MACHINE,
-        epochGen: 0,
-        nextConnId: 0,
-        todoVal: "t:0",
-        todoRev: undefined,
-        todoHydrated: true,
-        secretVal: undefined,
-        secretRev: undefined,
-        secretMeta: { kind: "hydrated" },
-      },
-      inFlightQueries: [],
-      pendingSse: [],
-      pendingControl: [],
-    };
-  }
-  if (mode === "ssr-plain-stale") {
-    // Server already committed a mutation during the SSR-to-hydration window before the browser attached.
-    const ev = changeEv("e0:0", "e0:1", ["Todo"], [], SCOPE);
-    return {
-      server: {
-        epochIdx: 0,
-        seq: 1,
-        todoVer: 1,
-        secretRevoked: false,
-        history: [ev],
-      },
-      client: {
-        machine: EMPTY_SCOPE_MACHINE,
-        epochGen: 0,
-        nextConnId: 0,
-        todoVal: "t:0",
-        todoRev: undefined,
-        todoHydrated: true,
-        secretVal: undefined,
-        secretRev: undefined,
-        secretMeta: { kind: "hydrated" },
-      },
-      inFlightQueries: [],
-      pendingSse: [],
-      pendingControl: [],
-    };
-  }
+  const hydrated = mode !== "empty";
+  const stale = mode === "ssr-plain-stale";
   return {
-    server: baseServer,
+    server: {
+      epochIdx: 0,
+      seq: stale ? 1 : 0,
+      todoVer: stale ? 1 : 0,
+      secretRevoked: false,
+      history: stale ? [changeEv("e0:0", "e0:1", ["Todo"], [], SCOPE)] : [],
+    },
     client: {
       machine: EMPTY_SCOPE_MACHINE,
       epochGen: 0,
       nextConnId: 0,
-      todoVal: undefined,
+      todoVal: hydrated ? "t:0" : undefined,
       todoRev: undefined,
-      todoHydrated: false,
+      todoHydrated: hydrated,
       secretVal: undefined,
       secretRev: undefined,
       secretMeta: { kind: "hydrated" },
@@ -452,7 +435,35 @@ function runFreshnessBfs(opts: {
       const { server, client, inFlightQueries, pendingSse, pendingControl } = s;
       const curEpoch = epochName(server.epochIdx);
       const curHead = headRev(server);
-      const activeConn = client.machine.conn;
+      const activeConn = client.machine.connections[0];
+      const apply = (
+        c: ModelClient,
+        res: ScopeReduction,
+        sv = server,
+        exclude?: "todo" | "secret",
+      ) => applyClientEffects(c, res, sv, opts.clearOnAuthError, exclude);
+      const reduceControl = (
+        c: ModelClient,
+        kind: "ready" | "resync",
+        connId: number,
+        rev: string,
+      ) => {
+        const cachedMinSeq = cachedMinSeqFor(c, rev.split(":")[0] ?? curEpoch);
+        return reduceScope(
+          c.machine,
+          c.epochGen,
+          kind === "ready"
+            ? {
+                kind: "ready",
+                connId,
+                scope: SCOPE,
+                rev,
+                cachedMinSeq,
+                hasHydratedQueries: c.todoHydrated,
+              }
+            : { kind: "resync", connId, scope: SCOPE, rev, cachedMinSeq },
+        );
+      };
 
       // Action 1: Start a Todo or Secret query snapshot (deduplicated against identical in-flight).
       if (inFlightQueries.length < 2) {
@@ -499,10 +510,8 @@ function runFreshnessBfs(opts: {
           enqueue({ ...s, inFlightQueries: rest });
           continue;
         }
-        let nextClient: ModelClient = {
+        const withQuery: ModelClient = {
           ...client,
-          machine: res.nextMachine,
-          epochGen: res.nextEpochGen,
           ...(q.resource === "todo"
             ? { todoVal: q.value, todoRev: q.rev, todoHydrated: false }
             : {
@@ -518,32 +527,11 @@ function runFreshnessBfs(opts: {
                 },
               }),
         };
-        if (res.decision?.kind === "accept-new-epoch") {
-          if (q.resource !== "todo" && nextClient.todoVal !== undefined) {
-            nextClient = {
-              ...nextClient,
-              todoVal: `t:${server.todoVer}`,
-              todoRev: curHead,
-              todoHydrated: false,
-            };
-          }
-          if (
-            q.resource !== "secret" &&
-            nextClient.secretVal !== undefined &&
-            server.secretRevoked &&
-            opts.clearOnAuthError
-          ) {
-            nextClient = {
-              ...nextClient,
-              secretVal: undefined,
-              secretRev: undefined,
-              secretMeta: transitionEvictCommitted({
-                committed: nextClient.secretMeta,
-              }),
-            };
-          }
-        }
-        enqueue({ ...s, client: nextClient, inFlightQueries: rest });
+        enqueue({
+          ...s,
+          client: apply(withQuery, res, server, q.resource),
+          inFlightQueries: rest,
+        });
       }
 
       // Action 3 & 4: Remote/local write on Todo, or remote permission revocation.
@@ -575,14 +563,7 @@ function runFreshnessBfs(opts: {
         enqueue({
           ...s,
           server: nextServer,
-          client: applyClientEffects(
-            client,
-            localRes.nextMachine,
-            localRes.nextEpochGen,
-            localRes.effects,
-            nextServer,
-            opts.clearOnAuthError,
-          ),
+          client: apply(client, localRes, nextServer),
           pendingSse: nextPendingSse,
         });
 
@@ -628,18 +609,7 @@ function runFreshnessBfs(opts: {
           cachedMinSeq: cachedMinSeqFor(client, curEpoch),
           hasHydratedQueries: client.todoHydrated,
         });
-        enqueue({
-          ...s,
-          client: applyClientEffects(
-            client,
-            res.nextMachine,
-            res.nextEpochGen,
-            res.effects,
-            server,
-            opts.clearOnAuthError,
-          ),
-          pendingSse: rest,
-        });
+        enqueue({ ...s, client: apply(client, res), pendingSse: rest });
       }
 
       // Action 6: Deliver ANY delayed async `ready` or `resync` control frame!
@@ -647,37 +617,11 @@ function runFreshnessBfs(opts: {
         const frame = pendingControl[i];
         const rest = pendingControl.filter((_, idx) => idx !== i);
         delayedControlDelivered++;
-        const res =
-          frame.kind === "ready"
-            ? reduceScope(client.machine, client.epochGen, {
-                kind: "ready",
-                connId: frame.connId,
-                scope: SCOPE,
-                rev: frame.rev,
-                cachedMinSeq: cachedMinSeqFor(client, curEpoch),
-                hasHydratedQueries: client.todoHydrated,
-              })
-            : reduceScope(client.machine, client.epochGen, {
-                kind: "resync",
-                connId: frame.connId,
-                scope: SCOPE,
-                rev: frame.rev,
-              });
+        const res = reduceControl(client, frame.kind, frame.connId, frame.rev);
         if (res.nextMachine === client.machine && res.effects.length === 0) {
           staleControlIgnored++;
         }
-        enqueue({
-          ...s,
-          client: applyClientEffects(
-            client,
-            res.nextMachine,
-            res.nextEpochGen,
-            res.effects,
-            server,
-            opts.clearOnAuthError,
-          ),
-          pendingControl: rest,
-        });
+        enqueue({ ...s, client: apply(client, res), pendingControl: rest });
       }
 
       // Action 7: Late `attachChangeFeed` (FRESH-09 / FRESH-10 replay, ready, or resync).
@@ -715,41 +659,27 @@ function runFreshnessBfs(opts: {
         const controlKind: "ready" | "resync" =
           after !== undefined && !after.startsWith(`${curEpoch}:`) ? "resync" : "ready";
         if (opts.asyncControlFrames && pendingControl.length < 2) {
-          // Enqueue control frame asynchronously so queries / restarts can interleave BEFORE it arrives!
           enqueue({
             ...s,
             client: connectedClient,
             pendingControl: [...pendingControl, { kind: controlKind, connId, rev: curHead }],
           });
         } else {
-          const res =
-            controlKind === "resync"
-              ? reduceScope(connectedClient.machine, connectedClient.epochGen, {
-                  kind: "resync",
-                  connId,
-                  scope: SCOPE,
-                  rev: curHead,
-                })
-              : reduceScope(connectedClient.machine, connectedClient.epochGen, {
-                  kind: "ready",
-                  connId,
-                  scope: SCOPE,
-                  rev: curHead,
-                  cachedMinSeq,
-                  hasHydratedQueries: connectedClient.todoHydrated,
-                });
-          enqueue({
-            ...s,
-            client: applyClientEffects(
-              connectedClient,
-              res.nextMachine,
-              res.nextEpochGen,
-              res.effects,
-              server,
-              opts.clearOnAuthError,
-            ),
-          });
+          const res = reduceControl(connectedClient, controlKind, connId, curHead);
+          enqueue({ ...s, client: apply(connectedClient, res) });
         }
+      }
+
+      // The server can also exhaust retention in the current epoch. A failed
+      // refetch cannot clear a revoked secret, so only eviction/resync-clear counts here.
+      if (
+        activeConn &&
+        client.machine.phase?.kind === "attached" &&
+        client.machine.phase.epoch === curEpoch &&
+        client.machine.phase.gapRanges.length
+      ) {
+        const res = reduceControl(client, "resync", activeConn.id, curHead);
+        enqueue({ ...s, client: apply(client, res) }, "resync with missing history");
       }
 
       // Action 8: Server restart (e0 -> e1) — queues async `resync` if attached, keeping old in-flight control frames alive!
@@ -773,23 +703,11 @@ function runFreshnessBfs(opts: {
               ],
             });
           } else {
-            const res = reduceScope(client.machine, client.epochGen, {
-              kind: "resync",
-              connId: activeConn.id,
-              scope: SCOPE,
-              rev: "e1:0",
-            });
+            const res = reduceControl(client, "resync", activeConn.id, "e1:0");
             enqueue({
               ...s,
               server: restarted,
-              client: applyClientEffects(
-                client,
-                res.nextMachine,
-                res.nextEpochGen,
-                res.effects,
-                restarted,
-                opts.clearOnAuthError,
-              ),
+              client: apply(client, res, restarted),
               pendingSse: [],
             });
           }
@@ -804,10 +722,10 @@ function runFreshnessBfs(opts: {
 }
 
 describe("formal exhaustive BFS model checker for freshness-machine", () => {
-  it("[FRESH-11] proves safety & liveness across 100% of reachable states with async delayed control frames, epoch restarts, and SSR initial states", () => {
+  it("[FRESH-11] proves safety & liveness across 100% of reachable states with epoch restarts WITHOUT 401/403 refetch clearing", () => {
     const { states, transitionsChecked, delayedControlDelivered, staleControlIgnored } =
       runFreshnessBfs({
-        clearOnAuthError: true,
+        clearOnAuthError: false,
         allowEpochRestart: true,
         maxSeq: 2,
         startModes: ["empty", "ssr-plain", "ssr-plain-stale"],
@@ -858,6 +776,245 @@ describe("formal exhaustive BFS model checker for freshness-machine", () => {
     expect(evicted).toEqual({ kind: "evicted", scope: "s1", tags: ["Todo"] });
     expect(conditionalEtagFor(evicted)).toBeUndefined();
     expect(transitionManualWrite(evicted, { count: 1 })).toBe(evicted);
+  });
+});
+
+describe("scope replay with mounted data that survives invalidation", () => {
+  function trace(hasHydratedQueries = false) {
+    let machine = EMPTY_SCOPE_MACHINE;
+    let gen = 0;
+    const step = (event: ScopeEvent) => {
+      const { nextMachine, nextEpochGen, effects } = reduceScope(machine, gen, event);
+      machine = nextMachine;
+      gen = nextEpochGen;
+      assertScopeInvariants(machine, gen);
+      return effects;
+    };
+    const connect = (connId: number) => {
+      const after = computeReconnectAfter(machine.phase);
+      step({ kind: "feed-connect", connId, attempt: 0, after, handshakeStartEpochGen: gen });
+      return after;
+    };
+    const ready = (connId: number) =>
+      step({
+        kind: "ready",
+        connId,
+        scope: SCOPE,
+        rev: "e1:0",
+        cachedMinSeq: undefined,
+        hasHydratedQueries,
+      });
+    const change = (seq: number, connId?: number, evict: string[] = []) =>
+      step({
+        kind: "change",
+        connId,
+        scope: SCOPE,
+        change: changeEv(`e1:${seq - 1}`, `e1:${seq}`, ["Todo"], evict),
+        origin: connId === undefined ? { kind: "local" } : { kind: "remote" },
+        cachedMinSeq: undefined,
+        hasHydratedQueries,
+      });
+    return {
+      step,
+      connect,
+      ready,
+      change,
+      get phase() {
+        return machine.phase;
+      },
+    };
+  }
+
+  it("accepts either live connection and retires only the disconnected ID in either binding order", () => {
+    for (const [first, second] of [
+      [1, 2],
+      [2, 1],
+    ]) {
+      for (const survivor of [1, 2]) {
+        const t = trace();
+        t.connect(first);
+        t.ready(first);
+        t.connect(second);
+        t.ready(second);
+        const closed = 3 - survivor;
+        expect(t.change(1, survivor)[0]?.kind).toBe("invalidate-tags");
+        expect(t.change(1, closed)).toEqual([{ kind: "duplicate" }]);
+        t.step({ kind: "feed-disconnect", connId: closed });
+        expect(t.change(2, closed, ["Secret"])).toEqual([]);
+        expect(t.change(2, survivor, ["Secret"])[0]?.kind).toBe("evict");
+      }
+    }
+  });
+
+  it("keeps every missing revision replayable after insertion or splitting any full-capacity range", () => {
+    // Independent oracle: deliver even receipts, holding one back to split a
+    // three-revision gap at capacity. Holding none exercises insertion instead.
+    const head = 2 * (MAX_GAP_RANGES + 1);
+    for (let held = 0; held < head; held += 2) {
+      const t = trace();
+      t.connect(1);
+      t.ready(1);
+      for (let seq = 2; seq <= head; seq += 2) {
+        if (seq !== held) t.change(seq);
+      }
+      if (held) t.change(held);
+      const phase = t.phase;
+      if (phase?.kind !== "attached") throw new Error("expected attached scope");
+      expect(phase.gapRanges.length).toBeLessThanOrEqual(MAX_GAP_RANGES);
+      expect(computeReconnectAfter(phase)).toBe("e1:0");
+      for (let seq = 1; seq <= head; seq += 2) {
+        expect(phase.gapRanges.some((g) => g.from < seq && seq <= g.to)).toBe(true);
+      }
+      // Every missing receipt could be destructive. Ordered replay must both
+      // apply each one and drain any extra revisions covered by widening.
+      for (let seq = 1; seq <= head; seq++) {
+        const effects = t.change(seq, 1, seq % 2 ? ["Secret"] : []);
+        if (seq % 2) expect(effects[0]?.kind).toBe("evict");
+      }
+      expect(computeReconnectAfter(t.phase)).toBe(`e1:${head}`);
+    }
+  });
+
+  const freshSecret = (rev: string, scope = SCOPE): CommittedMeta => ({
+    kind: "fresh",
+    scope,
+    rev,
+    tags: ["Secret"],
+    lastKnownData: "secret",
+  });
+  const secretAction = (effects: readonly ScopeEffect[], committed: CommittedMeta) =>
+    classifyQueryEffects(
+      { committed, tags: ["Secret"], hasStaged: false, staticTagCount: 1 },
+      effects,
+    );
+
+  it.each(["disabled", "failed refetch"])(
+    "cannot skip revision 2 on resync to 3 with %s",
+    (mode) => {
+      const t = trace(mode === "disabled");
+      const committed: CommittedMeta =
+        mode === "disabled" ? { kind: "hydrated" } : freshSecret("e1:1");
+      t.connect(1);
+      t.change(1, 1);
+      expect(secretAction(t.change(3, 1), committed)).toBe("resync");
+      // Neither observer replaces the old value on this first invalidation.
+      expect(computeReconnectAfter(t.phase)).toBe("e1:1");
+      const effects = t.step({
+        kind: "resync",
+        scope: SCOPE,
+        rev: "e1:3",
+        connId: 1,
+        cachedMinSeq: undefined,
+      });
+      expect(secretAction(effects, committed)).toBe("resync-clear");
+      t.step({ kind: "feed-disconnect", connId: 1 });
+      expect(t.connect(2)).toBe("e1:3");
+    },
+  );
+
+  it("limits destructive resync to the affected scope, unverified revisions, and epoch rotations", () => {
+    const t = trace();
+    t.connect(1);
+    t.ready(1);
+    t.change(3, 1);
+    const resync = (rev: string, cachedMinSeq?: number) =>
+      t.step({ kind: "resync", scope: SCOPE, rev, connId: 1, cachedMinSeq });
+    expect(resync("e1:1")).toEqual([]);
+    expect(computeReconnectAfter(t.phase)).toBe("e1:0");
+    const same = resync("e1:3");
+    expect(secretAction(same, freshSecret("e1:1"))).toBe("resync-clear");
+    expect(secretAction(same, freshSecret("e1:2"))).toBe("resync");
+    expect(secretAction(same, { kind: "optimistic", base: freshSecret("e1:3") as never })).toBe(
+      "resync",
+    );
+    expect(secretAction(same, freshSecret("e1:0", "other"))).toBe("none");
+    const jump = resync("e1:5");
+    expect(secretAction(jump, freshSecret("e1:4"))).toBe("resync-clear");
+    expect(secretAction(jump, freshSecret("e1:5"))).toBe("resync");
+    const rotated = resync("e2:0");
+    expect(secretAction(rotated, freshSecret("e1:5"))).toBe("resync-clear");
+    expect(secretAction(rotated, freshSecret("e2:0"))).toBe("resync");
+  });
+
+  it("tracks missing revisions for versioned receipts without `from`, allows surviving connections to advance epochs after same-epoch resync, and uses cachedMinSeq on unattached resync", () => {
+    // 1. Versioned receipt without `from`: seq 1 -> seq 3 records gap (1, 2] so eviction 2 applies.
+    const noFrom = trace();
+    noFrom.connect(1);
+    noFrom.change(1, 1);
+    noFrom.step({
+      kind: "change",
+      connId: 1,
+      scope: SCOPE,
+      change: { scope: SCOPE, rev: "e1:3", tags: ["Todo"], evict: [] },
+      origin: { kind: "remote" },
+      cachedMinSeq: undefined,
+      hasHydratedQueries: false,
+    });
+    expect(computeReconnectAfter(noFrom.phase)).toBe("e1:1");
+    expect(noFrom.change(2, 1, ["Secret"])[0]?.kind).toBe("evict");
+    expect(computeReconnectAfter(noFrom.phase)).toBe("e1:3");
+
+    // 2. Surviving connection B advances from e1 to e2 after same-epoch resync on A + A closes.
+    const multi = trace();
+    multi.connect(1);
+    multi.ready(1);
+    multi.connect(2);
+    multi.ready(2);
+    multi.step({ kind: "resync", scope: SCOPE, rev: "e1:5", connId: 1, cachedMinSeq: undefined });
+    multi.step({ kind: "feed-disconnect", connId: 1 });
+    const adv = multi.step({
+      kind: "resync",
+      scope: SCOPE,
+      rev: "e2:0",
+      connId: 2,
+      cachedMinSeq: undefined,
+    });
+    expect(multi.phase?.epoch).toBe("e2");
+    expect(secretAction(adv, freshSecret("e1:5"))).toBe("resync-clear");
+    expect(
+      multi.step({
+        kind: "change",
+        connId: 2,
+        scope: SCOPE,
+        change: changeEv("e2:0", "e2:1", [], ["Secret"]),
+        origin: { kind: "remote" },
+        cachedMinSeq: undefined,
+        hasHydratedQueries: false,
+      })[0]?.kind,
+    ).toBe("evict");
+
+    // 3. Unattached resync uses cachedMinSeq (minimum) rather than monitoredFromSeq (maximum).
+    const unatt = trace();
+    unatt.step({
+      kind: "query-response",
+      scope: SCOPE,
+      rev: "e1:5",
+      tags: ["Secret"],
+      fetchStartEpochGen: 0,
+    });
+    unatt.step({
+      kind: "feed-connect",
+      connId: 1,
+      attempt: 0,
+      after: "e1:5",
+      handshakeStartEpochGen: 0,
+    });
+    unatt.step({ kind: "feed-disconnect", connId: 1 });
+    unatt.step({
+      kind: "feed-connect",
+      connId: 2,
+      attempt: 1,
+      after: "e1:0",
+      handshakeStartEpochGen: 1,
+    });
+    const eff = unatt.step({
+      kind: "resync",
+      scope: SCOPE,
+      rev: "e1:5",
+      connId: 2,
+      cachedMinSeq: 0,
+    });
+    expect(secretAction(eff, freshSecret("e1:4"))).toBe("resync-clear");
   });
 });
 

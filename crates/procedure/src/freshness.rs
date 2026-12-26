@@ -19,6 +19,7 @@ use std::{
         NonZeroI8, NonZeroI16, NonZeroI32, NonZeroI64, NonZeroI128, NonZeroIsize, NonZeroU8,
         NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize,
     },
+    panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
     rc::Rc,
     sync::{
@@ -122,10 +123,8 @@ pub mod __private {
     /// Bind the call's single effective freshness scope (precedence is resolved at build time).
     pub fn bind_scope(deps: &super::Deps, scope: super::FreshnessScope) {
         if let Some(ctx) = &deps.ctx {
-            debug_assert!(
-                ctx.scope.set(scope.into_string()).is_ok(),
-                "freshness scope already bound"
-            );
+            let result = ctx.scope.set(scope.into_string());
+            debug_assert!(result.is_ok(), "freshness scope already bound");
         }
     }
 
@@ -448,14 +447,28 @@ pub fn normalize_and_collapse_tags(tags: Vec<String>, max_tags: usize) -> Vec<St
     set.into_iter().collect()
 }
 
-fn estimated_tags_bytes(tags: &[String]) -> usize {
-    tags.iter().map(|t| t.len().saturating_add(3)).sum()
+// Use the wire serializer's exact escaping without allocating an oversized JSON buffer.
+fn tags_json_bytes(tags: &[String]) -> usize {
+    struct Counter(usize);
+
+    impl std::io::Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, tags)
+        .expect("writing strings to a byte counter cannot fail");
+    counter.0
 }
 
 fn widen_one_step(mut list: Vec<String>) -> Vec<String> {
-    if list.is_empty() || list.iter().any(|t| t == WILDCARD_TAG) {
-        return list;
-    }
     if list.len() > 1 {
         let next_cap = list.len() - 1;
         return normalize_and_collapse_tags(list, next_cap);
@@ -470,10 +483,11 @@ fn widen_one_step(mut list: Vec<String>) -> Vec<String> {
 }
 
 /// Normalize and collapse `(writes, evicts)` to `max_tags` each, and further widen upward if
-/// needed so their combined serialized size stays within `byte_budget`.
+/// needed so the compact JSON pair `[writes, evicts]` fits in `byte_budget`.
 ///
 /// Widening only expands invalidation/eviction coverage (never drops tags), ensuring bounded
-/// wire `change` payloads without ever failing a committed mutation.
+/// wire `change` payloads without ever failing a committed mutation. If even the wildcard
+/// pair cannot fit (13 bytes for two nonempty lists), coverage takes precedence.
 pub fn collapse_change_to_budget(
     writes: Vec<String>,
     evicts: Vec<String>,
@@ -483,10 +497,10 @@ pub fn collapse_change_to_budget(
     let mut writes = normalize_and_collapse_tags(writes, max_tags);
     let mut evicts = normalize_and_collapse_tags(evicts, max_tags);
 
-    while estimated_tags_bytes(&writes).saturating_add(estimated_tags_bytes(&evicts)) > byte_budget
-    {
-        let w_bytes = estimated_tags_bytes(&writes);
-        let e_bytes = estimated_tags_bytes(&evicts);
+    let mut w_bytes = tags_json_bytes(&writes);
+    let mut e_bytes = tags_json_bytes(&evicts);
+    // Include the outer brackets and comma of the pair.
+    while w_bytes.saturating_add(e_bytes).saturating_add(3) > byte_budget {
         let w_can = !writes.is_empty() && !writes.iter().any(|t| t == WILDCARD_TAG);
         let e_can = !evicts.is_empty() && !evicts.iter().any(|t| t == WILDCARD_TAG);
         if !w_can && !e_can {
@@ -494,8 +508,10 @@ pub fn collapse_change_to_budget(
         }
         if w_can && (!e_can || w_bytes >= e_bytes) {
             writes = widen_one_step(writes);
+            w_bytes = tags_json_bytes(&writes);
         } else {
             evicts = widen_one_step(evicts);
+            e_bytes = tags_json_bytes(&evicts);
         }
     }
 
@@ -605,6 +621,70 @@ pub struct ChangeEvent {
 impl ChangeEvent {
     pub fn is_empty(&self) -> bool {
         self.tags.is_empty() && self.evict.is_empty()
+    }
+
+    /// Invalidate the whole scope without certifying a revision. Budget the wildcard
+    /// together with any evictions, even if the original event only contained evictions.
+    pub fn wildcard(scope: Option<String>, evict: Vec<String>, max_tags: usize) -> Self {
+        let (tags, evict) = collapse_change_to_budget(
+            vec![WILDCARD_TAG.to_owned()],
+            evict,
+            max_tags,
+            DEFAULT_CHANGE_BYTE_BUDGET,
+        );
+        Self {
+            scope,
+            tags,
+            evict,
+            ..Self::default()
+        }
+    }
+
+    /// Merge two sequential committed/recorded change events into one bounded event.
+    /// Widens to an uncertified scope wildcard when scopes or revisions cannot merge cleanly.
+    pub fn merge(self, second: Self, max_tags: usize) -> Self {
+        let mut tags = self.tags;
+        tags.extend(second.tags);
+        let mut evict = self.evict;
+        evict.extend(second.evict);
+        let merged_revs = match (
+            self.rev.as_deref().and_then(Revision::parse),
+            second.from.as_deref().and_then(Revision::parse),
+            second.rev.as_deref().and_then(Revision::parse),
+        ) {
+            (Some(r1), Some(f2), Some(r2))
+                if self.scope == second.scope
+                    && r1.epoch == f2.epoch
+                    && f2.epoch == r2.epoch
+                    && r2.seq > f2.seq =>
+            {
+                if f2.seq == r1.seq {
+                    // Strictly adjacent: first.from -> second.rev has no missing intervening events.
+                    Some((self.from, second.rev))
+                } else if f2.seq > r1.seq {
+                    // Another writer committed in between; report `second.from` so clients that have
+                    // not seen the intervening revision detect the gap and self-heal.
+                    Some((second.from, second.rev))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+
+        if let Some((from, rev)) = merged_revs {
+            let (tags, evict) =
+                collapse_change_to_budget(tags, evict, max_tags, DEFAULT_CHANGE_BYTE_BUDGET);
+            Self {
+                scope: self.scope,
+                from,
+                rev,
+                tags,
+                evict,
+            }
+        } else {
+            Self::wildcard(self.scope.or(second.scope), evict, max_tags)
+        }
     }
 }
 
@@ -897,6 +977,7 @@ impl From<&str> for ChangeLogError {
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Listener invoked for each live [`ChangeEvent`] in a scope. Returning `false` unregisters it.
+/// [`InMemoryChangeLog`] also unregisters listeners that unwind and continues delivery.
 pub type ChangeListener = Arc<dyn Fn(ChangeEvent) -> bool + Send + Sync>;
 
 /// RAII handle that unregisters a live change listener on drop.
@@ -1360,10 +1441,9 @@ impl InMemoryChangeLog {
         tags: Vec<String>,
         evict: Vec<String>,
     ) -> Option<ChangeEvent> {
-        let tag_cap = tags.len().max(DEFAULT_MAX_TAGS);
-        let evict_cap = evict.len().max(DEFAULT_MAX_TAGS);
-        let tags = normalize_and_collapse_tags(tags, tag_cap);
-        let evict = normalize_and_collapse_tags(evict, evict_cap);
+        let max_tags = tags.len().max(evict.len()).max(DEFAULT_MAX_TAGS);
+        let (tags, evict) =
+            collapse_change_to_budget(tags, evict, max_tags, DEFAULT_CHANGE_BYTE_BUDGET);
         if tags.is_empty() && evict.is_empty() {
             return None;
         }
@@ -1441,9 +1521,13 @@ impl InMemoryChangeLog {
 
                 if !listeners.is_empty() {
                     let mut dead = Vec::new();
-                    for (id, listener) in listeners {
-                        if !listener(next_event.clone()) {
-                            dead.push(id);
+                    // A callback cannot undo a commit. Keep the snapshot alive through removal
+                    // so captured resources are dropped outside the state lock.
+                    for (id, listener) in &listeners {
+                        if !catch_unwind(AssertUnwindSafe(|| listener(next_event.clone())))
+                            .unwrap_or(false)
+                        {
+                            dead.push(*id);
                         }
                     }
                     if !dead.is_empty() {
@@ -1534,10 +1618,22 @@ impl ChangeLog for InMemoryChangeLog {
         };
         let state = Arc::clone(&self.state);
         SubscriptionGuard::new(move || {
-            state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .retain_subscribers(&scope_owned, |e| e.id != id);
+            let removed = {
+                let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+                let entry = state.subscribers.get_mut(&scope_owned).and_then(|list| {
+                    let pos = list.iter().position(|e| e.id == id)?;
+                    Some(list.remove(pos))
+                });
+                if state
+                    .subscribers
+                    .get(&scope_owned)
+                    .is_some_and(Vec::is_empty)
+                {
+                    state.subscribers.remove(&scope_owned);
+                }
+                entry
+            };
+            drop(removed);
         })
     }
 }
@@ -1760,7 +1856,7 @@ impl Deps {
             inner.prepared_evicts_len = 0;
 
             let change = match inner.committed_change.take() {
-                Some(prev) => merge_committed_events(prev, normalized, max_tags),
+                Some(prev) => prev.merge(normalized, max_tags),
                 None => normalized,
             };
             inner.committed_change = Some(change.clone());
@@ -1833,13 +1929,7 @@ fn normalize_committed_event(
     if !scope_ok || !rev_ok || (tags.is_empty() && evict.is_empty()) {
         // Self-heal: strip any uncertified revision and widen to scope wildcard so clients
         // conservatively reconcile rather than failing a committed write or trusting a bad rev.
-        return ChangeEvent {
-            scope,
-            from: None,
-            rev: None,
-            tags: vec![WILDCARD_TAG.to_owned()],
-            evict,
-        };
+        return ChangeEvent::wildcard(scope, evict, max_tags);
     }
 
     ChangeEvent {
@@ -1848,56 +1938,6 @@ fn normalize_committed_event(
         rev: event.rev,
         tags,
         evict,
-    }
-}
-
-fn merge_committed_events(first: ChangeEvent, second: ChangeEvent, max_tags: usize) -> ChangeEvent {
-    let mut tags = first.tags;
-    tags.extend(second.tags);
-    let mut evict = first.evict;
-    evict.extend(second.evict);
-    let (tags, evict) =
-        collapse_change_to_budget(tags, evict, max_tags, DEFAULT_CHANGE_BYTE_BUDGET);
-
-    let same_scope = first.scope == second.scope;
-    let merged_revs = match (
-        first.rev.as_deref().and_then(Revision::parse),
-        second.from.as_deref().and_then(Revision::parse),
-        second.rev.as_deref().and_then(Revision::parse),
-    ) {
-        (Some(r1), Some(f2), Some(r2))
-            if same_scope && r1.epoch == f2.epoch && f2.epoch == r2.epoch && r2.seq > f2.seq =>
-        {
-            if f2.seq == r1.seq {
-                // Strictly adjacent: first.from -> second.rev has no missing intervening events.
-                Some((first.from, second.rev))
-            } else if f2.seq > r1.seq {
-                // Another writer committed in between; report `second.from` so clients that have
-                // not seen the intervening revision detect the gap and self-heal.
-                Some((second.from, second.rev))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    };
-
-    if let Some((from, rev)) = merged_revs {
-        ChangeEvent {
-            scope: first.scope,
-            from,
-            rev,
-            tags,
-            evict,
-        }
-    } else {
-        ChangeEvent {
-            scope: first.scope.or(second.scope),
-            from: None,
-            rev: None,
-            tags: vec![WILDCARD_TAG.to_owned()],
-            evict,
-        }
     }
 }
 
@@ -2031,6 +2071,75 @@ mod tests {
     }
 
     #[test]
+    fn change_budget_counts_escaped_json_and_array_delimiters() {
+        for ch in [
+            '"', '\\', '\n', '\r', '\t', '\u{08}', '\u{0c}', '\0', '\u{1f}',
+        ] {
+            let tag = format!("T/V/{}", ch.to_string().repeat(3_000));
+            let change = collapse_change_to_budget(
+                vec![tag.clone()],
+                vec!["E/1".into()],
+                DEFAULT_MAX_TAGS,
+                DEFAULT_CHANGE_BYTE_BUDGET,
+            );
+            assert_eq!(change.0, ["T/V"]);
+            assert_eq!(change.1, ["E/1"]);
+            assert!(tag_matches(&change.0[0], &tag));
+            assert!(serde_json::to_vec(&change).unwrap().len() <= DEFAULT_CHANGE_BYTE_BUDGET);
+        }
+
+        let writes = vec!["A/é".to_owned(), "B/1".to_owned()];
+        let evicts = vec!["E/\"\\\u{1f}\n".to_owned()];
+        let exact = serde_json::to_vec(&(&writes, &evicts)).unwrap().len();
+        assert_eq!(
+            collapse_change_to_budget(writes.clone(), evicts.clone(), 32, exact),
+            (writes.clone(), evicts.clone())
+        );
+        let smaller = collapse_change_to_budget(writes.clone(), evicts, 32, exact - 1);
+        assert_eq!(smaller.0, writes);
+        assert_eq!(smaller.1, ["E"]);
+        assert!(serde_json::to_vec(&smaller).unwrap().len() < exact);
+
+        // Out-of-band log writes obey the same 4,096-byte JSON tag-pair budget.
+        let log = InMemoryChangeLog::new();
+        let recorded = log
+            .record_sync(
+                "org:budget",
+                vec![],
+                vec![format!("Secret/{}", "\0".repeat(1_000))],
+            )
+            .unwrap();
+        assert_eq!(recorded.evict, ["Secret"]);
+        assert!(
+            serde_json::to_vec(&(recorded.tags, recorded.evict))
+                .unwrap()
+                .len()
+                <= DEFAULT_CHANGE_BYTE_BUDGET
+        );
+    }
+
+    #[test]
+    fn wildcard_fallback_budgets_the_added_write_alongside_evictions() {
+        let evict = vec![format!("E/{}", "x".repeat(DEFAULT_CHANGE_BYTE_BUDGET - 11))];
+        let event = ChangeEvent {
+            evict,
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_vec(&(&event.tags, &event.evict))
+                .unwrap()
+                .len(),
+            DEFAULT_CHANGE_BYTE_BUDGET
+        );
+        // An unscoped commit needs a wildcard, which no longer fits beside the full eviction.
+        let deps = Deps::new();
+        deps.mark_committed(event);
+        let change = deps.committed_change().unwrap();
+        assert_eq!(change.tags, ["*"]);
+        assert_eq!(change.evict, ["E"]);
+    }
+
+    #[test]
     fn revision_parse_enforces_js_safe_integer_and_epoch_grammar() {
         assert_eq!(
             Revision::parse("abc_1-Z:0"),
@@ -2143,35 +2252,78 @@ mod tests {
     }
 
     #[test]
-    fn in_memory_changelog_panicking_listener_does_not_deadlock_delivery() {
-        let log = InMemoryChangeLog::new();
-        let healthy = Arc::new(Mutex::new(Vec::<u64>::new()));
-        let cb = Arc::clone(&healthy);
+    fn panicking_listener_is_removed_without_interrupting_a_live_feed() {
+        use futures_util::{FutureExt, StreamExt};
+
+        let log = Arc::new(InMemoryChangeLog::new());
+        let attempts = Arc::new(AtomicU64::new(0));
+        let calls = attempts.clone();
         let _bad = log.subscribe(
             "org:fault",
-            Arc::new(|ev| {
-                assert_ne!(rev(ev.rev.as_deref().unwrap()).seq, 2, "injected panic");
+            Arc::new(move |_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                panic!("injected panic");
+            }),
+        );
+        let mut feed = futures_executor::block_on(open_change_feed(
+            SharedChangeLog::new(log.clone()),
+            "org:fault".into(),
+            None,
+        ))
+        .unwrap();
+        assert!(matches!(
+            feed.next().now_or_never(),
+            Some(Some(Ok((_, ChangeFeedEvent::Ready { .. }))))
+        ));
+        for i in 1..=2 {
+            assert!(feed.next().now_or_never().is_none());
+            let event = log
+                .record_sync("org:fault", vec![format!("T/{i}")], vec![])
+                .unwrap();
+            assert_eq!(
+                feed.next().now_or_never(),
+                Some(Some(Ok((
+                    event.rev.clone(),
+                    ChangeFeedEvent::Change { event }
+                ))))
+            );
+        }
+        assert_eq!(attempts.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn panicking_listener_does_not_strand_a_concurrent_write() {
+        let log = InMemoryChangeLog::new();
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        let callback = barrier.clone();
+        let _bad = log.subscribe(
+            "org:fault",
+            Arc::new(move |ev| {
+                if ev.tags == ["T/1"] {
+                    callback.wait();
+                    callback.wait();
+                    panic!("injected panic after T/2 was queued");
+                }
                 true
             }),
         );
+        let healthy = Arc::new(Mutex::new(Vec::new()));
+        let cb = Arc::clone(&healthy);
         let _good = log.subscribe(
             "org:fault",
             Arc::new(move |ev| {
-                cb.lock().unwrap().push(rev(ev.rev.as_deref().unwrap()).seq);
+                cb.lock().unwrap().push(ev);
                 true
             }),
         );
-        log.record_sync("org:fault", vec!["T/1".into()], vec![]);
-        assert!(
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                log.record_sync("org:fault", vec!["T/2".into()], vec![]);
-            }))
-            .is_err()
-        );
-        for i in 3..=10 {
-            log.record_sync("org:fault", vec![format!("T/{i}")], vec![]);
-        }
-        assert_eq!(*healthy.lock().unwrap(), vec![1, 3, 4, 5, 6, 7, 8, 9, 10]);
+        std::thread::scope(|threads| {
+            let first = threads.spawn(|| log.record_sync("org:fault", vec!["T/1".into()], vec![]));
+            barrier.wait();
+            let second = log.record_sync("org:fault", vec!["T/2".into()], vec![]);
+            barrier.wait();
+            let first = first.join().unwrap().unwrap();
+            assert_eq!(*healthy.lock().unwrap(), [first, second.unwrap()]);
+        });
     }
 
     #[test]
