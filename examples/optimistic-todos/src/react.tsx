@@ -1,35 +1,16 @@
-import { usePendingView } from "@rspc/tanstack-query/react";
 import { useMutation, useQuery } from "@tanstack/react-query";
 import type { FormEvent } from "react";
 
 import type { Api } from "./backend";
+import { createTodo, removeTodo, toggleTodo } from "./writes";
 
 export function TodoApp({ api }: { api: Api }) {
-  const list = useQuery(api.todos.list.queryOptions());
-  const count = useQuery(api.todos.count.queryOptions());
-  const create = useMutation(api.todos.create.mutationOptions());
-  const toggle = useMutation(api.todos.toggle.mutationOptions());
-  const remove = useMutation(api.todos.remove.mutationOptions());
-
-  // What the user sees: the server's rows with every unfinished write already applied.
-  const todos = usePendingView(list.data, [
-    [
-      api.todos.create,
-      // The server assigns the id, so the row gets a temporary one until it arrives.
-      (rows, { input, seq }) => [...rows, { id: -seq, title: input.title, done: false }],
-    ],
-    [
-      api.todos.toggle,
-      (rows, { input }) =>
-        rows.map((row) => (row.id === input.id ? { ...row, done: input.done } : row)),
-    ],
-    [api.todos.remove, (rows, { input }) => rows.filter((row) => row.id !== input.id)],
-  ]);
-  // The count is its own query and catches up at its own pace.
-  const total = usePendingView(count.data, [
-    [api.todos.create, (n) => n + 1],
-    [api.todos.remove, (n) => n - 1],
-  ]);
+  // Both show the server's data with every unfinished write already applied.
+  const { data: todos } = useQuery(api.todos.list.queryOptions());
+  const { data: total } = useQuery(api.todos.count.queryOptions());
+  const create = useMutation(createTodo(api));
+  const toggle = useMutation(toggleTodo(api));
+  const remove = useMutation(removeTodo(api));
 
   function add(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();

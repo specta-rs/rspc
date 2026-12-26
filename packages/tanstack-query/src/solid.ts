@@ -1,12 +1,11 @@
 import { type ChangeFeedEvent, type Procedure, type RspcError } from "@rspc/client";
-import { hashKey, type Mutation, type QueryClient, replaceEqualDeep } from "@tanstack/query-core";
+import { hashKey, type QueryClient } from "@tanstack/query-core";
 import {
   createEffect,
   createMemo,
   createOptimistic,
   createSignal,
-  isHydrating,
-  snapshot as takeSnapshot,
+  repeat,
   untrack,
 } from "solid-js";
 
@@ -17,18 +16,10 @@ import {
   type ChangeFeedSnapshot,
   type ChangeFeedState,
   IDLE_CHANGE_FEED_SNAPSHOT,
+  OPTIMISTIC,
+  type OptimisticHandle,
   readFeedUtils,
 } from "./engine";
-import type { PendingProcedure } from "./pending";
-import {
-  differs,
-  isReconciling,
-  onReconciling,
-  pendingEntries,
-  type PendingEntry,
-  type PendingRules,
-  projectPending,
-} from "./pending-view";
 import {
   IDLE_STATE,
   runSubscription,
@@ -49,7 +40,6 @@ export type {
   ChangeFeedStatus,
 } from "./engine";
 export type { PendingIntent } from "./pending";
-export type { PendingRule, PendingRules } from "./pending-view";
 export type { SubscriptionState, SubscriptionStatus } from "./subscription";
 
 export interface CreateChangeFeedOptions {
@@ -232,108 +222,129 @@ export function createSubscription<P extends Procedure>(
   } as SubscriptionState<ProcedureTypes<P>["output"], ProcedureTypes<P>["error"]>;
 }
 
-export interface CreatePendingViewOptions {
-  /** The TanStack `QueryClient` whose mutations are shown (for example from `useQueryClient()`). */
-  queryClient: QueryClient;
+type ReadOptions = { select?: unknown; queries?: readonly ReadOptions[]; combine?: unknown };
+type ReadResult = { data?: unknown };
+type ReadHook = (options: () => any, queryClient?: () => QueryClient) => any;
+
+/**
+ * `next` with every row and object of `previous` that still has the same content.
+ *
+ * `<For>` renders by reference. Rows of a Solid Query result are store proxies and rows of the cache
+ * are plain objects, so without this the first optimistic write would render every row anew.
+ */
+function reuse(previous: unknown, next: unknown): unknown {
+  if (Object.is(previous, next) || !previous || !next) return next;
+  if (typeof previous !== "object" || typeof next !== "object") return next;
+  const rows = Array.isArray(next);
+  if (rows !== Array.isArray(previous)) return next;
+  if (rows) {
+    const old = previous as unknown[];
+    const byId = new Map(old.map((row) => [(row as { id?: unknown } | null)?.id, row]));
+    const result = next.map((row, i) => {
+      const id = (row as { id?: unknown } | null)?.id;
+      return reuse(id === undefined ? old[i] : byId.get(id), row);
+    });
+    return old.length === result.length && result.every((row, i) => Object.is(row, old[i]))
+      ? previous
+      : result;
+  }
+  if (Object.getPrototypeOf(next) !== Object.prototype) return next;
+  const old = previous as Record<string, unknown>;
+  const keys = Object.keys(next);
+  const result = Object.fromEntries(
+    keys.map((key) => [key, reuse(old[key], (next as Record<string, unknown>)[key])]),
+  );
+  return Object.keys(old).length === keys.length &&
+    keys.every((key) => key in old && Object.is(old[key], result[key]))
+    ? previous
+    : result;
+}
+
+/** Follow one query, and return a reader that puts optimistic data into its result. */
+function followOptimistic(options: () => ReadOptions, queryClient?: () => QueryClient) {
+  type Shown = { readonly handle: OptimisticHandle; readonly value: unknown } | undefined;
+  const handle = createMemo(
+    () => (options()?.select as { [OPTIMISTIC]?: OptimisticHandle } | undefined)?.[OPTIMISTIC],
+  );
+  // `@tanstack/solid-query` runs `mutate` in an `action`, which holds ordinary signals until the
+  // write settles, and it holds a query's data while a refetch runs. An optimistic signal shows a
+  // value in both cases. When the action settles it falls back to `held`, which is the same by then.
+  const [held, setHeld] = createSignal<Shown>(undefined, { ownedWrite: true });
+  const [shown, setShown] = createOptimistic<Shown>(() => held(), { ownedWrite: true });
+  createEffect(
+    () => ({ handle: handle(), client: queryClient?.() }),
+    ({ handle: current, client }) => {
+      if (!current) return;
+      let engaged = false;
+      const sync = () => {
+        const read = current.read(client);
+        // Until the first write this stays out of the way. From then on the cache is the source,
+        // because Solid Query may still hold data that has the write in it.
+        engaged ||= !!read?.active;
+        const next = engaged && read ? { handle: current, value: read.value } : undefined;
+        setHeld(() => next);
+        setShown(() => next);
+      };
+      sync();
+      return current.subscribe(sync);
+    },
+  );
+  let source: ReadResult | undefined;
+  const attached = createMemo<{ readonly value: unknown } | undefined>((previous) => {
+    const next = shown();
+    if (!next || next.handle !== handle()) return undefined;
+    const value = untrack(() => {
+      try {
+        return reuse(previous ? previous.value : source?.data, next.value);
+      } catch {
+        // The hook has not produced its first value yet.
+        return next.value;
+      }
+    });
+    return previous && Object.is(previous.value, value) ? previous : { value };
+  });
+  return (result: ReadResult): ReadResult => {
+    source = result;
+    return new Proxy(result, {
+      get(target, key) {
+        const current = key === "data" && attached();
+        return current ? current.value : Reflect.get(target, key);
+      },
+    });
+  };
 }
 
 /**
- * Show query data with the pending calls of some mutation procedures already applied.
+ * Wrap a hook of `@tanstack/solid-query` so that its data shows optimistic writes at once, also while
+ * a mutation's `action` or a refetch holds Solid's own updates:
  *
- * ```tsx
- * const list = useQuery(() => api.todos.list.queryOptions());
- * const todos = createPendingView(
- *   () => list.data,
- *   () => [
- *     [api.todos.create, (todos, { input, seq }) => [...todos, { id: -seq, ...input, done: false }]],
- *     [api.todos.remove, (todos, { input }) => todos.filter((todo) => todo.id !== input.id)],
- *   ],
- *   () => ({ queryClient }),
- * );
- * <For each={todos()}>{(todo) => <li>{todo.title}</li>}</For>
+ * ```ts
+ * import * as tanstack from "@tanstack/solid-query";
+ * export const useQuery = optimisticReads(tanstack.useQuery);
+ * export const useInfiniteQuery = optimisticReads(tanstack.useInfiniteQuery);
+ * export const useQueries = optimisticReads(tanstack.useQueries);
  * ```
  *
- * Each rule pairs a mutation procedure with a reducer. Pending calls apply in the order they were
- * submitted, across all rules. `data` can be anything rendered from a query: a detail, a list, an
- * `InfiniteData` or the result of `select`. While it is `undefined` the view is too.
- *
- * A call stops being applied as soon as `data` reflects it, which can be well before its mutation
- * settles, and is rolled back if the mutation fails. Reducers therefore need not be idempotent.
- * Nothing is written to the query cache. Calls made through another `withContext` identity are not
- * shown.
- *
- * All three arguments are tracked, so `rules` can read an accessor for a changing client view.
- * The view shows a call at once even when `mutate` runs inside an `action`.
+ * The wrapped hook has the same type and behaves the same for options that show no optimistic writes.
  */
-export function createPendingView<D, const P extends readonly PendingProcedure[]>(
-  data: () => D,
-  rules: () => PendingRules<NoInfer<Exclude<D, undefined>>, P>,
-  options: CreatePendingViewOptions | (() => CreatePendingViewOptions),
-): () => D {
-  const client = createMemo(
-    () => (typeof options === "function" ? options() : options).queryClient,
-  );
-  const current = createMemo(() => rules());
-  const source = createMemo(() => pendingEntries(client(), current()));
-  const read = (prev: readonly PendingEntry[]) => {
-    const { filters, select } = source();
-    return replaceEqualDeep(prev, client().getMutationCache().findAll(filters).map(select));
-  };
-
-  // A cache event inside an `action` writes a held signal. The optimistic node shows it at once,
-  // and the held write becomes its base when the action settles. Mutations don't cross server
-  // rendering, so a hydrating view starts empty like the server did.
-  const [committed, setCommitted] = createSignal<readonly PendingEntry[]>(
-    isHydrating() ? [] : untrack(() => read([])),
-    { ownedWrite: true },
-  );
-  const [entries, setEntries] = createOptimistic(() => committed(), { ownedWrite: true });
-  const sync = () => {
-    const next = untrack(() => read(untrack(committed)));
-    setCommitted(() => next);
-    setEntries(() => next);
-  };
-
-  // The data each write ended over, copied at that moment: query data can be a store that is
-  // reconciled in place. Solid evaluates a view for a held transition as well as for the screen,
-  // so evaluations share nothing but this. A write is reflected in any data that differs from it.
-  const endedOver = new WeakMap<object, unknown>();
-  const witness = (mutation: Mutation) => {
-    if (!untrack(source).filters.predicate(mutation)) return;
-    let before: unknown;
-    try {
-      before = takeSnapshot(untrack(data));
-    } catch {
-      // Not loaded yet: whatever loads was read after the write.
+export function optimisticReads<Hook extends ReadHook>(hook: Hook): Hook {
+  return ((options: () => ReadOptions, queryClient?: () => QueryClient) => {
+    if (!untrack(options)?.queries) {
+      return followOptimistic(options, queryClient)(hook(options, queryClient));
     }
-    endedOver.set(mutation, before);
-  };
-
-  // Re-reads on attach, so nothing between creation and the first effect run is lost.
-  createEffect(
-    () => ({ client: client(), source: source() }),
-    ({ client: queryClient }) => {
-      sync();
-      const stopEvents = queryClient.getMutationCache().subscribe(sync);
-      const stopWitness = onReconciling(queryClient, witness);
-      return () => {
-        stopEvents();
-        stopWitness();
+    const readers = repeat(
+      () => options().queries!.length,
+      (index) => followOptimistic(() => options().queries![index] ?? {}, queryClient),
+    ) as () => ((source: ReadResult) => ReadResult)[];
+    return hook(() => {
+      const { combine, ...rest } = options();
+      return {
+        ...rest,
+        combine(results: ReadResult[]) {
+          const shown = results.map((result, index) => readers()[index]?.(result) ?? result);
+          return typeof combine === "function" ? combine(shown) : shown;
+        },
       };
-    },
-  );
-
-  return createMemo((previous: D | undefined) => {
-    const shown = data();
-    return projectPending(
-      shown,
-      entries(),
-      current(),
-      // A view that did not see a write end has no optimistic frame to keep.
-      (mutation) =>
-        isReconciling(mutation) &&
-        (!endedOver.has(mutation) || differs(endedOver.get(mutation), shown)),
-      previous,
-    );
-  });
+    }, queryClient);
+  }) as Hook;
 }

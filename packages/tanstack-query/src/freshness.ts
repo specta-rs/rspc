@@ -1,19 +1,28 @@
-import { type SingleFlightOptions, singleFlightEnabled } from "@rspc/client";
-import { hashKey, type QueryClient } from "@tanstack/query-core";
+import {
+  type ChangeEvent,
+  type ClientRuntime,
+  type SingleFlightOptions,
+  singleFlightEnabled,
+} from "@rspc/client";
+import { hashKey, type Query, type QueryClient } from "@tanstack/query-core";
 
 import {
   type AttachChangeFeedOptions,
   type ChangeFeedHandle,
   type ChangeFeedProcedureUtils,
   ENGINE_BRAND,
-  type ExecuteMutationParams,
   type FreshnessEngine,
   readFeedUtils,
+  UTILS_BASE_KEY,
+  UTILS_ENGINE,
+  UTILS_RUNTIME,
 } from "./engine";
 import {
   acquireSharedChangeFeed,
   executeFreshQuery,
+  applyChangeFeedEvent,
   executeMutation,
+  getFreshnessStore,
   markQuery,
 } from "./invalidation";
 import { UTILS_CLIENT } from "./subscription";
@@ -46,8 +55,15 @@ export function freshness(options?: FreshnessOptions): FreshnessEngine {
     singleFlight: sf,
     executeQuery: executeFreshQuery,
     markQuery,
-    executeMutation: (p: ExecuteMutationParams) =>
-      executeMutation(p.runtime, p.client, p.baseKey, p.mode, p.path, p.input, p.call, p.onAttempt),
+    executeMutation,
+    revisionOf(client: QueryClient, runtime: ClientRuntime) {
+      const store = getFreshnessStore(client, runtime);
+      return (query: Query) => {
+        const committed = store.getCommitted(query);
+        // Data that the application replaced has no revision, only the data below it has.
+        return committed.kind === "fresh" ? committed : undefined;
+      };
+    },
     acquireChangeFeed: acquireSharedChangeFeed,
   });
 }
@@ -63,4 +79,33 @@ export function attachChangeFeed(
 ): ChangeFeedHandle {
   const { runtime, baseKey, path } = readFeedUtils(procedure, "attachChangeFeed", UTILS_CLIENT);
   return acquireSharedChangeFeed(queryClient, runtime, baseKey, path, options);
+}
+
+/**
+ * Apply the `change` receipt of a write that TanStack Query did not run: an imperative
+ * `client.x.execute(...)` or `upload.execute(...)`, or a message from a worker.
+ *
+ * ```ts
+ * const { change } = await upload.execute(meta, file);
+ * if (change) await reconcileChange(queryClient, api, change);
+ * ```
+ *
+ * Resolves once the queries it makes stale have been refetched or evicted. `mutationOptions` and
+ * `uploadMutationOptions` do this on their own. A receipt that a live change feed also delivers is
+ * applied once.
+ */
+export async function reconcileChange(
+  queryClient: QueryClient,
+  utils: object,
+  change: ChangeEvent,
+): Promise<void> {
+  const raw = utils as Record<symbol, unknown>;
+  const runtime = raw[UTILS_RUNTIME] as ClientRuntime | undefined;
+  if (!runtime || !raw[UTILS_ENGINE]) {
+    throw new TypeError(
+      "reconcileChange expects utils from createTanstackQueryUtils() with `freshness: freshness()`",
+    );
+  }
+  const baseKey = raw[UTILS_BASE_KEY] as readonly unknown[];
+  await applyChangeFeedEvent(queryClient, runtime, baseKey, { type: "change", event: change });
 }

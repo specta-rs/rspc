@@ -5,6 +5,7 @@ import {
   type ClientRuntime,
   type HeadersRecord,
   isRspcError,
+  type MutationAttempt,
   parseChangeFeedEvent,
   parseRevision,
   type QueryFreshness,
@@ -12,7 +13,6 @@ import {
   type RefreshRequest,
   type RspcError,
   RspcTransportError,
-  type SingleFlightOptions,
   type Unsubscribable,
 } from "@rspc/client";
 import { hashKey, type InfiniteData, type Query, type QueryClient } from "@tanstack/query-core";
@@ -21,6 +21,7 @@ import {
   type AttachChangeFeedOptions,
   type ChangeFeedHandle,
   type ChangeFeedSnapshot,
+  type ExecuteMutationParams,
   IDLE_CHANGE_FEED_SNAPSHOT,
   invalidateMatchedQueries,
   namespaceQueryPredicate,
@@ -1197,17 +1198,17 @@ function collectMutationChangeEffects(
 }
 
 /** Only generated, explicitly non-invalidating mutations may skip overlap tracking. */
-export async function executeMutation(
-  runtime: ClientRuntime,
-  client: QueryClient,
-  baseKey: readonly unknown[],
-  mode: SingleFlightOptions | "invalidate" | "nonInvalidating",
-  path: readonly string[],
-  input: unknown,
-  call?: CallOptions,
-  onAttempt?: () => void,
-) {
-  const ids = runtime.context.select(path).ids;
+export async function executeMutation({
+  runtime,
+  client,
+  baseKey,
+  mode,
+  target,
+  send,
+  onAttempt,
+  onRefreshed,
+}: ExecuteMutationParams): Promise<MutationAttempt> {
+  const ids = runtime.context.select(target).ids;
   const writes = runtime.writes.get(client) ?? { generation: 0, active: 0 };
   runtime.writes.set(client, writes);
   const store = getFreshnessStore(client, runtime);
@@ -1233,10 +1234,10 @@ export async function executeMutation(
           mode.maxInfinitePages ?? DEFAULT_MAX_INFINITE_SFM_PAGES,
         )
       : [];
-    const opts =
-      offer && entries.length ? { ...call, ...mode, refresh: entries.map((e) => e.request) } : call;
-    const attempt = await runtime.tryMutation(path, input, opts);
-    if (attempt.ok || attempt.change || attempt.unanswered) onAttempt?.();
+    const attempt = await send(
+      offer && entries.length ? { ...mode, refresh: entries.map((e) => e.request) } : undefined,
+    );
+    onAttempt?.(attempt);
     if (!attempt.ok) {
       const { change, unanswered } = attempt;
       try {
@@ -1291,6 +1292,7 @@ export async function executeMutation(
                 )
               ) {
                 applied.add(entry.query);
+                onRefreshed?.(entry.query);
               }
             } catch (err) {
               report(err);

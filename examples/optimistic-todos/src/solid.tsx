@@ -1,46 +1,22 @@
 /** @jsxImportSource @solidjs/web */
 
-import { createPendingView } from "@rspc/tanstack-query/solid";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/solid-query";
+import { optimisticReads } from "@rspc/tanstack-query/solid";
+import * as tanstack from "@tanstack/solid-query";
 import { For, Loading, Show } from "solid-js";
 
 import type { Api } from "./backend";
+import { createTodo, removeTodo, toggleTodo } from "./writes";
+
+// Once per app. Solid holds updates until a mutation or refetch is done; this shows writes at once.
+const useQuery = optimisticReads(tanstack.useQuery);
 
 export function TodoApp(props: { api: Api }) {
-  const queryClient = useQueryClient();
+  // Both show the server's data with every unfinished write already applied.
   const list = useQuery(() => props.api.todos.list.queryOptions());
   const count = useQuery(() => props.api.todos.count.queryOptions());
-  const create = useMutation(() => props.api.todos.create.mutationOptions());
-  const toggle = useMutation(() => props.api.todos.toggle.mutationOptions());
-  const remove = useMutation(() => props.api.todos.remove.mutationOptions());
-
-  // What the user sees: the server's rows with every unfinished write already applied.
-  const todos = createPendingView(
-    () => list.data,
-    () => [
-      [
-        props.api.todos.create,
-        // The server assigns the id, so the row gets a temporary one until it arrives.
-        (rows, { input, seq }) => [...rows, { id: -seq, title: input.title, done: false }],
-      ],
-      [
-        props.api.todos.toggle,
-        (rows, { input }) =>
-          rows.map((row) => (row.id === input.id ? { ...row, done: input.done } : row)),
-      ],
-      [props.api.todos.remove, (rows, { input }) => rows.filter((row) => row.id !== input.id)],
-    ],
-    () => ({ queryClient }),
-  );
-  // The count is its own query and catches up at its own pace.
-  const total = createPendingView(
-    () => count.data,
-    () => [
-      [props.api.todos.create, (n) => n + 1],
-      [props.api.todos.remove, (n) => n - 1],
-    ],
-    () => ({ queryClient }),
-  );
+  const create = tanstack.useMutation(() => createTodo(props.api));
+  const toggle = tanstack.useMutation(() => toggleTodo(props.api));
+  const remove = tanstack.useMutation(() => removeTodo(props.api));
 
   function add(event: SubmitEvent & { currentTarget: HTMLFormElement }) {
     event.preventDefault();
@@ -60,22 +36,22 @@ export function TodoApp(props: { api: Api }) {
         {(error) => <p role="alert">{error().error}</p>}
       </Show>
       <Loading fallback={<p>Loading…</p>}>
-        <p data-testid="total">{total()} todos</p>
+        <p data-testid="total">{count.data} todos</p>
         <ul>
-          <For each={todos()} keyed={(todo) => todo.id}>
+          <For each={list.data}>
             {(todo) => (
-              <li class={{ done: todo().done }}>
+              <li class={{ done: todo.done }}>
                 <input
                   type="checkbox"
-                  checked={todo().done}
-                  disabled={todo().id < 0}
-                  onChange={() => void toggle.mutate({ id: todo().id, done: !todo().done })}
+                  checked={todo.done}
+                  disabled={todo.id < 0}
+                  onChange={() => void toggle.mutate({ id: todo.id, done: !todo.done })}
                 />
-                <span>{todo().title}</span>
+                <span>{todo.title}</span>
                 <button
                   type="button"
-                  disabled={todo().id < 0}
-                  onClick={() => void remove.mutate({ id: todo().id })}
+                  disabled={todo.id < 0}
+                  onClick={() => void remove.mutate({ id: todo.id })}
                 >
                   Delete
                 </button>

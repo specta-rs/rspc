@@ -30,6 +30,7 @@ const ALIAS = {
   "@rspc/client/sse": resolve(ROOT, "packages/client/dist/sse.js"),
   "@rspc/client": resolve(ROOT, "packages/client/dist/index.js"),
   "@rspc/tanstack-query/freshness": resolve(ROOT, "packages/tanstack-query/dist/freshness.js"),
+  "@rspc/tanstack-query/optimistic": resolve(ROOT, "packages/tanstack-query/dist/optimistic.js"),
   "@rspc/tanstack-query/react": resolve(ROOT, "packages/tanstack-query/dist/react.js"),
   "@rspc/tanstack-query/solid": resolve(ROOT, "packages/tanstack-query/dist/solid.js"),
   "@rspc/tanstack-query": resolve(ROOT, "packages/tanstack-query/dist/index.js"),
@@ -38,6 +39,8 @@ const ALIAS = {
 
 const C = `import { createClient, httpTransport } from "@rspc/client";`;
 const U = `export const c = createClient({ transport: httpTransport({ url: "/rpc" }) });`;
+// The `-view` scenarios are plain consumers that show writes in progress: `pending()` in React and the
+// `optimisticReads` wrapper in Solid. The optimistic engine itself has its own scenarios and budgets.
 const SCENARIOS = [
   { name: "client/unary", code: `${C} ${U}`, forbid: NO_SSE },
   {
@@ -68,12 +71,22 @@ const SCENARIOS = [
   },
   {
     name: "tq/plain+react-view",
-    code: `${C} import { createTanstackQueryUtils } from "@rspc/tanstack-query"; import { usePendingView } from "@rspc/tanstack-query/react"; export const api = createTanstackQueryUtils(createClient({ transport: httpTransport({ url: "/rpc" }) })); export { usePendingView };`,
+    code: `${C} import { createTanstackQueryUtils } from "@rspc/tanstack-query"; export const api = createTanstackQueryUtils(createClient({ transport: httpTransport({ url: "/rpc" }) })); export { pending } from "@rspc/tanstack-query";`,
     forbid: NO_FRESHNESS,
   },
   {
     name: "tq/plain+solid-view",
-    code: `${C} import { createTanstackQueryUtils } from "@rspc/tanstack-query"; import { createPendingView } from "@rspc/tanstack-query/solid"; export const api = createTanstackQueryUtils(createClient({ transport: httpTransport({ url: "/rpc" }) })); export { createPendingView };`,
+    code: `${C} import { createTanstackQueryUtils } from "@rspc/tanstack-query"; import { optimisticReads } from "@rspc/tanstack-query/solid"; export const api = createTanstackQueryUtils(createClient({ transport: httpTransport({ url: "/rpc" }) })); export { optimisticReads };`,
+    forbid: NO_FRESHNESS,
+  },
+  {
+    name: "tq/optimistic+react",
+    code: `${C} import { createTanstackQueryUtils } from "@rspc/tanstack-query"; import { optimistic } from "@rspc/tanstack-query/optimistic"; export const api = createTanstackQueryUtils(createClient({ transport: httpTransport({ url: "/rpc" }) }), { optimistic: optimistic() });`,
+    forbid: NO_FRESHNESS,
+  },
+  {
+    name: "tq/optimistic+solid",
+    code: `${C} import { createTanstackQueryUtils } from "@rspc/tanstack-query"; import { optimistic } from "@rspc/tanstack-query/optimistic"; import { optimisticReads } from "@rspc/tanstack-query/solid"; export const api = createTanstackQueryUtils(createClient({ transport: httpTransport({ url: "/rpc" }) }), { optimistic: optimistic() }); export { optimisticReads };`,
     forbid: NO_FRESHNESS,
   },
   {
@@ -137,15 +150,14 @@ for (const { name, code, forbid, ext = [] } of SCENARIOS) {
   const raw = out.outputFiles[0].contents.byteLength;
   const gzip = gzipSync(out.outputFiles[0].contents, { level: 9 }).byteLength;
   const inputs = Object.keys(out.metafile.inputs);
-  // Both framework entrypoints import the shared pending-view helper. Only opt-in consumers should emit it.
-  const hasView = Object.values(out.metafile.outputs).some((output) =>
+  // Only consumers that opt in to optimistic writes should ship the engine.
+  const hasEngine = Object.values(out.metafile.outputs).some((output) =>
     Object.entries(output.inputs).some(
-      ([path, input]) =>
-        path.includes("tanstack-query/dist/pending-view-") && input.bytesInOutput > 0,
+      ([path, input]) => path.includes("tanstack-query/dist/optimistic") && input.bytesInOutput > 0,
     ),
   );
-  if (hasView !== name.endsWith("-view")) {
-    failures.push(`${name}: pending-view code ${hasView ? "leaked" : "missing"}`);
+  if (hasEngine !== name.startsWith("tq/optimistic")) {
+    failures.push(`${name}: optimistic engine ${hasEngine ? "leaked" : "missing"}`);
   }
   for (const mod of forbid) {
     const leaked = inputs.filter((p) => p.includes(mod));

@@ -773,7 +773,9 @@ describe("@rspc/tanstack-query freshness engine", () => {
     expect(etags).toEqual([undefined, undefined]);
 
     // Equal data is what the ETag describes, wherever it came from.
-    qc.getQueryCache().find({ queryKey: opts.queryKey })!.setState({ data: { total: 1 } });
+    qc.getQueryCache()
+      .find({ queryKey: opts.queryKey })!
+      .setState({ data: { total: 1 } });
     await qc.fetchQuery(opts);
     expect(etags).toEqual([undefined, undefined, "v1"]);
   });

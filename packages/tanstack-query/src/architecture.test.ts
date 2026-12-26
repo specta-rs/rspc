@@ -263,13 +263,19 @@ describe("freshness architecture & protocol invariants", () => {
         "engine.ts",
         "keys.ts",
         "pending.ts",
-        "pending-view.ts",
+        "optimistic.ts",
         "subscription.ts",
         "react.ts",
         "solid.ts",
       ],
       /from\s+["']\.\/(invalidation|freshness-machine|freshness)["']|from\s+["']@rspc\/client\/sse["']/,
       "Plain/React/Solid entrypoints must never statically import freshness or SSE",
+    );
+    check(
+      HERE,
+      ["index.ts", "engine.ts", "mutation.ts", "upload.ts", "react.ts", "solid.ts", "freshness.ts"],
+      /from\s+["']\.\/optimistic["']/,
+      "Only applications that opt in may load the optimistic engine",
     );
   });
 });

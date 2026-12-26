@@ -1,5 +1,6 @@
 import { createClient, type FetchLike, httpTransport } from "@rspc/client";
 import { createTanstackQueryUtils } from "@rspc/tanstack-query";
+import { optimistic } from "@rspc/tanstack-query/optimistic";
 
 export type Todo = { id: number; title: string; done: boolean };
 
@@ -66,7 +67,7 @@ export function createBackend({ seed = ["Buy milk", "Walk dog"], latency = {} }:
     transport: httpTransport({ url: "http://backend/rspc", fetch }),
   });
   return {
-    api: createTanstackQueryUtils(client),
+    api: createTanstackQueryUtils(client, { optimistic: optimistic() }),
     /** The rows as the server has them now. */
     todos: () => todos,
   };
