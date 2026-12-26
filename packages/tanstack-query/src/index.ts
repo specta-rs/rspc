@@ -660,7 +660,9 @@ export function createTanstackQueryUtils<
             );
             throw stampMutationError(
               err,
-              self && isMutationUncertain(self) ? "unknown" : "rejected",
+              self && (isMutationUncertain(self) || (!owner && self.state.failureCount > 0))
+                ? "unknown"
+                : "rejected",
             );
           }
           // Decision 4A: resume paused writes via the original issuing runtime/provider captured

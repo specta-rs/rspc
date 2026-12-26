@@ -247,6 +247,30 @@ describe("write certainty", () => {
     }
     expect(fetch).not.toHaveBeenCalled();
   });
+
+  it("stays unknown when a hydrated mutation had already failed an attempt", async () => {
+    const { root, cache, fetch } = setup(async () => {
+      onlineManager.setOnline(false);
+      throw new TypeError("connection reset");
+    });
+    const options = () =>
+      withContext(root, { session: user("alice") }).save.mutationOptions({ retry: 1 });
+    const observer = new MutationObserver(cache, options());
+    void observer.mutate("draft").catch(() => {});
+    await vi.waitFor(() => expect(observer.getCurrentResult().isPaused).toBe(true));
+
+    const restored = new QueryClient();
+    onTestFinished(() => restored.clear());
+    restored.setMutationDefaults([], { mutationFn: options().mutationFn });
+    hydrate(restored, JSON.parse(JSON.stringify(dehydrate(cache))));
+
+    onlineManager.setOnline(true);
+    await restored.resumePausedMutations();
+    expect(restored.getMutationCache().getAll()[0]?.state.error).toMatchObject({
+      write: "unknown",
+    });
+    expect(fetch).toHaveBeenCalledOnce();
+  });
 });
 
 it("tells concurrent calls with equal primitive inputs apart", async () => {
