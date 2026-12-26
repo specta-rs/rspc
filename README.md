@@ -346,9 +346,8 @@ Check these two before you ship. Both come from defaults outside rspc.
 > [App Router setup](packages/tanstack-query/README.md#nextjs-app-router--rsc-prefetch).
 
 > [!WARNING]
-> **Tower layers also wrap your SSE streams.** `/rspc` serves subscriptions as
-> long-lived `text/event-stream` responses, and the `/_changes` feed if you
-> route it there.
+> **Tower layers also wrap your SSE streams.** `/rspc` serves subscriptions
+> (including `change_feed()`) as long-lived `text/event-stream` responses.
 >
 > - `CompressionLayer::new()` skips SSE. A predicate passed to `compress_when`
 >   replaces that default and must exclude SSE again:

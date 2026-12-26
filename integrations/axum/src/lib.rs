@@ -35,7 +35,7 @@
 //! ## Tower layers around the endpoint
 //!
 //! Response layers wrap both JSON and long-lived SSE streams, including subscriptions
-//! and any [`ChangeFeed`] mounted under the same prefix.
+//! and [`rspc::freshness::change_feed`] streams mounted under the same prefix.
 //!
 //! ### Timeouts
 //!
