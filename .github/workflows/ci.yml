@@ -40,7 +40,7 @@ jobs:
         run: cargo test -p rspc-procedure
 
       - name: Test the protocol and HTTP profile
-        run: cargo test -p rspc-protocol -p rspc-http
+        run: cargo test -p rspc-protocol -p rspc-http --all-features
 
       - name: Test rspc
         run: cargo test -p rspc --all-features

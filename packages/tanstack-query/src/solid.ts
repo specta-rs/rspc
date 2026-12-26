@@ -271,9 +271,11 @@ function followOptimistic(options: () => ReadOptions, queryClient?: () => QueryC
   // value in both cases. When the action settles it falls back to `held`, which is the same by then.
   const [held, setHeld] = createSignal<Shown>(undefined, { ownedWrite: true });
   const [shown, setShown] = createOptimistic<Shown>(() => held(), { ownedWrite: true });
+  let lastData: unknown;
   createEffect(
     () => ({ handle: handle(), client: queryClient?.() }),
     ({ handle: current, client }) => {
+      lastData = undefined;
       if (!current) return;
       let engaged = false;
       const sync = () => {
@@ -289,29 +291,23 @@ function followOptimistic(options: () => ReadOptions, queryClient?: () => QueryC
       return current.subscribe(sync);
     },
   );
-  let source: ReadResult | undefined;
   const attached = createMemo<{ readonly value: unknown } | undefined>((previous) => {
     const next = shown();
     if (!next || next.handle !== handle()) return undefined;
-    const value = untrack(() => {
-      try {
-        return reuse(previous ? previous.value : source?.data, next.value);
-      } catch {
-        // The hook has not produced its first value yet.
-        return next.value;
-      }
-    });
+    const value = reuse(previous ? previous.value : lastData, next.value);
     return previous && Object.is(previous.value, value) ? previous : { value };
   });
-  return (result: ReadResult): ReadResult => {
-    source = result;
-    return new Proxy(result, {
+  return (result: ReadResult): ReadResult =>
+    new Proxy(result, {
       get(target, key) {
-        const current = key === "data" && attached();
-        return current ? current.value : Reflect.get(target, key);
+        if (key === "data") {
+          const current = attached();
+          if (current) return current.value;
+          return (lastData = Reflect.get(target, key));
+        }
+        return Reflect.get(target, key);
       },
     });
-  };
 }
 
 /**
