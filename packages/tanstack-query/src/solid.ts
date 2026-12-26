@@ -2,7 +2,6 @@ import {
   type ChangeFeedEvent,
   extractContextIds,
   type Procedure,
-  type Procedures,
   type RspcError,
 } from "@rspc/client";
 import { hashKey, type Mutation, type QueryClient, replaceEqualDeep } from "@tanstack/query-core";
@@ -17,7 +16,9 @@ import {
 } from "solid-js";
 
 import {
+  type AttachChangeFeedOptions,
   type ChangeFeedHandle,
+  type ChangeFeedProcedureUtils,
   type ChangeFeedSnapshot,
   type ChangeFeedState,
   IDLE_CHANGE_FEED_SNAPSHOT,
@@ -44,14 +45,14 @@ import {
   type TaggedSubscriptionState,
   UTILS_CLIENT,
 } from "./subscription";
-import type {
-  ProcedureTypes,
-  SubscribeArgs,
-  SubscriptionProcedureUtils,
-  TanstackQueryUtils,
-} from "./types";
+import type { ProcedureTypes, SubscribeArgs, SubscriptionProcedureUtils } from "./types";
 
-export type { ChangeFeedSnapshot, ChangeFeedState, ChangeFeedStatus } from "./engine";
+export type {
+  ChangeFeedProcedureUtils,
+  ChangeFeedSnapshot,
+  ChangeFeedState,
+  ChangeFeedStatus,
+} from "./engine";
 export type { PendingIntent } from "./pending";
 export type { PendingRule, PendingRules } from "./pending-view";
 export type { SubscriptionState, SubscriptionStatus } from "./subscription";
@@ -61,32 +62,42 @@ export interface CreateChangeFeedOptions {
   queryClient: QueryClient;
   /** Set `false` to disconnect and stay `"idle"` (e.g. while signed out). Defaults to `true`. */
   enabled?: boolean | undefined;
+  /** Optional automatic reconnect policy override. */
+  reconnect?: AttachChangeFeedOptions["reconnect"];
   /** Optional observer invoked for every received feed event (`ready`, `change`, `resync`). */
   onEvent?: ((event: ChangeFeedEvent) => void) | undefined;
   /** Optional observer invoked on connection errors. */
   onError?: ((error: RspcError<unknown, unknown>) => void) | undefined;
 }
 
-/** Subscribe to the scoped live SSE freshness change feed for the owning Solid 2 scope. */
-export function createChangeFeed<P extends Procedures, B = unknown, Sub extends boolean = boolean>(
-  utils: TanstackQueryUtils<P, B, Sub> | (() => TanstackQueryUtils<P, B, Sub>),
+/**
+ * Subscribe to a scoped live freshness change feed (an in-router `rspc::freshness::change_feed()`
+ * subscription procedure such as `utils.changes`) for the owning Solid 2 scope.
+ */
+export function createChangeFeed(
+  procedure: ChangeFeedProcedureUtils | (() => ChangeFeedProcedureUtils),
   options: () => CreateChangeFeedOptions,
 ): ChangeFeedState {
   const resolved = createMemo(() => {
-    const u =
-      typeof utils === "function" && !(utils as unknown as Record<symbol, unknown>)[UTILS_CLIENT]
-        ? utils()
-        : utils;
-    return readFeedUtils(u, "createChangeFeed", UTILS_CLIENT);
+    const proc =
+      typeof procedure === "function" &&
+      !(procedure as unknown as Record<symbol, unknown>)[UTILS_CLIENT]
+        ? procedure()
+        : procedure;
+    return readFeedUtils(proc, "createChangeFeed", UTILS_CLIENT);
   });
   const resolvedOpts = createMemo(() => options());
   const resolvedQc = createMemo(() => resolvedOpts().queryClient);
   const resolvedRoot = createMemo(() => resolved().root);
   const resolvedKey = createMemo(() => {
-    const { runtime, baseKey } = resolved();
+    const { runtime, baseKey, path } = resolved();
     return resolvedOpts().enabled === false
       ? null
-      : hashKey([baseKey, extractContextIds(runtime.boundContext()) ?? null]);
+      : hashKey([
+          baseKey,
+          path,
+          extractContextIds(runtime.resolveContext(path, undefined, true)) ?? null,
+        ]);
   });
 
   // Validate synchronously at setup time so missing freshness engines fail immediately.
@@ -103,17 +114,19 @@ export function createChangeFeed<P extends Procedures, B = unknown, Sub extends 
         setSnapshot(IDLE_CHANGE_FEED_SNAPSHOT);
         return;
       }
-      const { runtime, engine, baseKey } = untrack(resolved);
+      const { runtime, engine, baseKey, path } = untrack(resolved);
       const handle = engine.acquireChangeFeed(
         queryClient,
         runtime,
         baseKey,
+        path,
         {
           onEvent: (ev) => untrack(resolvedOpts).onEvent?.(ev),
           onError: (err) => untrack(resolvedOpts).onError?.(err),
         },
         true,
         () => untrack(resolved).runtime,
+        () => untrack(resolvedOpts).reconnect,
       );
       activeHandle = handle;
       setSnapshot(handle.getSnapshot());

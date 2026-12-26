@@ -787,34 +787,44 @@ envelope shape of plain RPC calls (procedures without freshness emit no
   Clients preserve exact object references for unchanged pages and reconstruct
   page cursors.
 
-### 11.4 Live Change Feed SSE
+### 11.4 Live Change Feed Subscription
 
-- **FRESH-08** Applications MAY mount a scoped change-feed SSE endpoint
-  (conventionally `GET {prefix}/_changes`, or any application-chosen route)
-  backed by a router's change log. The application owns routing, scope
-  determination, and any request access control. The server MUST NOT trust a
-  client-supplied scope without validation. Each connection MUST establish
-  access to the selected scope before subscribing or reading its change log.
-  Open change-feed SSE responses MUST
-  include `Content-Type: text/event-stream`,
-  `Cache-Control: private, no-store, no-transform`, and `X-Accel-Buffering: no`.
+- **FRESH-08** Applications MAY mount a scoped change-feed procedure
+  (`rspc::freshness::change_feed()`) as an ordinary resumable subscription
+  procedure (Section 6.1) on any router configured with a change log. The
+  procedure inherits the router's normal middleware chain, authorization,
+  context headers, and `.freshness_scope(...)` selection, and works identically
+  across every transport that supports subscriptions (HTTP SSE, Tauri IPC,
+  in-process tests). The server MUST NOT trust a client-supplied scope without
+  validation. Each connection MUST establish access (via middleware) and resolve
+  a non-empty scope before subscribing or reading its change log (if
+  `.freshness_scope(...)` yields `None`, the procedure fails with `Internal`).
+  Open HTTP SSE responses follow Section 6.1
+  (`Content-Type: text/event-stream`,
+  `Cache-Control: private, no-store, no-transform`, `Vary: Last-Event-ID`, and
+  `X-Accel-Buffering: no`).
 - **FRESH-09** The server MUST subscribe to the scope's change log **before**
   reading head or replaying missed events, deduplicating overlapping sequence
-  numbers so no committed event is dropped. A non-empty `Last-Event-ID` request
-  header takes precedence over `?after=` when both are present.
-- **FRESH-10** A change-feed SSE stream emits typed events:
-  - `event: ready` (with `id: <rev>` when non-empty) —
-    `{"scope":"...","rev":"<epoch>:<seq>"}`, emitted on fresh connect and as
-    the end-of-replay marker after replaying missed `change` events.
-  - `event: change` (with `id: <rev>`) — serialized `ChangeEvent`.
-  - `event: resync` (with `id: <rev>` when non-empty) —
-    `{"scope":"...","rev":"<epoch>:<seq>"}` whenever the requested `after`
-    revision has a mismatched epoch (server restart or eviction), exceeds
-    retention, hits a non-contiguous gap, or triggers bounded subscriber buffer
-    overflow (emitted with the fresh head revision after draining buffered
-    items).
-  - On graceful shutdown (LIM-04), the stream closes cleanly at EOF without a
-    terminal error frame so clients reconnect to another healthy instance.
+  numbers so no committed event is dropped. Clients resume from a previously
+  received revision using the standard subscription `Last-Event-ID` resume
+  cursor (Section 6.1).
+- **FRESH-10** A change-feed subscription yields standard `ok` data frames
+  carrying a tagged `ChangeFeedEvent` payload, accompanied by an event ID
+  (`id: <rev>` on SSE; `eventId` on IPC) whenever `<rev>` is non-empty:
+  - `{"type":"ready","scope":"...","rev":"<epoch>:<seq>"}` emitted on fresh
+    connect and as the end-of-replay marker after replaying missed `change`
+    events.
+  - `{"type":"change","event":{...}}` carrying a serialized `ChangeEvent`
+    (`scope`, `from`, `rev`, `tags`, `evict`).
+  - `{"type":"resync","scope":"...","rev":"<epoch>:<seq>"}` emitted whenever
+    the requested `Last-Event-ID` revision has a mismatched epoch (server
+    restart or eviction), exceeds retention, hits a non-contiguous gap, or
+    triggers bounded subscriber buffer overflow (emitted with the fresh head
+    revision after draining buffered items).
+  - On graceful shutdown (LIM-04), the subscription terminates with the
+    transport's standard shutdown frame (`{"type":"failure","code":"Unavailable",...}`
+    on SSE) so clients reconnect to another healthy instance using their last
+    applied revision.
 - **FRESH-11** Clients uphold per-scope causal freshness invariants across
   queries, mutations, and live change-feed streams:
   - Incoming changes MUST be deduplicated only by contiguously applied change
@@ -846,9 +856,10 @@ The protocol excludes the following features:
 - **NG-02** Independent batch or multiplexed requests (SFM reads depend on one
   mutation).
 - **NG-03** Server-managed replay storage, event buffering, automatic
-  deduplication, and raw-client automatic reconnect on procedure subscriptions
-  (applications own replay logs for resumable subscriptions in Section 6.1, and
-  Section 11.4 defines an optional resumable change-feed SSE stream separately).
+  deduplication, and raw-client automatic reconnect on arbitrary procedure
+  subscriptions (applications own replay logs for resumable subscriptions in
+  Section 6.1, and Section 11.4 defines an optional resumable `change_feed()`
+  subscription backed by the router's change log).
 - **NG-04** Multipart requests and binary responses on the RPC endpoint.
   Standalone [uploads](docs/http-upload.md) and
   [downloads](docs/downloads.md) use separate HTTP routes and bindings.
@@ -896,13 +907,11 @@ data: {"type":"ok","data":{"kind":"typing","user":"ada"}}
 
 data: {"type":"done"}
 
-GET /rspc/_changes?after=a1b2c3d4e5f60718:4
-200  text/event-stream
-event: change
+GET /rspc/changes   Last-Event-ID: a1b2c3d4e5f60718:4
+200  text/event-stream   Cache-Control: private, no-store, no-transform   Vary: Last-Event-ID
 id: a1b2c3d4e5f60718:5
-data: {"scope":"tenant:acme","from":"a1b2c3d4e5f60718:4","rev":"a1b2c3d4e5f60718:5","tags":["AppTag/Users/Id/1"]}
+data: {"type":"ok","data":{"type":"change","event":{"scope":"tenant:acme","from":"a1b2c3d4e5f60718:4","rev":"a1b2c3d4e5f60718:5","tags":["AppTag/Users/Id/1"]}}}
 
-event: ready
 id: a1b2c3d4e5f60718:5
-data: {"scope":"tenant:acme","rev":"a1b2c3d4e5f60718:5"}
+data: {"type":"ok","data":{"type":"ready","scope":"tenant:acme","rev":"a1b2c3d4e5f60718:5"}}
 ```

@@ -7,6 +7,7 @@ import {
 } from "./error";
 import type {
   ChangeEvent,
+  ChangeFeedEvent,
   HeadersRecord,
   InfiniteRefreshPage,
   MutationResult,
@@ -229,6 +230,21 @@ export function parseChangeEvent(raw: unknown): ChangeEvent | undefined {
     tags,
     evict,
   };
+}
+
+/** Validate and normalize a wire event yielded by an in-router `change_feed()` subscription. */
+export function parseChangeFeedEvent(raw: unknown): ChangeFeedEvent | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Record<string, unknown>;
+  if (rec.type === "ready" || rec.type === "resync") {
+    if (typeof rec.scope !== "string" || typeof rec.rev !== "string") return undefined;
+    return { type: rec.type, scope: rec.scope, rev: rec.rev };
+  }
+  if (rec.type === "change") {
+    const event = parseChangeEvent(rec.event);
+    return event ? { type: "change", event } : undefined;
+  }
+  return undefined;
 }
 
 export function queryResult(envelope: Success): QueryResult {

@@ -1,13 +1,9 @@
 use super::*;
-use axum::{
-    http::{HeaderMap, StatusCode},
-    routing::get,
-};
 use rspc::{
-    Deps, Freshness, FreshnessScope, LastEventId, Tracked, freshness::InMemoryChangeLog,
+    Deps, Freshness, FreshnessScope, LastEventId, RouterBuildError, Tracked,
+    freshness::{InMemoryChangeLog, change_feed},
     middleware::Layer,
 };
-use rspc_axum::{ChangeCursor, ChangeFeed};
 
 #[derive(Type, Serialize)]
 enum AuthError {
@@ -58,21 +54,6 @@ fn authed(log: &Arc<InMemoryChangeLog>) -> Router<Arc<AtomicUsize>, User> {
         .freshness(Freshness::with_changelog(log.clone()))
         .then(login)
         .freshness_scope(user_scope)
-}
-
-fn parse_bearer_header(headers: &HeaderMap) -> Result<Option<AuthHeader>, StatusCode> {
-    let mut values = headers.get_all("authorization").iter();
-    let Some(first) = values.next() else {
-        return Ok(None);
-    };
-    if values.next().is_some() {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    let raw = first.to_str().map_err(|_| StatusCode::BAD_REQUEST)?;
-    raw.strip_prefix("Bearer ")
-        .filter(|token| !token.is_empty())
-        .map(|token| Some(AuthHeader(token.to_owned())))
-        .ok_or(StatusCode::BAD_REQUEST)
 }
 
 #[tokio::test]
@@ -178,18 +159,33 @@ enum ItemTag {
 }
 
 #[test]
-fn change_feed_requires_a_change_log() {
-    let plain = Router::<()>::new();
+fn change_feed_requires_a_change_log_and_scope() {
+    let plain = Router::<()>::new()
+        .procedure("changes", change_feed())
+        .build();
+    assert!(matches!(
+        plain,
+        Err(errs) if errs.iter().any(|e| matches!(e, RouterBuildError::MissingChangeLog { .. }))
+    ));
+
     let stateless = Router::<()>::new()
         .freshness(Freshness::stateless())
-        .freshness_scope(|_| Some(FreshnessScope::shared()));
-    for router in [plain, stateless] {
-        let (procedures, _) = router
-            .query("read", |()| async { Ok::<_, String>(()) })
-            .build()
-            .unwrap();
-        assert!(ChangeFeed::for_procedures(&procedures).is_none());
-    }
+        .freshness_scope(|_| Some(FreshnessScope::shared()))
+        .procedure("changes", change_feed())
+        .build();
+    assert!(matches!(
+        stateless,
+        Err(errs) if errs.iter().any(|e| matches!(e, RouterBuildError::MissingChangeLog { .. }))
+    ));
+
+    let unscoped = Router::<()>::new()
+        .freshness(Freshness::in_memory())
+        .procedure("changes", change_feed())
+        .build();
+    assert!(matches!(
+        unscoped,
+        Err(errs) if errs.iter().any(|e| matches!(e, RouterBuildError::MissingFreshnessScope { .. }))
+    ));
 }
 
 #[tokio::test]
@@ -198,6 +194,7 @@ async fn header_auth_scopes_live_feed_and_each_inline_page() {
     let calls = Arc::new(AtomicUsize::new(0));
     let (procedures, _) = authed(&log)
         .single_flight(true)
+        .procedure("changes", change_feed())
         .procedure(
             "read",
             rspc::query(|user: User, deps: Deps| async move {
@@ -229,42 +226,34 @@ async fn header_auth_scopes_live_feed_and_each_inline_page() {
         .build()
         .unwrap();
 
-    let feed = ChangeFeed::for_procedures(&procedures).unwrap();
     let root = calls.clone();
     let (app, shutdown) = Endpoint::new(procedures, move |()| root.clone())
+        .keep_alive(Duration::from_secs(10))
         .single_flight(SingleFlight::new().timeout(Duration::from_secs(2)))
         .mount_with_shutdown("/rspc");
-    let feed = feed
-        .keep_alive(Duration::from_secs(10))
-        .with_shutdown(shutdown.clone());
-    let root = calls.clone();
-    let changes = move |headers: HeaderMap, cursor: ChangeCursor| async move {
-        let token = parse_bearer_header(&headers)?;
-        let user = login(root, token)
-            .await
-            .map_err(|_| StatusCode::UNAUTHORIZED)?;
-        let scope = user_scope(&user).ok_or(StatusCode::FORBIDDEN)?;
-        Ok::<_, StatusCode>(feed.stream(scope, cursor).await)
-    };
-    let addr = serve(app.route("/rspc/_changes", get(changes))).await;
+    let addr = serve(app).await;
 
-    let denied = request(addr, "GET /rspc/_changes?scope=user:7").await;
+    let denied = request(addr, "GET /rspc/changes?scope=user:7").await;
     assert_eq!(denied.status, 401);
-    let duplicate = get_as(addr, "_changes", "alice\r\nAuthorization: Bearer bob").await;
+    assert_eq!(
+        denied.json(),
+        json!({"type":"middleware_error","error":"Unauthorized"})
+    );
+    let duplicate = get_as(addr, "changes", "alice\r\nAuthorization: Bearer bob").await;
     assert_eq!(duplicate.status, 400);
     assert_eq!(log.active_scope_count(), 0);
 
     let before = get_as(addr, "read", "alice").await.json();
     assert_eq!(before["fresh"]["scope"], "user:7");
-    let mut feed = open_raw(addr, &bearer_get("_changes?scope=user:8", "alice")).await;
+    let mut feed = open_raw(addr, &bearer_get("changes", "alice")).await;
     let mut bytes = vec![];
-    let mut wait_for = async |event: &str| {
-        while !String::from_utf8_lossy(&bytes).contains(event) {
+    let mut wait_for = async |needle: &str| {
+        while !String::from_utf8_lossy(&bytes).contains(needle) {
             assert_ne!(feed.read_buf(&mut bytes).await.unwrap(), 0);
         }
     };
     let deadline = Duration::from_secs(2);
-    tokio::time::timeout(deadline, wait_for("event: ready"))
+    tokio::time::timeout(deadline, wait_for(r#""type":"ready""#))
         .await
         .unwrap();
     log.record_sync("user:8", vec!["BobOnly".into()], vec![])
@@ -294,7 +283,7 @@ async fn header_auth_scopes_live_feed_and_each_inline_page() {
             _ => panic!("unexpected slot"),
         }
     }
-    tokio::time::timeout(deadline, wait_for("event: change"))
+    tokio::time::timeout(deadline, wait_for(r#""type":"change""#))
         .await
         .unwrap();
     shutdown.begin_shutdown();
@@ -308,17 +297,19 @@ async fn header_auth_scopes_live_feed_and_each_inline_page() {
         stream.header("cache-control"),
         Some("private, no-store, no-transform")
     );
+    assert_eq!(stream.header("vary"), Some("Last-Event-ID"));
     let text = String::from_utf8(stream.body).unwrap();
-    let events: Vec<Value> = text
+    let frames: Vec<Value> = text
         .lines()
         .filter_map(|line| line.strip_prefix("data: "))
         .map(|json| serde_json::from_str(json).unwrap())
         .collect();
     assert_eq!(
-        events,
+        frames,
         [
-            json!({"scope":"user:7","rev":before["fresh"]["rev"]}),
-            result["change"].clone()
+            json!({"type":"ok","data":{"type":"ready","scope":"user:7","rev":before["fresh"]["rev"]}}),
+            json!({"type":"ok","data":{"type":"change","event":result["change"].clone()}}),
+            json!({"type":"failure","code":"Unavailable","message":"service unavailable"}),
         ]
     );
 }

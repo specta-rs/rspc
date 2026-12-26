@@ -437,3 +437,113 @@ fn resumable_subscription_parity_and_last_event_id_validation() {
         assert_eq!(frames[0]["envelope"]["code"], "BadInput");
     }
 }
+
+#[test]
+fn in_router_change_feed_streams_and_resumes_over_tauri_ipc() {
+    use std::time::Duration;
+
+    let log = Arc::new(rspc::freshness::InMemoryChangeLog::new());
+    let (procedures, _) = Router::<()>::new()
+        .freshness(rspc::Freshness::with_changelog(Arc::clone(&log)))
+        .freshness_scope(|_| rspc::FreshnessScope::new("tauri:main").ok())
+        .procedure("changes", rspc::change_feed())
+        .procedure("write", mutation(write).writes([TauriTag::Item]))
+        .build()
+        .unwrap();
+
+    let app = mock_app();
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let window = webview.as_ref().window();
+    let handler = Arc::new(RpcHandler::new(procedures, |_| (), 1));
+
+    // Open live change_feed subscription over Tauri IPC.
+    let (tx, rx) = mpsc::channel();
+    let channel = Channel::new(move |body| {
+        tx.send(body.deserialize::<Value>().unwrap()).unwrap();
+        Ok(())
+    });
+    let feed_id = channel.id();
+    let start_req: Request = serde_json::from_value(
+        json!({"method":"requestV3","params":{"kind":"subscription","path":"changes","input":null}}),
+    )
+    .unwrap();
+    assert!(matches!(
+        handler
+            .clone()
+            .handle_rpc(window.clone(), channel, start_req),
+        CommandResult::Started
+    ));
+
+    let ready = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(ready["status"], 200);
+    assert_eq!(ready["envelope"]["data"]["type"], "ready");
+    assert_eq!(ready["envelope"]["data"]["scope"], "tauri:main");
+    let ready_rev = ready["envelope"]["data"]["rev"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(ready["eventId"], ready_rev);
+
+    // Run a mutation over Tauri IPC and verify the live feed receives the tracked change event.
+    let (mut_tx, mut_rx) = mpsc::channel();
+    let mut_ch = Channel::new(move |body| {
+        mut_tx.send(body.deserialize::<Value>().unwrap()).unwrap();
+        Ok(())
+    });
+    let mut_req: Request = serde_json::from_value(
+        json!({"method":"requestV3","params":{"kind":"mutation","path":"write","input":null}}),
+    )
+    .unwrap();
+    let _ = handler.clone().handle_rpc(window.clone(), mut_ch, mut_req);
+    let _ = mut_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let change = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(change["status"], 200);
+    assert_eq!(change["envelope"]["data"]["type"], "change");
+    assert_eq!(
+        change["envelope"]["data"]["event"]["tags"],
+        json!(["TauriTag/Item"])
+    );
+    let change_rev = change["envelope"]["data"]["event"]["rev"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(change["eventId"], change_rev);
+
+    // Abort the live feed cleanly.
+    let abort_ch = Channel::new(|_| Ok(()));
+    assert!(matches!(
+        handler
+            .clone()
+            .handle_rpc(window.clone(), abort_ch, Request::Abort(feed_id)),
+        CommandResult::Aborted
+    ));
+
+    // Resume from `ready_rev` using `lastEventId` over Tauri IPC -> replays `change` then `ready`.
+    let (rtx, rrx) = mpsc::channel();
+    let rch = Channel::new(move |body| {
+        rtx.send(body.deserialize::<Value>().unwrap()).unwrap();
+        Ok(())
+    });
+    let resume_id = rch.id();
+    let resume_req: Request = serde_json::from_value(json!({
+        "method": "requestV3",
+        "params": { "kind": "subscription", "path": "changes", "input": null, "lastEventId": ready_rev }
+    }))
+    .unwrap();
+    assert!(matches!(
+        handler.clone().handle_rpc(window.clone(), rch, resume_req),
+        CommandResult::Started
+    ));
+    let replayed = rrx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(replayed["envelope"]["data"]["type"], "change");
+    assert_eq!(replayed["eventId"], change_rev);
+    let ready2 = rrx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(ready2["envelope"]["data"]["type"], "ready");
+    assert_eq!(ready2["eventId"], change_rev);
+
+    let abort_ch2 = Channel::new(|_| Ok(()));
+    let _ = handler.handle_rpc(window.clone(), abort_ch2, Request::Abort(resume_id));
+}

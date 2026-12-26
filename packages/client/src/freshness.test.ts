@@ -2,9 +2,14 @@ import { describe, expect, it } from "vitest";
 
 import { decodeError } from "./codec";
 import {
+  type ChangeFeedEvent,
+  clientRuntime,
+  contextHeader,
+  createClient,
   decodeEnvelope,
   httpTransport,
   mutationResult,
+  parseChangeFeedEvent,
   parseRevision,
   queryResult,
   RspcDomainError,
@@ -12,9 +17,10 @@ import {
   RspcMiddlewareError,
   RspcTransportError,
   tagsHit,
+  withContext,
 } from "./index";
 import { tagMatches } from "./protocol";
-import { changeFeed, connectChangeFeed } from "./sse";
+import { subscriptions } from "./sse";
 
 describe("freshness tag & revision primitives", () => {
   it("matches hierarchical slash-delimited prefixes without separator spoofing [FRESH-04]", () => {
@@ -245,30 +251,60 @@ describe("freshness envelope decoding & httpTransport", () => {
     expect(evictRes.refreshed).toEqual([]);
   });
 
-  it("connectChangeFeed parses ready/change/resync, reconnects with Last-Event-ID, and stops by default on 4xx (except 408/429) [FRESH-08][FRESH-09][FRESH-10]", async () => {
-    let calls = 0;
-    const received: unknown[] = [];
-    const errors: unknown[] = [];
+  it("parses and normalizes in-router change_feed() ready/change/resync payloads and streams them over standard resumable SSE [FRESH-08][FRESH-09][FRESH-10]", async () => {
+    expect(parseChangeFeedEvent({ type: "ready", scope: "org:1", rev: "e1:1" })).toEqual({
+      type: "ready",
+      scope: "org:1",
+      rev: "e1:1",
+    });
+    expect(parseChangeFeedEvent({ type: "resync", scope: "org:1", rev: "e2:0" })).toEqual({
+      type: "resync",
+      scope: "org:1",
+      rev: "e2:0",
+    });
+    expect(
+      parseChangeFeedEvent({
+        type: "change",
+        event: { scope: "org:1", from: "e1:1", rev: "e1:2", tags: ["Todo"] },
+      }),
+    ).toEqual({
+      type: "change",
+      event: { scope: "org:1", from: "e1:1", rev: "e1:2", tags: ["Todo"], evict: [] },
+    });
+    // Rejects malformed payloads and empty change events without tags or evict.
+    expect(parseChangeFeedEvent(null)).toBeUndefined();
+    expect(parseChangeFeedEvent({ type: "unknown" })).toBeUndefined();
+    expect(parseChangeFeedEvent({ type: "ready", scope: 42, rev: "e1:1" })).toBeUndefined();
+    expect(parseChangeFeedEvent({ type: "change", event: { rev: "e1:2" } })).toBeUndefined();
+
+    type FeedRoutes = {
+      changes: {
+        kind: "subscription";
+        input: null;
+        output: ChangeFeedEvent;
+        error: never;
+        resumable: true;
+      };
+    };
+
     const seenLastIds: (string | null)[] = [];
+    const received: ChangeFeedEvent[] = [];
+    const seenIds: string[] = [];
     const encoder = new TextEncoder();
 
-    const sub = connectChangeFeed({
-      url: "http://example.test/rpc",
-      reconnect: (_attempt, err) => {
-        if (err instanceof RspcTransportError && err.status === 404) return false;
-        return 5;
-      },
-      onError: (err) => errors.push(err),
-      fetch: async (_url, init) => {
-        calls++;
-        seenLastIds.push(init?.headers?.get("last-event-id") ?? null);
-        if (calls === 1) {
+    const client = createClient<FeedRoutes>({
+      transport: httpTransport({
+        url: "http://example.test/rpc",
+        subscriptions: subscriptions(),
+        fetch: async (_url, init) => {
+          seenLastIds.push(init?.headers?.get("last-event-id") ?? null);
           const stream = new ReadableStream({
             start(controller) {
               controller.enqueue(
                 encoder.encode(
-                  'event: ready\nid: e1:1\ndata: {"scope":"org:1","rev":"e1:1"}\n\n' +
-                    'event: change\nid: e1:2\ndata: {"scope":"org:1","from":"e1:1","rev":"e1:2","tags":["Todo"]}\n\n',
+                  'id: e1:1\ndata: {"type":"ok","data":{"type":"ready","scope":"org:1","rev":"e1:1"}}\n\n' +
+                    'id: e1:2\ndata: {"type":"ok","data":{"type":"change","event":{"scope":"org:1","from":"e1:1","rev":"e1:2","tags":["Todo"]}}}\n\n' +
+                    'data: {"type":"done"}\n\n',
                 ),
               );
               controller.close();
@@ -278,23 +314,25 @@ describe("freshness envelope decoding & httpTransport", () => {
             status: 200,
             headers: { "content-type": "text/event-stream" },
           });
-        }
-        return new Response("not found", {
-          status: 404,
-          headers: { "content-type": "text/plain" },
-        });
-      },
-      onEvent(ev) {
-        received.push(ev);
-      },
+        },
+      }),
     });
 
-    await new Promise((r) => setTimeout(r, 40));
-    sub.unsubscribe();
+    await new Promise<void>((resolve, reject) => {
+      client.changes.subscribe(null, {
+        lastEventId: "e1:0",
+        onData(raw) {
+          const parsed = parseChangeFeedEvent(raw);
+          if (parsed) received.push(parsed);
+        },
+        onEventId: (id) => seenIds.push(id),
+        onError: reject,
+        onComplete: resolve,
+      });
+    });
 
-    expect(calls).toBe(2);
-    expect(seenLastIds).toEqual([null, "e1:2"]);
-    expect(errors.length).toBe(1);
+    expect(seenLastIds).toEqual(["e1:0"]);
+    expect(seenIds).toEqual(["e1:1", "e1:2"]);
     expect(received).toEqual([
       { type: "ready", scope: "org:1", rev: "e1:1" },
       {
@@ -308,76 +346,6 @@ describe("freshness envelope decoding & httpTransport", () => {
         },
       },
     ]);
-  });
-
-  it("connectChangeFeed evaluates dynamic after() thunk on reconnect, stops on default 4xx, and allows custom reconnect to override 401/403 [FRESH-08][FRESH-09]", async () => {
-    let calls = 0;
-    const seenUrls: string[] = [];
-    const seenLastIds: (string | null)[] = [];
-    const errors: number[] = [];
-    const encoder = new TextEncoder();
-
-    const sub = connectChangeFeed({
-      url: "http://example.test/rpc",
-      after: () => (calls === 0 ? "e1:0" : "e1:1"),
-      // Custom reconnect overrides default 4xx stop on first 401 (e.g. token refresh), then stops on second.
-      reconnect: (attempt, err) => {
-        if (!err) return 5;
-        if (err instanceof RspcTransportError && err.status === 401 && attempt <= 1) return 5;
-        return false;
-      },
-      onError: (err) => errors.push(err.status ?? 0),
-      fetch: async (url, init) => {
-        calls++;
-        seenUrls.push(url);
-        seenLastIds.push(init?.headers?.get("last-event-id") ?? null);
-        if (calls === 1) {
-          const stream = new ReadableStream({
-            start(controller) {
-              controller.enqueue(
-                encoder.encode(
-                  'event: change\nid: e1:5\ndata: {"scope":"org:1","from":"e1:4","rev":"e1:5","tags":["Todo"]}\n\n',
-                ),
-              );
-              controller.close();
-            },
-          });
-          return new Response(stream, {
-            status: 200,
-            headers: { "content-type": "text/event-stream" },
-          });
-        }
-        return new Response("unauthorized", {
-          status: 401,
-          headers: { "content-type": "text/plain" },
-        });
-      },
-      onEvent() {},
-    });
-
-    await new Promise((r) => setTimeout(r, 50));
-    sub.unsubscribe();
-
-    // Attempt 1: stream ends -> attempt 2 gets 401 (custom reconnect allows 1 retry) -> attempt 3 gets 401 and stops.
-    expect(calls).toBe(3);
-    expect(seenUrls[0]).toContain("after=e1%3A0");
-    expect(seenUrls[1]).toContain("after=e1%3A1");
-    expect(seenLastIds).toEqual(["e1:0", "e1:1", "e1:1"]);
-    expect(errors).toEqual([401, 401]);
-
-    // Default reconnect (omitted) stops immediately on 403 without retrying.
-    let defaultCalls = 0;
-    const defaultSub = connectChangeFeed({
-      url: "http://example.test/rpc",
-      fetch: async () => {
-        defaultCalls++;
-        return new Response("forbidden", { status: 403 });
-      },
-      onEvent() {},
-    });
-    await new Promise((r) => setTimeout(r, 35));
-    defaultSub.unsubscribe();
-    expect(defaultCalls).toBe(1);
   });
 
   it("parses optional committed change on error, middleware_error, and failure envelopes and preserves it through decodeError", () => {
@@ -433,15 +401,21 @@ describe("freshness envelope decoding & httpTransport", () => {
     expect(failure.change).toEqual(rawChange);
   });
 
-  it("allows unary-only createClient on routers with subscriptions, gates subscribe/iterate at compile & runtime, and propagates withContext into changeFeed", async () => {
+  it("allows unary-only createClient on routers with subscriptions, gates subscribe/iterate at compile & runtime, and propagates withContext into change_feed()", async () => {
     const unary = httpTransport({ url: "http://example.test/rpc" });
     expect("subscription" in unary).toBe(false);
-    expect("changeFeed" in unary).toBe(false);
 
     // Unary-only client on a router containing subscriptions compiles cleanly without subscriptions().
-    const { createClient, withContext, contextHeader, clientRuntime } = await import("./index");
     type SubRoutes = {
       ping: { kind: "subscription"; input: null; output: string; error: never };
+      changes: {
+        kind: "subscription";
+        input: null;
+        output: ChangeFeedEvent;
+        error: never;
+        resumable: true;
+        context: { auth: ReturnType<typeof contextHeader<"auth">> };
+      };
       get: {
         kind: "query";
         input: null;
@@ -454,8 +428,13 @@ describe("freshness envelope decoding & httpTransport", () => {
     const unaryClient = createClient<SubRoutes>({
       transport: unary,
       contextHeaders: { auth: "authorization" },
-      procedureContext: [[["get"], [["auth", true]]]],
+      procedureContext: [
+        [["get"], [["auth", true]]],
+        [["changes"], [["auth", true]]],
+      ],
     });
+    expect(clientRuntime(unaryClient).hasSubscriptions).toBe(false);
+    expect(clientRuntime(unaryClient).hasDynamicHeaders).toBe(false);
     const scopedUnary = withContext(unaryClient, { auth: contextHeader("auth", "alice") });
     // Calling .subscribe() or .iterate() on a unary-only client is a compile-time AND runtime error.
     expect(() =>
@@ -475,32 +454,25 @@ describe("freshness envelope decoding & httpTransport", () => {
       scopedUnary.ping.subscribe(null),
     ).toThrow(/@rspc\/client\/sse/);
 
-    // Bound `withContext` headers are resolved on changeFeed connect attempts, and 401 retries once.
-    let tokenCalls = 0;
+    // Bound `withContext` headers override static headers on in-router `change_feed()` subscriptions.
     const seenAuth: (string | null)[] = [];
-    const seenAfter: (string | null)[] = [];
-    const states: string[] = [];
     const encoder = new TextEncoder();
 
-    const feedTransport = httpTransport({
+    const subTransport = httpTransport({
       url: "http://example.test/rpc",
-      headers: { Authorization: "Bearer SMUGGLED_SHOULD_BE_STRIPPED" },
-      changeFeed: changeFeed(),
+      headers: () => ({ Authorization: "Bearer SMUGGLED_SHOULD_BE_STRIPPED" }),
+      subscriptions: subscriptions(),
       fetch: async (_url, init) => {
         seenAuth.push(init?.headers?.get("authorization") ?? null);
-        seenAfter.push(init?.headers?.get("last-event-id") ?? null);
-        if (seenAuth.length === 1) {
-          return new Response("expired", { status: 401 });
-        }
         const stream = new ReadableStream({
           start(controller) {
-            // Malformed frame with an id MUST NOT advance lastEventId!
             controller.enqueue(
               encoder.encode(
-                "event: change\nid: bad:999\ndata: not-json\n\n" +
-                  'event: ready\nid: e1:1\ndata: {"scope":"t1","rev":"e1:1"}\n\n',
+                'id: e1:1\ndata: {"type":"ok","data":{"type":"ready","scope":"t1","rev":"e1:1"}}\n\n' +
+                  'data: {"type":"done"}\n\n',
               ),
             );
+            controller.close();
           },
         });
         return new Response(stream, {
@@ -510,41 +482,38 @@ describe("freshness envelope decoding & httpTransport", () => {
       },
     });
 
-    type QueryOnly = {
-      get: SubRoutes["get"];
-    };
-    const root = createClient<QueryOnly>({
-      transport: feedTransport,
+    const root = createClient<SubRoutes>({
+      transport: subTransport,
       contractHash: "v1-0123456789abcdef01234567",
       contextHeaders: { auth: "authorization" },
-      procedureContext: [[["get"], [["auth", true]]]],
+      procedureContext: [
+        [["get"], [["auth", true]]],
+        [["changes"], [["auth", true]]],
+      ],
     });
     expect(clientRuntime(root).contractHash).toBe("v1-0123456789abcdef01234567");
+    expect(clientRuntime(root).hasSubscriptions).toBe(true);
+    expect(clientRuntime(root).hasDynamicHeaders).toBe(true);
 
     const scoped = withContext(root, {
       auth: contextHeader("auth", {
         id: "alice",
-        value: async () => `Bearer tok-${++tokenCalls}`,
+        value: async () => "Bearer tok-1",
       }),
     });
 
     let readyRev = "";
-    const sub = clientRuntime(scoped).changeFeed!({
-      // Authoritative dynamic after() returning undefined must NOT fall back to transport lastEventId.
-      after: () => undefined,
-      onState: (s) => states.push(s.type),
-      onEvent(ev) {
-        if (ev.type === "ready") readyRev = ev.rev;
-      },
+    await new Promise<void>((resolve, reject) => {
+      scoped.changes.subscribe(null, {
+        onData(ev) {
+          if (ev.type === "ready") readyRev = ev.rev;
+        },
+        onError: reject,
+        onComplete: resolve,
+      });
     });
 
-    await new Promise((r) => setTimeout(r, 400));
-    sub.unsubscribe();
-
-    expect(seenAuth).toEqual(["Bearer tok-1", "Bearer tok-2"]);
-    expect(seenAfter).toEqual([null, null]);
+    expect(seenAuth).toEqual(["Bearer tok-1"]);
     expect(readyRev).toBe("e1:1");
-    expect(states).toContain("connecting");
-    expect(states).toContain("retrying");
   });
 });

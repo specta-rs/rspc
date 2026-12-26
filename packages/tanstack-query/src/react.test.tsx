@@ -2,12 +2,14 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
 import {
+  type ChangeFeedEvent,
   createClient,
   type FetchLike,
   httpTransport,
   type RspcError,
   type RspcMutationError,
 } from "@rspc/client";
+import { subscriptions } from "@rspc/client/sse";
 import {
   dehydrate,
   HydrationBoundary,
@@ -246,10 +248,21 @@ describe("@rspc/tanstack-query/react", () => {
   });
 
   it("renders useChangeFeed safely on the server with idle status and zero network calls", () => {
+    type SsrFeedProcedures = {
+      me: PrimaryProcedures["me"];
+      changes: {
+        kind: "subscription";
+        input: null;
+        output: ChangeFeedEvent;
+        error: never;
+        resumable: true;
+      };
+    };
     let fetched = 0;
-    const client = createClient<PrimaryProcedures>({
+    const client = createClient<SsrFeedProcedures>({
       transport: httpTransport({
         url: "http://test/rspc",
+        subscriptions: subscriptions(),
         fetch: async () => {
           fetched++;
           return new Response(JSON.stringify({ type: "ok", data: { id: 1, name: "ssr" } }));
@@ -260,7 +273,7 @@ describe("@rspc/tanstack-query/react", () => {
     const qc = new QueryClient();
 
     function StatusBadge() {
-      const feed = useChangeFeed(utils);
+      const feed = useChangeFeed(utils.changes);
       return <span>{`feed:${feed.status}:${feed.failureCount}`}</span>;
     }
 

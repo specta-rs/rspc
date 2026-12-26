@@ -24,7 +24,9 @@ import {
 } from "react";
 
 import {
+  type AttachChangeFeedOptions,
   type ChangeFeedHandle,
+  type ChangeFeedProcedureUtils,
   type ChangeFeedSnapshot,
   type ChangeFeedState,
   IDLE_CHANGE_FEED_SNAPSHOT,
@@ -58,7 +60,12 @@ import type {
   TanstackQueryUtils,
 } from "./types";
 
-export type { ChangeFeedSnapshot, ChangeFeedState, ChangeFeedStatus } from "./engine";
+export type {
+  ChangeFeedProcedureUtils,
+  ChangeFeedSnapshot,
+  ChangeFeedState,
+  ChangeFeedStatus,
+} from "./engine";
 export type { PendingIntent } from "./pending";
 export type { PendingRule, PendingRules } from "./pending-view";
 export type { SubscriptionState, SubscriptionStatus } from "./subscription";
@@ -68,10 +75,25 @@ export interface UseChangeFeedOptions {
   enabled?: boolean | undefined;
   /** Optional explicit `QueryClient` (defaults to `useQueryClient()` from `@tanstack/react-query`). */
   queryClient?: QueryClient | undefined;
+  /** Optional automatic reconnect policy override. */
+  reconnect?: AttachChangeFeedOptions["reconnect"];
   /** Optional observer invoked for every received feed event (`ready`, `change`, `resync`). */
   onEvent?: ((event: ChangeFeedEvent) => void) | undefined;
   /** Optional observer invoked on connection errors. */
   onError?: ((error: RspcError<unknown, unknown>) => void) | undefined;
+}
+
+export type ChangeFeedSelector<P extends Procedures, B = unknown, Sub extends boolean = true> = (
+  utils: TanstackQueryUtils<P, B, Sub>,
+) => ChangeFeedProcedureUtils;
+
+export interface RspcProviderChangeFeedOptions<
+  P extends Procedures,
+  B = unknown,
+  Sub extends boolean = true,
+> extends UseChangeFeedOptions {
+  /** Select the router's `change_feed()` subscription procedure (for example `(api) => api.changes`). */
+  procedure: ChangeFeedSelector<P, B, Sub>;
 }
 
 export interface RspcProviderProps<
@@ -82,11 +104,15 @@ export interface RspcProviderProps<
   /** The `@rspc/client` instance scoped to this React subtree. */
   client: Client<P, B, Sub>;
   /**
-   * Automatically attach a live SSE freshness change feed for this subtree.
-   * Requires `freshness={freshness()}` and `changeFeed: changeFeed()` on `httpTransport`.
-   * Pass `true` for defaults or `{ enabled, queryClient, onEvent, onError }`.
+   * Automatically attach a live freshness change feed for this subtree.
+   * Requires `freshness={freshness()}` and a subscription-capable transport (`subscriptions()` or `tauriTransport()`).
+   * Pass a selector `(api) => api.changes` or `{ procedure: (api) => api.changes, enabled, queryClient, reconnect, onEvent, onError }`.
    */
-  changeFeed?: boolean | UseChangeFeedOptions | undefined;
+  changeFeed?:
+    | ChangeFeedSelector<P, B, Sub>
+    | RspcProviderChangeFeedOptions<P, B, Sub>
+    | false
+    | undefined;
   children: ReactNode;
 }
 
@@ -108,24 +134,36 @@ const getIdleSnapshot = () => IDLE_CHANGE_FEED_SNAPSHOT;
 const subscribeIdle = () => () => {};
 
 /**
- * Subscribe to the scoped live SSE freshness change feed (`GET {url}/_changes`) for the
- * lifetime of a React component.
+ * Subscribe to a scoped live freshness change feed (an in-router `rspc::freshness::change_feed()`
+ * subscription procedure such as `utils.changes`) for the lifetime of a React component.
  */
-export function useChangeFeed<P extends Procedures, B = unknown, Sub extends boolean = boolean>(
-  utils: TanstackQueryUtils<P, B, Sub>,
+export function useChangeFeed(
+  procedure: ChangeFeedProcedureUtils,
   options?: UseChangeFeedOptions,
 ): ChangeFeedState {
   const queryClient = useQueryClient(options?.queryClient);
   const enabled = options?.enabled ?? true;
-  const { root, runtime, baseKey, engine } = readFeedUtils(utils, "useChangeFeed", UTILS_CLIENT);
-  const contextIds = extractContextIds(runtime.boundContext());
-  const identity = enabled ? hashKey([baseKey, contextIds ?? null]) : null;
+  const { root, runtime, baseKey, engine, path } = readFeedUtils(
+    procedure,
+    "useChangeFeed",
+    UTILS_CLIENT,
+  );
+  const contextIds = extractContextIds(runtime.resolveContext(path, undefined, true));
+  const identity = enabled ? hashKey([baseKey, path, contextIds ?? null]) : null;
 
-  const callbacksRef = useRef({ onEvent: options?.onEvent, onError: options?.onError });
-  const latestRuntimeRef = useRef({ runtime, baseKey, engine });
+  const callbacksRef = useRef({
+    onEvent: options?.onEvent,
+    onError: options?.onError,
+    reconnect: options?.reconnect,
+  });
+  const latestRuntimeRef = useRef({ runtime, baseKey, engine, path });
   useInsertionEffect(() => {
-    callbacksRef.current = { onEvent: options?.onEvent, onError: options?.onError };
-    latestRuntimeRef.current = { runtime, baseKey, engine };
+    callbacksRef.current = {
+      onEvent: options?.onEvent,
+      onError: options?.onError,
+      reconnect: options?.reconnect,
+    };
+    latestRuntimeRef.current = { runtime, baseKey, engine, path };
   });
 
   const handleRef = useRef<ChangeFeedHandle | null>(null);
@@ -142,12 +180,14 @@ export function useChangeFeed<P extends Procedures, B = unknown, Sub extends boo
       queryClient,
       cur.runtime,
       cur.baseKey,
+      cur.path,
       {
         onEvent: (ev) => callbacksRef.current.onEvent?.(ev),
         onError: (err) => callbacksRef.current.onError?.(err),
       },
       true,
       () => latestRuntimeRef.current.runtime,
+      () => callbacksRef.current.reconnect,
     );
     handleRef.current = handle;
     const stop = handle.subscribe(() => {
@@ -192,14 +232,14 @@ export function useChangeFeed<P extends Procedures, B = unknown, Sub extends boo
   );
 }
 
-function RspcChangeFeedMount<P extends Procedures, B, Sub extends boolean>({
-  utils,
+function RspcChangeFeedMount({
+  procedure,
   options,
 }: {
-  utils: TanstackQueryUtils<P, B, Sub>;
+  procedure: ChangeFeedProcedureUtils;
   options: UseChangeFeedOptions | undefined;
 }): null {
-  useChangeFeed(utils, options);
+  useChangeFeed(procedure, options);
   return null;
 }
 
@@ -237,17 +277,21 @@ export function createRspcContext<
       [client, baseKeyHash, freshnessKey],
     );
 
-    const mountFeed =
-      changeFeed === true || (typeof changeFeed === "object" && changeFeed !== null);
+    const feedSelector =
+      typeof changeFeed === "function"
+        ? changeFeed
+        : typeof changeFeed === "object" && changeFeed !== null
+          ? changeFeed.procedure
+          : undefined;
     const feedOptions =
       typeof changeFeed === "object" && changeFeed !== null ? changeFeed : undefined;
 
     return createElement(
       Context.Provider,
       { value },
-      mountFeed
+      feedSelector
         ? createElement(RspcChangeFeedMount, {
-            utils: value.utils as TanstackQueryUtils<Procedures, unknown, boolean>,
+            procedure: feedSelector(value.utils),
             options: feedOptions,
           })
         : null,

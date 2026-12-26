@@ -2745,3 +2745,155 @@ fn verify_invalidation_checks_freshness_scope_and_forwards_headers() {
         assert!(!same.is_missed());
     });
 }
+
+#[test]
+fn in_router_change_feed_works_in_test_caller_with_resume_and_multi_scope() {
+    use rspc::{
+        ChangeFeedEvent, ContextHeader, ContextHeaderError, FreshnessScope, RouterBuildError,
+        TestError, freshness::change_feed,
+    };
+
+    struct Auth(String);
+    impl ContextHeader for Auth {
+        const KEY: &'static str = "auth";
+        const HEADER: &'static str = "authorization";
+        fn parse(value: &str) -> Result<Self, ContextHeaderError> {
+            Ok(Self(value.to_owned()))
+        }
+    }
+
+    // 1. Compile-time validation: requires stateful changelog and scope binding.
+    let no_log = Router::<()>::new()
+        .freshness(Freshness::stateless())
+        .freshness_scope(|_| Some(FreshnessScope::shared()))
+        .procedure("changes", change_feed())
+        .build();
+    assert!(matches!(
+        no_log,
+        Err(errs) if errs.iter().any(|e| matches!(e, RouterBuildError::MissingChangeLog { .. }))
+    ));
+
+    let no_scope = Router::<()>::new()
+        .freshness(Freshness::in_memory())
+        .procedure("changes", change_feed())
+        .build();
+    assert!(matches!(
+        no_scope,
+        Err(errs) if errs.iter().any(|e| matches!(e, RouterBuildError::MissingFreshnessScope { .. }))
+    ));
+
+    // 2. Runtime: live ready -> mutation change -> Last-Event-ID replay -> unscoped None failure.
+    let log = Arc::new(InMemoryChangeLog::new());
+    async fn login(_: (), auth: Auth) -> Result<String, String> {
+        if auth.0.is_empty() {
+            return Err("unauthorized".into());
+        }
+        Ok(auth.0)
+    }
+
+    let authed = Router::<()>::new()
+        .then(login)
+        .freshness_scope(|user: &String| FreshnessScope::new(format!("user:{user}")).ok())
+        .procedure("changes", change_feed())
+        .procedure(
+            "touch",
+            mutation(|_: String, id: u32, deps: Deps| async move {
+                deps.write(AppTag::Todos(TodoTag::Id(id)));
+                Ok::<_, String>(id)
+            }),
+        );
+    let unscoped = Router::<()>::new()
+        .freshness_scope(|_: &()| None)
+        .procedure("changes", change_feed());
+
+    let caller = TestCaller::new(
+        Router::<()>::new()
+            .freshness(Freshness::with_changelog(Arc::clone(&log)))
+            .nest("me", authed)
+            .nest("unscoped", unscoped),
+    )
+    .unwrap();
+
+    block_on(async {
+        // Returning None from freshness_scope fails change_feed setup with Internal (never leaks).
+        let mut bad = caller
+            .subscribe_by_key::<_, ChangeFeedEvent, String>((), "unscoped.changes", &())
+            .unwrap();
+        assert!(matches!(
+            bad.next().await,
+            Some(Err(TestError::Internal(_)))
+        ));
+
+        // Live feed for alice receives Ready, ignores bob's writes, receives alice's mutation.
+        let mut sub = caller
+            .subscribe_by_key_with_headers::<_, rspc::Tracked<ChangeFeedEvent>, String>(
+                (),
+                "me.changes",
+                &(),
+                &[("authorization", "alice")],
+            )
+            .unwrap();
+        let ready = sub.next().await.unwrap().unwrap();
+        let ready_id = ready.id().map(str::to_owned);
+        let ready_rev = match ready.into_data() {
+            ChangeFeedEvent::Ready { scope, rev } => {
+                assert_eq!(scope, "user:alice");
+                assert_eq!(ready_id.as_deref(), Some(rev.as_str()));
+                rev
+            }
+            other => panic!("expected Ready, got {other:?}"),
+        };
+
+        // Bob's write does not leak into Alice's feed.
+        let _ = caller
+            .mutation_with_headers::<_, u32, String>(
+                (),
+                "me.touch",
+                &99,
+                &[("authorization", "bob")],
+            )
+            .await
+            .unwrap();
+        let _ = caller
+            .mutation_with_headers::<_, u32, String>(
+                (),
+                "me.touch",
+                &7,
+                &[("authorization", "alice")],
+            )
+            .await
+            .unwrap();
+
+        let item = sub.next().await.unwrap().unwrap();
+        let ev_id = item.id().map(str::to_owned);
+        match item.into_data() {
+            ChangeFeedEvent::Change { event } => {
+                assert_eq!(event.scope.as_deref(), Some("user:alice"));
+                assert_eq!(event.tags, ["AppTag/Todos/Id/7"]);
+                assert_eq!(ev_id.as_deref(), event.rev.as_deref());
+            }
+            other => panic!("expected Change, got {other:?}"),
+        }
+        drop(sub);
+
+        // Reconnect with Last-Event-ID = ready_rev replays the missed write + Ready.
+        let mut replay = caller
+            .subscribe_by_key_with_headers::<_, rspc::Tracked<ChangeFeedEvent>, String>(
+                (),
+                "me.changes",
+                &(),
+                &[("authorization", "alice"), ("last-event-id", &ready_rev)],
+            )
+            .unwrap();
+        let replayed = replay.next().await.unwrap().unwrap().into_data();
+        assert!(matches!(
+            replayed,
+            ChangeFeedEvent::Change { event } if event.tags == ["AppTag/Todos/Id/7"]
+        ));
+        let ready2 = replay.next().await.unwrap().unwrap().into_data();
+        assert!(matches!(
+            ready2,
+            ChangeFeedEvent::Ready { scope, .. } if scope == "user:alice"
+        ));
+    });
+}

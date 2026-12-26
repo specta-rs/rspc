@@ -39,14 +39,12 @@
     html_favicon_url = "https://github.com/specta-rs/rspc/raw/main/.github/logo.png"
 )]
 
-mod change_feed;
 #[cfg(feature = "download")]
 pub mod download;
 mod endpoint;
 mod extractors;
 mod response_meta;
 
-pub use change_feed::{ChangeCursor, ChangeFeed};
 pub use endpoint::{
     DEFAULT_BODY_LIMIT, DEFAULT_KEEP_ALIVE, DEFAULT_MAX_CONCURRENT_MUTATIONS,
     DEFAULT_MAX_INFINITE_SFM_PAGES, DEFAULT_RESPONSE_LIMIT, DEFAULT_SUBSCRIPTION_SETUP_TIMEOUT,

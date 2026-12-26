@@ -29,6 +29,7 @@ pub(crate) struct ErasedFreshness {
     pub(crate) pagination_conflict: Option<Location<'static>>,
     pub(crate) max_age: Option<Duration>,
     pub(crate) unversioned: bool,
+    pub(crate) is_change_feed: bool,
 }
 
 impl ErasedFreshness {

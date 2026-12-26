@@ -329,18 +329,19 @@ describe("createChangeFeed", () => {
 
     const { feed, dispose } = createRoot((disposeRoot) => {
       const primary = createChangeFeed(
-        () => api().utils,
+        () => api().utils.changes,
         () => {
           const tag = label();
           return {
             queryClient,
             enabled: enabled(),
+            reconnect: () => 5,
             onEvent: (ev: ChangeFeedEvent) => events.push(`${tag}:${ev.type}`),
           };
         },
       );
       createChangeFeed(
-        () => api().utils,
+        () => api().utils.changes,
         () => ({ queryClient, enabled: enabled() }),
       );
       return { feed: primary, dispose: disposeRoot };
@@ -350,20 +351,21 @@ describe("createChangeFeed", () => {
       await waitFor(() => streams.length === 1);
       expect([feed.status, streams[0]?.auth]).toEqual(["connecting", "tok-1"]);
 
-      streams[0].send('event: ready\nid: e1:0\ndata: {"scope":"alice","rev":"e1:0"}\n\n');
+      streams[0].send({ type: "ready", scope: "alice", rev: "e1:0" });
       await waitFor(() => feed.status === "live");
       expect(feed.scope).toBe("alice");
 
-      streams[0].send('event: resync\nid: e1:2\ndata: {"scope":"alice","rev":"e1:2"}\n\n');
+      streams[0].send({ type: "resync", scope: "alice", rev: "e1:2" });
       await waitFor(() => feed.resyncCount === 1 && feed.status === "live");
 
       setLabel("L2");
       setApi({ utils: makeUtils("alice", "tok-2") });
       await new Promise((r) => setTimeout(r, 15));
       expect(streams).toHaveLength(1);
-      streams[0].send(
-        'event: change\nid: e1:3\ndata: {"scope":"alice","from":"e1:2","rev":"e1:3","tags":["Count"],"evict":[]}\n\n',
-      );
+      streams[0].send({
+        type: "change",
+        event: { scope: "alice", from: "e1:2", rev: "e1:3", tags: ["Count"], evict: [] },
+      });
       await waitFor(() => events.includes("L2:change"));
 
       feed.reconnect();
@@ -374,7 +376,7 @@ describe("createChangeFeed", () => {
       await waitFor(() => streams.length === 3);
       expect(streams[1]?.aborted).toBe(true);
       expect(streams[2]?.auth).toBe("tok-b");
-      expect(streams[2]?.url).not.toContain("after=e1");
+      expect(streams[2]?.lastEventId).toBeNull();
 
       setEnabled(false);
       await waitFor(() => feed.status === "idle");
@@ -388,7 +390,16 @@ describe("createChangeFeed", () => {
 
   it("throws when called on plain utils without freshness()", () => {
     const plain = createTanstackQueryUtils(
-      createClient<{ ping: { kind: "query"; input: null; output: string; error: never } }>({
+      createClient<{
+        ping: { kind: "query"; input: null; output: string; error: never };
+        changes: {
+          kind: "subscription";
+          input: null;
+          output: ChangeFeedEvent;
+          error: never;
+          resumable: true;
+        };
+      }>({
         transport: httpTransport({
           url: "http://test/rpc",
           fetch: async () => new Response(JSON.stringify({ type: "ok", data: "ok" })),
@@ -399,7 +410,8 @@ describe("createChangeFeed", () => {
     expect(() =>
       createRoot((dispose) => {
         try {
-          createChangeFeed(plain, () => ({ queryClient }));
+          // @ts-expect-error unary-only client does not support subscriptions
+          createChangeFeed(plain.changes, () => ({ queryClient }));
         } finally {
           dispose();
         }

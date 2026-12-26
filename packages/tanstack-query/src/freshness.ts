@@ -1,20 +1,14 @@
-import {
-  type ClientRuntime,
-  type Procedures,
-  type SingleFlightOptions,
-  singleFlightEnabled,
-} from "@rspc/client";
+import { type SingleFlightOptions, singleFlightEnabled } from "@rspc/client";
 import { hashKey, type QueryClient } from "@tanstack/query-core";
 
 import {
   type AttachChangeFeedOptions,
   type ChangeFeedHandle,
-  DEFAULT_BASE_KEY,
+  type ChangeFeedProcedureUtils,
   ENGINE_BRAND,
   type ExecuteMutationParams,
   type FreshnessEngine,
-  UTILS_BASE_KEY,
-  UTILS_RUNTIME,
+  readFeedUtils,
 } from "./engine";
 import {
   acquireSharedChangeFeed,
@@ -22,11 +16,12 @@ import {
   executeMutation,
   markQuery,
 } from "./invalidation";
-import type { TanstackQueryUtils } from "./types";
+import { UTILS_CLIENT } from "./subscription";
 
 export type {
   AttachChangeFeedOptions,
   ChangeFeedHandle,
+  ChangeFeedProcedureUtils,
   ChangeFeedSnapshot,
   ChangeFeedState,
   ChangeFeedStatus,
@@ -57,25 +52,15 @@ export function freshness(options?: FreshnessOptions): FreshnessEngine {
   });
 }
 
-/** Attach a scoped live SSE freshness change feed (`GET {url}/_changes`) to a TanStack `QueryClient`. */
-export function attachChangeFeed<P extends Procedures, B = unknown, Sub extends boolean = boolean>(
+/**
+ * Attach a scoped live freshness change feed (an in-router `rspc::freshness::change_feed()`
+ * subscription procedure such as `utils.changes`) to a TanStack `QueryClient`.
+ */
+export function attachChangeFeed(
   queryClient: QueryClient,
-  utils: TanstackQueryUtils<P, B, Sub>,
+  procedure: ChangeFeedProcedureUtils,
   options?: AttachChangeFeedOptions,
 ): ChangeFeedHandle {
-  const raw = utils as unknown as {
-    [UTILS_RUNTIME]?: ClientRuntime;
-    [UTILS_BASE_KEY]?: readonly unknown[];
-  };
-  if (!raw[UTILS_RUNTIME]) {
-    throw new TypeError(
-      "attachChangeFeed expects a utils proxy created by createTanstackQueryUtils()",
-    );
-  }
-  return acquireSharedChangeFeed(
-    queryClient,
-    raw[UTILS_RUNTIME],
-    raw[UTILS_BASE_KEY] ?? DEFAULT_BASE_KEY,
-    options,
-  );
+  const { runtime, baseKey, path } = readFeedUtils(procedure, "attachChangeFeed", UTILS_CLIENT);
+  return acquireSharedChangeFeed(queryClient, runtime, baseKey, path, options);
 }

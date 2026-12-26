@@ -131,8 +131,8 @@ impl<TCtx, TInput, TOutput> Procedure<TCtx, TInput, TOutput> {
                             TOutput::into_procedure_stream(
                                 setup.into_stream().try_flatten().into_stream(),
                             )
+                            .with_freshness(stream_freshness)
                         }
-                        .with_freshness(stream_freshness)
                     })
                 }),
             }),
@@ -199,6 +199,15 @@ impl<TCtx: 'static, TInput, TOutput, E, K> Procedure<TCtx, TInput, TOutput, E, K
     pub fn max_concurrent_mutations(mut self, limit: Option<usize>) -> Self {
         self.erased.policy.max_concurrent_mutations = mutation_limit(limit);
         self
+    }
+}
+
+impl<C, I, O, E, K> Procedure<C, I, O, E, K> {
+    pub(crate) fn from_erased(erased: ErasedProcedure<C>) -> Self {
+        Self {
+            erased,
+            phantom: PhantomData,
+        }
     }
 }
 

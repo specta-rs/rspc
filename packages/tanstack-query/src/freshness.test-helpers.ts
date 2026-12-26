@@ -11,9 +11,10 @@ import {
   type QueryResult,
   type RefreshedEntry,
   type SingleFlightOptions,
+  type SubscriptionCapableTransport,
   type Transport,
 } from "@rspc/client";
-import { changeFeed } from "@rspc/client/sse";
+import { subscriptions } from "@rspc/client/sse";
 import { type DefaultOptions, type QueryCache, QueryClient } from "@tanstack/query-core";
 
 import { freshness } from "./freshness";
@@ -28,14 +29,29 @@ import { createTanstackQueryUtils } from "./index";
 
 export const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 
+/** Reusable procedure type matching `rspc::freshness::change_feed()`. */
+export type ChangeFeedTestProcedure = {
+  kind: "subscription";
+  input: null;
+  output: ChangeFeedEvent;
+  error: never;
+  resumable: true;
+};
+
+/** Format a protocol v3 resumable SSE frame for an in-router `change_feed()` event. */
+export function feedSseFrame(ev: ChangeFeedEvent, id?: string): string {
+  const eventId = id ?? (ev.type === "change" ? ev.event.rev : ev.rev);
+  return `${eventId ? `id: ${eventId}\n` : ""}data: ${JSON.stringify({ type: "ok", data: ev })}\n\n`;
+}
+
 /** Minimal mock `Transport` factory eliminating repeated query/subscription/mutation stubs. */
 export function mockTransport(handlers: {
   queryFresh: NonNullable<Transport["queryFresh"]>;
   mutation?: Transport["mutation"];
-  changeFeed?: Transport["changeFeed"];
-}): { transport: Transport; emit: (ev: ChangeFeedEvent) => void } {
+  subscription?: Transport["subscription"];
+}): { transport: SubscriptionCapableTransport; emit: (ev: ChangeFeedEvent) => void } {
   let feedEmit: ((ev: ChangeFeedEvent) => void) | undefined;
-  const transport: Transport = {
+  const transport: SubscriptionCapableTransport = {
     async query() {
       throw new Error("unused");
     },
@@ -46,11 +62,10 @@ export function mockTransport(handlers: {
         data: null,
         refreshed: [],
       })),
-    subscription: () => ({ unsubscribe() {} }),
-    changeFeed(opts) {
-      feedEmit = opts?.onEvent;
+    subscription(path, input, opts) {
+      feedEmit = opts?.onData;
       return (
-        handlers.changeFeed?.(opts) ?? {
+        handlers.subscription?.(path, input, opts) ?? {
           unsubscribe() {
             feedEmit = undefined;
           },
@@ -95,9 +110,9 @@ export const mutOk = (
 });
 
 export function setupFreshness<P extends Procedures>(
-  transport: Transport,
+  transport: SubscriptionCapableTransport,
   opts?: {
-    client?: Omit<ClientOptions<P>, "transport">;
+    client?: Omit<ClientOptions<P, undefined, SubscriptionCapableTransport>, "transport">;
     utils?: Parameters<typeof createTanstackQueryUtils>[1] & {
       singleFlight?: boolean | SingleFlightOptions;
     };
@@ -108,7 +123,7 @@ export function setupFreshness<P extends Procedures>(
   const client = createClient<P>({
     transport,
     ...opts?.client,
-  } as ClientOptions<P>);
+  } as ClientOptions<P, undefined, SubscriptionCapableTransport>);
   const { singleFlight, freshness: customFreshness, ...restUtils } = opts?.utils ?? {};
   const utils = createTanstackQueryUtils(client, {
     ...restUtils,
@@ -199,6 +214,9 @@ export function assertScopeInvariants(
 }
 
 export type LiveFeedTestProcedures = {
+  changes: ChangeFeedTestProcedure & {
+    context: { auth: ContextHeaderValue<"auth"> };
+  };
   count: {
     kind: "query";
     input: null;
@@ -211,7 +229,9 @@ export type LiveFeedTestProcedures = {
 export interface MockFeedStream {
   url: string;
   auth: string | null;
-  send: (chunk: string) => void;
+  lastEventId: string | null;
+  send: (ev: ChangeFeedEvent, id?: string) => void;
+  sendRaw: (chunk: string) => void;
   close: () => void;
   aborted: boolean;
 }
@@ -221,13 +241,15 @@ export function createLiveFeedHarness() {
   const streams: MockFeedStream[] = [];
   let nextStatus = 200;
   const fetchMock: FetchLike = async (url, init) => {
-    if (url.includes("/_changes")) {
+    if (url.includes("/changes")) {
       if (nextStatus !== 200) return new Response("denied", { status: nextStatus });
       let ctrl!: ReadableStreamDefaultController<Uint8Array>;
       const rec: MockFeedStream = {
         url,
         auth: init?.headers?.get("authorization") ?? null,
-        send: (chunk) => ctrl.enqueue(enc.encode(chunk)),
+        lastEventId: init?.headers?.get("last-event-id") ?? null,
+        send: (ev, id) => ctrl.enqueue(enc.encode(feedSseFrame(ev, id))),
+        sendRaw: (chunk) => ctrl.enqueue(enc.encode(chunk)),
         close: () => {
           try {
             ctrl.close();
@@ -260,12 +282,15 @@ export function createLiveFeedHarness() {
   };
   const client = createClient<LiveFeedTestProcedures>({
     contextHeaders: { auth: "authorization" },
-    procedureContext: [[["count"], [["auth", true]]]],
+    procedureContext: [
+      [["changes"], [["auth", true]]],
+      [["count"], [["auth", true]]],
+    ],
     features: { freshness: true },
     transport: httpTransport({
       url: "http://test/rpc",
       fetch: fetchMock,
-      changeFeed: changeFeed({ reconnect: () => 5 }),
+      subscriptions: subscriptions(),
     }),
   });
   return {

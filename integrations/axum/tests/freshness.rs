@@ -9,16 +9,17 @@ use axum::{
     Router as AxumRouter,
     body::Body,
     http::{HeaderMap, Request, StatusCode, header},
-    routing::get,
 };
 use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use rspc::{
-    Deps, Freshness, FreshnessScope, Router, Tag,
-    freshness::{ChangeEvent, ChangeLog, ChangeLogError, InMemoryChangeLog, ReplayResult},
+    Deps, Error, Freshness, FreshnessScope, ProcedureError, ResolverError, Router, Tag,
+    freshness::{
+        ChangeEvent, ChangeLog, ChangeLogError, InMemoryChangeLog, ReplayResult, change_feed,
+    },
     mutation, query,
 };
-use rspc_axum::{ChangeCursor, ChangeFeed, Endpoint, SingleFlight};
+use rspc_axum::{Endpoint, SingleFlight};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use specta::Type;
@@ -293,17 +294,37 @@ async fn conditional_x_rspc_etag_and_infinite_cursor_chained_sfm() {
 }
 
 #[tokio::test]
-async fn app_mounted_change_feed_replay_resync_and_shutdown() {
+async fn in_router_change_feed_replay_resync_and_shutdown() {
+    #[derive(Serialize, Type)]
+    struct ForbiddenTenant;
+    impl Error for ForbiddenTenant {
+        fn http_status(&self) -> u16 {
+            403
+        }
+        fn into_procedure_error(self) -> ProcedureError {
+            ResolverError::from_value(self).into()
+        }
+    }
+
     let todos = sample_todos(1);
     let log = Arc::new(InMemoryChangeLog::new().max_events_per_scope(2));
-    let (procedures, _) = todo_router(Freshness::with_changelog(Arc::clone(&log)))
+    let (procedures, _) = Router::<AppCtx>::new()
+        .freshness(Freshness::with_changelog(Arc::clone(&log)))
+        .then(|ctx: AppCtx| async move {
+            if ctx.tenant == "guest" {
+                return Err(ForbiddenTenant);
+            }
+            Ok(ctx)
+        })
+        .freshness_scope(|ctx: &AppCtx| FreshnessScope::new(format!("tenant:{}", ctx.tenant)).ok())
+        .procedure("changes", change_feed())
         .query("todos.get", get_todo)
         .mutation("todos.complete", complete_todo)
         .build()
         .unwrap();
 
     let todos_clone = Arc::clone(&todos);
-    let (rpc, shutdown) = Endpoint::new(procedures, move |headers: HeaderMap| AppCtx {
+    let (app, shutdown) = Endpoint::new(procedures, move |headers: HeaderMap| AppCtx {
         tenant: headers
             .get("x-tenant")
             .and_then(|v| v.to_str().ok())
@@ -313,58 +334,38 @@ async fn app_mounted_change_feed_replay_resync_and_shutdown() {
     })
     .mount_with_shutdown("/rpc");
 
-    // Application owns the `/rpc/_changes` route and its own auth / scope extraction.
-    let feed = ChangeFeed::new(Arc::clone(&log)).with_shutdown(shutdown.clone());
-    let app = rpc.route(
-        "/rpc/_changes",
-        get(move |headers: HeaderMap, cursor: ChangeCursor| {
-            let feed = feed.clone();
-            async move {
-                let Some(tenant) = headers
-                    .get("x-tenant")
-                    .and_then(|v| v.to_str().ok())
-                    .filter(|t| *t != "guest")
-                else {
-                    return axum::response::IntoResponse::into_response(StatusCode::FORBIDDEN);
-                };
-                feed.stream(
-                    FreshnessScope::new(format!("tenant:{tenant}")).unwrap(),
-                    cursor,
-                )
-                .await
-            }
-        }),
-    );
-
     let acme = [("x-tenant", "acme")];
-    // 1. Application-owned access check returns 403; method check handled by Axum routing.
+    // 1. Router middleware rejects unauthorized tenant with 403 JSON before opening SSE.
+    let denied = send(&app, "GET", "/rpc/changes", &[], None).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
     assert_eq!(
-        send(&app, "GET", "/rpc/_changes", &[], None).await.status(),
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        send(&app, "POST", "/rpc/_changes", &acme, None)
-            .await
-            .status(),
-        StatusCode::METHOD_NOT_ALLOWED
+        denied.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/json"
     );
 
-    // 2. Live SSE receives `ready`, then live `change`.
-    let sse_resp = send(&app, "GET", "/rpc/_changes", &acme, None).await;
+    // 2. Live SSE receives `ready` (with `id:` & `Vary: Last-Event-ID`), then live `change`.
+    let sse_resp = send(&app, "GET", "/rpc/changes", &acme, None).await;
     assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert_eq!(
+        sse_resp.headers().get(header::VARY).unwrap(),
+        "Last-Event-ID"
+    );
     let mut stream = sse_resp.into_body().into_data_stream();
-    assert!(next_sse(&mut stream).await.contains("event: ready"));
+    let ready_frame = next_sse(&mut stream).await;
+    assert!(ready_frame.contains(r#""type":"ready""#) && ready_frame.contains("id: "));
     let head0 = log.head_sync("tenant:acme");
 
     let _ = post_json(&app, "/rpc/todos.complete", json!({ "input": 1 }), &acme).await;
     let change_text = next_sse(&mut stream).await;
-    assert!(change_text.contains("event: change") && change_text.contains("AppTag/Todos/Id/1"));
+    assert!(
+        change_text.contains(r#""type":"change""#) && change_text.contains("AppTag/Todos/Id/1")
+    );
 
     // 3. Reconnect with Last-Event-ID replays missed event + ready.
     let replay = send(
         &app,
         "GET",
-        "/rpc/_changes",
+        "/rpc/changes",
         &[("x-tenant", "acme"), ("last-event-id", &head0)],
         None,
     )
@@ -375,7 +376,7 @@ async fn app_mounted_change_feed_replay_resync_and_shutdown() {
         next_sse(&mut replay_stream).await,
         next_sse(&mut replay_stream).await
     );
-    assert!(collected.contains("event: change") && collected.contains("event: ready"));
+    assert!(collected.contains(r#""type":"change""#) && collected.contains(r#""type":"ready""#));
 
     // 4. Overflow ring buffer (cap 2) -> reconnect from head0 yields `resync`.
     log.publish("tenant:acme", [AppTag::Todos(TodoTag::Id(2))]);
@@ -383,19 +384,21 @@ async fn app_mounted_change_feed_replay_resync_and_shutdown() {
     let resync = send(
         &app,
         "GET",
-        &format!("/rpc/_changes?after={head0}"),
-        &acme,
+        "/rpc/changes",
+        &[("x-tenant", "acme"), ("last-event-id", &head0)],
         None,
     )
     .await;
     assert!(
         next_sse(&mut resync.into_body().into_data_stream())
             .await
-            .contains("event: resync")
+            .contains(r#""type":"resync""#)
     );
 
-    // 5. Shutdown ends open SSE cleanly at EOF and rejects new connections with 503.
+    // 5. Shutdown sends terminal Unavailable frame, ends open SSE cleanly at EOF, and rejects new connections with 503.
     shutdown.begin_shutdown();
+    let term = next_sse(&mut stream).await;
+    assert!(term.contains(r#""code":"Unavailable""#));
     assert!(
         tokio::time::timeout(Duration::from_secs(2), stream.next())
             .await
@@ -403,7 +406,7 @@ async fn app_mounted_change_feed_replay_resync_and_shutdown() {
             .is_none()
     );
     assert_eq!(
-        send(&app, "GET", "/rpc/_changes", &acme, None)
+        send(&app, "GET", "/rpc/changes", &acme, None)
             .await
             .status(),
         StatusCode::SERVICE_UNAVAILABLE
@@ -513,30 +516,26 @@ async fn x_rspc_etag_eviction_dominates_hints_and_infinite_page_and_read_budgets
 #[tokio::test]
 async fn sse_overflow_resync_and_faulty_changelog_handling() {
     let log = Arc::new(InMemoryChangeLog::new().max_events_per_scope(512));
-    let feed = ChangeFeed::new(Arc::clone(&log));
-    let app = AxumRouter::new().route(
-        "/rpc/_changes",
-        get(move |cursor: ChangeCursor| {
-            let feed = feed.clone();
-            async move {
-                feed.stream(FreshnessScope::new("tenant:acme").unwrap(), cursor)
-                    .await
-            }
-        }),
-    );
+    let (procedures, _) = Router::<()>::new()
+        .freshness(Freshness::with_changelog(Arc::clone(&log)))
+        .freshness_scope(|_| FreshnessScope::new("tenant:acme").ok())
+        .procedure("changes", change_feed())
+        .build()
+        .unwrap();
+    let app = Endpoint::new(procedures, |()| ()).mount("/rpc");
 
-    // 1. Overflow 256-slot SSE channel -> next frame is `resync` carrying fresh head :300.
-    let mut stream = send(&app, "GET", "/rpc/_changes", &[], None)
+    // 1. Overflow 256-slot feed queue -> next frame is `resync` carrying fresh head :300.
+    let mut stream = send(&app, "GET", "/rpc/changes", &[], None)
         .await
         .into_body()
         .into_data_stream();
-    assert!(next_sse(&mut stream).await.contains("event: ready"));
+    assert!(next_sse(&mut stream).await.contains(r#""type":"ready""#));
     for i in 1..=300u32 {
         log.publish("tenant:acme", [AppTag::Todos(TodoTag::Id(i))]);
     }
     let expected_head = log.head_sync("tenant:acme");
     let resync_text = next_sse(&mut stream).await;
-    assert!(resync_text.contains("event: resync") && resync_text.contains(&expected_head));
+    assert!(resync_text.contains(r#""type":"resync""#) && resync_text.contains(&expected_head));
 
     // 2. Non-contiguous gap & epoch switch on custom ChangeLog emit `resync`.
     use rspc_procedure::freshness::{ChangeListener, SubscriptionGuard};
@@ -570,19 +569,18 @@ async fn sse_overflow_resync_and_faulty_changelog_handling() {
     }
 
     let faulty = Arc::new(FaultyChangeLog(Arc::new(std::sync::Mutex::new(Vec::new()))));
-    let faulty_feed = ChangeFeed::new(Arc::clone(&faulty));
-    let faulty_app = AxumRouter::new().route(
-        "/rpc/_changes",
-        get(move |cursor: ChangeCursor| {
-            let feed = faulty_feed.clone();
-            async move { feed.stream(FreshnessScope::shared(), cursor).await }
-        }),
-    );
-    let mut fstream = send(&faulty_app, "GET", "/rpc/_changes", &[], None)
+    let (faulty_procs, _) = Router::<()>::new()
+        .freshness(Freshness::with_changelog(Arc::clone(&faulty)))
+        .freshness_scope(|_| Some(FreshnessScope::shared()))
+        .procedure("changes", change_feed())
+        .build()
+        .unwrap();
+    let faulty_app = Endpoint::new(faulty_procs, |()| ()).mount("/rpc");
+    let mut fstream = send(&faulty_app, "GET", "/rpc/changes", &[], None)
         .await
         .into_body()
         .into_data_stream();
-    assert!(next_sse(&mut fstream).await.contains("event: ready"));
+    assert!(next_sse(&mut fstream).await.contains(r#""type":"ready""#));
 
     faulty.inject(ChangeEvent {
         scope: Some("default".into()),
@@ -592,7 +590,7 @@ async fn sse_overflow_resync_and_faulty_changelog_handling() {
         evict: vec![],
     });
     let s1 = next_sse(&mut fstream).await;
-    assert!(s1.contains("event: resync") && s1.contains("ep1:3"));
+    assert!(s1.contains(r#""type":"resync""#) && s1.contains("ep1:3"));
 
     faulty.inject(ChangeEvent {
         scope: Some("default".into()),
@@ -602,10 +600,10 @@ async fn sse_overflow_resync_and_faulty_changelog_handling() {
         evict: vec![],
     });
     let s2 = next_sse(&mut fstream).await;
-    assert!(s2.contains("event: resync") && s2.contains("ep2:1"));
+    assert!(s2.contains(r#""type":"resync""#) && s2.contains("ep2:1"));
 
-    // 3. P1 regression: slow ChangeLog::head respects unary timeout, and panicking scope extractor
-    // is caught and converted to 500 Internal.
+    // 3. P1 regression: slow ChangeLog::head respects unary AND subscription setup timeout,
+    // and panicking scope extractor is caught and converted to 500 Internal.
     struct SlowHeadLog;
     impl ChangeLog for SlowHeadLog {
         async fn head(&self, _: &str) -> Result<String, ChangeLogError> {
@@ -633,24 +631,31 @@ async fn sse_overflow_resync_and_faulty_changelog_handling() {
     let (slow_procs, _) = Router::<()>::new()
         .freshness(Freshness::with_changelog(Arc::new(SlowHeadLog)))
         .freshness_scope(|_| Some(FreshnessScope::shared()))
+        .procedure("changes", change_feed())
         .query("ping", ping)
         .build()
         .unwrap();
     let slow_app = Endpoint::new(slow_procs, |()| ())
         .timeout(Some(Duration::from_millis(30)))
+        .subscription_setup_timeout(Duration::from_millis(30))
         .mount("/rpc");
     let timeout_resp = send(&slow_app, "GET", "/rpc/ping", &[], None).await;
     assert_eq!(timeout_resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    let feed_timeout = send(&slow_app, "GET", "/rpc/changes", &[], None).await;
+    assert_eq!(feed_timeout.status(), StatusCode::GATEWAY_TIMEOUT);
 
     let (panic_procs, _) = Router::<()>::new()
         .freshness(Freshness::in_memory())
         .freshness_scope(|_: &()| panic!("scope boom"))
+        .procedure("changes", change_feed())
         .query("ping", ping)
         .build()
         .unwrap();
     let panic_app = Endpoint::new(panic_procs, |()| ()).mount("/rpc");
     let panic_resp = send(&panic_app, "GET", "/rpc/ping", &[], None).await;
     assert_eq!(panic_resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let feed_panic = send(&panic_app, "GET", "/rpc/changes", &[], None).await;
+    assert_eq!(feed_panic.status(), StatusCode::INTERNAL_SERVER_ERROR);
 }
 
 #[tokio::test]
@@ -717,10 +722,11 @@ async fn rfc9110_and_protocol_conformance_matrix() {
             .is_err()
     );
 
-    // 2. Scoped freshness query + RFC 9110 header checks + /_changes private headers + Last-Event-ID precedence.
+    // 2. Scoped freshness query + RFC 9110 header checks + change_feed private headers + Last-Event-ID replay.
     let todos = sample_todos(2);
     let log = Arc::new(InMemoryChangeLog::new());
     let (procedures, _) = todo_router(Freshness::with_changelog(Arc::clone(&log)))
+        .procedure("changes", change_feed())
         .procedure(
             "todos.count",
             query(count_todos).reads([AppTag::Todos(TodoTag::All)]),
@@ -728,22 +734,11 @@ async fn rfc9110_and_protocol_conformance_matrix() {
         .mutation("todos.complete", complete_todo)
         .build()
         .unwrap();
-    let rpc = Endpoint::new(procedures, move |()| AppCtx {
+    let app = Endpoint::new(procedures, move |()| AppCtx {
         tenant: "acme".into(),
         todos: Arc::clone(&todos),
     })
     .mount("/rpc");
-    let feed = ChangeFeed::new(Arc::clone(&log));
-    let app = rpc.route(
-        "/rpc/_changes",
-        get(move |cursor: ChangeCursor| {
-            let feed = feed.clone();
-            async move {
-                feed.stream(FreshnessScope::new("tenant:acme").unwrap(), cursor)
-                    .await
-            }
-        }),
-    );
 
     // [FRESH-01] Scoped GET carries Cache-Control: private, no-store and ETag matching fresh.etag.
     let resp = send(&app, "GET", "/rpc/todos.count", &[], None).await;
@@ -789,24 +784,28 @@ async fn rfc9110_and_protocol_conformance_matrix() {
         }
     }
 
-    // [FRESH-08] GET /_changes carries private, no-store, no-transform and X-Accel-Buffering: no.
-    let feed_resp = send(&app, "GET", "/rpc/_changes", &[], None).await;
+    // [FRESH-08] GET /rpc/changes carries private, no-store, no-transform, Vary: Last-Event-ID, and X-Accel-Buffering: no.
+    let feed_resp = send(&app, "GET", "/rpc/changes", &[], None).await;
     assert_eq!(feed_resp.status(), StatusCode::OK);
     assert_eq!(
         feed_resp.headers().get(header::CACHE_CONTROL).unwrap(),
         "private, no-store, no-transform"
     );
+    assert_eq!(
+        feed_resp.headers().get(header::VARY).unwrap(),
+        "Last-Event-ID"
+    );
     assert_eq!(feed_resp.headers().get("x-accel-buffering").unwrap(), "no");
 
-    // [FRESH-09] Last-Event-ID takes precedence over ?after= when both are provided.
-    let head0 = log.head_sync("tenant:acme");
+    // [FRESH-09] Last-Event-ID replays only events strictly after head1 and ends initial catchup with ready.
+    let _head0 = log.head_sync("tenant:acme");
     let ev1 = log.publish("tenant:acme", [AppTag::Todos(TodoTag::Id(1))]);
     let head1 = ev1.unwrap().rev.unwrap();
     let _ = log.publish("tenant:acme", [AppTag::Todos(TodoTag::Id(2))]);
     let prec_resp = send(
         &app,
         "GET",
-        &format!("/rpc/_changes?after={head0}"),
+        "/rpc/changes",
         &[("last-event-id", &head1)],
         None,
     )
@@ -816,13 +815,13 @@ async fn rfc9110_and_protocol_conformance_matrix() {
     let second = next_sse(&mut stream).await;
     assert!(
         first.contains("AppTag/Todos/Id/2") && !first.contains("AppTag/Todos/Id/1"),
-        "Last-Event-ID must take precedence over ?after=: got {first}"
+        "Last-Event-ID must replay only events after head1: got {first}"
     );
-    assert!(second.contains("event: ready"));
+    assert!(second.contains(r#""type":"ready""#));
 }
 
 #[tokio::test]
-async fn change_feed_for_procedures_post_commit_error_and_sfm_watermark_guard() {
+async fn in_router_change_feed_post_commit_error_and_sfm_watermark_guard() {
     use rspc_procedure::freshness::{ChangeListener, SubscriptionGuard};
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
@@ -916,9 +915,30 @@ async fn change_feed_for_procedures_post_commit_error_and_sfm_watermark_guard() 
         .ok()
     }
 
+    #[derive(Serialize, Type)]
+    struct ForbiddenTenant;
+    impl Error for ForbiddenTenant {
+        fn http_status(&self) -> u16 {
+            403
+        }
+        fn into_procedure_error(self) -> ProcedureError {
+            ResolverError::from_value(self).into()
+        }
+    }
+
     let (procedures, _) = Router::<WmCtx>::new()
         .freshness(Freshness::with_changelog(Arc::clone(&log)))
         .freshness_scope(|ctx| ctx.scope.clone())
+        .merge(
+            Router::new()
+                .then(|ctx: WmCtx| async move {
+                    if ctx.scope.is_none() {
+                        return Err(ForbiddenTenant);
+                    }
+                    Ok(ctx)
+                })
+                .procedure("changes", change_feed()),
+        )
         .single_flight(true)
         .procedure(
             "todos.count",
@@ -959,40 +979,31 @@ async fn change_feed_for_procedures_post_commit_error_and_sfm_watermark_guard() 
         .build()
         .unwrap();
 
-    let feed = ChangeFeed::for_procedures(&procedures).expect("stateful changelog configured");
-
     let context = WmCtx {
         scope: None,
         log: log.clone(),
         todos,
         sfm_hits: sfm_hits.clone(),
     };
-    let rpc = Endpoint::new(procedures, move |headers: HeaderMap| WmCtx {
+    let app = Endpoint::new(procedures, move |headers: HeaderMap| WmCtx {
         scope: tenant_scope(&headers),
         ..context.clone()
     })
     .single_flight(SingleFlight::new().max_reads(8).max_infinite_pages(4))
     .mount("/rpc");
-    let app = rpc.route(
-        "/rpc/_changes",
-        get(move |headers: HeaderMap, cursor: ChangeCursor| async move {
-            let scope = tenant_scope(&headers).ok_or(StatusCode::FORBIDDEN)?;
-            Ok::<_, StatusCode>(feed.stream(scope, cursor).await)
-        }),
-    );
 
     let acme = [("x-tenant", "acme")];
 
-    // 1. The application rejects missing tenants and opens the authorized feed.
+    // 1. Router middleware rejects missing tenants and opens the authorized feed.
     assert_eq!(
-        send(&app, "GET", "/rpc/_changes", &[], None).await.status(),
+        send(&app, "GET", "/rpc/changes", &[], None).await.status(),
         StatusCode::FORBIDDEN
     );
-    let sse_resp = send(&app, "GET", "/rpc/_changes", &acme, None).await;
+    let sse_resp = send(&app, "GET", "/rpc/changes", &acme, None).await;
     assert_eq!(sse_resp.status(), StatusCode::OK);
     let mut sse_stream = sse_resp.into_body().into_data_stream();
     let ready = next_sse(&mut sse_stream).await;
-    assert!(ready.contains("event: ready") && ready.contains("tenant:acme"));
+    assert!(ready.contains(r#""type":"ready""#) && ready.contains("tenant:acme"));
 
     // 2. Post-commit error returns 422 with committed `change` attached and NEVER runs SFM reads.
     let err_resp = send(
@@ -1021,7 +1032,7 @@ async fn change_feed_for_procedures_post_commit_error_and_sfm_watermark_guard() 
         "SFM must not run for error responses"
     );
     let live_ev = next_sse(&mut sse_stream).await;
-    assert!(live_ev.contains("event: change") && live_ev.contains("wm1:1"));
+    assert!(live_ev.contains(r#""type":"change""#) && live_ev.contains("wm1:1"));
 
     // 3. Versioned mutation skips `.unversioned()` SFM slot while including fresh versioned slot.
     let ok_body = post_json(

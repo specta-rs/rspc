@@ -625,6 +625,27 @@ impl<TCtx> TestCaller<TCtx> {
             .await
     }
 
+    /// Open a subscription by path key without collecting it to completion.
+    pub fn subscribe_by_key<I: Serialize, O: TestItem, E: DeserializeOwned>(
+        &self,
+        ctx: TCtx,
+        key: &str,
+        input: &I,
+    ) -> Result<TestSubscription<O, E>, TestError<E>> {
+        self.start_subscription(ctx, key, input, &[])
+    }
+
+    /// Open a subscription by path key with explicit headers (including `Last-Event-ID`).
+    pub fn subscribe_by_key_with_headers<I: Serialize, O: TestItem, E: DeserializeOwned>(
+        &self,
+        ctx: TCtx,
+        key: &str,
+        input: &I,
+        headers: &[(&str, &str)],
+    ) -> Result<TestSubscription<O, E>, TestError<E>> {
+        self.start_subscription(ctx, key, input, headers)
+    }
+
     fn start_subscription<I: Serialize, O: TestItem, E: DeserializeOwned>(
         &self,
         ctx: TCtx,

@@ -46,16 +46,6 @@ const SCENARIOS = [
     forbid: [],
   },
   {
-    name: "client/change-feed",
-    code: `${C} import { changeFeed } from "@rspc/client/sse"; export const c = createClient({ transport: httpTransport({ url: "/rpc", changeFeed: changeFeed() }) });`,
-    forbid: [],
-  },
-  {
-    name: "client/full",
-    code: `${C} import { changeFeed, subscriptions } from "@rspc/client/sse"; export const c = createClient({ transport: httpTransport({ url: "/rpc", subscriptions: subscriptions(), changeFeed: changeFeed() }) });`,
-    forbid: [],
-  },
-  {
     name: "tq/plain-only",
     code: `export { createTanstackQueryUtils } from "@rspc/tanstack-query";`,
     forbid: NO_FRESHNESS,
@@ -88,12 +78,12 @@ const SCENARIOS = [
   },
   {
     name: "tq/freshness+react",
-    code: `${C} import { changeFeed } from "@rspc/client/sse"; import { freshness } from "@rspc/tanstack-query/freshness"; import { createRspcContext, useChangeFeed } from "@rspc/tanstack-query/react"; export const ctx = createRspcContext(); export const eng = freshness({ singleFlight: true }); export const c = createClient({ transport: httpTransport({ url: "/rpc", changeFeed: changeFeed() }) }); export { useChangeFeed };`,
+    code: `${C} import { subscriptions } from "@rspc/client/sse"; import { freshness } from "@rspc/tanstack-query/freshness"; import { createRspcContext, useChangeFeed } from "@rspc/tanstack-query/react"; export const ctx = createRspcContext(); export const eng = freshness({ singleFlight: true }); export const c = createClient({ transport: httpTransport({ url: "/rpc", subscriptions: subscriptions() }) }); export { useChangeFeed };`,
     forbid: [],
   },
   {
     name: "tq/freshness+solid",
-    code: `${C} import { changeFeed } from "@rspc/client/sse"; import { createTanstackQueryUtils } from "@rspc/tanstack-query"; import { freshness } from "@rspc/tanstack-query/freshness"; import { createChangeFeed } from "@rspc/tanstack-query/solid"; export const api = createTanstackQueryUtils(createClient({ transport: httpTransport({ url: "/rpc", changeFeed: changeFeed() }) }), { freshness: freshness({ singleFlight: true }) }); export { createChangeFeed };`,
+    code: `${C} import { subscriptions } from "@rspc/client/sse"; import { createTanstackQueryUtils } from "@rspc/tanstack-query"; import { freshness } from "@rspc/tanstack-query/freshness"; import { createChangeFeed } from "@rspc/tanstack-query/solid"; export const api = createTanstackQueryUtils(createClient({ transport: httpTransport({ url: "/rpc", subscriptions: subscriptions() }) }), { freshness: freshness({ singleFlight: true }) }); export { createChangeFeed };`,
     forbid: [],
   },
   {

@@ -1,6 +1,7 @@
 import { createConnection, createServer } from "node:net";
 
 import {
+  type ChangeFeedEvent,
   contextHeader,
   createClient,
   httpTransport,
@@ -11,7 +12,7 @@ import {
   RspcMiddlewareError,
   RspcTransportError,
 } from "@rspc/client";
-import { changeFeed, subscriptions } from "@rspc/client/sse";
+import { subscriptions } from "@rspc/client/sse";
 import { MutationObserver, QueryClient, QueryObserver } from "@tanstack/query-core";
 import { describe, expect, it } from "vitest";
 
@@ -303,6 +304,13 @@ type TxError =
 type TxItem = { id: number; v: number };
 
 type TxE2eProcedures = {
+  changes: {
+    kind: "subscription";
+    input: null;
+    output: ChangeFeedEvent;
+    error: never;
+    resumable: true;
+  };
   items: {
     get: { kind: "query"; input: number; output: TxItem; error: TxError };
     count: { kind: "query"; input: null; output: number; error: TxError };
@@ -374,7 +382,7 @@ describe("E2E: Transactional ChangeLog, post-commit errors, LIM-02, SFM watermar
       transport: httpTransport({
         url: txServer.url,
         headers: { "x-tenant": "acme" },
-        changeFeed: changeFeed(),
+        subscriptions: subscriptions(),
         fetch: async (target, init) => {
           requestsA.push(`${init?.method ?? "GET"} ${new URL(target).pathname}`);
           return fetch(target, init);
@@ -386,7 +394,7 @@ describe("E2E: Transactional ChangeLog, post-commit errors, LIM-02, SFM watermar
       transport: httpTransport({
         url: txServer.url,
         headers: { "x-tenant": "acme" },
-        changeFeed: changeFeed(),
+        subscriptions: subscriptions(),
       }),
     });
 
@@ -404,20 +412,20 @@ describe("E2E: Transactional ChangeLog, post-commit errors, LIM-02, SFM watermar
       defaultOptions: { queries: { staleTime: Infinity, retry: false } },
     });
 
-    // 1. The application rejects unauthorized feed connections with 403.
-    const forbidden = await fetch(`${txServer.url}/_changes`, {
+    // 1. Router middleware rejects unauthorized change_feed() connections with 403.
+    const forbidden = await fetch(`${txServer.url}/changes`, {
       headers: { "x-tenant": "other" },
     });
     expect(forbidden.status).toBe(403);
 
     let readyA = false;
     let readyB = false;
-    const feedA = attachChangeFeed(cacheA, utilsA, {
+    const feedA = attachChangeFeed(cacheA, utilsA.changes, {
       onEvent: (ev) => {
         if (ev.type === "ready") readyA = true;
       },
     });
-    const feedB = attachChangeFeed(cacheB, utilsB, {
+    const feedB = attachChangeFeed(cacheB, utilsB.changes, {
       onEvent: (ev) => {
         if (ev.type === "ready") readyB = true;
       },
