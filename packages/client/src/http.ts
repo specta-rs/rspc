@@ -10,7 +10,7 @@ import {
   resolveHeadersAndContextOrAbort,
   throwIfAborted,
 } from "./http-kit";
-import { attemptKey, type TrackedOptions, type WriteAttempt } from "./outcome";
+import { mutationAttempt, type TrackedOptions, type WriteAttempt } from "./outcome";
 import {
   equalJson,
   isEventStream,
@@ -26,6 +26,7 @@ import type {
   MutationCallOptions,
   SingleFlightOptions,
   Transport,
+  TransportCall,
 } from "./types";
 
 export type { HttpCapability, HttpKit } from "./http-kit";
@@ -138,7 +139,7 @@ export function httpTransport<
     path: string,
     input: unknown,
     method: "GET" | "POST",
-    opts?: CallOptions | FreshQueryOptions,
+    opts?: (CallOptions | FreshQueryOptions) & TransportCall,
     postBody?: string,
     attempt?: WriteAttempt,
     allowUnchanged = false,
@@ -167,7 +168,7 @@ export function httpTransport<
           cause: cause.cause,
         });
       }
-      // PROTOCOL.md CTX-07: rethrow context header value() errors and ContextHeader framework errors unchanged.
+      // Rethrow context provider errors and local BadContext errors unchanged.
       throw cause;
     }
     throwIfAborted(signal);
@@ -239,8 +240,7 @@ export function httpTransport<
   }
 
   async function mutation(path: readonly string[], input: unknown, opts?: TrackedOptions) {
-    const tracker = opts?.[attemptKey];
-    const attempt = tracker?.mutation === mutation ? tracker : undefined;
+    const attempt = mutationAttempt(opts, mutation);
     if (attempt) attempt.phase = "local";
     throwIfAborted(opts?.signal);
     const baseBody = postEnvelope(input);

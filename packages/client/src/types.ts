@@ -1,4 +1,4 @@
-import type { ContextHeaderValue } from "./context";
+import type { ContextProvider, TransportContext } from "./context";
 import type { RspcError } from "./error";
 import type { HttpCapability } from "./http-kit";
 
@@ -23,7 +23,8 @@ export type Procedure = {
   input: unknown;
   output: unknown;
   error: unknown;
-  context?: Record<string, ContextHeaderValue | null>;
+  /** Call context by key. An optional key (`?:`) accepts `null` to call anonymously. */
+  context?: { readonly [key: string]: "secret" | "public" | undefined };
   middlewareError?: unknown;
   cursor?: CursorDescriptor;
   /** Present when a subscription yields `Tracked<T>` items and accepts `Last-Event-ID`. */
@@ -71,13 +72,11 @@ export interface CallOptions {
   headers?: HeadersRecord | undefined;
   /** Override the HTTP method for queries or subscriptions (mutations always use POST). */
   method?: "GET" | "POST" | undefined;
-  /** Typed per-call context header values (PROTOCOL.md Section 8). */
-  context?: Record<string, ContextHeaderValue | null> | undefined;
-  /**
-   * Mapping from context header key to HTTP header name, normally supplied once
-   * to `createClient({ transport, contextHeaders })`.
-   */
-  contextHeaders?: Readonly<Record<string, string>> | undefined;
+}
+
+/** Added by the client from the bindings of the calling view. */
+export interface TransportCall {
+  readonly context?: TransportContext | undefined;
 }
 
 /** Options for freshness-aware query calls supporting conditional `X-Rspc-Etag`. */
@@ -244,27 +243,28 @@ export interface SubscriptionIterator<T> extends AsyncIterableIterator<T, void> 
   return(): Promise<IteratorReturnResult<void>>;
 }
 
-export interface TransportSubscriptionOptions extends SubscriptionOptions<
-  unknown,
-  unknown,
-  unknown
-> {
+export interface TransportSubscriptionOptions
+  extends SubscriptionOptions<unknown, unknown, unknown>, TransportCall {
   /** Pull transports await this after each item before parsing or reading more. */
   waitForDemand?(): Promise<void>;
 }
 
 export interface Transport {
-  query(path: readonly string[], input: unknown, opts?: CallOptions): Promise<unknown>;
+  query(
+    path: readonly string[],
+    input: unknown,
+    opts?: CallOptions & TransportCall,
+  ): Promise<unknown>;
   /** Optional freshness-aware query returning `{ data, fresh }` or `{ unchanged: true, fresh }`. */
   queryFresh?(
     path: readonly string[],
     input: unknown,
-    opts?: FreshQueryOptions,
+    opts?: FreshQueryOptions & TransportCall,
   ): Promise<QueryResult>;
   mutation(
     path: readonly string[],
     input: unknown,
-    opts?: MutationCallOptions,
+    opts?: MutationCallOptions & TransportCall,
   ): Promise<MutationResult>;
   /** Optional subscription capability (on HTTP, attach `subscriptions()` from `@rspc/client/sse`). */
   subscription?(
@@ -331,64 +331,129 @@ export type inferProcedureError<P extends Procedure> = P["error"];
 export type inferProcedureMiddlewareError<P extends Procedure> = "middlewareError" extends keyof P
   ? Exclude<P["middlewareError"], undefined>
   : never;
-export type inferProcedureContext<P extends Procedure> = "context" extends keyof P
+/** Declared context by key: `{ session: "secret"; tenant?: "public" }`. */
+export type inferProcedureContext<P extends { context?: unknown }> = "context" extends keyof P
   ? Exclude<P["context"], undefined>
-  : never;
+  : {};
 
-export type HasProcedureContext<P extends Procedure> = [inferProcedureContext<P>] extends [never]
-  ? false
-  : keyof inferProcedureContext<P> extends never
-    ? false
-    : true;
-
-type NullableKeys<C> = {
-  [K in keyof C]: null extends C[K] ? K : never;
-}[keyof C];
-export type RouterContextKeys<P extends Procedures, NullableOnly extends boolean = false> = {
+// The union over a router. Its members are queried below, so the tree is walked only once.
+type RouterContexts<P extends Procedures> = {
   [K in keyof P]: P[K] extends Procedure
-    ? [inferProcedureContext<P[K]>] extends [never]
-      ? never
-      : NullableOnly extends true
-        ? NullableKeys<inferProcedureContext<P[K]>> & string
-        : keyof inferProcedureContext<P[K]> & string
+    ? inferProcedureContext<P[K]>
     : P[K] extends Procedures
-      ? RouterContextKeys<P[K], NullableOnly>
+      ? RouterContexts<P[K]>
       : never;
 }[keyof P];
+type KeysOf<C> = C extends unknown ? keyof C & string : never;
+type SpecOf<C, K extends string> = C extends { readonly [Key in K]?: infer Spec }
+  ? K extends keyof C
+    ? Exclude<Spec, undefined>
+    : never
+  : never;
+type RequiredKeys<T> = { [K in keyof T]-?: {} extends Pick<T, K> ? never : K }[keyof T];
 
-/** Generated context requirements keyed by path segments, including literal dots. */
-export type ProcedureContext = readonly (readonly [
-  path: readonly string[],
-  headers: readonly (readonly [key: string, required: boolean])[],
-])[];
+/** Every context key some procedure of the router declares. */
+export type RouterContextKeys<P extends Procedures> = KeysOf<RouterContexts<P>>;
 
-export type ContextBindings<P extends Procedures> = {
-  readonly [K in RouterContextKeys<P>]?:
-    | ContextHeaderValue<K>
-    | (K extends RouterContextKeys<P, true> ? null : never)
+type BindingsForContexts<C> = {
+  readonly [K in KeysOf<C>]?:
+    | ContextProvider
+    | ("public" extends SpecOf<C, K> ? string : never)
+    | null
     | undefined;
 };
+/**
+ * Bindings `withContext` accepts for a router.
+ * Any declared key accepts `null` (known absent) or `undefined` (not known yet) so one view
+ * can represent loading, signed-out, and active states uniformly.
+ */
+export type RouterContextBindings<P extends Procedures> = BindingsForContexts<RouterContexts<P>>;
 
-type Satisfied<C, B> = {
-  [K in keyof C]: [B] extends [Record<K, C[K]>] ? K : never;
-}[keyof C];
-
-type Overrides<C, B> = Omit<C, Satisfied<C, B>> & {
-  [K in Satisfied<C, B>]?: C[K] | undefined;
+/**
+ * Homomorphic constraint over the bindings argument of `withContext`, checking keys against
+ * the router without an intersection so inline `value: ({ signal }) => ...` stays contextually typed.
+ */
+export type BindingsOf<P extends Procedures, N> = {
+  readonly [K in keyof N]: K extends RouterContextKeys<P> ? N[K] : never;
 };
 
-/** Binding affects call arguments only. References keep the full procedure context. */
-export type ContextField<P extends Procedure, B = unknown, C = inferProcedureContext<P>> =
-  HasProcedureContext<P> extends false
-    ? { context?: never }
-    : [B] extends [C]
-      ? { context?: Overrides<C, B> }
-      : { context: Overrides<C, B> };
+// Erase concrete literal IDs and string values to `ContextProvider` so two views of different
+// users or tenants share the same TypeScript type.
+type SlotState<T> = T extends null | undefined ? T : ContextProvider;
+
+type RebindOne<B, N> = {
+  readonly [K in keyof B | RequiredKeys<N> | (keyof N & keyof B)]: K extends RequiredKeys<N>
+    ? SlotState<N[K]>
+    : K extends keyof B
+      ? K extends keyof N
+        ? SlotState<N[K]> | B[K]
+        : B[K]
+      : never;
+};
+
+/**
+ * Resulting bindings after `withContext(view, bindings)`.
+ * Distributes over unions so conditional bindings preserve `null` and `undefined` possibilities.
+ */
+export type Rebind<B, N> = N extends unknown
+  ? B extends unknown
+    ? RebindOne<B, N>
+    : never
+  : never;
+
+/**
+ * Keys a view with bindings `B` can never satisfy: never bound on this view, or strictly `null`
+ * where required.
+ */
+export type UnboundContext<P extends { context?: unknown }, B, C = inferProcedureContext<P>> = {
+  [K in keyof C]-?: K extends keyof B
+    ? {} extends Pick<C, K>
+      ? never
+      : [Exclude<B[K], null>] extends [never]
+        ? K
+        : never
+    : K;
+}[keyof C] &
+  string;
+
+/**
+ * Keys for which a view with bindings `B` may be idle: bound to `undefined` (waiting/loading),
+ * or possibly `null` where required.
+ */
+export type IdleContext<P extends { context?: unknown }, B, C = inferProcedureContext<P>> = {
+  [K in keyof C & keyof B]: undefined extends B[K]
+    ? K
+    : null extends B[K]
+      ? {} extends Pick<C, K>
+        ? never
+        : K
+      : never;
+}[keyof C & keyof B] &
+  string;
+
+declare const required: unique symbol;
+
+/** Takes the place of a method whose context is missing, so that the compiler names the key. */
+export interface ContextRequired<K extends string> {
+  readonly [required]: `Bind this first: withContext(view, { ${K}: ... })`;
+}
 
 /** Standalone HTTP route. The generated marker carries only type information. */
 export type FileRoute<P extends { kind: "upload" | "download" }> = {
   readonly kind: P["kind"];
   readonly path: string;
   readonly maxBytes: number;
+  /** Context of this operation by key. */
+  readonly context?: Readonly<
+    Record<
+      string,
+      {
+        readonly header: string;
+        readonly bearer?: boolean | undefined;
+        readonly required: boolean;
+        readonly secret: boolean;
+      }
+    >
+  >;
   readonly $types?: P;
 };

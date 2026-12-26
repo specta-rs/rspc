@@ -2,7 +2,7 @@
 
 import {
   type ChangeFeedEvent,
-  contextHeader,
+  type ContextProvider,
   createClient,
   httpTransport,
   withContext,
@@ -58,7 +58,7 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
   it("opens 1 SSE connection under <StrictMode>, shares across mounts, and tracks live/resync/reconnect states", async () => {
     const { client, streams, setNextStatus } = createLiveFeedHarness();
     const api = createTanstackQueryUtils(
-      withContext(client, { auth: contextHeader("auth", { id: "alice", value: () => "tok-1" }) }),
+      withContext(client, { auth: { id: "alice", value: () => "tok-1" } }),
       { freshness: freshness() },
     );
     const seenStates: ChangeFeedState[] = [];
@@ -86,7 +86,7 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
     await tick(15);
     expect([streams.length, streams[0]?.auth, seenStates.at(-1)?.status]).toEqual([
       1,
-      "tok-1",
+      "Bearer tok-1",
       "connecting",
     ]);
 
@@ -129,7 +129,7 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
       setUserExt = setUser;
       const api = createTanstackQueryUtils(
         withContext(client, {
-          auth: contextHeader("auth", { id: user.id, value: () => user.token }),
+          auth: { id: user.id, value: () => user.token },
         }),
         { freshness: freshness() },
       );
@@ -167,14 +167,14 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
       streams[0].close();
       await tick(25);
     });
-    expect(streams[1]?.auth).toBe("tok-a2");
+    expect(streams[1]?.auth).toBe("Bearer tok-a2");
 
     // Identity switch tears down alice and opens bob WITHOUT alice's cursor.
     await act(async () => setUserExt({ id: "bob", token: "tok-b1", label: "B1" }));
     await tick(20);
     expect([streams[1]?.aborted, streams[2]?.auth, streams[2]?.lastEventId]).toEqual([
       true,
-      "tok-b1",
+      "Bearer tok-b1",
       null,
     ]);
 
@@ -185,10 +185,10 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
 
   it("mounts via <RspcProvider changeFeed>, keeps inline freshness() memo-stable, and rejects plain utils", async () => {
     const { client, streams } = createLiveFeedHarness();
-    const ctx = createRspcContext<LiveFeedTestProcedures>();
+    const ctx = createRspcContext<LiveFeedTestProcedures, { auth: ContextProvider }>();
     const observedUtils: unknown[] = [];
     let bump!: () => void;
-    const view = withContext(client, { auth: contextHeader("auth", "tok-p") });
+    const view = withContext(client, { auth: { id: "p", value: () => "tok-p" } });
 
     function Child() {
       observedUtils.push(ctx.useRspc());
@@ -328,7 +328,7 @@ describe("@rspc/tanstack-query/react useChangeFeed & <RspcProvider changeFeed>",
         scope: { id: "doc" },
       });
       const intents = useMutationState(pending({ rename: api.rename }));
-      sendRename = (title) => rename.mutate({ input: { title } });
+      sendRename = (title) => rename.mutate({ title });
       // Absorbing presenter: last pending intent wins over server snapshot.
       const displayed = intents.reduce((cur, i) => i.input.title, doc.data ?? "");
       if (displayed && seen.at(-1) !== displayed) seen.push(displayed);

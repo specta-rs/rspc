@@ -207,7 +207,7 @@ impl CallObserver for TracingObserver {
             }
             CallOutcome::DomainError
             | CallOutcome::MiddlewareError
-            | CallOutcome::ContextHeader
+            | CallOutcome::BadContext
             | CallOutcome::BadInput
             | CallOutcome::Timeout
             | CallOutcome::Unavailable

@@ -92,8 +92,12 @@ async fn authenticate_before_typed_input_but_after_http_framing() {
         .build()
         .unwrap();
     let root = calls.clone();
+    let routes = HttpContext::new()
+        .bearer::<AuthHeader>()
+        .bind(procedures)
+        .unwrap();
     let addr = serve(
-        Endpoint::new(procedures, move |()| root.clone())
+        Endpoint::new(routes, move |()| root.clone())
             .body_limit(128)
             .mount("/rspc"),
     )
@@ -227,7 +231,11 @@ async fn header_auth_scopes_live_feed_and_each_inline_page() {
         .unwrap();
 
     let root = calls.clone();
-    let (app, shutdown) = Endpoint::new(procedures, move |()| root.clone())
+    let routes = HttpContext::new()
+        .bearer::<AuthHeader>()
+        .bind(procedures)
+        .unwrap();
+    let (app, shutdown) = Endpoint::new(routes, move |()| root.clone())
         .keep_alive(Duration::from_secs(10))
         .single_flight(SingleFlight::new().timeout(Duration::from_secs(2)))
         .mount_with_shutdown("/rspc");
@@ -297,7 +305,7 @@ async fn header_auth_scopes_live_feed_and_each_inline_page() {
         stream.header("cache-control"),
         Some("private, no-store, no-transform")
     );
-    assert_eq!(stream.header("vary"), Some("Last-Event-ID"));
+    assert_eq!(stream.header("vary"), Some("authorization, Last-Event-ID"));
     let text = String::from_utf8(stream.body).unwrap();
     let frames: Vec<Value> = text
         .lines()
@@ -364,8 +372,12 @@ async fn stateless_single_flight_rejects_cross_scope_refreshes_and_resumable_aut
         .build()
         .unwrap();
     let root = calls.clone();
+    let routes = HttpContext::new()
+        .bearer::<AuthHeader>()
+        .bind(procedures)
+        .unwrap();
     let addr = serve(
-        Endpoint::new(procedures, move |()| root.clone())
+        Endpoint::new(routes, move |()| root.clone())
             .single_flight(SingleFlight::new().timeout(Duration::from_secs(2)))
             .mount("/rspc"),
     )

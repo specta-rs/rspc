@@ -1,11 +1,11 @@
 use std::future::Future;
 
 use super::Layer;
-use crate::{ErasedProcedure, Failure, FromContextHeader, handler::Shape};
+use crate::{ContextArg, ErasedProcedure, Failure, handler::Shape};
 
 #[diagnostic::on_unimplemented(
     message = "expected an async middleware function or a layer factory",
-    note = "use async fn(ctx) or async fn(ctx, header) returning Result<NextContext, Error>",
+    note = "use async fn(ctx) or async fn(ctx, context) returning Result<NextContext, Error>",
     note = "pass the factory itself, e.g. `trace` or `|| require_role(\"admin\")`"
 )]
 pub trait RouterLayer<Args>: Shape<Args> {
@@ -20,7 +20,7 @@ impl<C, N, H, E, F> RouterLayer<()> for F
 where
     C: Send + 'static,
     N: Send + 'static,
-    H: FromContextHeader,
+    H: ContextArg,
     E: Failure + Send,
     F: Fn() -> Layer<C, N, H, E>,
 {
@@ -58,7 +58,7 @@ impl<C, N, H, E, F, Fut> RouterLayer<(C, H)> for F
 where
     C: Send + 'static,
     N: Send + 'static,
-    H: FromContextHeader,
+    H: ContextArg,
     E: Failure + Send,
     F: Fn(C, H) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<N, E>> + Send + 'static,
@@ -94,7 +94,7 @@ where
 /// ```
 ///
 /// Async middleware must return a sendable future yielding a `Result`
-/// with a [crate::Error]. Only a context header may follow the context.
+/// with a [crate::Error]. Only a [crate::ContextArg] may follow the context.
 /// ```compile_fail
 /// use rspc::Router;
 /// async fn bare(ctx: u32) -> u32 { ctx }

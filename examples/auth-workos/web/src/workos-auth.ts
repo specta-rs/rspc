@@ -1,5 +1,6 @@
-import { type ContextHeaderValue, contextHeader } from "@rspc/client";
-import { useMemo } from "react";
+import type { ContextProvider } from "@rspc/client";
+import type { QueryClient } from "@tanstack/react-query";
+import { useLayoutEffect, useRef } from "react";
 
 /**
  * Structural match for `useAuth()` from `@workos-inc/authkit-react`.
@@ -13,77 +14,56 @@ export interface WorkOsAuthLike {
 }
 
 /**
- * Build a branded `workosAuth` ContextHeader value backed by WorkOS AuthKit's `getAccessToken()`.
- *
- * `id` includes both `userId` and active `organizationId` so org-scoped session roles and
- * permissions isolate cleanly in TanStack Query, while staying stable across access token
- * refreshes. `value()` fetches a fresh JWT on every call, retry, refetch, and page fetch.
+ * Includes the active organization because the token's role and permissions depend on it. Stays
+ * stable across access token refreshes.
  */
-export function workosAuthContext(
-  userId: string,
-  getAccessToken: WorkOsAuthLike["getAccessToken"],
-  organizationId?: string | null,
-): ContextHeaderValue<"workosAuth"> {
-  return contextHeader("workosAuth", {
-    id: JSON.stringify([userId, organizationId ?? null]),
-    value: async () => {
-      const token = await getAccessToken();
-      return token ? `Bearer ${token}` : "";
-    },
+function sessionId({ isLoading, user, organizationId }: WorkOsAuthLike): string | undefined {
+  if (isLoading || !user) return undefined;
+  return JSON.stringify([user.id, organizationId ?? null]);
+}
+
+/**
+ * The value to bind as `workosAuth`: `undefined` while AuthKit loads, `null` when signed out, and
+ * a provider when signed in. `latest` returns the current `useAuth()` result whenever a token is
+ * needed.
+ */
+export function workosContext(
+  auth: WorkOsAuthLike,
+  latest: () => WorkOsAuthLike = () => auth,
+): ContextProvider | null | undefined {
+  if (auth.isLoading) return undefined;
+  const id = sessionId(auth);
+  if (!id) return null;
+
+  // `getAccessToken()` answers for whichever user and organization are active when it runs. A write
+  // that was paused offline resumes through this provider, so without the check it could go out as
+  // another user. Returning null fails the call locally. Check again after waiting: the session may
+  // end meanwhile.
+  const getFreshToken = async () => {
+    if (sessionId(latest()) !== id) return null;
+    const token = await latest().getAccessToken();
+    return sessionId(latest()) === id ? token : null;
+  };
+  return { id, value: getFreshToken };
+}
+
+/** `workosContext` for a component: pass AuthKit's `useAuth()` result. */
+export function useWorkosContext(auth: WorkOsAuthLike) {
+  const latest = useRef(auth);
+  useLayoutEffect(() => {
+    latest.current = auth;
   });
-}
-
-/** Static shorthand for the non-secret `x-organization-id` ContextHeader. */
-export function workosOrgContext(organizationId: string): ContextHeaderValue<"organization"> {
-  return contextHeader("organization", organizationId);
+  // oxlint-disable-next-line react/refs -- read when a call needs a token, never during render
+  return workosContext(auth, () => latest.current);
 }
 
 /**
- * 3-state adapter for procedures requiring WorkOS AuthKit authentication only (`me.session`).
+ * Drop writes that are still waiting for the network. Call this on sign-out: their provider would
+ * refuse to send them anyway, and their inputs belong to the session that ended.
  */
-export function useWorkOsRequiredAuth(
-  auth: WorkOsAuthLike,
-): { workosAuth: ContextHeaderValue<"workosAuth"> } | undefined {
-  const { isLoading, user, organizationId, getAccessToken } = auth;
-  return useMemo(() => {
-    if (isLoading || !user) return undefined;
-    return {
-      workosAuth: workosAuthContext(user.id, getAccessToken, organizationId),
-    };
-  }, [isLoading, user, organizationId, getAccessToken]);
-}
-
-/**
- * 3-state adapter for procedures requiring BOTH WorkOS auth and an active Organization
- * (`projects.list`, `projects.create`, `projects.events`).
- */
-export function useWorkOsOrgContext(auth: WorkOsAuthLike):
-  | {
-      workosAuth: ContextHeaderValue<"workosAuth">;
-      organization: ContextHeaderValue<"organization">;
-    }
-  | undefined {
-  const { isLoading, user, organizationId, getAccessToken } = auth;
-  return useMemo(() => {
-    if (isLoading || !user || !organizationId) return undefined;
-    return {
-      workosAuth: workosAuthContext(user.id, getAccessToken, organizationId),
-      organization: workosOrgContext(organizationId),
-    };
-  }, [isLoading, user, organizationId, getAccessToken]);
-}
-
-/**
- * 3-state adapter for procedures accepting optional WorkOS authentication (`catalog.list`).
- */
-export function useWorkOsOptionalAuth(
-  auth: WorkOsAuthLike,
-): { workosAuth: ContextHeaderValue<"workosAuth"> | null } | undefined {
-  const { isLoading, user, organizationId, getAccessToken } = auth;
-  return useMemo(() => {
-    if (isLoading) return undefined;
-    return {
-      workosAuth: user ? workosAuthContext(user.id, getAccessToken, organizationId) : null,
-    };
-  }, [isLoading, user, organizationId, getAccessToken]);
+export function dropPausedWrites(queryClient: QueryClient) {
+  const writes = queryClient.getMutationCache();
+  for (const write of writes.findAll({ predicate: ({ state }) => state.isPaused })) {
+    writes.remove(write);
+  }
 }

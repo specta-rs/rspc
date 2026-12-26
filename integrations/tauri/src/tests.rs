@@ -174,11 +174,11 @@ fn same_router_over_axum_tauri_and_test_caller() {
         ("protected.badStream", "subscription"),
         ("boom", "query"),
     ] {
-        let (status, body) = request(key);
+        let (_status, body) = request(key);
         assert!(!body.contains("private panic"));
         assert_eq!(
             ipc(key, kind),
-            [json!({"status":status,"envelope":serde_json::from_str::<Value>(&body).unwrap()})]
+            [json!({"envelope":serde_json::from_str::<Value>(&body).unwrap()})]
         );
     }
     let read = ipc("protected.read", "query");
@@ -191,7 +191,7 @@ fn same_router_over_axum_tauri_and_test_caller() {
     ] {
         let frames = ipc(key, kind);
         assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0]["status"], 400);
+        assert!(frames[0].get("status").is_none());
         assert_eq!(frames[0]["envelope"]["code"], "BadInput");
     }
     assert_eq!(
@@ -206,7 +206,7 @@ fn same_router_over_axum_tauri_and_test_caller() {
     let internal = ipc("boom", "query");
     assert_eq!(
         internal,
-        [json!({"status":500,"envelope":{
+        [json!({"envelope":{
             "type":"failure","code":"Internal","message":"internal server error"
         }})]
     );
@@ -325,6 +325,7 @@ fn closing_one_window_drops_its_idle_stream() {
             kind: "subscription".into(),
             input: None,
             last_event_id: None,
+            context: None,
         },
     );
     assert!(matches!(result, CommandResult::Started));
@@ -400,9 +401,10 @@ fn resumable_subscription_parity_and_last_event_id_validation() {
             CommandResult::Aborted => panic!("unexpected abort"),
         }
     };
-    let ok = |data: &str| json!({ "status": 200, "envelope": { "type": "ok", "data": data } });
-    let tracked = |data: &str, id: &str| json!({ "status": 200, "envelope": { "type": "ok", "data": data }, "eventId": id });
-    let done = json!({ "status": 200, "envelope": { "type": "done" } });
+    let ok = |data: &str| json!({ "envelope": { "type": "ok", "data": data } });
+    let tracked =
+        |data: &str, id: &str| json!({ "envelope": { "type": "ok", "data": data }, "eventId": id });
+    let done = json!({ "envelope": { "type": "done" } });
 
     // A fresh resumable subscription emits `eventId` on tracked items only (never on untracked
     // items or `done`); resuming with `lastEventId` replays only the subsequent items.
@@ -420,7 +422,7 @@ fn resumable_subscription_parity_and_last_event_id_validation() {
         [tracked("b", "2"), done]
     );
 
-    // Explicit `null`, non-string, invalid grammar, oversized, or non-resumable `lastEventId` -> 400 BadInput.
+    // Explicit `null`, non-string, invalid grammar, oversized, or non-resumable `lastEventId` -> BadInput.
     let too_long = "a".repeat(rspc_procedure::MAX_EVENT_ID_BYTES + 1);
     for (kind, path, last_event_id) in [
         ("subscription", "feed", Value::Null),
@@ -433,7 +435,7 @@ fn resumable_subscription_parity_and_last_event_id_validation() {
     ] {
         let frames = request(kind, path, Some(last_event_id));
         assert_eq!(frames.len(), 1);
-        assert_eq!(frames[0]["status"], 400);
+        assert!(frames[0].get("status").is_none());
         assert_eq!(frames[0]["envelope"]["code"], "BadInput");
     }
 }
@@ -477,7 +479,7 @@ fn in_router_change_feed_streams_and_resumes_over_tauri_ipc() {
     ));
 
     let ready = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(ready["status"], 200);
+    assert!(ready.get("status").is_none());
     assert_eq!(ready["envelope"]["data"]["type"], "ready");
     assert_eq!(ready["envelope"]["data"]["scope"], "tauri:main");
     let ready_rev = ready["envelope"]["data"]["rev"]
@@ -500,7 +502,7 @@ fn in_router_change_feed_streams_and_resumes_over_tauri_ipc() {
     let _ = mut_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
     let change = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_eq!(change["status"], 200);
+    assert!(change.get("status").is_none());
     assert_eq!(change["envelope"]["data"]["type"], "change");
     assert_eq!(
         change["envelope"]["data"]["event"]["tags"],
@@ -546,4 +548,171 @@ fn in_router_change_feed_streams_and_resumes_over_tauri_ipc() {
 
     let abort_ch2 = Channel::new(|_| Ok(()));
     let _ = handler.handle_rpc(window.clone(), abort_ch2, Request::Abort(resume_id));
+}
+
+#[test]
+fn call_context_object_wire_shape_validation_and_execution() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct AuthToken(String);
+    impl rspc::CallContext for AuthToken {
+        const KEY: &'static str = "auth";
+
+        fn parse(raw: &str) -> Result<Self, &'static str> {
+            match raw {
+                "panic" => panic!("TAURI_SECRET_PANIC"),
+                "bad" => Err("rejected auth token"),
+                _ => Ok(Self(raw.to_owned())),
+            }
+        }
+    }
+
+    struct OrgId(String);
+    impl rspc::CallContext for OrgId {
+        const KEY: &'static str = "org";
+        const SENSITIVE: bool = false;
+
+        fn parse(raw: &str) -> Result<Self, &'static str> {
+            Ok(Self(raw.to_owned()))
+        }
+    }
+
+    let ctx_calls = Arc::new(AtomicUsize::new(0));
+    let ctx_calls_c = Arc::clone(&ctx_calls);
+
+    let (procedures, _) = Router::<()>::new()
+        .query("public", |_: ()| async { Ok::<_, String>("ok") })
+        .procedure(
+            "whoami",
+            Procedure::builder::<String>()
+                .with(Layer::map(
+                    |(), (auth, org): (AuthToken, Option<OrgId>)| async move {
+                        Ok::<_, std::convert::Infallible>((auth.0, org.map(|o| o.0)))
+                    },
+                ))
+                .query(|(user, org), _: ()| async move {
+                    Ok::<_, String>(format!("{user}:{}", org.as_deref().unwrap_or("none")))
+                }),
+        )
+        .build()
+        .unwrap();
+
+    let app = mock_app();
+    let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let window = webview.as_ref().window();
+    let handler = Arc::new(RpcHandler::new(
+        procedures,
+        move |_| {
+            ctx_calls_c.fetch_add(1, Ordering::SeqCst);
+        },
+        1,
+    ));
+
+    let call = |path: &str, context: Option<Value>| {
+        let mut params = json!({ "kind": "query", "path": path, "input": null });
+        if let Some(ctx) = context {
+            params["context"] = ctx;
+        }
+        let req: Request = serde_json::from_value(json!({
+            "method": "requestV3",
+            "params": params,
+        }))
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let channel = Channel::new(move |body| {
+            tx.send(body.deserialize::<Value>().unwrap()).unwrap();
+            Ok(())
+        });
+        match handler.clone().handle_rpc(window.clone(), channel, req) {
+            CommandResult::Started => rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap(),
+            CommandResult::Failed { frame } => serde_json::to_value(frame).unwrap(),
+            CommandResult::Aborted => panic!("unexpected abort"),
+        }
+    };
+
+    // Valid object context passes sensitive and optional values without any HTTP mapping.
+    let ok = call("whoami", Some(json!({ "auth": "alice", "org": "acme" })));
+    assert!(ok.get("status").is_none());
+    assert_eq!(
+        ok["envelope"],
+        json!({ "type": "ok", "data": "alice:acme" })
+    );
+    assert_eq!(ctx_calls.load(Ordering::SeqCst), 1);
+
+    // Optional key omitted works.
+    let ok_opt = call("whoami", Some(json!({ "auth": "alice" })));
+    assert_eq!(
+        ok_opt["envelope"],
+        json!({ "type": "ok", "data": "alice:none" })
+    );
+    assert_eq!(ctx_calls.load(Ordering::SeqCst), 2);
+
+    // Missing required context fails before ctx_fn with structured BadContext.
+    let missing = call("whoami", None);
+    assert!(missing.get("status").is_none());
+    assert_eq!(missing["envelope"]["code"], "BadContext");
+    assert_eq!(missing["envelope"]["reason"], "missing");
+    assert_eq!(missing["envelope"]["key"], "auth");
+    assert_eq!(ctx_calls.load(Ordering::SeqCst), 2);
+
+    // Explicit `null`, array, or scalar `context` returns structured BadContext (never serde error).
+    for malformed in [Value::Null, json!([]), json!("auth=alice"), json!(42)] {
+        let res = call("whoami", Some(malformed));
+        assert_eq!(res["envelope"]["code"], "BadContext");
+        assert_eq!(res["envelope"]["reason"], "invalid");
+        assert!(res["envelope"].get("key").is_none());
+    }
+
+    // Non-string value on a declared key returns BadContext invalid with key.
+    for bad_val in [Value::Null, json!(123), json!(true), json!({})] {
+        let res = call("whoami", Some(json!({ "auth": bad_val })));
+        assert_eq!(res["envelope"]["code"], "BadContext");
+        assert_eq!(res["envelope"]["reason"], "invalid");
+        assert_eq!(res["envelope"]["key"], "auth");
+    }
+
+    // Undeclared key omits `key` and never echoes caller-supplied key text.
+    let unknown = call("public", Some(json!({ "secretUndeclaredKey": "v" })));
+    assert_eq!(unknown["envelope"]["code"], "BadContext");
+    assert_eq!(unknown["envelope"]["reason"], "unknown");
+    assert!(unknown["envelope"].get("key").is_none());
+    assert!(!unknown.to_string().contains("secretUndeclaredKey"));
+
+    // Parser rejection returns BadContext invalid with parser's static message.
+    let rejected = call("whoami", Some(json!({ "auth": "bad" })));
+    assert_eq!(rejected["envelope"]["code"], "BadContext");
+    assert_eq!(rejected["envelope"]["reason"], "invalid");
+    assert_eq!(rejected["envelope"]["key"], "auth");
+    assert_eq!(rejected["envelope"]["message"], "rejected auth token");
+
+    // Parser panic returns Internal without leaking secret payload.
+    let panicked = call("whoami", Some(json!({ "auth": "panic" })));
+    assert_eq!(panicked["envelope"]["code"], "Internal");
+    assert!(!panicked.to_string().contains("TAURI_SECRET_PANIC"));
+
+    // Entry count limit and value byte limit return BadContext too_large.
+    let mut too_many = serde_json::Map::new();
+    for i in 0..=MAX_CONTEXT_ENTRIES {
+        too_many.insert(format!("k{i}"), json!("v"));
+    }
+    let res = call("public", Some(Value::Object(too_many)));
+    assert_eq!(res["envelope"]["code"], "BadContext");
+    assert_eq!(res["envelope"]["reason"], "too_large");
+
+    let huge = "x".repeat(rspc_procedure::MAX_CONTEXT_VALUE_BYTES + 1);
+    let res = call("whoami", Some(json!({ "auth": huge })));
+    assert_eq!(res["envelope"]["code"], "BadContext");
+    assert_eq!(res["envelope"]["reason"], "too_large");
+    assert_eq!(res["envelope"]["key"], "auth");
+
+    // Leading space fails core ASCII grammar.
+    let res = call("whoami", Some(json!({ "auth": " alice" })));
+    assert_eq!(res["envelope"]["code"], "BadContext");
+    assert_eq!(res["envelope"]["reason"], "invalid");
+    assert_eq!(res["envelope"]["key"], "auth");
+
+    // None of the failing context calls ran ctx_fn.
+    assert_eq!(ctx_calls.load(Ordering::SeqCst), 2);
 }

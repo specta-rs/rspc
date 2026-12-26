@@ -152,9 +152,7 @@ it("runs end-to-end freshness: enum tags, 1-RTT infinite SFM, ETag zero-rerender
       //    - todo #2 stays completely fresh (not invalidated!)
       //    - early SSE echo on Client A is deduplicated (0 extra GETs!)
       requestsA.length = 0;
-      await new MutationObserver(cacheA, utilsA.todos.complete.mutationOptions()).mutate({
-        input: 3,
-      });
+      await new MutationObserver(cacheA, utilsA.todos.complete.mutationOptions()).mutate(3);
 
       expect(requestsA).toEqual([`POST ${url}/todos.complete`]);
       expect(cacheA.getQueryData(todo3Opts.queryKey)).toEqual({

@@ -1,5 +1,5 @@
 use std::{
-    borrow::{Borrow, Cow},
+    borrow::Cow,
     convert::Infallible,
     future::Future,
     marker::PhantomData,
@@ -28,15 +28,16 @@ use futures_core::Stream;
 use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
 use http_body_util::BodyExt;
 use rspc_http::{
-    HeadDecision, HeaderMapLookup, InfinitePageRefresh, JSON_PRIVATE_CACHE_CONTROL, SseFramer,
-    apply_context_headers, apply_resumable_headers, apply_resumable_sse_headers, apply_sse_headers,
-    context_header_error_response, evaluate_head, extract_last_event_id, extract_validator_etag,
-    format_panic, frame_response, internal_error_response, lookup_procedure,
-    lookup_procedure_with_key, matching_candidates, normalize_prefix, unavailable_response,
+    HeadDecision, HttpMapping, HttpRoutes, InfinitePageRefresh, JSON_PRIVATE_CACHE_CONTROL,
+    PrepareRejection, SseFramer, apply_context_headers, apply_context_sse_headers,
+    apply_resumable_headers, apply_resumable_sse_headers, apply_sse_headers, evaluate_head,
+    extract_validator_etag, format_panic, frame_response, internal_error_response,
+    lookup_procedure, lookup_procedure_with_key, matching_candidates, normalize_prefix,
+    unavailable_response,
 };
 use rspc_procedure::{
-    CallEvent, CallObserver, CallOutcome, ConcurrencyLimiter, ContextHeaderFailure,
-    ParsedContextHeaders, Procedure, ProcedureKind, ProcedureStream, Procedures,
+    CallEvent, CallObserver, CallOutcome, ConcurrencyLimiter, PreparedCall, Procedure,
+    ProcedureKind, ProcedureStream, Procedures,
     freshness::{
         ChangeEvent, DEFAULT_MAX_TAGS, QueryFreshness, Revision, compute_etag,
         normalize_and_collapse_tags,
@@ -58,12 +59,12 @@ pub const DEFAULT_MAX_INFINITE_SFM_PAGES: usize = 5;
 const TRACE_ID_HEADER: HeaderName = HeaderName::from_static("x-rspc-trace-id");
 const MAX_OBSERVED_PAYLOAD_BYTES: usize = 4096;
 
-/// Mount an rspc `Procedures` router at `prefix` (e.g. `"/rspc"` or `"/"`) with default settings
-/// (2 MiB body limit, 8 MiB response limit, 15s subscription setup deadline, 15s SSE keepalive), ready to pass to
-/// [`axum::Router::merge`].
+/// Mount an rspc `Procedures` or [`HttpRoutes`] router at `prefix` (e.g. `"/rspc"` or `"/"`) with
+/// default settings (2 MiB body limit, 8 MiB response limit, 15s subscription setup deadline, 15s
+/// SSE keepalive), ready to pass to [`axum::Router::merge`].
 pub fn endpoint<TCtx, TCtxFnMarker, TCtxFn, S>(
     prefix: &str,
-    procedures: impl Borrow<Procedures<TCtx>>,
+    routes: impl Into<HttpRoutes<TCtx>>,
     ctx_fn: TCtxFn,
 ) -> Router<S>
 where
@@ -72,7 +73,7 @@ where
     TCtxFnMarker: Send + Sync + 'static,
     TCtxFn: TCtxFunc<TCtx, S, TCtxFnMarker>,
 {
-    Endpoint::new(procedures, ctx_fn).mount(prefix)
+    Endpoint::new(routes, ctx_fn).mount(prefix)
 }
 
 /// Handle for initiating and awaiting graceful shutdown of a mounted rspc Axum [`Endpoint`]
@@ -328,6 +329,9 @@ fn classify_json_outcome(status: StatusCode, body: &[u8]) -> (CallOutcome, Optio
     if status == StatusCode::GATEWAY_TIMEOUT {
         return (CallOutcome::Timeout, None);
     }
+    if body.starts_with(br#"{"type":"failure","code":"BadContext""#) {
+        return (CallOutcome::BadContext, preview);
+    }
     if status == StatusCode::BAD_REQUEST {
         return (CallOutcome::BadInput, preview);
     }
@@ -433,6 +437,7 @@ type InstallResponseMeta<TCtx> = Box<dyn Fn(&mut TCtx, ResponseMeta) + Send + Sy
 /// Configurable builder for an Axum router serving rspc procedures over HTTP + SSE.
 pub struct Endpoint<TCtx, TCtxFn, TCtxFnMarker, S> {
     procedures: Procedures<TCtx>,
+    mapping: HttpMapping,
     ctx_fn: TCtxFn,
     response_meta: Option<InstallResponseMeta<TCtx>>,
     body_limit: usize,
@@ -451,6 +456,7 @@ pub struct Endpoint<TCtx, TCtxFn, TCtxFnMarker, S> {
 struct EndpointConfig<TCtx, TCtxFn> {
     prefix: Arc<str>,
     procedures: Procedures<TCtx>,
+    mapping: HttpMapping,
     ctx_fn: TCtxFn,
     response_meta: Option<InstallResponseMeta<TCtx>>,
     body_limit: usize,
@@ -498,9 +504,11 @@ where
     /// Extract once per admitted request. Use `|()| ...` for a factory without request data.
     /// Each single-flight read clones the pre-middleware root. Exclude credential changes,
     /// writable cookie jars and request transactions from single-flight execution.
-    pub fn new(procedures: impl Borrow<Procedures<TCtx>>, ctx_fn: TCtxFn) -> Self {
+    pub fn new(routes: impl Into<HttpRoutes<TCtx>>, ctx_fn: TCtxFn) -> Self {
+        let (procedures, mapping) = routes.into().into_parts();
         Self {
-            procedures: procedures.borrow().clone(),
+            procedures,
+            mapping,
             ctx_fn,
             response_meta: None,
             body_limit: DEFAULT_BODY_LIMIT,
@@ -515,6 +523,16 @@ where
             expose_trace_id_header: false,
             phantom: PhantomData,
         }
+    }
+
+    /// Borrow the validated [`HttpMapping`] bound to this endpoint.
+    pub fn mapping(&self) -> &HttpMapping {
+        &self.mapping
+    }
+
+    /// Return the CORS `Access-Control-Allow-Headers` allow-list required by this endpoint.
+    pub fn request_headers(&self) -> Vec<HeaderName> {
+        self.mapping.request_headers()
     }
 
     /// Configure the maximum accepted POST request body size in bytes (`PROTOCOL.md` IN-05).
@@ -685,6 +703,7 @@ where
         let config = Arc::new(EndpointConfig {
             prefix: Arc::from(normalized_prefix),
             procedures: self.procedures,
+            mapping: self.mapping,
             ctx_fn: self.ctx_fn,
             response_meta: self.response_meta,
             body_limit: self.body_limit,
@@ -750,9 +769,10 @@ fn unavailable_for_method(method: &Method) -> Response<Body> {
 fn apply_private_headers<TCtx>(
     headers: &mut axum::http::HeaderMap,
     method: &Method,
+    mapping: &HttpMapping,
     procedure: &Procedure<TCtx>,
 ) {
-    apply_context_headers(headers, method, procedure.context_headers());
+    apply_context_headers(headers, method, mapping, procedure.context());
     if procedure.is_resumable() {
         apply_resumable_headers(headers, method);
     }
@@ -777,7 +797,7 @@ where
         if let Some(matched) =
             lookup_procedure(&config.prefix, req.uri().path(), &config.procedures)
         {
-            apply_private_headers(resp.headers_mut(), req.method(), matched);
+            apply_private_headers(resp.headers_mut(), req.method(), &config.mapping, matched);
         }
         return resp;
     }
@@ -796,7 +816,7 @@ where
             if let Some(matched) =
                 lookup_procedure(&config.prefix, parts.uri.path(), &config.procedures)
             {
-                apply_private_headers(resp.headers_mut(), &method, matched);
+                apply_private_headers(resp.headers_mut(), &method, &config.mapping, matched);
             }
             return resp.map(Body::from);
         }
@@ -809,7 +829,7 @@ where
             body: mut reader,
         } => {
             let reject_body = |mut resp: Response<Vec<u8>>| {
-                apply_private_headers(resp.headers_mut(), &method, procedure);
+                apply_private_headers(resp.headers_mut(), &method, &config.mapping, procedure);
                 resp.map(Body::from)
             };
             while let Some(frame) = body.frame().await {
@@ -834,15 +854,6 @@ where
                 .single_flight
                 .for_request(post.max_reads, post.timeout_ms);
             (procedure, Cow::Owned(post.input), post.candidates, limits)
-        }
-    };
-
-    // ORD-01 step 5a / RESUME-03: validate Last-Event-ID before context headers or application code.
-    let last_event_id = match extract_last_event_id(&parts.headers, procedure.is_resumable()) {
-        Ok(id) => id,
-        Err(mut resp) => {
-            apply_private_headers(resp.headers_mut(), &method, procedure);
-            return resp.map(Body::from);
         }
     };
 
@@ -873,16 +884,12 @@ where
         && limits.max_reads > 0
         && !limits.timeout.is_zero()
         && limits.response_limit > 0;
+    let prepared = config.mapping.prepare(procedure, &parts.headers);
     let response = run_call(
         &config,
         procedure,
         raw_json,
-        procedure
-            .parse_context_header(&HeaderMapLookup(&parts.headers))
-            .map(|mut parsed| {
-                parsed.last_event_id = last_event_id;
-                parsed
-            }),
+        prepared,
         || async {
             let headers = refresh.then(|| parts.headers.clone());
             let ctx = config.ctx_fn.exec(parts, &state).await?;
@@ -953,10 +960,17 @@ where
                 }
             }
 
-            apply_private_headers(response.headers_mut(), &method, procedure);
+            apply_private_headers(response.headers_mut(), &method, &config.mapping, procedure);
             response.map(Body::from)
         }
         CallResponse::Subscription(mut response) => {
+            // CTX-05: contextual SSE streams are private, no-store, no-transform and vary on GET.
+            apply_context_sse_headers(
+                response.headers_mut(),
+                &method,
+                &config.mapping,
+                procedure.context(),
+            );
             // RESUME-03: resumable streams are private and vary on the resume position.
             if procedure.is_resumable() {
                 apply_resumable_sse_headers(response.headers_mut(), &method);
@@ -1058,12 +1072,11 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
             refresh_diagnostic(trace_id, Some(candidate.index), "query-disabled");
             return None;
         }
-        if !target.context_headers().iter().all(|q| {
-            procedure
-                .context_headers()
-                .iter()
-                .any(|m| m.spec.key == q.spec.key)
-        }) {
+        if !target
+            .context()
+            .iter()
+            .all(|q| procedure.context().iter().any(|m| m.spec.key == q.spec.key))
+        {
             refresh_diagnostic(trace_id, Some(candidate.index), "context-mismatch");
             return None;
         }
@@ -1147,7 +1160,7 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
                                 config,
                                 target,
                                 Cow::Borrowed(&current_input),
-                                target.parse_context_header(&HeaderMapLookup(headers)),
+                                config.mapping.prepare(target, headers),
                                 || std::future::ready(Ok(root.clone())),
                                 make_recorder(&current_input, refresh_exhausted.clone()),
                                 Some(remaining),
@@ -1280,7 +1293,7 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
                         config,
                         target,
                         Cow::Borrowed(&candidate.input),
-                        target.parse_context_header(&HeaderMapLookup(headers)),
+                        config.mapping.prepare(target, headers),
                         || std::future::ready(Ok(root.clone())),
                         make_recorder(&candidate.input, refresh_exhausted),
                         Some(remaining),
@@ -1384,14 +1397,14 @@ fn unavailable(recorder: Option<CallRecorder>) -> CallResponse {
 }
 
 /// Execute one resolved procedure. The caller owns routing and HTTP response headers.
-/// Parse headers with this target's parser. Context construction must start inside
+/// Prepare context with this target's mapping. Context construction must start inside
 /// `build_context` so it runs after admission and inside the panic boundary.
 #[allow(clippy::too_many_arguments)]
 async fn run_call<TCtx, TCtxFn, Fut>(
     config: &EndpointConfig<TCtx, TCtxFn>,
     procedure: &Procedure<TCtx>,
     raw_json: Cow<'_, str>,
-    headers: Result<ParsedContextHeaders, ContextHeaderFailure>,
+    prepared: Result<PreparedCall<TCtx>, PrepareRejection>,
     build_context: impl FnOnce() -> Fut,
     recorder: Option<CallRecorder>,
     refresh_limit: Option<usize>,
@@ -1409,32 +1422,21 @@ where
             .supervise_mutations
             .unwrap_or(config.supervise_mutations);
 
-    // CTX-03: reject invalid headers before acquiring permits or polling the context.
-    let parsed_context_headers = match headers {
-        Ok(parsed) => parsed,
-        Err(failure) => {
-            let (mut resp, mut log_err) = context_header_error_response(failure);
+    // CTX-03 / RESUME-03: reject invalid context or Last-Event-ID before acquiring permits or
+    // polling the context.
+    let prepared_call = match prepared {
+        Ok(call) => call,
+        Err((mut resp, mut log_err)) => {
             if let Some(limit) = effective_response_limit
                 && resp.body().len() > limit
             {
                 log_err = Some(format!(
-                    "context header error response ({} bytes) exceeded response limit ({limit} bytes)",
+                    "context error response ({} bytes) exceeded response limit ({limit} bytes)",
                     resp.body().len()
                 ));
                 resp = internal_error_response();
             }
-            if let Some(msg) = &log_err {
-                tracing::error!("{msg}");
-            }
-            if let Some(rec) = recorder {
-                let status = resp.status();
-                let (outcome, out_preview) = if status.is_server_error() {
-                    (CallOutcome::Internal, None)
-                } else {
-                    (CallOutcome::ContextHeader, body_utf8_preview(resp.body()))
-                };
-                rec.finish(Some(status.as_u16()), outcome, out_preview, log_err);
-            }
+            record_json_response(recorder, &resp, log_err);
             return CallResponse::Json(resp, Box::default());
         }
     };
@@ -1488,10 +1490,9 @@ where
             ))
         })??;
 
-        let mut stream = procedure.exec_with_context_header(
+        let mut stream = prepared_call.exec(
             ctx,
             rspc_procedure::DynInput::new_json(raw_json.into_owned()),
-            parsed_context_headers,
         );
 
         if kind == ProcedureKind::Subscription {
@@ -1885,16 +1886,17 @@ mod tests {
 
     #[tokio::test]
     async fn resolved_calls_build_independent_contexts_and_release_mutation_guards() {
-        use rspc::{ContextHeader, ContextHeaderError, middleware::Layer};
+        use rspc::{CallContext, middleware::Layer};
+        use rspc_http::HttpContext;
 
         #[derive(Clone)]
         struct Root(usize);
         struct Tenant(String);
-        impl ContextHeader for Tenant {
+        impl CallContext for Tenant {
             const KEY: &'static str = "tenant";
-            const HEADER: &'static str = "x-tenant";
+            const SENSITIVE: bool = false;
 
-            fn parse(value: &str) -> Result<Self, ContextHeaderError> {
+            fn parse(value: &str) -> Result<Self, &'static str> {
                 Ok(Self(value.to_owned()))
             }
         }
@@ -1915,8 +1917,12 @@ mod tests {
             )
             .build()
             .unwrap();
+        let routes = HttpContext::new()
+            .header::<Tenant>("x-tenant")
+            .bind(procedures)
+            .unwrap();
         let next = Arc::new(AtomicUsize::new(0));
-        let (config, shutdown) = Endpoint::<_, _, _, ()>::new(procedures, move |()| {
+        let (config, shutdown) = Endpoint::<_, _, _, ()>::new(routes, move |()| {
             Root(next.fetch_add(1, Ordering::Relaxed))
         })
         .supervise_mutations(true)
@@ -1930,7 +1936,7 @@ mod tests {
                 &config,
                 procedure,
                 Cow::Borrowed("null"),
-                procedure.parse_context_header(&HeaderMapLookup(headers)),
+                config.mapping.prepare(procedure, headers),
                 || std::future::ready(Ok((config.ctx_fn)(()))),
                 None,
                 None,
@@ -1949,7 +1955,7 @@ mod tests {
         assert_eq!(config.mutation_limiter_for(true).unwrap().active(), 0);
         assert_eq!(
             call("read", &headers).await.status(),
-            StatusCode::UNAUTHORIZED
+            StatusCode::BAD_REQUEST
         );
         headers.insert("x-tenant", HeaderValue::from_static("acme"));
         let read = call("read", &headers).await;
@@ -1972,11 +1978,15 @@ mod tests {
             Endpoint::<_, _, _, ()>::new(procedures, |()| ()).build_config("");
         for stall_context in [true, false] {
             let start = tokio::time::Instant::now();
+            let procedure = &config.procedures["events"];
+            let prepared = config
+                .mapping
+                .prepare(procedure, &axum::http::HeaderMap::new());
             let response = run_call(
                 &config,
-                &config.procedures["events"],
+                procedure,
                 Cow::Borrowed("null"),
-                Ok(ParsedContextHeaders::default()),
+                prepared,
                 || async {
                     if stall_context {
                         std::future::pending::<()>().await;

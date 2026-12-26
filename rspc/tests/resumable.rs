@@ -156,7 +156,7 @@ fn resumable_handlers_middleware_and_test_caller_semantics() {
         );
     let caller = TestCaller::new(router).unwrap();
     let ctx = Ctx::default();
-    let headers = [("Last-Event-ID", "1")];
+    let resume_1 = caller.with_last_event_id("1");
     let bad_input =
         |result: Result<(), TestError<FeedError>>| matches!(result, Err(TestError::BadInput(_)));
 
@@ -205,12 +205,8 @@ fn resumable_handlers_middleware_and_test_caller_semantics() {
         // The builder route exposes `ProcedureMeta::last_event_id` to middleware, drops the held
         // guard at stream end, and decodes as either `Tracked<T>` or plain `T` via `TestItem`.
         let built = caller
-            .subscription_with_headers::<_, Tracked<u32>, FeedError>(
-                ctx.clone(),
-                "builder",
-                &4u32,
-                &[("Last-Event-ID", "2")],
-            )
+            .with_last_event_id("2")
+            .subscription_by_key::<_, Tracked<u32>, FeedError>(ctx.clone(), "builder", &4u32)
             .await;
         assert_eq!(
             built.unwrap(),
@@ -221,21 +217,17 @@ fn resumable_handlers_middleware_and_test_caller_semantics() {
             vec![Some("2".to_owned())]
         );
         assert!(ctx.guard_dropped.load(Ordering::SeqCst));
-        let plain = caller
-            .subscription_with_headers::<_, u32, FeedError>(ctx.clone(), "builder", &3u32, &headers)
+        let plain = resume_1
+            .subscription_by_key::<_, u32, FeedError>(ctx.clone(), "builder", &3u32)
             .await;
         assert_eq!(plain.unwrap(), vec![1, 2]);
 
-        // `.last_event_id(..)` plus an explicit header is a duplicate; the header is also
-        // rejected on a non-resumable subscription and on a query.
-        let duplicate = unit().last_event_id("1");
-        let duplicate = caller.subscribe_with_headers(ctx.clone(), duplicate, &headers);
-        assert!(bad_input(duplicate.map(drop)));
+        // `last_event_id` is rejected on a non-resumable subscription and on a query.
         let ordinary = subscription(ordinary_sub).at(());
-        let ordinary = caller.subscribe_with_headers(ctx.clone(), ordinary, &headers);
+        let ordinary = resume_1.subscribe(ctx.clone(), ordinary);
         assert!(bad_input(ordinary.map(drop)));
-        let on_query = caller
-            .call_with_headers(ctx.clone(), query(ordinary_query).at(()), &headers)
+        let on_query = resume_1
+            .call(ctx.clone(), query(ordinary_query).at(()))
             .await;
         assert!(bad_input(on_query.map(drop)));
 

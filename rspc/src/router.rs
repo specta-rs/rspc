@@ -10,9 +10,9 @@ use std::{
 use specta::Types as SpectaTypes;
 
 use rspc_procedure::{
-    ProcedureFreshness, ProcedurePolicy, Procedures, RegisteredContextHeader,
+    ContextEntry, ContextSpec, ProcedureFreshness, ProcedurePolicy, Procedures,
     freshness::{DEFAULT_MAX_TAGS, FreshnessRuntime, normalize_and_collapse_tags},
-    is_reserved_header_name, is_valid_context_key, is_valid_header_name,
+    is_valid_context_key,
 };
 
 use crate::{
@@ -64,7 +64,7 @@ impl<TCtx> Default for Router<TCtx> {
 impl<TCtx, I> Router<TCtx, I> {
     /// Add middleware in request order, before registering any procedures.
     /// Accepts an async function taking the context and optionally a typed
-    /// context header, or a factory returning a [crate::middleware::Layer].
+    /// [`crate::ContextArg`], or a factory returning a [crate::middleware::Layer].
     /// Each layer supplies the context for the next layer or handler.
     ///
     /// Calling this after mounting a procedure produces [RouterBuildError::LateLayer]
@@ -525,7 +525,7 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
             self.errors
                 .push(RouterBuildError::MissingFreshness { location });
         }
-        validate_router_context_headers(&self.procedures, &mut self.errors);
+        validate_router_context(&self.procedures, &mut self.errors);
 
         if !self.errors.is_empty() {
             return Err(self.errors);
@@ -618,7 +618,7 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
                 input,
                 output,
                 error,
-                context_headers: p.layers.headers.iter().map(|c| c.spec.clone()).collect(),
+                context: p.layers.contexts.iter().map(|c| c.spec).collect(),
                 middleware_errors,
             };
 
@@ -651,7 +651,7 @@ impl<TCtx, I, const CLOSED: bool> Router<TCtx, I, CLOSED> {
                 resumable: p.resumable,
                 policy,
                 setup: p.layers.setup,
-                context_headers: p.layers.headers,
+                contexts: p.layers.contexts,
                 bound_freshness: if freshness_enabled {
                     Some(BoundFreshness {
                         runtime: proc_freshness.runtime.clone(),
@@ -714,7 +714,7 @@ struct PlannedProcedure<TCtx> {
     resumable: bool,
     policy: ProcedurePolicy,
     setup: Vec<SetupHook>,
-    context_headers: Vec<RegisteredContextHeader>,
+    contexts: Vec<ContextEntry>,
     bound_freshness: Option<BoundFreshness>,
     proc_freshness: ProcedureFreshness,
     bind: BindHandler<TCtx>,
@@ -732,6 +732,11 @@ impl<TCtx> RouterPlan<TCtx> {
     /// Borrow the compiled metadata for introspection or binding generation.
     pub fn contract(&self) -> &Types {
         &self.types
+    }
+
+    /// Inspect every declared [`ContextEntry`] across all procedures in this router.
+    pub fn context_entries(&self) -> impl Iterator<Item = &ContextEntry> {
+        self.procedures.iter().flat_map(|p| p.contexts.iter())
     }
 
     /// Inspect each procedure's full key and resolved router policy before binding.
@@ -777,9 +782,9 @@ impl<TCtx> RouterPlan<TCtx> {
             .map(|p| {
                 let meta = ProcedureMeta::new(p.key.clone(), p.kind, state.clone());
                 let handler = (p.bind)(meta, p.bound_freshness);
-                let procedure = rspc_procedure::Procedure::new_with_context_headers(
+                let procedure = rspc_procedure::Procedure::new_with_context(
                     p.kind,
-                    p.context_headers,
+                    p.contexts,
                     move |ctx, input, parsed| {
                         handler(crate::middleware::Root::Direct(ctx), input, parsed)
                     },
@@ -874,53 +879,39 @@ fn paths_overlap(a: &[Cow<'static, str>], b: &[Cow<'static, str>]) -> bool {
     min_len > 0 && a[..min_len] == b[..min_len]
 }
 
-fn validate_router_context_headers<TCtx>(
+fn validate_router_context<TCtx>(
     procedures: &BTreeMap<Vec<Cow<'static, str>>, ErasedProcedure<TCtx>>,
     errors: &mut Vec<RouterBuildError>,
 ) {
-    let mut key_to_header = HashMap::new();
-    let mut header_to_key = HashMap::new();
+    let mut key_to_spec: HashMap<&'static str, ContextSpec> = HashMap::new();
 
     for (path, proc) in procedures {
         let mut invalid = |reason| {
-            errors.push(RouterBuildError::InvalidContextHeader {
+            errors.push(RouterBuildError::InvalidContext {
                 path: path.clone(),
                 reason,
                 location: proc.location,
             })
         };
         let mut seen_in_chain = HashSet::new();
-        for ctx in &proc.layers.headers {
-            let (key, header) = (ctx.spec.key, ctx.spec.header);
+        for entry in &proc.layers.contexts {
+            let spec = entry.spec;
+            let key = spec.key;
             if !is_valid_context_key(key) {
                 invalid(format!(
-                    "context header key '{key}' must be a valid non-reserved TypeScript identifier"
-                ));
-            }
-            if !is_valid_header_name(header) {
-                invalid(format!(
-                    "context header '{header}' must be a lowercase HTTP field name"
-                ));
-            } else if is_reserved_header_name(header) {
-                invalid(format!(
-                    "context header '{header}' is reserved or forbidden by Fetch"
+                    "context key '{key}' must be lowerCamelCase (1..=64 ASCII alphanumeric characters) and not a reserved JavaScript identifier"
                 ));
             }
             if !seen_in_chain.insert(key) {
                 invalid(format!(
-                    "context header key '{key}' is taken more than once in the same procedure chain"
+                    "context key '{key}' is taken more than once in the same procedure chain"
                 ));
             }
-            let prior_header = *key_to_header.entry(key).or_insert(header);
-            if prior_header != header {
+            let prior = *key_to_spec.entry(key).or_insert(spec);
+            if !prior.same_declaration(&spec) {
                 invalid(format!(
-                    "context header key '{key}' is bound to conflicting headers '{prior_header}' and '{header}'"
-                ));
-            }
-            let prior_key = *header_to_key.entry(header).or_insert(key);
-            if prior_key != key {
-                invalid(format!(
-                    "context header '{header}' is bound to conflicting keys '{prior_key}' and '{key}'"
+                    "context key '{key}' is bound to conflicting CallContext types '{}' and '{}'",
+                    prior.type_name, spec.type_name
                 ));
             }
         }
@@ -962,8 +953,8 @@ pub enum RouterBuildError {
         reason: &'static str,
         location: Location<'static>,
     },
-    /// A [`crate::ContextHeader`] declaration violated `PROTOCOL.md` CTX-01.
-    InvalidContextHeader {
+    /// A [`crate::CallContext`] declaration violated `PROTOCOL.md` CTX-01.
+    InvalidContext {
         path: Vec<Cow<'static, str>>,
         reason: String,
         location: Location<'static>,
@@ -1008,7 +999,7 @@ impl RouterBuildError {
             | Self::DuplicateFactory { path, .. }
             | Self::DuplicateProcedureKey { path, .. }
             | Self::InvalidProcedureKey { path, .. }
-            | Self::InvalidContextHeader { path, .. }
+            | Self::InvalidContext { path, .. }
             | Self::MissingChangeLog { path, .. }
             | Self::MissingFreshnessScope { path, .. }
             | Self::NestedFreshness { path, .. }
@@ -1067,13 +1058,13 @@ impl fmt::Debug for RouterBuildError {
                 f,
                 "Invalid procedure key at path {path:?}: {reason}. Location: {location}"
             ),
-            Self::InvalidContextHeader {
+            Self::InvalidContext {
                 path,
                 reason,
                 location,
             } => writeln!(
                 f,
-                "Invalid context header at path {path:?}: {reason}. Location: {location}"
+                "Invalid call context at path {path:?}: {reason}. Location: {location}"
             ),
             Self::MissingFreshness { location } => write!(
                 f,

@@ -15,7 +15,11 @@ use axum::{
     http::Request,
 };
 use futures_util::{StreamExt, stream};
-use rspc_axum::upload::{self, Config, ContextHeaderParseError, Error, Stage};
+use rspc_axum::{
+    HttpContext,
+    upload::{self, Config, Error, Stage},
+};
+use rspc_procedure::CallContext;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use tower::ServiceExt;
@@ -73,19 +77,32 @@ impl Stage for Pending {
     }
 }
 
+struct BearerToken(String);
+impl CallContext for BearerToken {
+    const KEY: &'static str = "auth";
+
+    fn parse(raw: &str) -> Result<Self, &'static str> {
+        Ok(Self(raw.to_owned()))
+    }
+}
+
 fn app(log: &Arc<Log>, config: Config) -> Router {
     let log = log.clone();
+    let mapping = HttpContext::new()
+        .include_context::<BearerToken>()
+        .bearer::<BearerToken>()
+        .build_mapping()
+        .unwrap();
     Router::new().route(
         "/",
-        upload::route(
+        upload::route_with(
             config,
-            move |headers| {
+            mapping,
+            move |token: BearerToken, _headers| {
                 let log = log.clone();
                 async move {
-                    headers
-                        .contains_key("authorization")
-                        .then_some(log)
-                        .ok_or_else(|| ContextHeaderParseError::unauthorized("missing"))
+                    assert_eq!(token.0, "test");
+                    Ok::<_, std::convert::Infallible>(log)
                 }
             },
             |log, id: u32| async move {
@@ -102,7 +119,7 @@ fn app(log: &Arc<Log>, config: Config) -> Router {
 fn request(body: impl Into<Body>) -> Request<Body> {
     Request::post("/")
         .header("content-type", "multipart/form-data; boundary=abc")
-        .header("authorization", "test")
+        .header("authorization", "Bearer test")
         .header("x-rspc-upload", "1")
         .body(body.into())
         .unwrap()

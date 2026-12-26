@@ -47,7 +47,7 @@ function Example({ name }: { name: string }) {
       <p>Cached query: {cached}</p>
       <ExampleSubscription count={pingCount} />
       <button onClick={() => setPingCount((c) => c + 1)}>Restart with {pingCount + 1} pings</button>
-      <button onClick={() => mutate({ input: "Hello!" })} disabled={isPending}>
+      <button onClick={() => mutate("Hello!")} disabled={isPending}>
         Send Msg!
       </button>
     </div>

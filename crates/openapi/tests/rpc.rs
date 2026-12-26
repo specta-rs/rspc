@@ -6,8 +6,9 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, request::Builder},
 };
-use rspc::{ContextHeader, ContextHeaderError, Freshness, ProcedureError, ResolverError, Router};
+use rspc::{CallContext, Freshness, ProcedureError, ResolverError, Router};
 use rspc_axum::Endpoint;
+use rspc_http::HttpContext;
 use rspc_openapi::export;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -27,14 +28,16 @@ struct Node {
     children: Vec<Node>,
 }
 
-struct Tenant(String);
-impl ContextHeader for Tenant {
-    const KEY: &'static str = "tenant";
-    const HEADER: &'static str = "x-tenant-id";
+const TENANT_HEADER: &str = "x-tenant-id";
 
-    fn parse(raw: &str) -> Result<Self, ContextHeaderError> {
+struct Tenant(String);
+impl CallContext for Tenant {
+    const KEY: &'static str = "tenant";
+    const SENSITIVE: bool = false;
+
+    fn parse(raw: &str) -> Result<Self, &'static str> {
         match raw {
-            "invalid" => Err(ContextHeaderError::new(422, "invalid tenant")),
+            "invalid" => Err("invalid tenant"),
             _ => Ok(Self(raw.to_owned())),
         }
     }
@@ -108,12 +111,17 @@ fn fixture() -> Api {
             ),
         )
         .mutation("write ?", |_: ()| async { Ok::<_, Infallible>(()) });
-    Api::mount(router, PREFIX, "Users")
+    Api::mount_with_http(
+        router,
+        HttpContext::new().header::<Tenant>(TENANT_HEADER),
+        PREFIX,
+        "Users",
+    )
 }
 
 fn node_get(path: &str, encoded: &str) -> Builder {
     let uri = format!("{path}?input=%7B%22request%22%3A%22{encoded}%22%7D");
-    Request::get(uri).header(Tenant::HEADER, "ok")
+    Request::get(uri).header(TENANT_HEADER, "ok")
 }
 
 fn node_body(request: &str) -> Value {
@@ -144,6 +152,19 @@ impl Api {
         Self { app, doc }
     }
 
+    fn mount_with_http<I>(
+        router: Router<(), I>,
+        http: HttpContext,
+        prefix: &str,
+        title: &str,
+    ) -> Self {
+        let plan = http.compile(router.compile().unwrap()).unwrap();
+        let doc = export(&plan, prefix, title, "1").unwrap();
+        let (routes, _types) = plan.bind();
+        let app = Endpoint::new(routes, |()| ()).mount(prefix);
+        Self { app, doc }
+    }
+
     fn validator(&self, schema: &Value) -> jsonschema::Validator {
         assert!(!schema.is_null());
         let root = json!({"components": self.doc["components"], "allOf": [schema]});
@@ -159,10 +180,14 @@ impl Api {
     }
 
     async fn post(&self, path: &str, tenant: &str, body: &Value, status: u16) -> Value {
-        assert_eq!(self.request(path).is_valid(body), status != 400, "{body}");
+        assert_eq!(
+            self.request(path).is_valid(body),
+            status != 400 || tenant != "ok",
+            "{body}"
+        );
         let mut req = Request::post(path).header("content-type", "application/json");
         if !tenant.is_empty() {
-            req = req.header(Tenant::HEADER, tenant);
+            req = req.header(TENANT_HEADER, tenant);
         }
         let req = req.body(Body::from(body.to_string())).unwrap();
         self.call(req, status).await
@@ -214,10 +239,10 @@ impl Api {
         let missing = node_body(missing);
         for (tenant, body, status, tag, code) in [
             ("ok", bad, 400, "failure", "BadInput"),
-            ("", valid, 401, "failure", "ContextHeader"),
+            ("", valid, 400, "failure", "BadContext"),
             ("denied", valid, 403, "middleware_error", "Denied"),
             ("suspended", valid, 422, "middleware_error", "Suspended"),
-            ("invalid", valid, 422, "failure", "ContextHeader"),
+            ("invalid", valid, 400, "failure", "BadContext"),
             ("ok", &missing, 422, "error", "Missing"),
             ("internal", valid, 500, "failure", "Internal"),
         ] {
@@ -241,7 +266,7 @@ async fn post_envelopes_validate_against_the_effective_status_schema() {
     let doc = &api.doc;
     assert_eq!(doc["openapi"], "3.2.0");
     let post = &doc["paths"][PATH]["post"];
-    assert_eq!(post["parameters"][0]["name"], Tenant::HEADER);
+    assert_eq!(post["parameters"][0]["name"], TENANT_HEADER);
     assert_eq!(post["parameters"][0]["required"], true);
     let request = api.request(PATH);
     let valid = json!({"input": {"request":"root","children":[{"request":"child"}]}});
@@ -285,10 +310,9 @@ async fn query_json_and_encoded_mutation_path_match_the_mount() {
 #[tokio::test]
 async fn optional_authorization_and_literal_percent_keys() {
     struct Auth;
-    impl ContextHeader for Auth {
+    impl CallContext for Auth {
         const KEY: &'static str = "auth";
-        const HEADER: &'static str = "authorization";
-        fn parse(_: &str) -> Result<Self, ContextHeaderError> {
+        fn parse(_: &str) -> Result<Self, &'static str> {
             Ok(Self)
         }
     }
@@ -301,17 +325,25 @@ async fn optional_authorization_and_literal_percent_keys() {
         .subscription("events", |_: bool| async {
             Ok::<_, Infallible>(futures_util::stream::empty::<Result<(), Infallible>>())
         });
-    let api = Api::mount(router, "/", "Test");
+    // Exporting raw Types without HttpContext must fail for sensitive CallContext.
+    let plan = router.compile().unwrap();
+    assert!(export(plan.contract(), "/", "Test", "1").is_err());
+
+    let http_plan = HttpContext::new().bearer::<Auth>().compile(plan).unwrap();
+    let doc = export(&http_plan, "/", "Test", "1").unwrap();
+    let (routes, _types) = http_plan.bind();
+    let app = Endpoint::new(routes, |()| ()).mount("/");
+    let api = Api { app, doc };
     let doc = &api.doc;
     let post = &doc["paths"]["/100%25"]["post"];
     assert_eq!(post["parameters"], json!([]));
-    assert_eq!(post["security"], json!([{"Authorization":[]}, {}]));
+    assert_eq!(post["security"], json!([{"auth":[]}, {}]));
     let events = &doc["paths"]["/events"];
     for method in ["get", "post"] {
         assert_eq!(events[method]["security"], post["security"]);
     }
     let schemes = &doc["components"]["securitySchemes"];
-    assert_eq!(schemes["Authorization"]["name"], "Authorization");
+    assert_eq!(schemes["auth"], json!({"type": "http", "scheme": "bearer"}));
     let reply = api.post("/100%25", "", &json!({"input":null}), 200).await;
     assert_eq!(reply["data"], false);
     let events = api.get(Request::get("/events"), 200).await;

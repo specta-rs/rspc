@@ -1,4 +1,4 @@
-import type { ContextHeaderValue } from "../src";
+import type { RouterContext } from "../src";
 import { setupRustServer } from "./rust-server";
 
 export type AuthError = { code: "Expired" } | { code: "Forbidden" };
@@ -11,8 +11,8 @@ export type ContextE2eProcedures = {
       output: string;
       error: AppError;
       context: {
-        auth: ContextHeaderValue<"auth">;
-        tenant: ContextHeaderValue<"tenant"> | null;
+        auth: "secret";
+        tenant?: "public";
       };
       middlewareError: AuthError;
     };
@@ -21,7 +21,7 @@ export type ContextE2eProcedures = {
       input: { name: string };
       output: string;
       error: AppError;
-      context: { auth: ContextHeaderValue<"auth"> };
+      context: { auth: "secret" };
       middlewareError: AuthError;
     };
     stream: {
@@ -29,16 +29,23 @@ export type ContextE2eProcedures = {
       input: number;
       output: string;
       error: AppError;
-      context: { auth: ContextHeaderValue<"auth"> };
+      context: { auth: "secret" };
       middlewareError: AuthError;
     };
   };
 };
 
-export const e2eContextHeaders = {
-  auth: "authorization",
-  tenant: "x-tenant-id",
-} as const;
+export const e2eContext: RouterContext = {
+  keys: {
+    auth: { secret: true, http: "authorization", bearer: true },
+    tenant: { secret: false, http: "x-tenant-id" },
+  },
+  procedures: [
+    [["ctx", "profile"], { auth: true, tenant: false }],
+    [["ctx", "update"], { auth: true }],
+    [["ctx", "stream"], { auth: true }],
+  ],
+};
 
 export type AppError =
   | { code: "EmptyName" }

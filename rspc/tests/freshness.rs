@@ -156,7 +156,7 @@ fn stateless_and_stateful_freshness_tags_etag_and_unversioned() {
 
     block_on(async {
         let first = caller
-            .query_by_key_fresh::<_, Todo, String>(ctx.clone(), "todos.get", &1u32, None, &[])
+            .query_by_key_fresh::<_, Todo, String>(ctx.clone(), "todos.get", &1u32, None)
             .await
             .unwrap();
         assert!(!first.is_unchanged());
@@ -173,7 +173,6 @@ fn stateless_and_stateful_freshness_tags_etag_and_unversioned() {
                 "todos.get",
                 &1u32,
                 Some(&fresh.etag),
-                &[],
             )
             .await
             .unwrap();
@@ -182,13 +181,7 @@ fn stateless_and_stateful_freshness_tags_etag_and_unversioned() {
 
         // Unversioned query omits rev while keeping etag & tags.
         let replica = caller
-            .query_by_key_fresh::<_, usize, String>(
-                ctx.clone(),
-                "todos.replicaCount",
-                &(),
-                None,
-                &[],
-            )
+            .query_by_key_fresh::<_, usize, String>(ctx.clone(), "todos.replicaCount", &(), None)
             .await
             .unwrap();
         assert_eq!(replica.data(), Some(&2));
@@ -198,7 +191,7 @@ fn stateless_and_stateful_freshness_tags_etag_and_unversioned() {
         // Failed mutation must NOT advance the revision or emit change tags.
         assert!(
             caller
-                .mutation_by_key_fresh::<_, Todo, String>(ctx.clone(), "todos.toggle", &999u32, &[])
+                .mutation_by_key_fresh::<_, Todo, String>(ctx.clone(), "todos.toggle", &999u32)
                 .await
                 .is_err()
         );
@@ -206,7 +199,7 @@ fn stateless_and_stateful_freshness_tags_etag_and_unversioned() {
 
         // Successful mutation advances revision 0 -> 1 and emits change tags.
         let mut_res = caller
-            .mutation_by_key_fresh::<_, Todo, String>(ctx.clone(), "todos.toggle", &1u32, &[])
+            .mutation_by_key_fresh::<_, Todo, String>(ctx.clone(), "todos.toggle", &1u32)
             .await
             .unwrap();
         assert_eq!(mut_res.data, Todo { id: 1, done: true });
@@ -219,7 +212,7 @@ fn stateless_and_stateful_freshness_tags_etag_and_unversioned() {
 
         // Count query using imperative `Deps` sees new rev `:1` and unchanged total count `2`.
         let cnt = caller
-            .query_by_key_fresh::<_, usize, String>(ctx.clone(), "todos.count", &(), None, &[])
+            .query_by_key_fresh::<_, usize, String>(ctx.clone(), "todos.count", &(), None)
             .await
             .unwrap();
         assert_eq!(cnt.data(), Some(&2));
@@ -229,7 +222,7 @@ fn stateless_and_stateful_freshness_tags_etag_and_unversioned() {
 
         // Eviction mutation advances revision 1 -> 2 and emits `evict` tags.
         let ev_change = caller
-            .mutation_by_key_fresh::<_, (), String>(ctx.clone(), "todos.delete", &9u32, &[])
+            .mutation_by_key_fresh::<_, (), String>(ctx.clone(), "todos.delete", &9u32)
             .await
             .unwrap()
             .change
@@ -454,7 +447,7 @@ fn read_fresh<C, O: serde::de::DeserializeOwned>(
     ctx: C,
     key: &str,
 ) -> (O, rspc::freshness::QueryFreshness) {
-    let result = block_on(caller.query_by_key_fresh::<_, O, String>(ctx, key, &(), None, &[]));
+    let result = block_on(caller.query_by_key_fresh::<_, O, String>(ctx, key, &(), None));
     match result.unwrap() {
         QueryFreshResult::Data { data, fresh } => (data, fresh.unwrap()),
         QueryFreshResult::Unchanged { .. } => panic!("unexpected conditional response for {key}"),
@@ -519,7 +512,7 @@ fn unscoped_commit_cannot_supply_a_partition_or_revision() {
     .unwrap();
 
     let response =
-        block_on(caller.mutation_by_key_fresh::<_, (), String>((), "write", &(), &[])).unwrap();
+        block_on(caller.mutation_by_key_fresh::<_, (), String>((), "write", &())).unwrap();
     let change = response.change.unwrap();
     assert_eq!((change.scope, change.from, change.rev), (None, None, None));
     assert_eq!(change.tags, ["*"]);
@@ -627,13 +620,13 @@ fn mutation_response_limit_still_publishes_committed_change_and_timeout_and_erro
     block_on(async {
         assert!(matches!(
             fail_caller
-                .query_by_key_fresh::<_, u32, String>((), "q", &(), None, &[])
+                .query_by_key_fresh::<_, u32, String>((), "q", &(), None)
                 .await,
             Err(rspc::TestError::Internal(_))
         ));
         assert!(matches!(
             fail_caller
-                .mutation_by_key_fresh::<_, u32, String>((), "m", &(), &[])
+                .mutation_by_key_fresh::<_, u32, String>((), "m", &())
                 .await,
             Err(rspc::TestError::Internal(_))
         ));
@@ -1315,7 +1308,7 @@ fn transactional_mvcc_changelog_passes_conformance_and_broken_bigserial_is_caugh
         };
         assert!(matches!(
             caller
-                .mutation_by_key_fresh::<_, u32, String>(denied, "tx.happy", &42, &[])
+                .mutation_by_key_fresh::<_, u32, String>(denied, "tx.happy", &42)
                 .await,
             Err(rspc::TestError::Middleware { .. })
         ));
@@ -1324,7 +1317,7 @@ fn transactional_mvcc_changelog_passes_conformance_and_broken_bigserial_is_caugh
 
         // 3a. Happy path: 0 record() calls, 1 on_committed() wakeup, sync scope captured!
         let happy = caller
-            .mutation_by_key_fresh::<_, u32, String>(ctx.clone(), "tx.happy", &42u32, &[])
+            .mutation_by_key_fresh::<_, u32, String>(ctx.clone(), "tx.happy", &42u32)
             .await
             .unwrap();
         assert_eq!(seen_sync_scope.lock().unwrap().as_deref(), Some("org:acme"));
@@ -1339,7 +1332,7 @@ fn transactional_mvcc_changelog_passes_conformance_and_broken_bigserial_is_caugh
 
         // 3b. Late delta tags: records delta (seq 2) and merges contiguous range :1 -> :3.
         let delta = caller
-            .mutation_by_key_fresh::<_, (), String>(ctx.clone(), "tx.lateDelta", &7u32, &[])
+            .mutation_by_key_fresh::<_, (), String>(ctx.clone(), "tx.lateDelta", &7u32)
             .await
             .unwrap();
         assert_eq!(router_log.record_calls.load(Ordering::SeqCst), 1);
@@ -1353,7 +1346,7 @@ fn transactional_mvcc_changelog_passes_conformance_and_broken_bigserial_is_caugh
         // 3c. Late delta when record() fails: does NOT 500 committed tx; widens to "*" + keeps evict!
         router_log.fail_record.store(true, Ordering::SeqCst);
         let healed_delta = caller
-            .mutation_by_key_fresh::<_, (), String>(ctx.clone(), "tx.lateDelta", &8u32, &[])
+            .mutation_by_key_fresh::<_, (), String>(ctx.clone(), "tx.lateDelta", &8u32)
             .await
             .unwrap();
         router_log.fail_record.store(false, Ordering::SeqCst);
@@ -1366,7 +1359,7 @@ fn transactional_mvcc_changelog_passes_conformance_and_broken_bigserial_is_caugh
         // 3d. Forgotten mark_committed(): falls back to ChangeLog::record() automatically.
         let before_rec = router_log.record_calls.load(Ordering::SeqCst);
         let forgot = caller
-            .mutation_by_key_fresh::<_, (), String>(ctx.clone(), "tx.forgotMark", &99u32, &[])
+            .mutation_by_key_fresh::<_, (), String>(ctx.clone(), "tx.forgotMark", &99u32)
             .await
             .unwrap();
         assert_eq!(
@@ -1379,7 +1372,7 @@ fn transactional_mvcc_changelog_passes_conformance_and_broken_bigserial_is_caugh
 
         // 3e. Malformed rev/scope in mark_committed(): degrades to wildcard without failing!
         let bad = caller
-            .mutation_by_key_fresh::<_, (), String>(ctx.clone(), "tx.badRev", &(), &[])
+            .mutation_by_key_fresh::<_, (), String>(ctx.clone(), "tx.badRev", &())
             .await
             .unwrap();
         let bch = bad.change.unwrap();
@@ -2068,7 +2061,6 @@ fn transactional_deps_protocol_antithesis_fault_injection_sim() {
                                         "item.get",
                                         &id,
                                         None,
-                                        &[],
                                     )
                                     .await
                                     .map_err(|e| format!("item.get failed: {e:?}"))?;
@@ -2082,7 +2074,6 @@ fn transactional_deps_protocol_antithesis_fault_injection_sim() {
                                     "secret.get",
                                     &(),
                                     None,
-                                    &[],
                                 )
                                 .await
                             {
@@ -2352,13 +2343,7 @@ fn transactional_deps_protocol_antithesis_fault_injection_sim() {
             for id in 1..=3u32 {
                 if cache.items[(id - 1) as usize].1 {
                     let res = caller
-                        .query_by_key_fresh::<_, u32, String>(
-                            ctx.clone(),
-                            "item.get",
-                            &id,
-                            None,
-                            &[],
-                        )
+                        .query_by_key_fresh::<_, u32, String>(ctx.clone(), "item.get", &id, None)
                         .await
                         .unwrap();
                     cache.items[(id - 1) as usize] = (*res.data().unwrap(), false);
@@ -2366,7 +2351,7 @@ fn transactional_deps_protocol_antithesis_fault_injection_sim() {
             }
             if cache.secret.1 {
                 match caller
-                    .query_by_key_fresh::<_, u32, String>(ctx.clone(), "secret.get", &(), None, &[])
+                    .query_by_key_fresh::<_, u32, String>(ctx.clone(), "secret.get", &(), None)
                     .await
                 {
                     Ok(res) => cache.secret = (Some(*res.data().unwrap()), false),
@@ -2643,7 +2628,7 @@ fn query_head_follows_all_context_checks_and_precedes_a_cache_hit() {
     .unwrap();
 
     let denied =
-        block_on(caller.query_by_key_fresh::<_, String, String>(false, "cached", &(), None, &[]));
+        block_on(caller.query_by_key_fresh::<_, String, String>(false, "cached", &(), None));
     assert!(matches!(denied, Err(TestError::Middleware { .. })));
     assert_eq!(log.active_scope_count(), 0);
     assert_watermark(&caller, "cached", &log);
@@ -2656,10 +2641,9 @@ fn verify_invalidation_checks_freshness_scope_and_forwards_headers() {
         value: Arc<AtomicU32>,
     }
     struct Auth(String);
-    impl rspc::ContextHeader for Auth {
+    impl rspc::CallContext for Auth {
         const KEY: &'static str = "auth";
-        const HEADER: &'static str = "authorization";
-        fn parse(raw: &str) -> Result<Self, rspc::ContextHeaderError> {
+        fn parse(raw: &str) -> Result<Self, &'static str> {
             Ok(Self(raw.to_owned()))
         }
     }
@@ -2713,16 +2697,15 @@ fn verify_invalidation_checks_freshness_scope_and_forwards_headers() {
     let store = Store {
         value: Arc::new(AtomicU32::new(1)),
     };
-    let headers = [("authorization", "alice")];
+    let alice = caller.with_context::<Auth>("alice");
 
     block_on(async {
         // Same tag across different scopes (`user:alice` vs `org:acme`) is NOT invalidated.
-        let cross = caller
-            .verify_invalidation_with_headers(
+        let cross = alice
+            .verify_invalidation(
                 store.clone(),
                 query(read_val).at(()),
                 mutation(write_org).at(2),
-                &headers,
             )
             .await
             .unwrap();
@@ -2731,12 +2714,11 @@ fn verify_invalidation_checks_freshness_scope_and_forwards_headers() {
         assert!(cross.is_missed());
 
         // Same tag in the matching `user:alice` scope IS invalidated.
-        let same = caller
-            .verify_invalidation_with_headers(
+        let same = alice
+            .verify_invalidation(
                 store.clone(),
                 query(read_val).at(()),
                 mutation(write_me).at(3),
-                &headers,
             )
             .await
             .unwrap();
@@ -2749,15 +2731,14 @@ fn verify_invalidation_checks_freshness_scope_and_forwards_headers() {
 #[test]
 fn in_router_change_feed_works_in_test_caller_with_resume_and_multi_scope() {
     use rspc::{
-        ChangeFeedEvent, ContextHeader, ContextHeaderError, FreshnessScope, RouterBuildError,
-        TestError, freshness::change_feed,
+        CallContext, ChangeFeedEvent, FreshnessScope, RouterBuildError, TestError,
+        freshness::change_feed,
     };
 
     struct Auth(String);
-    impl ContextHeader for Auth {
+    impl CallContext for Auth {
         const KEY: &'static str = "auth";
-        const HEADER: &'static str = "authorization";
-        fn parse(value: &str) -> Result<Self, ContextHeaderError> {
+        fn parse(value: &str) -> Result<Self, &'static str> {
             Ok(Self(value.to_owned()))
         }
     }
@@ -2825,13 +2806,10 @@ fn in_router_change_feed_works_in_test_caller_with_resume_and_multi_scope() {
         ));
 
         // Live feed for alice receives Ready, ignores bob's writes, receives alice's mutation.
-        let mut sub = caller
-            .subscribe_by_key_with_headers::<_, rspc::Tracked<ChangeFeedEvent>, String>(
-                (),
-                "me.changes",
-                &(),
-                &[("authorization", "alice")],
-            )
+        let alice = caller.with_context::<Auth>("alice");
+        let bob = caller.with_context::<Auth>("bob");
+        let mut sub = alice
+            .subscribe_by_key::<_, rspc::Tracked<ChangeFeedEvent>, String>((), "me.changes", &())
             .unwrap();
         let ready = sub.next().await.unwrap().unwrap();
         let ready_id = ready.id().map(str::to_owned);
@@ -2845,22 +2823,12 @@ fn in_router_change_feed_works_in_test_caller_with_resume_and_multi_scope() {
         };
 
         // Bob's write does not leak into Alice's feed.
-        let _ = caller
-            .mutation_with_headers::<_, u32, String>(
-                (),
-                "me.touch",
-                &99,
-                &[("authorization", "bob")],
-            )
+        let _ = bob
+            .mutation_by_key::<_, u32, String>((), "me.touch", &99)
             .await
             .unwrap();
-        let _ = caller
-            .mutation_with_headers::<_, u32, String>(
-                (),
-                "me.touch",
-                &7,
-                &[("authorization", "alice")],
-            )
+        let _ = alice
+            .mutation_by_key::<_, u32, String>((), "me.touch", &7)
             .await
             .unwrap();
 
@@ -2877,13 +2845,9 @@ fn in_router_change_feed_works_in_test_caller_with_resume_and_multi_scope() {
         drop(sub);
 
         // Reconnect with Last-Event-ID = ready_rev replays the missed write + Ready.
-        let mut replay = caller
-            .subscribe_by_key_with_headers::<_, rspc::Tracked<ChangeFeedEvent>, String>(
-                (),
-                "me.changes",
-                &(),
-                &[("authorization", "alice"), ("last-event-id", &ready_rev)],
-            )
+        let mut replay = alice
+            .with_last_event_id(&ready_rev)
+            .subscribe_by_key::<_, rspc::Tracked<ChangeFeedEvent>, String>((), "me.changes", &())
             .unwrap();
         let replayed = replay.next().await.unwrap().unwrap().into_data();
         assert!(matches!(

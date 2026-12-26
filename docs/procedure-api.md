@@ -222,15 +222,15 @@ marked `.unversioned()` can still carry a scope.
 Calling `get(db, id, Deps::new()).await` directly bypasses middleware. The test
 caller executes the mounted route and deserializes its output and error. Use
 `query(get).at(id)` for a first-class call, for example with
-`caller.call_with_headers`, `caller.verify_invalidation`, or
-`caller.verify_invalidation_with_headers`. Use
+`caller.verify_invalidation`. To act as a user, derive a caller with
+`caller.with_context::<SessionToken>("alice")`. Use
 `caller.query_fresh` and `caller.mutation_fresh` to inspect `QueryFreshness`
 and `ChangeEvent` metadata. For a finite stream,
 `caller.collect(db, subscription(updates).at(())).await?` collects the items.
 
 ### Testing live subscriptions
 
-`subscribe` checks registration, `Last-Event-ID`, and context headers
+`subscribe` checks registration, the resume position, and call context
 immediately. The first poll runs context middleware, decodes typed input, and
 executes setup. When testing a broadcast, drive the subscription until the
 listener signals readiness before publishing. A Tokio test can bound the wait
@@ -309,9 +309,9 @@ const todo = await client.get.query(42);
 ```
 
 The generated value carries `Procedures` for inference. Its runtime data
-matches `contract.runtime()`. Schema version 2 records paths as arrays
-(a dot inside a segment stays literal), kinds, required and optional context
-headers, static freshness read tags, pagination cursors, inline refresh
+matches `contract.runtime()`. Schema version 3 records paths as arrays
+(a dot inside a segment stays literal), kinds, required and optional call
+context, static freshness read tags, pagination cursors, inline refresh
 eligibility, and whether a mutation writes or evicts tags (`invalidates`).
 Dynamic tags still come from the actual response (`fresh` / `change`). Cache
 adapters opt into freshness reconciliation and automatic single-flight refresh
@@ -319,10 +319,10 @@ separately.
 
 The client checks the artifact version at construction and checks paths,
 kinds and required context before dispatch. It forwards only the operation's
-declared context keys. Use `null` for an absent optional header. The version
+declared context keys. Bind `null` to call an optional one anonymously. The version
 is independent of the transport protocol. There is no schema exchange.
 For type-only clients keep using `export_to` and `createClient<Procedures>`
-with the existing `contextHeaders` or `rpc` exports when needed.
+with the `rpc` export when needed.
 
 ### Inspect the wire shapes
 
@@ -339,10 +339,10 @@ a Specta override fails resolution. Treat fields marked
 [TaggedFilter test](../rspc/tests/typescript.rs) declares a string input
 that Serde rejects. Test custom declarations against real payloads.
 
-The [Rust fixture](../rspc/tests/context_header.rs) generates the
+The [Rust fixture](../rspc/tests/call_context.rs) generates the
 [bindings and wire samples](../packages/client/test/operations.ts) used by
 the client tests. To update them after an intentional contract change, run
-`UPDATE_RSPC_MANIFEST_FIXTURE=1 cargo test -p rspc --features typescript --test context_header generated_manifest`.
+`UPDATE_RSPC_MANIFEST_FIXTURE=1 cargo test -p rspc --features typescript --test call_context generated_manifest`.
 
 ## Why registration supplies the kind
 

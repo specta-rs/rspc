@@ -1,12 +1,9 @@
 use std::{net::SocketAddr, path::PathBuf};
 
-use axum::{
-    http::{HeaderName, Method, header},
-    routing::get,
-};
+use axum::{http::Method, routing::get};
 use example_auth_workos::{
     auth::WorkOsVerifier,
-    router::{AppCtx, build_router, export_bindings},
+    router::{AppCtx, export_bindings, http_plan},
 };
 use rspc_axum::Endpoint;
 use tower_http::cors::{Any, CorsLayer};
@@ -27,32 +24,29 @@ async fn main() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(4002);
 
-    let (procedures, types) = build_router().build().expect("valid WorkOS example router");
+    let plan = http_plan();
     let bindings_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web/src/bindings.ts");
-    export_bindings(&bindings_path, &types).expect("export TypeScript bindings");
+    export_bindings(&bindings_path, &plan).expect("export TypeScript bindings");
 
     let ctx = AppCtx {
         verifier,
         projects: Default::default(),
     };
 
-    // Allow `authorization`, `x-organization-id`, and `content-type` for browser calls.
+    // `request_headers` lists what the plan accepts, so CORS cannot drift from the router.
     // Restrict `allow_origin` to your frontend origin in production!
     let cors = CorsLayer::new()
         .allow_methods([Method::GET, Method::POST, Method::OPTIONS])
-        .allow_headers([
-            header::AUTHORIZATION,
-            header::CONTENT_TYPE,
-            HeaderName::from_static("x-organization-id"),
-        ])
+        .allow_headers(plan.request_headers())
         .allow_origin(Any);
 
+    let (routes, _) = plan.bind();
     let app = axum::Router::new()
         .route(
             "/",
-            get(|| async { "rspc + WorkOS AuthKit ContextHeader example" }),
+            get(|| async { "rspc + WorkOS AuthKit CallContext example" }),
         )
-        .merge(Endpoint::new(procedures, move |()| ctx.clone()).mount("/rspc"))
+        .merge(Endpoint::new(routes, move |()| ctx.clone()).mount("/rspc"))
         .layer(cors);
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));

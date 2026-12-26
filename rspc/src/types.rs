@@ -1,6 +1,6 @@
 use std::{borrow::Cow, collections::BTreeMap, fmt, panic::Location};
 
-use rspc_procedure::ContextHeaderSpec;
+use rspc_procedure::ContextSpec;
 use specta::{Types as SpectaTypes, datatype::DataType};
 
 use crate::{ProcedureKind, procedure::ProcedureType};
@@ -27,8 +27,8 @@ pub struct ProcedureInfo {
     pub output: DataType,
     /// Specta [`DataType`] describing the procedure domain error.
     pub error: DataType,
-    /// Context headers required or accepted by this procedure's middleware chain.
-    pub context_headers: Vec<ContextHeaderSpec>,
+    /// Call context values required or accepted by this procedure's middleware chain.
+    pub context: Vec<ContextSpec>,
     /// Specta [`DataType`]s for every typed middleware error that this procedure's layers can return.
     pub middleware_errors: Vec<DataType>,
     /// Whether this query or invalidating mutation is eligible for inline refresh.
@@ -78,6 +78,21 @@ impl Types {
         self.freshness_enabled
     }
 
+    /// Return unique [`ContextSpec`] declarations across all procedures in deterministic key order.
+    /// `required` is `true` if at least one procedure requires the key.
+    pub fn context_specs(&self) -> Vec<ContextSpec> {
+        let mut by_key: BTreeMap<&'static str, ContextSpec> = BTreeMap::new();
+        visit_procedures(&self.procedures, &mut Vec::new(), &mut |_, ty| {
+            for &spec in &ty.context {
+                by_key
+                    .entry(spec.key)
+                    .and_modify(|existing| existing.required |= spec.required)
+                    .or_insert(spec);
+            }
+        });
+        by_key.into_values().collect()
+    }
+
     /// Return introspection metadata for every procedure in lexicographic path segment order.
     pub fn procedures(&self) -> Vec<ProcedureInfo> {
         let mut out = Vec::new();
@@ -97,7 +112,7 @@ impl Types {
                 input: ty.input.clone(),
                 output: ty.output.clone(),
                 error: ty.error.clone(),
-                context_headers: ty.context_headers.clone(),
+                context: ty.context.clone(),
                 middleware_errors: ty.middleware_errors.clone(),
                 location: ty.location,
             });

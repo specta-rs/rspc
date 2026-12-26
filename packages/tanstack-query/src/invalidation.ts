@@ -3,7 +3,6 @@ import {
   type ChangeEvent,
   type ChangeFeedEvent,
   type ClientRuntime,
-  extractContextIds,
   type HeadersRecord,
   isRspcError,
   parseChangeFeedEvent,
@@ -853,7 +852,9 @@ function eligible(
     owner?.runtime.root === runtime.root &&
     owner.queryHash === query.queryHash &&
     hashKey([...baseKey, ...owner.request.path]) === hashKey(query.queryKey.slice(0, -1)) &&
-    Object.entries(owner.contextIds ?? {}).every(([k, id]) => ids?.[k] === id);
+    Object.entries(owner.contextIds ?? {}).every(
+      ([k, id]) => ids !== undefined && Object.hasOwn(ids, k) && ids[k] === id,
+    );
   return belongs(current) && query.observers.every((o) => belongs(ownerOf(o.options.queryFn)))
     ? current
     : undefined;
@@ -1194,7 +1195,7 @@ export async function executeMutation(
   call?: CallOptions,
   onAttempt?: () => void,
 ) {
-  const ids = extractContextIds(call?.context);
+  const ids = runtime.context.select(path).ids;
   const writes = runtime.writes.get(client) ?? { generation: 0, active: 0 };
   runtime.writes.set(client, writes);
   const store = getFreshnessStore(client, runtime);
@@ -1542,7 +1543,10 @@ class SharedChangeFeed {
       }
 
       const rt = this.latestRuntime();
-      let hasDynamicAuth = rt.hasDynamicHeaders || typeof this.options?.headers === "function";
+      const hasDynamicAuth =
+        rt.hasDynamicHeaders ||
+        typeof this.options?.headers === "function" ||
+        rt.context.hasProvider(this.path);
       let attemptEnded = false;
 
       const finishAttempt = (err: RspcError<unknown, unknown> | null, forceTerminal = false) => {
@@ -1616,23 +1620,14 @@ class SharedChangeFeed {
         this.retryTimer = timer;
       };
 
-      let resolvedContext: ReturnType<ClientRuntime["resolveContext"]>;
       try {
-        const extraCtx =
-          typeof this.options?.context === "function"
-            ? this.options.context()
-            : this.options?.context;
-        resolvedContext = rt.resolveContext(this.path, extraCtx);
+        rt.context.transport(this.path);
       } catch (cause) {
         const err = isRspcError(cause)
           ? cause
           : new RspcTransportError("failed to resolve freshness feed context", { cause });
         finishAttempt(err, true);
         return;
-      }
-
-      if (resolvedContext !== undefined && Object.keys(resolvedContext).length > 0) {
-        hasDynamicAuth = true;
       }
 
       const handleEvent = (ev: ChangeFeedEvent) => {
@@ -1698,7 +1693,6 @@ class SharedChangeFeed {
         const sub = rt.subscription(this.path, null, {
           ...(headers !== undefined ? { headers } : {}),
           ...(this.options?.method !== undefined ? { method: this.options.method } : {}),
-          ...(resolvedContext !== undefined ? { context: resolvedContext } : {}),
           ...(lastEventId !== undefined ? { lastEventId } : {}),
           onData: (raw) => {
             if (this.disposed || gen !== this.connectionGen || attemptEnded) return;
@@ -1780,8 +1774,7 @@ export function acquireSharedChangeFeed(
       'Live change feeds require a subscription-capable transport. Configure `subscriptions: subscriptions()` from "@rspc/client/sse" on httpTransport(), or use tauriTransport().',
     );
   }
-  const extraCtx = typeof options?.context === "function" ? options.context() : options?.context;
-  const boundIds = extractContextIds(runtime.resolveContext(path, extraCtx, true));
+  const boundIds = runtime.context.select(path).ids;
   const identityKey = hashKey([baseKey, path, boundIds ?? null]);
   const key = identityKey;
 

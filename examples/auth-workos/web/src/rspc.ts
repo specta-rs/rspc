@@ -1,4 +1,5 @@
 import { createClient, httpTransport } from "@rspc/client";
+import { subscriptions } from "@rspc/client/sse";
 import { createTanstackQueryUtils } from "@rspc/tanstack-query";
 
 import { rpc, type Procedures } from "./bindings";
@@ -6,7 +7,7 @@ import { rpc, type Procedures } from "./bindings";
 export function createWorkOsRspc(url = "http://127.0.0.1:4002/rspc") {
   const client = createClient<Procedures>({
     ...rpc,
-    transport: httpTransport({ url }),
+    transport: httpTransport({ url, subscriptions: subscriptions() }),
   });
   const rspc = createTanstackQueryUtils(client);
   return { client, rspc };

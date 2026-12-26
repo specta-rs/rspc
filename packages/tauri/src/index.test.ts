@@ -1,4 +1,4 @@
-import { createClient, RspcFrameworkError } from "@rspc/client";
+import { createClient, RspcFrameworkError, withContext } from "@rspc/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { invokeMock, channels, MockChannel } = vi.hoisted(() => {
@@ -46,6 +46,14 @@ const BAD_INPUT = {
   message: "invalid type: string",
 } as const;
 
+const BAD_CONTEXT = {
+  type: "failure",
+  code: "BadContext",
+  message: "context missing",
+  reason: "missing",
+  key: "session",
+} as const;
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   let reject!: (reason?: unknown) => void;
@@ -90,7 +98,6 @@ describe("tauriTransport subscriptions", () => {
     const first = stream.next();
     const send = (data: number) =>
       channels[0].onmessage({
-        status: 200,
         envelope: { type: "ok", data },
       });
     send(1);
@@ -105,10 +112,10 @@ describe("tauriTransport subscriptions", () => {
     expect(invokeMock.mock.calls[1]?.[1].req.method).toBe("abort");
   });
 
-  it("delivers an unknown-path failure via onError without onStarted", async () => {
+  it("delivers an unknown-path failure via onError without onStarted and with undefined status", async () => {
     invokeMock.mockResolvedValueOnce({
       type: "failed",
-      frame: { status: 404, envelope: NOT_FOUND },
+      frame: { envelope: NOT_FOUND },
     });
 
     const { events, errors } = subscribe();
@@ -117,13 +124,13 @@ describe("tauriTransport subscriptions", () => {
     expect(events).not.toContain("started");
     expect(errors[0]).toBeInstanceOf(RspcFrameworkError);
     expect((errors[0] as RspcFrameworkError).code).toBe("NotFound");
-    expect((errors[0] as RspcFrameworkError).status).toBe(404);
+    expect((errors[0] as RspcFrameworkError).status).toBeUndefined();
   });
 
   it("delivers a bad-input failure via onError without onStarted", async () => {
     invokeMock.mockResolvedValueOnce({
       type: "failed",
-      frame: { status: 400, envelope: BAD_INPUT },
+      frame: { envelope: BAD_INPUT },
     });
 
     const { events, errors } = subscribe();
@@ -144,8 +151,8 @@ describe("tauriTransport subscriptions", () => {
     expect(channel).toBeDefined();
 
     // Frames arrive before invoke resolves and must be buffered.
-    channel?.onmessage({ status: 200, envelope: { type: "ok", data: 1 } });
-    channel?.onmessage({ status: 200, envelope: { type: "done" } });
+    channel?.onmessage({ envelope: { type: "ok", data: 1 } });
+    channel?.onmessage({ envelope: { type: "done" } });
     expect(events).toEqual([]);
 
     start.resolve({ type: "started" });
@@ -160,7 +167,7 @@ describe("tauriTransport unary calls", () => {
   it("rejects with the pre-execution failure from the command result", async () => {
     invokeMock.mockResolvedValueOnce({
       type: "failed",
-      frame: { status: 404, envelope: NOT_FOUND },
+      frame: { envelope: NOT_FOUND },
     });
 
     const outcome = await Promise.race([
@@ -175,6 +182,7 @@ describe("tauriTransport unary calls", () => {
 
     expect(outcome).toBeInstanceOf(RspcFrameworkError);
     expect((outcome as RspcFrameworkError).code).toBe("NotFound");
+    expect((outcome as RspcFrameworkError).status).toBeUndefined();
   });
 
   it("resolves from a frame that arrives before invoke resolves", async () => {
@@ -183,9 +191,9 @@ describe("tauriTransport unary calls", () => {
     invokeMock.mockReturnValueOnce(start.promise);
 
     const result = tauriTransport().query(["version"], null);
+    await vi.waitFor(() => expect(channels.length).toBe(1));
     const channel = channels.at(-1);
     channel?.onmessage({
-      status: 200,
       envelope: { type: "ok", data: "0.5.0" },
     });
     start.resolve({ type: "started" });
@@ -194,39 +202,183 @@ describe("tauriTransport unary calls", () => {
   });
 });
 
+describe("tauriTransport CallContext", () => {
+  const metadata = {
+    keys: {
+      session: { secret: true },
+      tenant: { secret: false },
+    },
+    procedures: [
+      [["secret"], { session: true, tenant: false }],
+      [["write"], { session: true }],
+      [["public"], {}],
+      [["live"], { session: true }],
+    ] as const,
+  };
+
+  type Procedures = {
+    secret: {
+      kind: "query";
+      input: null;
+      output: string;
+      error: never;
+      context: { session: "secret"; tenant?: "public" };
+    };
+    write: {
+      kind: "mutation";
+      input: string;
+      output: string;
+      error: never;
+      context: { session: "secret" };
+    };
+    public: {
+      kind: "query";
+      input: null;
+      output: string;
+      error: never;
+    };
+    live: {
+      kind: "subscription";
+      input: null;
+      output: number;
+      error: never;
+      context: { session: "secret" };
+    };
+  };
+
+  it("sends context as a plain JSON object and omits it when empty", async () => {
+    const root = createClient<Procedures>({ transport: tauriTransport(), context: metadata });
+    const scoped = withContext(root, {
+      session: { id: "u1", value: async () => "raw-tok-1" },
+      tenant: "acme",
+    });
+
+    const p1 = scoped.secret.query();
+    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(1));
+    expect(invokeMock.mock.calls[0]?.[1].req).toEqual({
+      method: "requestV3",
+      params: {
+        path: "secret",
+        input: null,
+        kind: "query",
+        context: { session: "raw-tok-1", tenant: "acme" },
+      },
+    });
+    channels[0].onmessage({ envelope: { type: "ok", data: "ok" } });
+    await expect(p1).resolves.toBe("ok");
+
+    // Public call omits `params.context` entirely.
+    const p2 = scoped.public.query();
+    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(2));
+    expect(invokeMock.mock.calls[1]?.[1].req).toEqual({
+      method: "requestV3",
+      params: {
+        path: "public",
+        input: null,
+        kind: "query",
+      },
+    });
+    expect(invokeMock.mock.calls[1]?.[1].req.params).not.toHaveProperty("context");
+    channels[1].onmessage({ envelope: { type: "ok", data: "pub" } });
+    await expect(p2).resolves.toBe("pub");
+  });
+
+  it("sends resolved context on subscriptions", async () => {
+    const root = createClient<Procedures>({ transport: tauriTransport(), context: metadata });
+    const scoped = withContext(root, {
+      session: { id: "u1", value: async () => "sub-tok" },
+    });
+    const received: number[] = [];
+    scoped.live.subscribe(null, { onData: (v) => received.push(v) });
+    await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(1));
+    expect(invokeMock.mock.calls[0]?.[1].req).toEqual({
+      method: "requestV3",
+      params: {
+        path: "live",
+        input: null,
+        kind: "subscription",
+        context: { session: "sub-tok" },
+      },
+    });
+    channels[0].onmessage({ envelope: { type: "ok", data: 7 } });
+    await vi.waitFor(() => expect(received).toEqual([7]));
+  });
+
+  it("rejects non-string context values locally before JSON serialization", async () => {
+    const transport = tauriTransport();
+    await expect(
+      transport.query(["secret"], null, {
+        context: {
+          keys: { session: { secret: true } },
+          resolve: async () => ({ session: undefined as unknown as string }),
+        },
+      }),
+    ).rejects.toMatchObject({
+      kind: "framework",
+      code: "BadContext",
+      reason: "invalid",
+      key: "session",
+      status: undefined,
+    });
+    expect(invokeMock).not.toHaveBeenCalled();
+  });
+
+  it("classifies pre-execution BadContext failure on IPC mutation as write: rejected", async () => {
+    invokeMock.mockResolvedValueOnce({
+      type: "failed",
+      frame: { envelope: BAD_CONTEXT },
+    });
+    const root = createClient<Procedures>({ transport: tauriTransport(), context: metadata });
+    const scoped = withContext(root, {
+      session: { id: "u1", value: async () => "tok" },
+    });
+    const outcome = await scoped.write.outcome("hello");
+    expect(outcome.write).toBe("rejected");
+    if (outcome.write === "rejected") {
+      expect(outcome.failure).toMatchObject({
+        kind: "framework",
+        code: "BadContext",
+        reason: "missing",
+        key: "session",
+        status: undefined,
+      });
+    }
+  });
+});
+
 it("keeps typed middleware failures terminal even with buffered frames", async () => {
   const { events, errors } = subscribe();
   const ch = channels[0];
   ch.onmessage({
-    status: 403,
     envelope: { type: "middleware_error", error: "denied" },
   });
-  ch.onmessage({ status: 200, envelope: { type: "done" } });
+  ch.onmessage({ envelope: { type: "done" } });
   await vi.waitFor(() => expect(events).toEqual(["started", "error"]));
   expect(errors[0]).toMatchObject({
     kind: "middleware",
     error: "denied",
-    status: 403,
+    status: undefined,
   });
   expect(invokeMock).toHaveBeenCalledTimes(1);
 });
 
 it("preserves application data resembling a legacy failure", async () => {
   const result = tauriTransport().query(["get"], null);
+  await vi.waitFor(() => expect(channels.length).toBe(1));
   const error = { "~rspc": true, variant: "NotFound" };
-  channels[0].onmessage({ status: 422, envelope: { type: "error", error } });
+  channels[0].onmessage({ envelope: { type: "error", error } });
   await expect(result).rejects.toMatchObject({ kind: "domain", error });
 });
 
 it("sends a versioned mutation once and keeps change metadata without refreshes", async () => {
   const result = tauriTransport().mutation(["write"], 1);
+  await vi.waitFor(() => expect(invokeMock).toHaveBeenCalledTimes(1));
   expect(invokeMock.mock.calls[0]?.[1].req).toEqual({
     method: "requestV3",
     params: { path: "write", input: 1, kind: "mutation" },
   });
   const change = { tags: ["Item/1"], evict: [] };
   channels[0].onmessage({
-    status: 200,
     envelope: { type: "ok", data: null, change },
   });
   await expect(result).resolves.toEqual({
@@ -253,11 +405,16 @@ it("rejects HTTP-only call options before dispatching", async () => {
   const client = tauriTransport();
   await expect(
     client.mutation(["write"], null, { headers: { "x-example": "value" } }),
-  ).rejects.toMatchObject({ kind: "framework", code: "ContextHeader" });
+  ).rejects.toMatchObject({ kind: "framework", code: "BadContext", reason: "invalid" });
+  await expect(client.query(["read"], null, { method: "POST" })).rejects.toMatchObject({
+    kind: "framework",
+    code: "BadContext",
+    reason: "invalid",
+  });
   const onError = vi.fn();
-  client.subscription(["live"], null, { context: { tenant: null }, onError });
+  client.subscription(["live"], null, { headers: { "x-example": "value" }, onError });
   await Promise.resolve();
-  expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: "ContextHeader" }));
+  expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: "BadContext" }));
   expect(invokeMock).not.toHaveBeenCalled();
 });
 
@@ -273,8 +430,7 @@ it("bounds frames before startup and aborts once registration succeeds", async (
   const start = deferred<unknown>();
   invokeMock.mockReturnValueOnce(start.promise);
   const { events, errors, sub } = subscribe();
-  for (let i = 0; i < 1025; i++)
-    channels.at(-1)?.onmessage({ status: 200, envelope: { type: "ok", data: i } });
+  for (let i = 0; i < 1025; i++) channels.at(-1)?.onmessage({ envelope: { type: "ok", data: i } });
   expect(events).toEqual(["error"]);
   expect(errors[0]).toMatchObject({ kind: "transport", reconnectable: false });
   sub.unsubscribe();
@@ -286,8 +442,8 @@ it("bounds frames before startup and aborts once registration succeeds", async (
 });
 
 describe("tauriTransport resumable subscriptions", () => {
-  const frame = (envelope: unknown, eventId?: unknown, status = 200) =>
-    eventId === undefined ? { status, envelope } : { status, eventId, envelope };
+  const frame = (envelope: unknown, eventId?: unknown) =>
+    eventId === undefined ? { envelope } : { eventId, envelope };
   const ok = (data: unknown, eventId?: unknown) => frame({ type: "ok", data }, eventId);
   afterEach(() => vi.unstubAllGlobals());
 
@@ -331,7 +487,7 @@ describe("tauriTransport resumable subscriptions", () => {
       tauriTransport().subscription(["feed"], null, { lastEventId: bad, onError });
       await Promise.resolve();
       expect(onError).toHaveBeenCalledWith(
-        expect.objectContaining({ kind: "framework", code: "BadInput", status: 0 }),
+        expect.objectContaining({ kind: "framework", code: "BadInput", status: undefined }),
       );
     }
     expect(invokeMock).not.toHaveBeenCalled();
@@ -341,8 +497,8 @@ describe("tauriTransport resumable subscriptions", () => {
     const badFrames = [
       ...["", "a b", "a\0b", "x".repeat(1025), 42, null].map((eventId) => ok(1, eventId)),
       frame({ type: "done" }, "1"),
-      frame({ type: "error", error: "x" }, "1", 422),
-      frame({ type: "failure", code: "Unavailable", message: "down" }, "1", 503),
+      frame({ type: "error", error: "x" }, "1"),
+      frame({ type: "failure", code: "Unavailable", message: "down" }, "1"),
     ];
 
     for (const bad of badFrames) {
@@ -367,6 +523,7 @@ describe("tauriTransport resumable subscriptions", () => {
     invokeMock.mockClear();
     channels.length = 0;
     const p = tauriTransport().query(["get"], null);
+    await vi.waitFor(() => expect(channels.length).toBe(1));
     channels[0].onmessage(ok(7, "1"));
     await expect(p).rejects.toMatchObject({ kind: "transport", reconnectable: false });
   });

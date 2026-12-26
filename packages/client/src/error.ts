@@ -7,7 +7,8 @@ export type KnownFailureCode =
   | "UnsupportedMediaType"
   | "PayloadTooLarge"
   | "BadInput"
-  | "ContextHeader"
+  | "BadContext"
+  | "Forbidden"
   | "Internal"
   | "Timeout"
   | "Unavailable";
@@ -17,6 +18,9 @@ export type KnownFailureCode =
  * Preserves unknown future codes per PROTOCOL.md CLIENT-06.
  */
 export type FailureCode = KnownFailureCode | (string & {});
+
+/** Structured reason attached to `BadContext` failures. */
+export type ContextErrorReason = "missing" | "invalid" | "duplicate" | "unknown" | "too_large";
 
 const RSPC_ERROR_BRAND = Symbol.for("rspc.error");
 
@@ -51,13 +55,13 @@ abstract class RspcErrorBase extends Error {
 export class RspcDomainError<TError = unknown> extends RspcErrorBase {
   readonly kind = "domain" as const;
   readonly error: TError;
-  readonly status: number;
+  readonly status: number | undefined;
 
   override get name(): string {
     return "RspcDomainError";
   }
 
-  constructor(error: TError, status: number, change?: ChangeEvent) {
+  constructor(error: TError, status?: number, change?: ChangeEvent) {
     super(applicationMessage(error, "rspc domain error"), undefined, change);
     this.error = error;
     this.status = status;
@@ -72,20 +76,21 @@ export class RspcDomainError<TError = unknown> extends RspcErrorBase {
  * Typed middleware error returned by a middleware layer (`{"type":"middleware_error","error":M}`).
  * See PROTOCOL.md ENV-01, ENV-03, and CLIENT-04.
  *
- * Note: for unary calls `status` is the `400`–`499` HTTP status (default `422`), whereas for
- * terminal `middleware_error` frames emitted inside an open SSE subscription `status` is `200`.
- * Match on `err.kind === "middleware"` and `err.error` rather than relying solely on `err.status`.
+ * Note: for unary HTTP calls `status` is the 400-499 HTTP status (default 422), for terminal
+ * `middleware_error` frames emitted inside an open SSE subscription `status` is 200, and for
+ * non-HTTP transports such as Tauri IPC `status` is `undefined`. Match on `err.kind === "middleware"`
+ * and `err.error` rather than relying on `err.status`.
  */
 export class RspcMiddlewareError<TMiddlewareError = unknown> extends RspcErrorBase {
   readonly kind = "middleware" as const;
   readonly error: TMiddlewareError;
-  readonly status: number;
+  readonly status: number | undefined;
 
   override get name(): string {
     return "RspcMiddlewareError";
   }
 
-  constructor(error: TMiddlewareError, status: number, change?: ChangeEvent) {
+  constructor(error: TMiddlewareError, status?: number, change?: ChangeEvent) {
     super(applicationMessage(error, "rspc middleware error"), undefined, change);
     this.error = error;
     this.status = status;
@@ -97,22 +102,37 @@ export class RspcMiddlewareError<TMiddlewareError = unknown> extends RspcErrorBa
 }
 
 /**
- * Framework-level failure returned by the server (`{"type":"failure","code":C,"message":S}`).
+ * Framework-level failure returned by the server (`{"type":"failure","code":C,"message":S}`)
+ * or raised locally before dispatch (`status === undefined`).
  * See PROTOCOL.md ENV-04, CLIENT-04, and CLIENT-06.
  */
 export class RspcFrameworkError extends RspcErrorBase {
   readonly kind = "framework" as const;
   readonly code: FailureCode;
-  readonly status: number;
+  /** HTTP status code when received over HTTP, or `undefined` on non-HTTP transports and local rejections. */
+  readonly status: number | undefined;
+  /** Structured context error reason on `BadContext` failures, when available. */
+  readonly reason?: ContextErrorReason | (string & {}) | undefined;
+  /** Declared context key associated with a `BadContext` failure (omitted for `reason: "unknown"`). */
+  readonly key?: string | undefined;
 
   override get name(): string {
     return "RspcFrameworkError";
   }
 
-  constructor(code: FailureCode, message: string, status: number, change?: ChangeEvent) {
+  constructor(
+    code: FailureCode,
+    message: string,
+    status?: number,
+    change?: ChangeEvent,
+    reason?: ContextErrorReason | (string & {}),
+    key?: string,
+  ) {
     super(message, undefined, change);
     this.code = code;
     this.status = status;
+    if (reason !== undefined) this.reason = reason;
+    if (key !== undefined) this.key = key;
   }
 
   static override [Symbol.hasInstance](value: unknown): boolean {

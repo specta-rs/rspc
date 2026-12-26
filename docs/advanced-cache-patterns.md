@@ -123,7 +123,7 @@ function CreateTodoForm({ orgId }: { orgId: string }) {
   return (
     <button
       disabled={createTodo.isPending}
-      onClick={() => createTodo.mutate({ input: { org_id: orgId, title: "Ship it" } })}
+      onClick={() => createTodo.mutate({ org_id: orgId, title: "Ship it" })}
     >
       Create
     </button>
@@ -167,7 +167,7 @@ Understanding the exact lifecycle avoids surprises in production:
    with `api.todos.byId.queryKey({ input })` from the **same scoped `api` view**
    that `<TodoDetailPage />` uses. `queryKey()` automatically encodes wire
    inputs (e.g. `bigint` → decimal string for `u64`) and attaches the view's
-   `ContextHeader` IDs so tenants never share seeded cache entries.
+   call context IDs so tenants never share seeded cache entries.
 
 ### Pattern B: Lean `create` (`{ id }`) + Route Prefetch / Normal GET
 
@@ -281,18 +281,17 @@ full contract.
 
 When signing out or switching accounts/organizations in a single-page app:
 
-1. **Reject stale credentials inside your `contextHeader` provider** (don't read
+1. **Reject stale credentials inside your context provider** (don't read
    mutable global state that silently switches users mid-flight):
 
    ```ts
-   const auth = contextHeader("auth", {
+   const auth = {
      id: `${userId}:${orgId}`,
      value: async ({ signal }) => {
        const token = await getTokenForSession(userId, orgId, signal);
-       if (!token) throw new Error("Session ended");
-       return `Bearer ${token}`;
+       return token; // null rejects the call locally, it never becomes anonymous
      },
-   });
+   };
    const scopedClient = withContext(rootClient, { auth });
    ```
 

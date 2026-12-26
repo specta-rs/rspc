@@ -1,12 +1,41 @@
 //! Loopback fixture for the TypeScript upload consumer.
 use axum::{Router, body::Bytes};
-use rspc_axum::upload::{self, Config, ContextHeaderParseError, Error, Stage};
+use rspc::CallContext;
+use rspc_axum::{
+    HttpContext, HttpMapping,
+    upload::{self, Config, Error, Stage},
+};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
 #[derive(Serialize, Type)]
 enum PhotoError {
     UnknownAlbum,
+}
+
+#[derive(Serialize, Type)]
+enum AccessError {
+    Expired,
+}
+
+impl rspc::Error for AccessError {
+    fn into_procedure_error(self) -> rspc::ProcedureError {
+        rspc::ResolverError::from_value(self).into()
+    }
+
+    fn http_status(&self) -> u16 {
+        401
+    }
+}
+
+struct SessionToken(String);
+
+impl CallContext for SessionToken {
+    const KEY: &'static str = "session";
+
+    fn parse(raw: &str) -> Result<Self, &'static str> {
+        Ok(Self(raw.to_owned()))
+    }
 }
 
 #[derive(Deserialize, Type)]
@@ -33,7 +62,7 @@ impl Stage for Echo {
     }
 }
 
-fn photos() -> upload::Operation<Metadata, Vec<u8>, PhotoError> {
+fn photos() -> upload::Operation<Metadata, Vec<u8>, PhotoError, SessionToken, AccessError> {
     upload::operation(
         "/files/photos",
         Config {
@@ -41,22 +70,28 @@ fn photos() -> upload::Operation<Metadata, Vec<u8>, PhotoError> {
             ..Config::default()
         },
     )
+    .context::<SessionToken, AccessError>()
+}
+
+fn http_mapping() -> HttpMapping {
+    HttpContext::new()
+        .include_context::<SessionToken>()
+        .bearer::<SessionToken>()
+        .include_uploads(true)
+        .build_mapping()
+        .expect("upload HTTP context mapping must be valid")
 }
 
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
-    let app = photos().mount(
+    let mapping = http_mapping();
+    let app = photos().mount_with(
         Router::new(),
-        |headers| async move {
-            if headers
-                .get("authorization")
-                .is_some_and(|v| v == "Bearer test")
-            {
-                Ok(())
-            } else {
-                Err(ContextHeaderParseError::unauthorized(
-                    "missing authentication",
-                ))
+        &mapping,
+        |token: SessionToken, _headers| async move {
+            match token.0.as_str() {
+                "test" => Ok(()),
+                _ => Err(AccessError::Expired),
             }
         },
         |(), meta: Metadata| async move {
@@ -74,9 +109,10 @@ async fn main() -> std::io::Result<()> {
 #[cfg(all(test, feature = "file-typescript"))]
 #[test]
 fn generated_bindings_match_route() -> Result<(), Box<dyn std::error::Error>> {
+    let mapping = http_mapping();
     let source = rspc_axum::FileBindings::default()
         .upload("photos", &photos())
-        .export()?;
+        .export_with(&mapping)?;
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../packages/client/test/upload.ts"

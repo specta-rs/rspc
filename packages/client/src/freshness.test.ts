@@ -4,7 +4,6 @@ import { decodeError } from "./codec";
 import {
   type ChangeFeedEvent,
   clientRuntime,
-  contextHeader,
   createClient,
   decodeEnvelope,
   httpTransport,
@@ -12,6 +11,7 @@ import {
   parseChangeFeedEvent,
   parseRevision,
   queryResult,
+  type RouterContext,
   RspcDomainError,
   RspcFrameworkError,
   RspcMiddlewareError,
@@ -414,28 +414,36 @@ describe("freshness envelope decoding & httpTransport", () => {
         output: ChangeFeedEvent;
         error: never;
         resumable: true;
-        context: { auth: ReturnType<typeof contextHeader<"auth">> };
+        context: { auth: "secret" };
       };
       get: {
         kind: "query";
         input: null;
         output: string;
         error: never;
-        context: { auth: ReturnType<typeof contextHeader<"auth">> };
+        context: { auth: "secret" };
       };
+    };
+
+    const subContext: RouterContext = {
+      keys: {
+        auth: { secret: true, http: "authorization", bearer: true },
+      },
+      procedures: [
+        [["get"], { auth: true }],
+        [["changes"], { auth: true }],
+      ],
     };
 
     const unaryClient = createClient<SubRoutes>({
       transport: unary,
-      contextHeaders: { auth: "authorization" },
-      procedureContext: [
-        [["get"], [["auth", true]]],
-        [["changes"], [["auth", true]]],
-      ],
+      context: subContext,
     });
     expect(clientRuntime(unaryClient).hasSubscriptions).toBe(false);
     expect(clientRuntime(unaryClient).hasDynamicHeaders).toBe(false);
-    const scopedUnary = withContext(unaryClient, { auth: contextHeader("auth", "alice") });
+    const scopedUnary = withContext(unaryClient, {
+      auth: { id: "alice", value: () => "tok-1" },
+    });
     // Calling .subscribe() or .iterate() on a unary-only client is a compile-time AND runtime error.
     expect(() =>
       // @ts-expect-error unary transport lacks subscriptions capability
@@ -454,13 +462,13 @@ describe("freshness envelope decoding & httpTransport", () => {
       scopedUnary.ping.subscribe(null),
     ).toThrow(/@rspc\/client\/sse/);
 
-    // Bound `withContext` headers override static headers on in-router `change_feed()` subscriptions.
+    // Bound `withContext` sends framed bearer tokens on in-router `change_feed()` subscriptions.
     const seenAuth: (string | null)[] = [];
     const encoder = new TextEncoder();
 
     const subTransport = httpTransport({
       url: "http://example.test/rpc",
-      headers: () => ({ Authorization: "Bearer SMUGGLED_SHOULD_BE_STRIPPED" }),
+      headers: () => ({ "X-Custom": "ok" }),
       subscriptions: subscriptions(),
       fetch: async (_url, init) => {
         seenAuth.push(init?.headers?.get("authorization") ?? null);
@@ -485,21 +493,17 @@ describe("freshness envelope decoding & httpTransport", () => {
     const root = createClient<SubRoutes>({
       transport: subTransport,
       contractHash: "v1-0123456789abcdef01234567",
-      contextHeaders: { auth: "authorization" },
-      procedureContext: [
-        [["get"], [["auth", true]]],
-        [["changes"], [["auth", true]]],
-      ],
+      context: subContext,
     });
     expect(clientRuntime(root).contractHash).toBe("v1-0123456789abcdef01234567");
     expect(clientRuntime(root).hasSubscriptions).toBe(true);
     expect(clientRuntime(root).hasDynamicHeaders).toBe(true);
 
     const scoped = withContext(root, {
-      auth: contextHeader("auth", {
+      auth: {
         id: "alice",
-        value: async () => "Bearer tok-1",
-      }),
+        value: async () => "tok-1",
+      },
     });
 
     let readyRev = "";

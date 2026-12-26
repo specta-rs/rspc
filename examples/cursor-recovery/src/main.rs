@@ -4,7 +4,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use rspc::{ContextHeader, ContextHeaderError};
+use rspc::CallContext;
+use rspc_http::HttpContext;
 use tokio::{net::TcpListener, sync::watch};
 use uuid::Uuid;
 
@@ -71,20 +72,16 @@ impl Log {
 
 struct Viewer(String);
 
-impl ContextHeader for Viewer {
+impl CallContext for Viewer {
     const KEY: &'static str = "auth";
-    const HEADER: &'static str = "authorization";
 
-    fn parse(raw: &str) -> Result<Self, ContextHeaderError> {
+    fn parse(raw: &str) -> Result<Self, &'static str> {
         // Demo only. A real application would verify the token and use its subject.
-        match raw
-            .strip_prefix("Bearer ")
-            .and_then(|token| token.split_once(':'))
-        {
+        match raw.split_once(':') {
             Some((viewer, revision)) if !viewer.is_empty() && !revision.is_empty() => {
                 Ok(Self(viewer.into()))
             }
-            _ => Err(ContextHeaderError::unauthorized("invalid demo token")),
+            _ => Err("invalid demo token"),
         }
     }
 }
@@ -139,19 +136,26 @@ async fn watch(
 
 #[tokio::main]
 async fn main() {
-    let (procedures, types) = rspc::Router::new()
+    let router = rspc::Router::new()
         .then(session)
         .query("snapshot", snapshot)
         .mutation("increment", increment)
         .subscription("watch", watch)
-        .build()
+        .compile()
         .unwrap();
-    rspc::Typescript::default()
-        .export_to(concat!(env!("CARGO_MANIFEST_DIR"), "/bindings.ts"), &types)
+    let plan = HttpContext::new()
+        .bearer::<Viewer>()
+        .compile(router)
         .unwrap();
+    plan.export_typescript_to(
+        &rspc::Typescript::default(),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/bindings.ts"),
+    )
+    .unwrap();
+    let (routes, _) = plan.bind();
 
     let rooms = Rooms::default();
-    let app = rspc_axum::endpoint("/rspc", procedures, move |()| rooms.clone());
+    let app = rspc_axum::endpoint("/rspc", routes, move |()| rooms.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     println!("http://{}/rspc", listener.local_addr().unwrap());
     axum::serve(listener, app).await.unwrap();

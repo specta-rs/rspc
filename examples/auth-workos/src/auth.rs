@@ -9,16 +9,14 @@ use jsonwebtoken::{
     errors::ErrorKind,
     jwk::{Jwk, JwkSet},
 };
-use rspc::{
-    ContextHeader, ContextHeaderError, Error, ProcedureError, ResolverError, middleware::Layer,
-};
+use rspc::{CallContext, Error, ProcedureError, ResolverError, middleware::Layer};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::router::{AppCtx, AuthedCtx, OptionalAuthedCtx, OrgScopedCtx};
 
-/// WorkOS AuthKit access token extracted from `authorization: Bearer <jwt>` before `ctx_fn` runs.
+/// WorkOS AuthKit access token. `router::http_plan` sends it as `authorization: Bearer <jwt>`.
 #[derive(Clone)]
 pub struct WorkOsAccessToken(pub String);
 
@@ -28,40 +26,33 @@ impl fmt::Debug for WorkOsAccessToken {
     }
 }
 
-impl ContextHeader for WorkOsAccessToken {
+impl CallContext for WorkOsAccessToken {
     const KEY: &'static str = "workosAuth";
-    const HEADER: &'static str = "authorization";
 
-    fn parse(raw: &str) -> Result<Self, ContextHeaderError> {
-        let token = raw
-            .strip_prefix("Bearer ")
-            .filter(|t| !t.is_empty())
-            .ok_or_else(|| {
-                ContextHeaderError::unauthorized("authorization header must be a Bearer token")
-            })?;
-        Ok(Self(token.to_string()))
+    fn parse(raw: &str) -> Result<Self, &'static str> {
+        // The raw token: `Bearer` framing belongs to the HTTP plan. Verification is async and
+        // lives in middleware, where it can fail with a typed error.
+        Ok(Self(raw.to_owned()))
     }
 }
 
-/// Active WorkOS Organization ID sent in `x-organization-id` alongside the access token.
+/// The WorkOS organization a call is about, sent alongside the access token.
 ///
-/// Pairing this with `WorkOsAccessToken` demonstrates multi-key `ContextHeader` and lets
-/// TanStack Query scope workspace caches cleanly via `contextHeader("organization", orgId)`.
+/// It is not a secret, so clients bind the plain ID:
+/// `withContext(session, { organization: "org_123" })`. TanStack Query then keeps one cache per
+/// workspace.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkOsOrgHeader(pub String);
+pub struct WorkOsOrg(pub String);
 
-impl ContextHeader for WorkOsOrgHeader {
+impl CallContext for WorkOsOrg {
     const KEY: &'static str = "organization";
-    const HEADER: &'static str = "x-organization-id";
+    const SENSITIVE: bool = false;
 
-    fn parse(raw: &str) -> Result<Self, ContextHeaderError> {
-        if raw.starts_with("org_") && raw.len() > 4 {
-            Ok(Self(raw.to_string()))
-        } else {
-            Err(ContextHeaderError::bad_request(
-                "x-organization-id must start with org_",
-            ))
-        }
+    fn parse(raw: &str) -> Result<Self, &'static str> {
+        raw.strip_prefix("org_")
+            .filter(|id| !id.is_empty())
+            .map(|_| Self(raw.to_owned()))
+            .ok_or("expected an org_ id")
     }
 }
 
@@ -268,16 +259,16 @@ pub fn require_permission(
     })
 }
 
-/// Composable organization-scoping layer enforcing that the `x-organization-id` header
+/// Composable organization-scoping layer enforcing that the requested organization
 /// matches the verified WorkOS access token's `org_id` claim.
-pub fn require_org_match() -> Layer<AuthedCtx, OrgScopedCtx, WorkOsOrgHeader, WorkOsAuthError> {
-    Layer::map(|ctx: AuthedCtx, header: WorkOsOrgHeader| async move {
-        if ctx.identity.org_id.as_deref() != Some(header.0.as_str()) {
+pub fn require_org_match() -> Layer<AuthedCtx, OrgScopedCtx, WorkOsOrg, WorkOsAuthError> {
+    Layer::map(|ctx: AuthedCtx, org: WorkOsOrg| async move {
+        if ctx.identity.org_id.as_deref() != Some(org.0.as_str()) {
             return Err(WorkOsAuthError::OrganizationMismatch);
         }
         Ok(OrgScopedCtx {
             identity: ctx.identity,
-            org_id: header.0,
+            org_id: org.0,
             projects: ctx.projects,
         })
     })

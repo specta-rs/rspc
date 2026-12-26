@@ -14,6 +14,7 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "r
 rsa = "0.10.0"
 rspc = { path = "../../rspc", features = ["typescript"] }
 rspc-axum = { path = "../../integrations/axum" }
+rspc-http = { path = "../../crates/http", features = ["typescript"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 specta = { workspace = true, features = ["derive"] }

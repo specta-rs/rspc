@@ -5,5 +5,5 @@ export type AccessError = "Denied";
 export type PhotoError = "NotFound";
 
 export const files = {
-  "photo": { kind: "download", path: "/files/photo", maxBytes: 1024 } as import("@rspc/client").FileRoute<{ kind: "download"; input: string; error: PhotoError; middlewareError: AccessError; }>,
+  "photo": { kind: "download", path: "/files/photo", maxBytes: 1024, context: {"session":{"bearer":true,"header":"authorization","required":true,"secret":true}} } as import("@rspc/client").FileRoute<{ kind: "download"; input: string; error: PhotoError; middlewareError: AccessError; context: { session: "secret"; }; }>,
 } as const;

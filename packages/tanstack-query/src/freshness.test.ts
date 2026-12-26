@@ -1,7 +1,5 @@
 import {
   type ChangeFeedEvent,
-  type ContextHeaderValue,
-  contextHeader,
   createClient,
   type FreshQueryOptions,
   httpTransport,
@@ -155,7 +153,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
 
     const slow = qc.fetchQuery(qOpts);
     await Promise.resolve();
-    await new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate({ input: 1 });
+    await new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate(1);
     resolveSlow(freshOk({ id: 1, done: false }, "e1:1", ["Todo/Id/1"], "stale-1"));
 
     expect(await slow).toEqual({ id: 1, done: true });
@@ -233,7 +231,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
     await qc.fetchQuery(secOpts);
 
     listFetches = 0;
-    await new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate({ input: 3 });
+    await new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate(3);
     const afterInf = qc.getQueryData(infOpts.queryKey)!;
     expect(listFetches).toBe(0);
     expect(afterInf.pages[0]).toBe(page0Ref);
@@ -306,7 +304,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
     const { utils, qc } = setupFreshness<TestProcedures>(transport, {
       queries: { retry: false },
     });
-    await new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate({ input: 1 });
+    await new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate(1);
 
     const qOpts = utils.todos.get.queryOptions({ input: 1 });
     await expect(qc.fetchQuery(qOpts)).rejects.toBeInstanceOf(RspcTransportError);
@@ -411,7 +409,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
     await infObs.fetchNextPage();
     const page1Ref = qc.getQueryData(infOpts.queryKey)!.pages[0];
 
-    await new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate({ input: 5 });
+    await new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate(5);
     expect(seenOffer).toEqual({
       path: ["todos", "list"],
       input: { cursor: 2 },
@@ -529,9 +527,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
     await Promise.all([qc.fetchQuery(t1), qc.fetchQuery(t2), qc.fetchQuery(sec)]);
     secretFetches = todo1Fetches = todo2Fetches = 0;
 
-    const mut = new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate({
-      input: 2,
-    });
+    const mut = new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate(2);
     await Promise.resolve();
     emit({ type: "change", event: changeEv("e1:0", "e1:1", ["Todo/Id/1"]) });
     emit({ type: "change", event: changeEv("e1:1", "e1:2", ["Todo/Id/2"]) });
@@ -591,7 +587,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
     await qc.fetchQuery(secOpts);
 
     revoked = true;
-    await new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate({ input: 1 });
+    await new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate(1);
     await tick(15);
     emit({ type: "change", event: changeEv("e1:0", "e1:1", [], ["Secret"]) });
     expect(secObs.getCurrentResult().data).toBeUndefined();
@@ -602,7 +598,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
     feed.unsubscribe();
   });
 
-  it("applies scoped invalidations and evictions across queries with extra context headers like locale", async () => {
+  it("applies scoped invalidations and evictions across queries with extra context like locale", async () => {
     type CtxProcs = {
       todos: {
         secret: {
@@ -610,17 +606,14 @@ describe("@rspc/tanstack-query freshness engine", () => {
           input: null;
           output: string;
           error: string;
-          context: {
-            auth: ContextHeaderValue<"auth">;
-            locale: ContextHeaderValue<"locale">;
-          };
+          context: { auth: "secret"; locale: "public" };
         };
         revoke: {
           kind: "mutation";
           input: null;
           output: null;
           error: string;
-          context: { auth: ContextHeaderValue<"auth"> };
+          context: { auth: "secret" };
         };
       };
     };
@@ -632,18 +625,21 @@ describe("@rspc/tanstack-query freshness engine", () => {
         return mutOk(changeEv("e1:0", "e1:1", [], ["Secret"], "tenant:acme"));
       },
     });
-    const { utils, qc } = setupFreshness<CtxProcs>(transport, {
-      client: { contextHeaders: { auth: "x-auth", locale: "x-locale" } },
+    const { utils: root, qc } = setupFreshness<CtxProcs>(transport, {
+      client: {
+        context: {
+          keys: { auth: { secret: true }, locale: { secret: false } },
+          procedures: [
+            [["todos", "secret"], { auth: true, locale: true }],
+            [["todos", "revoke"], { auth: true }],
+          ],
+        },
+      },
     });
-    const auth = contextHeader("auth", { id: "u1", value: () => "tok-1" });
-    const locale = contextHeader("locale", { id: "fr", value: () => "fr-FR" });
-    const secOpts = utils.todos.secret.queryOptions({
-      context: { auth, locale },
-    });
+    const utils = withContext(root, { auth: { id: "u1", value: () => "tok-1" }, locale: "fr" });
+    const secOpts = utils.todos.secret.queryOptions();
     await qc.fetchQuery(secOpts);
-    await new MutationObserver(qc, utils.todos.revoke.mutationOptions()).mutate({
-      context: { auth },
-    });
+    await new MutationObserver(qc, utils.todos.revoke.mutationOptions()).mutate();
     expect(qc.getQueryCache().find({ queryKey: secOpts.queryKey })).toBeUndefined();
   });
 
@@ -1000,7 +996,7 @@ describe("@rspc/tanstack-query freshness engine", () => {
     // Wait for attempt 1 ready(e1:0), then run a local mutation that creates gap (0, 1] before reconnect!
     await tick(10);
     const mut = new MutationObserver(qc, utils.todos.complete.mutationOptions());
-    await mut.mutate({ input: 1 });
+    await mut.mutate(1);
 
     // Wait for reconnect attempt 2 -> MUST request gap-aware Last-Event-ID e1:0 (not e1:2!), then receive 403 via onError
     // without automatically wiping cached queries (userland decides what to do on 403).
@@ -1251,9 +1247,9 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
     const page0Ref = browser.qc.getQueryData(infOpts.queryKey)!.pages[0];
 
     // Subsequent mutation uses restored per-page ETags for 1-RTT infinite SFM!
-    await new MutationObserver(browser.qc, browser.utils.todos.complete.mutationOptions()).mutate({
-      input: 3,
-    });
+    await new MutationObserver(browser.qc, browser.utils.todos.complete.mutationOptions()).mutate(
+      3,
+    );
     expect(seenOffer).toMatchObject({
       path: ["todos", "list"],
       pages: 2,
@@ -1289,9 +1285,9 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
     expect(browser.qc.getQueryData(opts.queryKey)).toEqual({ total: 10 });
 
     // Local mutation fires BEFORE any change feed is attached -> conservatively invalidates hydrated query!
-    await new MutationObserver(browser.qc, browser.utils.todos.complete.mutationOptions()).mutate({
-      input: 1,
-    });
+    await new MutationObserver(browser.qc, browser.utils.todos.complete.mutationOptions()).mutate(
+      1,
+    );
     await tick(25);
     expect(browser.qc.getQueryData(opts.queryKey)).toEqual({ total: 11 });
     stop();
@@ -1379,14 +1375,14 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
     expect(qc.getQueryData(qOpts.queryKey)).toEqual({ total: 1 });
 
     await expect(
-      new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate({ input: 1 }),
+      new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate(1),
     ).rejects.toBeInstanceOf(RspcDomainError);
     await tick(20);
     expect(qc.getQueryData(qOpts.queryKey)).toEqual({ total: 2 });
 
     failKind = "framework";
     await expect(
-      new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate({ input: 2 }),
+      new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate(2),
     ).rejects.toBeInstanceOf(RspcFrameworkError);
     await tick(20);
     expect(qc.getQueryData(qOpts.queryKey)).toEqual({ total: 3 });
@@ -1435,13 +1431,13 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
     await qc.fetchQuery(qOpts);
     expect(fetches).toBe(1);
 
-    await new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate({ input: 1 });
+    await new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate(1);
     await tick(20);
     expect(fetches).toBe(2);
     expect(qc.getQueryData(qOpts.queryKey)).toEqual({ total: 2 });
 
     slotMode = "unversioned";
-    await new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate({ input: 2 });
+    await new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate(2);
     await tick(20);
     expect(fetches).toBe(3);
     expect(qc.getQueryData(qOpts.queryKey)).toEqual({ total: 3 });
@@ -1454,7 +1450,7 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
       input: null;
       output: string;
       error: { code: "Bad" };
-      context: { auth: ContextHeaderValue<"auth"> };
+      context: { auth: "secret" };
     };
     type P = {
       secret: AuthProc<"query">;
@@ -1472,8 +1468,10 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
     const codecs = { update: { output: u64 } };
     const root = createClient<P, typeof codecs>({
       codecs,
-      contextHeaders: { auth: "authorization" },
-      procedureContext: ["secret", "update", "noop"].map((k) => [[k], [["auth", true]]]),
+      context: {
+        keys: { auth: { secret: true, http: "authorization" } },
+        procedures: ["secret", "update", "noop"].map((k) => [[k], { auth: true }]),
+      },
       features: { freshness: true },
       singleFlight: {
         queries: [["secret"]],
@@ -1515,7 +1513,7 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
       }),
     });
     const mkApi = (id: string) =>
-      createTanstackQueryUtils(withContext(root, { auth: contextHeader("auth", id) }), {
+      createTanstackQueryUtils(withContext(root, { auth: { id, value: () => id } }), {
         freshness: freshness({ singleFlight: true }),
       });
     const [aliceApi, bobApi] = [mkApi("alice"), mkApi("bob")];
@@ -1613,7 +1611,7 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
       const pendingWrite = new MutationObserver(
         ovQc,
         ovUtils.todos.complete.mutationOptions(),
-      ).mutate({ input: 1 });
+      ).mutate(1);
       await tick(5);
       for (let i = 0; i < 130; i++) emit({ type: "change", event: { tags: ["Todo"], evict: [] } });
       gate.resolve();
@@ -1815,7 +1813,7 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
       const pendingMut = new MutationObserver(
         sf.qc,
         sf.utils.todos.complete.mutationOptions(),
-      ).mutate({ input: 1 });
+      ).mutate(1);
       await tick(5);
       emitSf({ type: "ready", scope: "s1", rev: "e2:1" });
       await tick(5);
@@ -1897,9 +1895,7 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
     try {
       await stat.qc.fetchQuery(statOpts);
       expect(statGets).toBe(1);
-      await new MutationObserver(stat.qc, stat.utils.todos.complete.mutationOptions()).mutate({
-        input: 1,
-      });
+      await new MutationObserver(stat.qc, stat.utils.todos.complete.mutationOptions()).mutate(1);
       // Cross-scope inline slot rejected -> fell back to refetching `user:7` query!
       expect(statGets).toBe(2);
       expect(stat.qc.getQueryData(statOpts.queryKey)).toEqual({ id: 1, done: true });
@@ -1969,12 +1965,14 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
     const encoder = new TextEncoder();
     type AuthFeedProcs = {
       changes: ChangeFeedTestProcedure & {
-        context: { auth: ContextHeaderValue<"auth"> };
+        context: { auth: "secret" };
       };
     };
     const authClient = createClient<AuthFeedProcs>({
-      contextHeaders: { auth: "authorization" },
-      procedureContext: [[["changes"], [["auth", true]]]],
+      context: {
+        keys: { auth: { secret: true, http: "authorization" } },
+        procedures: [[["changes"], { auth: true }]],
+      },
       transport: httpTransport({
         url: "http://example.test/rpc",
         subscriptions: subscriptions(),
@@ -1983,7 +1981,7 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
           seenAuthHeaders.push(init?.headers?.get("authorization") ?? null);
           if (attemptIndex === 1) {
             return new Response(
-              JSON.stringify({ type: "failure", code: "ContextHeader", message: "expired" }),
+              JSON.stringify({ type: "failure", code: "BadContext", message: "expired" }),
               { status: 401, headers: { "content-type": "application/json" } },
             );
           }
@@ -2011,10 +2009,7 @@ describe("zero-API SSR hydration soundness (plain TanStack dehydrate/hydrate)", 
       }),
     });
     const scopedAuth = withContext(authClient, {
-      auth: contextHeader("auth", {
-        id: "alice",
-        value: async () => `Bearer tok-${++authCalls}`,
-      }),
+      auth: { id: "alice", value: async () => `Bearer tok-${++authCalls}` },
     });
     const authUtils = createTanstackQueryUtils(scopedAuth, { freshness: freshness() });
     const authQc = new QueryClient();

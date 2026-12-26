@@ -5,14 +5,12 @@ import {
   RspcMiddlewareError,
   withContext,
 } from "@rspc/client";
-import { createTanstackQueryUtils } from "@rspc/tanstack-query";
-import { freshness } from "@rspc/tanstack-query/freshness";
-import { MutationObserver, QueryClient, QueryObserver } from "@tanstack/react-query";
-import { describe, expect, it, vi } from "vitest";
+import { MutationObserver, onlineManager, QueryClient, QueryObserver } from "@tanstack/react-query";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { setupRustServer } from "../../../../packages/client/test/rust-server";
 import type { AppError, ClerkAuthError } from "./bindings";
-import { clerkAuthContext } from "./clerk-auth";
+import { type ClerkAuthLike, clerkContext, dropPausedWrites } from "./clerk-auth";
 import { createClerkRspc } from "./rspc";
 
 interface HarnessInfo {
@@ -57,7 +55,12 @@ async function rejection<T extends Error>(
   return expect.unreachable(message);
 }
 
-describe("E2E: Clerk RS256 JWKS + ContextHeader + TanStack Query", () => {
+afterEach(() => {
+  onlineManager.setOnline(true);
+  vi.restoreAllMocks();
+});
+
+describe("E2E: Clerk RS256 JWKS + CallContext + TanStack Query", () => {
   it("verifies RS256 Clerk JWTs, enforces azp/expiry/org layers, handles key rotation, and isolates caches", async () => {
     const { client, rspc } = createClerkRspc(harness.url);
     const queryClient = new QueryClient();
@@ -66,9 +69,7 @@ describe("E2E: Clerk RS256 JWKS + ContextHeader + TanStack Query", () => {
     expect(await client.public.health.query()).toBe("ok");
 
     // 2. Optional auth: anonymous (`null`) vs signed-in Alice cached separately.
-    const anonymous = createTanstackQueryUtils(withContext(client, { clerkAuth: null }), {
-      freshness: freshness(),
-    });
+    const anonymous = withContext(rspc, { clerkAuth: null });
     const anonFeed = await queryClient.fetchQuery(anonymous.feed.list.queryOptions());
     expect(anonFeed).toEqual({
       viewer_id: null,
@@ -77,21 +78,33 @@ describe("E2E: Clerk RS256 JWKS + ContextHeader + TanStack Query", () => {
 
     let aliceToken = harness.tokens.alice;
     let tokenCalls = 0;
-    const aliceAuth = clerkAuthContext("user_clerk_alice", async () => {
+    // What `clerkContext(useAuth())` returns for a signed-in user.
+    const signedIn = (id: string, getToken: () => Promise<string | null>) => {
+      const auth = clerkContext({ isLoaded: true, userId: id, getToken });
+      if (!auth) throw new Error("expected a signed-in user");
+      return { clerkAuth: auth };
+    };
+    const as = (id: string, token: string | null) =>
+      withContext(
+        client,
+        signedIn(id, async () => token),
+      );
+    const aliceAuth = signedIn("user_clerk_alice", async () => {
       tokenCalls += 1;
       return aliceToken;
     });
-    const bobAuth = clerkAuthContext("user_clerk_bob", async () => harness.tokens.bob);
+    const alice = withContext(rspc, aliceAuth);
+    const bob = withContext(
+      rspc,
+      signedIn("user_clerk_bob", async () => harness.tokens.bob),
+    );
 
-    const alice = { clerkAuth: aliceAuth };
-    const bob = { clerkAuth: bobAuth };
-
-    const aliceFeed = await queryClient.fetchQuery(rspc.feed.list.queryOptions({ context: alice }));
+    const aliceFeed = await queryClient.fetchQuery(alice.feed.list.queryOptions());
     expect(aliceFeed.viewer_id).toBe("user_clerk_alice");
 
     // 3. Required auth + multi-user cache isolation + token refresh without cache key thrash.
-    const fetchProfile = (context: typeof alice) =>
-      queryClient.fetchQuery(rspc.me.profile.queryOptions({ context }));
+    const fetchProfile = (view: typeof alice) =>
+      queryClient.fetchQuery(view.me.profile.queryOptions());
     const aliceProfile1 = await fetchProfile(alice);
     expect(aliceProfile1.user.user_id).toBe("user_clerk_alice");
     expect(aliceProfile1.user.session_id).toBe("sess_alice_1");
@@ -108,12 +121,12 @@ describe("E2E: Clerk RS256 JWKS + ContextHeader + TanStack Query", () => {
 
     await fetchProfile(bob);
 
-    // 4. Mutation with `{ input, context }` + distinct domain error (`BioTooLong`).
-    const updateBio = new MutationObserver(queryClient, rspc.me.updateBio.mutationOptions());
-    const watch = (context: typeof alice) =>
+    // 4. Mutation + distinct domain error (`BioTooLong`).
+    const updateBio = new MutationObserver(queryClient, alice.me.updateBio.mutationOptions());
+    const watch = (view: typeof alice) =>
       new QueryObserver(
         queryClient,
-        rspc.me.profile.queryOptions({ context, staleTime: Infinity }),
+        view.me.profile.queryOptions({ staleTime: Infinity }),
       ).subscribe(() => {});
     const stopAlice = watch(alice);
     const stopBob = watch(bob);
@@ -121,10 +134,7 @@ describe("E2E: Clerk RS256 JWKS + ContextHeader + TanStack Query", () => {
     await calls();
     const before = tokenCalls;
     const requests = vi.spyOn(globalThis, "fetch");
-    const updated = await updateBio.mutate({
-      input: "Building with rspc + Clerk",
-      context: alice,
-    });
+    const updated = await updateBio.mutate("Building with rspc + Clerk");
     expect(requests).toHaveBeenCalledOnce();
     expect(requests.mock.calls[0]?.[1]?.method).toBe("POST");
     requests.mockRestore();
@@ -137,15 +147,15 @@ describe("E2E: Clerk RS256 JWKS + ContextHeader + TanStack Query", () => {
     stopAlice();
     stopBob();
     expect(updated.bio).toBe("Building with rspc + Clerk");
-    const profileState = (context: typeof alice) =>
-      queryClient.getQueryState(rspc.me.profile.queryKey({ context }));
+    const profileState = (view: typeof alice) =>
+      queryClient.getQueryState(view.me.profile.queryKey());
     expect(profileState(alice)?.isInvalidated).toBe(false);
     expect(profileState(bob)?.isInvalidated).toBe(false);
     expect(profileState(alice)?.data).toEqual(updated);
     expect(profileState(bob)?.data).toEqual(bobProfile);
 
     const domain = await rejection(
-      updateBio.mutate({ input: "x".repeat(200), context: alice }),
+      updateBio.mutate("x".repeat(200)),
       RspcDomainError<AppError>,
       "bio > 160 chars must fail with domain error",
     );
@@ -154,21 +164,14 @@ describe("E2E: Clerk RS256 JWKS + ContextHeader + TanStack Query", () => {
 
     // 5. Composable org layer: missing org -> 403 OrganizationRequired; with org -> 200 OK.
     const missingOrg = await rejection(
-      client.org.members.query(null, { context: alice }),
+      withContext(client, aliceAuth).org.members.query(),
       RspcMiddlewareError<ClerkAuthError>,
       "session without org must fail with 403",
     );
     expect(missingOrg.status).toBe(403);
     expect(missingOrg.error).toEqual({ code: "OrganizationRequired" });
 
-    const aliceOrgAuth = clerkAuthContext(
-      "user_clerk_alice",
-      async () => harness.tokens.aliceOrg,
-      "org_clerk_acme",
-    );
-    const members = await client.org.members.query(null, {
-      context: { clerkAuth: aliceOrgAuth },
-    });
+    const members = await as("user_clerk_alice", harness.tokens.aliceOrg).org.members.query();
     expect(members).toEqual({
       org_id: "org_clerk_acme",
       requested_by: "user_clerk_alice",
@@ -176,18 +179,14 @@ describe("E2E: Clerk RS256 JWKS + ContextHeader + TanStack Query", () => {
       members: ["user_clerk_alice", "teammate@org_clerk_acme"],
     });
 
-    // 6. Security rejections: expired JWT (401), wrong azp (403), forged signature (401), empty token (local ContextHeader).
+    // 6. Security rejections: expired JWT (401), wrong azp (403), forged signature (401), no token (local BadContext).
     for (const [label, token, expectedStatus, expectedCode] of [
       ["expired", harness.tokens.expired, 401, "Expired"],
       ["wrongAzp", harness.tokens.wrongAzp, 403, "UnauthorizedParty"],
       ["wrongSig", harness.tokens.wrongSig, 401, "InvalidToken"],
     ] as const) {
       const rejected = await rejection(
-        client.me.profile.query(null, {
-          context: {
-            clerkAuth: clerkAuthContext(`u_${label}`, async () => token),
-          },
-        }),
+        as(`u_${label}`, token).me.profile.query(),
         RspcMiddlewareError<ClerkAuthError>,
         `${label} must be rejected`,
       );
@@ -196,35 +195,38 @@ describe("E2E: Clerk RS256 JWKS + ContextHeader + TanStack Query", () => {
     }
 
     const framework = await rejection(
-      client.me.profile.query(null, {
-        context: {
-          clerkAuth: clerkAuthContext("u_null", async () => null),
-        },
-      }),
+      as("u_null", null).me.profile.query(),
       RspcFrameworkError,
-      "null token must fail locally with ContextHeader",
+      "a missing token must fail locally",
     );
-    expect(framework.code).toBe("ContextHeader");
-    expect(framework.status).toBe(0);
+    expect(framework).toMatchObject({
+      code: "BadContext",
+      reason: "missing",
+      key: "clerkAuth",
+      status: undefined,
+    });
+
+    // While Clerk loads, queries wait and writes are rejected without being sent.
+    const loading = withContext(rspc, {
+      clerkAuth: clerkContext({ isLoaded: false, userId: undefined, getToken: async () => null }),
+    });
+    const waiting = new QueryObserver(queryClient, loading.feed.list.queryOptions());
+    const stopWaiting = waiting.subscribe(() => {});
+    expect(waiting.getCurrentResult()).toMatchObject({ status: "pending", fetchStatus: "idle" });
+    stopWaiting();
 
     // 7. Key rotation: publish `clerk-key-2` on JWKS server -> verifier automatically refreshes cache on kid miss!
     await fetch(harness.rotateUrl, { method: "POST" });
-    const rotatedProfile = await client.me.profile.query(null, {
-      context: {
-        clerkAuth: clerkAuthContext(
-          "user_clerk_alice",
-          async () => harness.tokens.aliceRotated,
-          "org_clerk_acme",
-        ),
-      },
-    });
+    const rotatedProfile = await as(
+      "user_clerk_alice",
+      harness.tokens.aliceRotated,
+    ).me.profile.query();
     expect(rotatedProfile.user.session_id).toBe("sess_alice_rot");
 
     // 8. Authenticated SSE subscription streams items cleanly.
     const notifications: string[] = [];
     await new Promise<void>((resolveSub, rejectSub) => {
-      client.me.notifications.subscribe(2, {
-        context: alice,
+      withContext(client, aliceAuth).me.notifications.subscribe(2, {
         onData: (msg) => notifications.push(msg),
         onComplete: () => resolveSub(),
         onError: (e) => rejectSub(e),
@@ -234,5 +236,62 @@ describe("E2E: Clerk RS256 JWKS + ContextHeader + TanStack Query", () => {
       "notification-0-for-user_clerk_alice",
       "notification-1-for-user_clerk_alice",
     ]);
+  });
+
+  it("sends a paused write only while the session that issued it is still active", async () => {
+    const { rspc } = createClerkRspc(harness.url);
+    const signedIn = (userId: string, token: string): ClerkAuthLike => ({
+      isLoaded: true,
+      userId,
+      getToken: async () => token,
+    });
+    const alice = signedIn("user_clerk_alice", harness.tokens.alice);
+    const bob = signedIn("user_clerk_bob", harness.tokens.bob);
+    const signedOut: ClerkAuthLike = {
+      isLoaded: true,
+      userId: null,
+      getToken: async () => null,
+    };
+    let current = alice;
+    const queryClient = new QueryClient();
+    const requests = vi.spyOn(globalThis, "fetch");
+    const pause = async () => {
+      current = alice;
+      onlineManager.setOnline(false);
+      const api = withContext(rspc, { clerkAuth: clerkContext(alice, () => current) });
+      const observer = new MutationObserver(queryClient, api.me.updateBio.mutationOptions());
+      const write = observer.mutate("written offline").then(
+        ({ user }) => user.user_id,
+        (error) => error,
+      );
+      await vi.waitFor(() => expect(observer.getCurrentResult().isPaused).toBe(true));
+      return { write };
+    };
+    const reconnect = async () => {
+      onlineManager.setOnline(true);
+      await queryClient.resumePausedMutations();
+    };
+
+    // Still Alice: the write goes out as hers.
+    const resumed = await pause();
+    await reconnect();
+    expect(await resumed.write).toBe("user_clerk_alice");
+    expect(requests).toHaveBeenCalledOnce();
+
+    // Bob took over the tab. Clerk would now hand out his token.
+    requests.mockClear();
+    const switched = await pause();
+    current = bob;
+    await reconnect();
+    expect(await switched.write).toMatchObject({ write: "rejected", code: "BadContext" });
+
+    // On sign-out the app drops what is still waiting, so nothing is left to resume.
+    await pause();
+    expect(queryClient.isMutating()).toBe(1);
+    current = signedOut;
+    dropPausedWrites(queryClient);
+    expect(queryClient.isMutating()).toBe(0);
+    await reconnect();
+    expect(requests).not.toHaveBeenCalled();
   });
 });

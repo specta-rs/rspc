@@ -9,18 +9,18 @@ use std::{collections::HashMap, sync::Arc};
 
 use rspc_http::{
     BodyReader, DEFAULT_BODY_LIMIT, DEFAULT_MAX_CONCURRENT_MUTATIONS, DEFAULT_RESPONSE_LIMIT,
-    HeadDecision, HeaderMapLookup, JSON_CACHE_CONTROL, JSON_CONTENT_TYPE,
-    JSON_PRIVATE_CACHE_CONTROL, SSE_CACHE_CONTROL, SSE_KEEPALIVE_COMMENT, SSE_X_ACCEL_BUFFERING,
-    SseFramer, UnaryCollector, UnaryStep, apply_context_headers, apply_sse_headers,
-    context_header_error_response, evaluate_head, format_panic, handle_immediate_error,
-    handle_immediate_error_with_limit,
-    http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header},
+    HeadDecision, HeaderLookup, HeaderLookupResult, HeaderMapLookup, HttpContext, HttpContextError,
+    HttpScheme, JSON_CACHE_CONTROL, JSON_CONTENT_TYPE, JSON_PRIVATE_CACHE_CONTROL,
+    RSPC_UPLOAD_HEADER, SSE_CACHE_CONTROL, SSE_KEEPALIVE_COMMENT, SSE_PRIVATE_CACHE_CONTROL,
+    SSE_X_ACCEL_BUFFERING, SseFramer, UnaryCollector, UnaryStep, apply_context_headers,
+    apply_context_sse_headers, apply_sse_headers, default_header_name, evaluate_head, format_panic,
+    handle_immediate_error, handle_immediate_error_with_limit,
+    http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode, header},
     lookup_procedure, normalize_prefix, timeout_response, unavailable_response,
 };
 use rspc_procedure::{
-    ContextHeaderFailure, ContextHeaderParseError, ContextHeaderSpec, DynOutput, HeaderLookup,
-    HeaderLookupResult, Procedure, ProcedureError, ProcedureKind, ProcedureStream, Procedures,
-    RegisteredContextHeader, ResolverError, State,
+    CallContext, ContextEntry, DynOutput, Procedure, ProcedureError, ProcedureKind,
+    ProcedureStream, Procedures, ResolverError, State,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -826,6 +826,67 @@ fn mutation_coverage_edge_cases_in_request_and_bounded_serializer() {
     );
 }
 
+struct BearerToken(String);
+impl CallContext for BearerToken {
+    const KEY: &'static str = "auth";
+
+    fn parse(raw: &str) -> Result<Self, &'static str> {
+        if raw.contains(' ') {
+            return Err("token must not contain spaces");
+        }
+        Ok(Self(raw.to_owned()))
+    }
+}
+
+struct CsrfSecret(String);
+impl CallContext for CsrfSecret {
+    const KEY: &'static str = "csrf";
+    // SENSITIVE defaults to true, but when mapped via `.header(...)` it is NOT an auth scheme.
+
+    fn parse(raw: &str) -> Result<Self, &'static str> {
+        if raw == "panic!" {
+            panic!("TOP_SECRET_PARSER_PANIC");
+        }
+        if raw == "bad" {
+            return Err("invalid csrf token");
+        }
+        Ok(Self(raw.to_owned()))
+    }
+}
+
+struct ApiKeyToken(String);
+impl CallContext for ApiKeyToken {
+    const KEY: &'static str = "apiKey";
+
+    fn parse(raw: &str) -> Result<Self, &'static str> {
+        if raw.starts_with("sk_") {
+            Ok(Self(raw.to_owned()))
+        } else {
+            Err("invalid api key")
+        }
+    }
+}
+
+struct TenantId(String);
+impl CallContext for TenantId {
+    const KEY: &'static str = "tenantId";
+    const SENSITIVE: bool = false;
+
+    fn parse(raw: &str) -> Result<Self, &'static str> {
+        Ok(Self(raw.to_owned()))
+    }
+}
+
+struct ConflictingTenant(#[allow(dead_code)] String);
+impl CallContext for ConflictingTenant {
+    const KEY: &'static str = "tenantId";
+    const SENSITIVE: bool = false;
+
+    fn parse(raw: &str) -> Result<Self, &'static str> {
+        Ok(Self(raw.to_owned()))
+    }
+}
+
 #[test]
 fn ctx_03_04_05_and_middleware_error_sans_io() {
     // HeaderMapLookup: Missing, Single, Duplicate, InvalidBytes (CTX-03)
@@ -854,78 +915,255 @@ fn ctx_03_04_05_and_middleware_error_sans_io() {
         HeaderLookupResult::InvalidBytes
     ));
 
-    // context_header_error_response: 401/400/403, <400 clamps to 400, >=500 & panic -> 500 Internal
-    let (resp, log_err) = context_header_error_response(ContextHeaderFailure::Rejected(
-        ContextHeaderParseError::unauthorized("missing header"),
+    // Default kebab-case naming for non-sensitive keys.
+    assert_eq!(default_header_name("tenantId"), "x-rspc-ctx-tenant-id");
+
+    // Sensitive key must be explicitly mapped.
+    let mut sensitive_procs = HashMap::new();
+    sensitive_procs.insert(
+        "secret".into(),
+        Procedure::new_with_context(
+            ProcedureKind::Query,
+            vec![ContextEntry::of::<BearerToken>(true)],
+            |_: (), _, _| noop_stream(),
+        ),
+    );
+    let sensitive_procs = Procedures::new(sensitive_procs, Arc::new(State::default()));
+    assert!(matches!(
+        HttpContext::new().bind(sensitive_procs.clone()),
+        Err(HttpContextError::SensitiveContextUnmapped { key: "auth", .. })
     ));
+
+    // Invalid/reserved header names, duplicate mappings, collisions, unused mappings, conflicts.
+    assert!(matches!(
+        HttpContext::new()
+            .header::<BearerToken>("X-Bad-Upper")
+            .bind(sensitive_procs.clone()),
+        Err(HttpContextError::InvalidHeaderName { key: "auth", .. })
+    ));
+    for reserved in ["cookie", "x-rspc-custom", "sec-fetch-mode", "content-type"] {
+        assert!(matches!(
+            HttpContext::new()
+                .header::<BearerToken>(reserved)
+                .bind(sensitive_procs.clone()),
+            Err(HttpContextError::ReservedHeaderName { key: "auth", .. })
+        ));
+    }
+    assert!(matches!(
+        HttpContext::new()
+            .bearer::<BearerToken>()
+            .bearer::<BearerToken>()
+            .bind(sensitive_procs.clone()),
+        Err(HttpContextError::DuplicateKeyMapping { key: "auth" })
+    ));
+    assert!(matches!(
+        HttpContext::new()
+            .bearer::<BearerToken>()
+            .header::<TenantId>("x-tenant-id")
+            .bind(sensitive_procs.clone()),
+        Err(HttpContextError::UnusedMapping {
+            key: "tenantId",
+            ..
+        })
+    ));
+
+    let mut multi_procs = HashMap::new();
+    multi_procs.insert(
+        "op".into(),
+        Procedure::new_with_context(
+            ProcedureKind::Query,
+            vec![
+                ContextEntry::of::<BearerToken>(true),
+                ContextEntry::of::<CsrfSecret>(true),
+                ContextEntry::of::<ApiKeyToken>(false),
+                ContextEntry::of::<TenantId>(false),
+            ],
+            |_: (), _, _| noop_stream(),
+        ),
+    );
+    let multi_procs = Procedures::new(multi_procs, Arc::new(State::default()));
+
+    assert!(matches!(
+        HttpContext::new()
+            .bearer::<BearerToken>()
+            .header::<CsrfSecret>("x-same")
+            .header::<ApiKeyToken>("x-same")
+            .bind(multi_procs.clone()),
+        Err(HttpContextError::HeaderCollision {
+            first_key: "apiKey",
+            second_key: "csrf",
+            ..
+        })
+    ));
+    assert!(matches!(
+        HttpContext::new()
+            .bearer::<BearerToken>()
+            .header::<CsrfSecret>("x-csrf-token")
+            .api_key::<ApiKeyToken>("x-api-key")
+            .header::<ConflictingTenant>("x-tenant-id")
+            .bind(multi_procs.clone()),
+        Err(HttpContextError::ConflictingContextType {
+            key: "tenantId",
+            ..
+        })
+    ));
+
+    let routes = HttpContext::new()
+        .bearer::<BearerToken>()
+        .header::<CsrfSecret>("x-csrf-token")
+        .api_key::<ApiKeyToken>("x-api-key")
+        .include_uploads(true)
+        .bind(multi_procs)
+        .unwrap();
+    let mapping = routes.mapping();
+    let proc = routes.procedures().get("op").unwrap();
+
+    assert_eq!(mapping.binding("auth").unwrap().scheme, HttpScheme::Bearer);
+    assert_eq!(mapping.binding("csrf").unwrap().scheme, HttpScheme::Header);
+    assert_eq!(
+        mapping.binding("apiKey").unwrap().scheme,
+        HttpScheme::ApiKey
+    );
+    assert_eq!(mapping.header_for("tenantId"), Some("x-rspc-ctx-tenant-id"));
+
+    // CORS allow-list includes content-type, all mapped headers, and x-rspc-upload.
+    let cors_headers = routes.request_headers();
+    for expected in [
+        "content-type",
+        "authorization",
+        "x-csrf-token",
+        "x-api-key",
+        "x-rspc-ctx-tenant-id",
+        RSPC_UPLOAD_HEADER,
+    ] {
+        assert!(
+            cors_headers.contains(&HeaderName::from_bytes(expected.as_bytes()).unwrap()),
+            "missing CORS header {expected}"
+        );
+    }
+
+    // Missing Bearer -> 401 Unauthorized (BadContext).
+    let mut headers = HeaderMap::new();
+    headers.insert("x-csrf-token", HeaderValue::from_static("ok"));
+    let (resp, log_err) = mapping.prepare(proc, &headers).err().unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     assert!(log_err.is_none());
     assert_eq!(
         parse_json(&resp),
-        json!({ "type": "failure", "code": "ContextHeader", "message": "missing header" })
+        json!({
+            "type": "failure",
+            "code": "BadContext",
+            "reason": "missing",
+            "key": "auth",
+            "message": "missing required context 'auth'"
+        })
     );
 
-    let (resp, log_err) = context_header_error_response(ContextHeaderFailure::Rejected(
-        ContextHeaderParseError::new(200, "weird status"),
-    ));
+    // Non-Bearer Authorization -> 401 Unauthorized.
+    headers.insert("authorization", HeaderValue::from_static("Basic abc"));
+    let (resp, _) = mapping.prepare(proc, &headers).err().unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(parse_json(&resp)["reason"], "invalid");
+
+    // Duplicate Bearer -> 400 Bad Request (malformed request, not auth challenge).
+    headers.insert("authorization", HeaderValue::from_static("Bearer tok1"));
+    headers.append("authorization", HeaderValue::from_static("Bearer tok2"));
+    let (resp, _) = mapping.prepare(proc, &headers).err().unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    assert!(log_err.is_none());
+    assert_eq!(parse_json(&resp)["reason"], "duplicate");
 
-    let (resp, log_err) = context_header_error_response(ContextHeaderFailure::Rejected(
-        ContextHeaderParseError::new(503, "TOP_SECRET_PARSER_503"),
-    ));
-    assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(log_err.unwrap().contains("TOP_SECRET_PARSER_503"));
-    assert!(!String::from_utf8_lossy(resp.body()).contains("TOP_SECRET"));
+    // Case-insensitive "bEaReR " prefix stripped; SENSITIVE non-auth `.header()` missing/invalid
+    // returns 400 Bad Request (NOT 401!).
+    let mut csrf_missing = HeaderMap::new();
+    csrf_missing.insert("authorization", HeaderValue::from_static("bEaReR tok_123"));
+    let (resp, _) = mapping.prepare(proc, &csrf_missing).err().unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(parse_json(&resp)["key"], "csrf");
+    assert_eq!(parse_json(&resp)["reason"], "missing");
 
-    let (resp, log_err) = context_header_error_response(ContextHeaderFailure::Panicked(Box::new(
-        "TOP_SECRET_PARSER_PANIC",
-    )));
+    csrf_missing.insert("x-csrf-token", HeaderValue::from_static("bad"));
+    let (resp, _) = mapping.prepare(proc, &csrf_missing).err().unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(parse_json(&resp)["key"], "csrf");
+    assert_eq!(parse_json(&resp)["reason"], "invalid");
+
+    // ApiKey invalid -> 401 Unauthorized.
+    let mut bad_api_key = HeaderMap::new();
+    bad_api_key.insert("authorization", HeaderValue::from_static("Bearer tok_123"));
+    bad_api_key.insert("x-csrf-token", HeaderValue::from_static("good"));
+    bad_api_key.insert("x-api-key", HeaderValue::from_static("nope"));
+    let (resp, _) = mapping.prepare(proc, &bad_api_key).err().unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(parse_json(&resp)["key"], "apiKey");
+    assert_eq!(parse_json(&resp)["reason"], "invalid");
+
+    // Parser panic -> 500 Internal with log detail and NO secret leak.
+    let mut panic_headers = HeaderMap::new();
+    panic_headers.insert("authorization", HeaderValue::from_static("Bearer tok_123"));
+    panic_headers.insert("x-csrf-token", HeaderValue::from_static("panic!"));
+    let (resp, log_err) = mapping.prepare(proc, &panic_headers).err().unwrap();
     assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(log_err.unwrap().contains("TOP_SECRET_PARSER_PANIC"));
     assert!(!String::from_utf8_lossy(resp.body()).contains("TOP_SECRET"));
 
+    // Valid request succeeds and extracts typed values via `extract_arg`.
+    let mut ok_headers = HeaderMap::new();
+    ok_headers.insert("authorization", HeaderValue::from_static("bEaReR raw_tok"));
+    ok_headers.insert("x-csrf-token", HeaderValue::from_static("good"));
+    ok_headers.insert("x-api-key", HeaderValue::from_static("sk_live"));
+    ok_headers.insert("x-rspc-ctx-tenant-id", HeaderValue::from_static("acme"));
+    let (auth, csrf, api, tenant): (
+        BearerToken,
+        CsrfSecret,
+        Option<ApiKeyToken>,
+        Option<TenantId>,
+    ) = mapping.extract_arg(&ok_headers).unwrap();
+    assert_eq!(auth.0, "raw_tok");
+    assert_eq!(csrf.0, "good");
+    assert_eq!(api.unwrap().0, "sk_live");
+    assert_eq!(tenant.unwrap().0, "acme");
+
     // apply_context_headers (CTX-05): private, no-store + Vary on GET, no Vary on POST
-    let specs = vec![
-        RegisteredContextHeader {
-            spec: ContextHeaderSpec {
-                key: "auth",
-                header: "authorization",
-                required: true,
-            },
-            parse: Arc::new(|_| Ok(Box::new(()))),
-        },
-        RegisteredContextHeader {
-            spec: ContextHeaderSpec {
-                key: "tenant",
-                header: "x-tenant-id",
-                required: false,
-            },
-            parse: Arc::new(|_| Ok(Box::new(()))),
-        },
+    let contexts = vec![
+        ContextEntry::of::<BearerToken>(true),
+        ContextEntry::of::<TenantId>(false),
     ];
     let mut get_headers = HeaderMap::new();
     get_headers.insert(
         header::VARY,
         HeaderValue::from_static("Origin, Authorization"),
     );
-    apply_context_headers(&mut get_headers, &Method::GET, &specs);
+    apply_context_headers(&mut get_headers, &Method::GET, mapping, &contexts);
     assert_eq!(
         get_headers[header::CACHE_CONTROL],
         JSON_PRIVATE_CACHE_CONTROL
     );
     assert_eq!(
         get_headers[header::VARY],
-        "Origin, Authorization, x-tenant-id"
+        "Origin, Authorization, x-rspc-ctx-tenant-id"
     );
 
     let mut post_headers = HeaderMap::new();
-    apply_context_headers(&mut post_headers, &Method::POST, &specs);
+    apply_context_headers(&mut post_headers, &Method::POST, mapping, &contexts);
     assert_eq!(
         post_headers[header::CACHE_CONTROL],
         JSON_PRIVATE_CACHE_CONTROL
     );
     assert!(post_headers.get(header::VARY).is_none());
+
+    // apply_context_sse_headers (Probe 13): private, no-store, no-transform + Vary on GET
+    let mut sse_get = HeaderMap::new();
+    apply_sse_headers(&mut sse_get);
+    apply_context_sse_headers(&mut sse_get, &Method::GET, mapping, &contexts);
+    assert_eq!(sse_get[header::CACHE_CONTROL], SSE_PRIVATE_CACHE_CONTROL);
+    assert_eq!(sse_get["x-accel-buffering"], SSE_X_ACCEL_BUFFERING);
+    assert_eq!(sse_get[header::VARY], "authorization, x-rspc-ctx-tenant-id");
+
+    let mut sse_post = HeaderMap::new();
+    apply_sse_headers(&mut sse_post);
+    apply_context_sse_headers(&mut sse_post, &Method::POST, mapping, &contexts);
+    assert_eq!(sse_post[header::CACHE_CONTROL], SSE_PRIVATE_CACHE_CONTROL);
+    assert!(sse_post.get(header::VARY).is_none());
 
     // middleware_error in UnaryCollector, handle_immediate_error, and SseFramer
     let mut collector = UnaryCollector::new();
@@ -981,6 +1219,55 @@ fn ctx_03_04_05_and_middleware_error_sans_io() {
     assert_eq!(
         frame.data,
         r#"{"type":"failure","code":"Internal","message":"internal server error"}"#
+    );
+}
+
+#[cfg(feature = "typescript")]
+#[test]
+fn http_plan_exports_resolved_typescript_and_manifest() {
+    use std::convert::Infallible;
+
+    use rspc::{Procedure as RspcProcedure, Router, Typescript, middleware::Layer};
+
+    let router = Router::<()>::new().procedure(
+        "protected",
+        RspcProcedure::builder::<Infallible>()
+            .with(Layer::map(
+                |(), (_auth, _tenant): (BearerToken, Option<TenantId>)| async move {
+                    Ok::<(), Infallible>(())
+                },
+            ))
+            .query(|_, _: ()| async move { Ok("ok") }),
+    );
+    let plan = HttpContext::new()
+        .bearer::<BearerToken>()
+        .header::<TenantId>("x-tenant-id")
+        .compile(router.compile().unwrap())
+        .unwrap();
+
+    let ts = plan.export_typescript(&Typescript::default()).unwrap();
+    assert!(
+        ts.contains(r#"context: { auth: "secret"; tenantId?: "public" }"#),
+        "ts was:\n{ts}"
+    );
+    assert!(
+        ts.contains(r#"auth: {"bearer":true,"http":"authorization","secret":true}"#),
+        "ts was:\n{ts}"
+    );
+    assert!(
+        ts.contains(r#"tenantId: {"http":"x-tenant-id","secret":false}"#),
+        "ts was:\n{ts}"
+    );
+
+    let manifest = plan.export_manifest(&Typescript::default()).unwrap();
+    assert!(
+        manifest.contains(r#""http": "authorization""#)
+            || manifest.contains(r#""http":"authorization""#),
+        "manifest was:\n{manifest}"
+    );
+    assert!(
+        manifest.contains(r#""bearer": true"#) || manifest.contains(r#""bearer":true"#),
+        "manifest was:\n{manifest}"
     );
 }
 
@@ -1314,4 +1601,28 @@ fn resume_01_to_06_headers_validation_and_sse_framing() {
     assert!(!bad_wire.contains("id:"));
     assert!(bad_wire.contains(r#""code":"Internal""#));
     assert!(bad_framer.on_next(None).is_none());
+}
+
+#[test]
+fn mapping_rejects_invalid_keys_that_only_a_file_route_declares() {
+    struct Snake;
+    impl CallContext for Snake {
+        const KEY: &'static str = "snake_case";
+        const SENSITIVE: bool = false;
+        fn parse(_: &str) -> Result<Self, &'static str> {
+            Ok(Self)
+        }
+    }
+
+    let err = HttpContext::new()
+        .include_context::<Snake>()
+        .build_mapping()
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        HttpContextError::InvalidKey {
+            key: "snake_case",
+            ..
+        }
+    ));
 }

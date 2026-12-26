@@ -1,5 +1,5 @@
-import { type ContextHeaderValue, isContextHeaderValue } from "./context";
-import { RspcFrameworkError, RspcTransportError } from "./error";
+import { badContext, type TransportContext } from "./context";
+import { RspcTransportError } from "./error";
 import {
   applyHeadersRecord,
   decodeEnvelope,
@@ -13,6 +13,7 @@ import type {
   HeadersInput,
   HeadersRecord,
   RequestCredentialsMode,
+  TransportCall,
 } from "./types";
 
 export interface HttpKit {
@@ -25,9 +26,6 @@ export interface HttpKit {
 }
 
 export type HttpCapability<T> = (kit: HttpKit) => T;
-
-/** Internal call option: context keys the procedure requires, so null/undefined values fail locally. */
-export const requiredContextKey = Symbol.for("@rspc/client.requiredContext");
 
 /** Internal transport marker set by `httpTransport` when `headers` is a dynamic function. */
 export const dynamicHeadersKey = Symbol.for("@rspc/client.dynamicHeaders");
@@ -104,47 +102,62 @@ export function buildRequestUrl(
   return `${url}${base.query ? "&" : "?"}input=${encodeURIComponent(serialized)}`;
 }
 
+const BEARER_PREFIX = /^bearer\s+/i;
+
+/**
+ * PROTOCOL.md Section 8: a header mapped to a `CallContext` key can only come from `withContext()`.
+ * Colliding ambient headers fail even on public calls so server identity never diverges from cache keys.
+ * Keys mapped as `bearer: true` are framed with `Bearer <token>` and reject double-prefixed tokens.
+ */
+export function setContextHeaders(
+  headers: Headers,
+  context: Pick<TransportContext, "keys"> | undefined,
+  values: Readonly<Record<string, string>> | undefined,
+): void {
+  const keys = context?.keys;
+  if (!keys) return;
+  for (const [key, meta] of Object.entries(keys)) {
+    if (meta.http !== undefined && headers.has(meta.http)) {
+      throw badContext(
+        `"${meta.http}" carries context "${key}"; bind it with withContext()`,
+        "invalid",
+        key,
+      );
+    }
+  }
+  if (!values) return;
+  for (const [key, raw] of Object.entries(values)) {
+    const meta = keys[key];
+    if (!meta?.http) {
+      throw badContext(
+        `context "${key}" has no HTTP header mapping; export bindings from HttpPlan`,
+        "invalid",
+        key,
+      );
+    }
+    if (meta.bearer) {
+      if (BEARER_PREFIX.test(raw)) {
+        throw badContext(
+          `context "${key}" must be a raw token without a "Bearer " prefix`,
+          "invalid",
+          key,
+        );
+      }
+      headers.set(meta.http, `Bearer ${raw}`);
+    } else {
+      headers.set(meta.http, raw);
+    }
+  }
+}
+
 async function resolveHeadersAndContext(
   transportHeaders: HeadersInput | undefined,
   callHeaders: HeadersRecord | undefined,
-  context: Record<string, ContextHeaderValue | null> | undefined,
-  contextHeaders: Readonly<Record<string, string>> | undefined,
-  requiredContext: ReadonlySet<string> | undefined,
+  context: TransportContext | undefined,
   method: "GET" | "POST",
   signal: AbortSignal | undefined,
 ): Promise<Headers> {
-  const contextEntries: {
-    key: string;
-    headerName: string;
-    entry: ContextHeaderValue;
-  }[] = [];
-
-  if (context !== undefined) {
-    for (const [key, entry] of Object.entries(context)) {
-      const headerName = contextHeaders?.[key];
-      if (!headerName) {
-        throw new RspcFrameworkError(
-          "ContextHeader",
-          `missing contextHeaders mapping for context header "${key}"`,
-          0,
-        );
-      }
-      if (entry === null || entry === undefined) {
-        continue;
-      }
-      if (!isContextHeaderValue(entry) || entry.key !== key) {
-        throw new RspcFrameworkError(
-          "ContextHeader",
-          `invalid context header value for key "${key}"`,
-          0,
-        );
-      }
-      contextEntries.push({ key, headerName, entry });
-    }
-  }
-
-  // PROTOCOL.md CTX-06: resolve transport headers and all non-null context header
-  // values concurrently, passing `{ signal }` to every context value callback.
+  // Resolve transport headers and all context values concurrently.
   const transportHeadersPromise: Promise<HeadersRecord | undefined> =
     typeof transportHeaders === "function"
       ? Promise.resolve()
@@ -153,67 +166,19 @@ async function resolveHeadersAndContext(
             throw new HeaderResolutionError(cause);
           })
       : Promise.resolve(transportHeaders);
-
-  const contextValuePromises = contextEntries.map(async ({ key, headerName, entry }) => {
-    const raw = await entry.value({ signal });
-    // PROTOCOL.md CTX-07: null/undefined omits optional headers and fails locally for required ones;
-    // empty strings and other non-string values always reject locally without echoing the value.
-    if (raw === null || raw === undefined) {
-      if (requiredContext?.has(key)) {
-        throw new RspcFrameworkError(
-          "ContextHeader",
-          `required context header "${key}" resolved to ${String(raw)}`,
-          0,
-        );
-      }
-      return undefined;
-    }
-    if (typeof raw !== "string" || raw.length === 0) {
-      throw new RspcFrameworkError(
-        "ContextHeader",
-        `context header "${key}" resolved to an empty or invalid value`,
-        0,
-      );
-    }
-    return { key, headerName, value: raw };
-  });
-
-  const [resolvedTransportHeaders, ...resolvedContextValues] = await Promise.all([
+  const [resolvedTransportHeaders, values] = await Promise.all([
     transportHeadersPromise,
-    ...contextValuePromises,
+    context?.resolve(signal),
   ]);
 
   const headers = new Headers();
-
   if (resolvedTransportHeaders !== undefined) {
     applyHeadersRecord(headers, resolvedTransportHeaders, false);
   }
-
   if (callHeaders !== undefined) {
     applyHeadersRecord(headers, callHeaders, true);
   }
-
-  // PROTOCOL.md CTX-06: strip all declared context headers from static and
-  // per-call `headers` before applying per-call context values.
-  if (contextHeaders !== undefined) {
-    for (const headerName of Object.values(contextHeaders)) {
-      headers.delete(headerName);
-    }
-  }
-
-  for (const resolved of resolvedContextValues) {
-    if (!resolved) continue;
-    const { key, headerName, value } = resolved;
-    try {
-      headers.set(headerName, value);
-    } catch {
-      throw new RspcFrameworkError(
-        "ContextHeader",
-        `context header "${key}" resolved to an invalid HTTP header value`,
-        0,
-      );
-    }
-  }
+  setContextHeaders(headers, context, values);
 
   if (method === "POST") {
     // PROTOCOL.md CLIENT-01 / IN-03: POST must carry application/json.
@@ -239,36 +204,17 @@ export function throwIfAborted(signal: AbortSignal | undefined): void {
 }
 
 /**
- * Resolves headers and context headers concurrently, rejecting with the exact abort
- * reason as soon as the signal aborts instead of waiting for slow promises to settle.
+ * Reject with the exact abort reason as soon as `signal` aborts instead of waiting for a slow
+ * promise to settle.
  */
-export async function resolveHeadersAndContextOrAbort(
-  transportHeaders: HeadersInput | undefined,
-  opts:
-    | (Pick<CallOptions, "headers" | "context" | "contextHeaders"> & {
-        [requiredContextKey]?: ReadonlySet<string> | undefined;
-      })
-    | undefined,
-  method: "GET" | "POST",
-  signal: AbortSignal | undefined,
-): Promise<Headers> {
-  const resolving = resolveHeadersAndContext(
-    transportHeaders,
-    opts?.headers,
-    opts?.context,
-    opts?.contextHeaders,
-    opts?.[requiredContextKey],
-    method,
-    signal,
-  );
-  if (!signal) return resolving;
-
-  return new Promise<Headers>((resolve, reject) => {
+export function orAbort<T>(promise: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return promise;
+  return new Promise<T>((resolve, reject) => {
     const onAbort = () => {
       reject(abortReason(signal));
     };
     signal.addEventListener("abort", onAbort, { once: true });
-    resolving.then(
+    promise.then(
       (value) => {
         signal.removeEventListener("abort", onAbort);
         resolve(value);
@@ -283,6 +229,19 @@ export async function resolveHeadersAndContextOrAbort(
     // so abandoned promises never become unhandled rejections.
     if (signal.aborted) onAbort();
   });
+}
+
+/** Resolves headers and call context concurrently, or rejects as soon as the signal aborts. */
+export function resolveHeadersAndContextOrAbort(
+  transportHeaders: HeadersInput | undefined,
+  opts: (Pick<CallOptions, "headers"> & TransportCall) | undefined,
+  method: "GET" | "POST",
+  signal: AbortSignal | undefined,
+): Promise<Headers> {
+  return orAbort(
+    resolveHeadersAndContext(transportHeaders, opts?.headers, opts?.context, method, signal),
+    signal,
+  );
 }
 
 export function createHttpKit(options: {

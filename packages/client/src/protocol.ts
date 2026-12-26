@@ -82,25 +82,25 @@ export type ParsedEnvelope = UnaryEnvelope | { type: "done" };
 /** Decode a parsed protocol v3 envelope from any transport. */
 export function decodeEnvelope(
   parsed: unknown,
-  status: number,
+  status: number | undefined,
   inStream: false,
   allowUnchanged?: boolean,
 ): UnaryEnvelope;
 export function decodeEnvelope(
   parsed: unknown,
-  status: number,
+  status: number | undefined,
   inStream: true,
   allowUnchanged?: boolean,
 ): ParsedEnvelope;
 export function decodeEnvelope(
   parsed: unknown,
-  status: number,
+  status: number | undefined,
   inStream: boolean,
   allowUnchanged?: boolean,
 ): ParsedEnvelope;
 export function decodeEnvelope(
   parsed: unknown,
-  status: number,
+  status: number | undefined,
   inStream: boolean,
   allowUnchanged = false,
 ): ParsedEnvelope {
@@ -159,6 +159,8 @@ export function decodeEnvelope(
         record.message,
         status,
         parseChangeEvent(record.change),
+        typeof record.reason === "string" ? record.reason : undefined,
+        typeof record.key === "string" ? record.key : undefined,
       );
     }
 

@@ -144,7 +144,7 @@ export function subscriptions(
           try {
             const lastEventId = callOpts?.lastEventId;
             if (lastEventId !== undefined && !EVENT_ID_RE.test(lastEventId)) {
-              throw new RspcFrameworkError("BadInput", "invalid Last-Event-ID", 0);
+              throw new RspcFrameworkError("BadInput", "invalid Last-Event-ID");
             }
             url = buildRequestUrl(kit.base, fullPath, method, input);
             body = method === "POST" ? postEnvelope(input) : undefined;

@@ -1,4 +1,10 @@
-import { RspcDomainError, type RspcError, RspcMiddlewareError, RspcTransportError } from "./error";
+import {
+  isRspcError,
+  RspcDomainError,
+  type RspcError,
+  RspcMiddlewareError,
+  RspcTransportError,
+} from "./error";
 import { reportCallbackError } from "./protocol";
 import type {
   ChangeEvent,
@@ -171,7 +177,9 @@ export function failedSubscription(opts: StreamOptions | undefined, cause: unkno
   queueMicrotask(() => {
     if (cancelled || opts?.signal?.aborted) return;
     try {
-      opts?.onError?.(new RspcTransportError("Invalid rspc input", { cause }));
+      opts?.onError?.(
+        isRspcError(cause) ? cause : new RspcTransportError("Invalid rspc input", { cause }),
+      );
     } catch (err) {
       reportCallbackError(err);
     }

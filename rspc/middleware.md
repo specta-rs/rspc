@@ -40,9 +40,10 @@ let (procedures, types) = Router::new()
 
 An async middleware function takes the current context and returns the
 next context in a `Result`. Returning `Err` stops the request with a typed
-middleware error. For HTTP, add a second argument implementing
-[`crate::ContextHeader`] or use `Option<Header>` for an optional header.
-Generated bindings include inherited headers and middleware errors.
+middleware error. To read a value the caller attaches to the call, such as a
+session token, add a second argument implementing [`crate::CallContext`]. Use
+`Option<C>` for an optional value and a tuple for several. Generated bindings
+include inherited context and middleware errors.
 
 For setup hooks or work around the handler, pass a function returning
 a [`Layer`] to `.then`. Each procedure gets its own layer during registration.
@@ -84,9 +85,9 @@ Each of these forms runs `a` before `b`.
 
 Router methods accept async functions and layer factories. A configured
 route or procedure builder takes a layer value, such as `a()` or
-`Layer::map(signed_in_with_header)`.
+`Layer::map(signed_in_with_token)`.
 
-All declared headers are parsed before execution. Put authentication in
+All declared context is parsed before execution. Put authentication in
 `Layer::map`, `Layer::around`, or an async function passed to `.then`. Rejection
 before `next.exec` skips typed input decoding entirely. An admitted request
 with invalid input reaches surrounding layers as [`DownstreamErrorKind::BadInput`]

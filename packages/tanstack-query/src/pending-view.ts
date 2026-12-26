@@ -1,12 +1,7 @@
 import { type Mutation, type QueryClient, replaceEqualDeep } from "@tanstack/query-core";
 
 import { reconcileWatchers } from "./engine";
-import {
-  mutationOwners,
-  type PendingIntent,
-  type PendingProcedure,
-  selectPending,
-} from "./pending";
+import { type PendingIntent, type PendingProcedure, selectPending } from "./pending";
 
 /** A mutation procedure and how one of its pending calls changes the data on screen. */
 export type PendingRule<D, P extends PendingProcedure> = readonly [
@@ -28,20 +23,7 @@ const witnesses = new WeakMap<QueryClient, Set<(mutation: Mutation) => void>>();
 /** Whether the mutation's write is over and its reads are being brought up to date. */
 export const isReconciling = (m: Mutation) => reconciling.get(m) === m.state.failureCount;
 
-// TanStack hands `mutationFn` no handle to its own `Mutation` (TanStack/query#12870), so find it
-// by value. Calls that share one variables object, or have none, are interchangeable here.
-function markReconciling(client: QueryClient, keyHash: string, variables: unknown) {
-  const self = client
-    .getMutationCache()
-    .findAll({ status: "pending" })
-    .find(
-      (m) =>
-        !m.state.isPaused &&
-        m.state.variables === variables &&
-        !isReconciling(m) &&
-        mutationOwners.get(m.options.mutationFn as object)?.keyHash === keyHash,
-    );
-  if (!self) return;
+function markReconciling(client: QueryClient, self: Mutation) {
   reconciling.set(self, self.state.failureCount);
   for (const witness of witnesses.get(client) ?? []) witness(self);
 }

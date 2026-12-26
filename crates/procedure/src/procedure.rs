@@ -12,11 +12,8 @@ use std::{
 use serde::Deserializer;
 
 use crate::{
-    DynInput, ProcedureError, ProcedureKind, ProcedureStream,
-    context_header::{
-        ContextHeaderFailure, HeaderLookup, ParsedContextHeaders, RegisteredContextHeader,
-        parse_context_headers,
-    },
+    ContextEntry, DynInput, ParsedContext, PrepareError, ProcedureError, ProcedureKind,
+    ProcedureStream, validate_last_event_id,
 };
 
 /// Lock-free, runtime-agnostic concurrency limiter (`PROTOCOL.md` LIM-03).
@@ -142,7 +139,7 @@ impl ProcedurePolicy {
 // TODO: Discuss cancellation safety
 
 type ProcedureHandler<TCtx> =
-    Arc<dyn Fn(TCtx, DynInput, ParsedContextHeaders) -> ProcedureStream + Send + Sync>;
+    Arc<dyn Fn(TCtx, DynInput, ParsedContext) -> ProcedureStream + Send + Sync>;
 
 /// Freshness metadata stored on a built [`Procedure`].
 #[derive(Clone, Default)]
@@ -160,7 +157,7 @@ pub struct Procedure<TCtx> {
     kind: ProcedureKind,
     resumable: bool,
     policy: ProcedurePolicy,
-    context_headers: Arc<[RegisteredContextHeader]>,
+    context: Arc<[ContextEntry]>,
     canonical_path: Arc<[String]>,
     freshness: ProcedureFreshness,
     handler: ProcedureHandler<TCtx>,
@@ -174,22 +171,22 @@ impl<TCtx> Procedure<TCtx> {
         kind: ProcedureKind,
         handler: F,
     ) -> Self {
-        Self::new_with_context_headers(kind, Vec::new(), move |ctx, input, _| handler(ctx, input))
+        Self::new_with_context(kind, Vec::new(), move |ctx, input, _| handler(ctx, input))
     }
 
-    /// Construct a [`Procedure`] with declared [`RegisteredContextHeader`] extractors.
-    pub fn new_with_context_headers<
-        F: Fn(TCtx, DynInput, ParsedContextHeaders) -> ProcedureStream + Send + Sync + 'static,
+    /// Construct a [`Procedure`] with declared [`ContextEntry`] extractors.
+    pub fn new_with_context<
+        F: Fn(TCtx, DynInput, ParsedContext) -> ProcedureStream + Send + Sync + 'static,
     >(
         kind: ProcedureKind,
-        context_headers: Vec<RegisteredContextHeader>,
+        context: Vec<ContextEntry>,
         handler: F,
     ) -> Self {
         Self {
             kind,
             resumable: false,
             policy: ProcedurePolicy::default(),
-            context_headers: Arc::from(context_headers),
+            context: Arc::from(context),
             canonical_path: Arc::from([]),
             freshness: ProcedureFreshness::default(),
             handler: Arc::new(handler),
@@ -235,17 +232,25 @@ impl<TCtx> Procedure<TCtx> {
         &self.freshness
     }
 
-    /// Declared context header extractors required or accepted by this procedure in chain order.
-    pub fn context_headers(&self) -> &[RegisteredContextHeader] {
-        &self.context_headers
+    /// Declared call context extractors required or accepted by this procedure in chain order.
+    pub fn context(&self) -> &[ContextEntry] {
+        &self.context
     }
 
-    /// Extract and parse all declared context headers from `headers` (`PROTOCOL.md` CTX-03).
-    pub fn parse_context_header(
+    /// Validate `last_event_id` and parse all declared call context values before admission or
+    /// application context construction (`PROTOCOL.md` CTX-03, RESUME-03).
+    pub fn prepare<'a>(
         &self,
-        headers: &dyn HeaderLookup,
-    ) -> Result<ParsedContextHeaders, ContextHeaderFailure> {
-        parse_context_headers(&self.context_headers, headers)
+        values: impl IntoIterator<Item = (&'a str, &'a str)>,
+        last_event_id: Option<&str>,
+    ) -> Result<PreparedCall<TCtx>, PrepareError> {
+        let last_event_id = validate_last_event_id(last_event_id, self.resumable)
+            .map_err(PrepareError::BadResume)?;
+        let parsed = ParsedContext::prepare(&self.context, values, last_event_id)?;
+        Ok(PreparedCall {
+            procedure: self.clone(),
+            parsed,
+        })
     }
 
     /// Replace the resolved [`ProcedurePolicy`] on this procedure.
@@ -303,20 +308,15 @@ impl<TCtx> Procedure<TCtx> {
         self
     }
 
+    /// Execute a procedure with empty context and no resume position.
+    ///
+    /// Procedures declaring required [`crate::CallContext`] values immediately yield
+    /// [`ProcedureError::Preparation`]; call [`Self::prepare`] to supply context values.
     pub fn exec(&self, ctx: TCtx, input: DynInput) -> ProcedureStream {
-        self.exec_with_context_header(ctx, input, ParsedContextHeaders::default())
-    }
-
-    pub fn exec_with_context_header(
-        &self,
-        ctx: TCtx,
-        input: DynInput,
-        context_headers: ParsedContextHeaders,
-    ) -> ProcedureStream {
-        catch_unwind(AssertUnwindSafe(|| {
-            (self.handler)(ctx, input, context_headers)
-        }))
-        .unwrap_or_else(|err| ProcedureError::Unwind(err).into())
+        match self.prepare([], None) {
+            Ok(prepared) => prepared.exec(ctx, input),
+            Err(err) => ProcedureError::Preparation(err).into(),
+        }
     }
 
     /// Supply an owned deserializer so the input can outlive async context checks.
@@ -326,16 +326,32 @@ impl<TCtx> Procedure<TCtx> {
         ctx: TCtx,
         input: D,
     ) -> ProcedureStream {
-        self.exec_with_deserializer_and_context(ctx, input, ParsedContextHeaders::default())
+        self.exec(ctx, DynInput::new_deserializer(input))
+    }
+}
+
+/// A validated procedure invocation whose prepared context slots can be consumed only once.
+pub struct PreparedCall<TCtx> {
+    procedure: Procedure<TCtx>,
+    parsed: ParsedContext,
+}
+
+impl<TCtx> PreparedCall<TCtx> {
+    /// Execute the prepared procedure invocation.
+    pub fn exec(self, ctx: TCtx, input: DynInput) -> ProcedureStream {
+        catch_unwind(AssertUnwindSafe(|| {
+            (self.procedure.handler)(ctx, input, self.parsed)
+        }))
+        .unwrap_or_else(|err| ProcedureError::Unwind(err).into())
     }
 
-    pub fn exec_with_deserializer_and_context<D: Deserializer<'static> + Send + 'static>(
-        &self,
+    /// Supply an owned deserializer so the input can outlive async context checks.
+    pub fn exec_with_deserializer<D: Deserializer<'static> + Send + 'static>(
+        self,
         ctx: TCtx,
         input: D,
-        context_headers: ParsedContextHeaders,
     ) -> ProcedureStream {
-        self.exec_with_context_header(ctx, DynInput::new_deserializer(input), context_headers)
+        self.exec(ctx, DynInput::new_deserializer(input))
     }
 }
 
@@ -345,7 +361,7 @@ impl<TCtx> Clone for Procedure<TCtx> {
             kind: self.kind,
             resumable: self.resumable,
             policy: self.policy.clone(),
-            context_headers: Arc::clone(&self.context_headers),
+            context: Arc::clone(&self.context),
             canonical_path: Arc::clone(&self.canonical_path),
             freshness: self.freshness.clone(),
             handler: self.handler.clone(),

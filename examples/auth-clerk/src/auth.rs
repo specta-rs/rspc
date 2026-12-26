@@ -9,15 +9,15 @@ use jsonwebtoken::{
     errors::ErrorKind,
     jwk::{Jwk, JwkSet},
 };
-use rspc::{ContextHeader, ContextHeaderError, Error, ProcedureError, ResolverError};
+use rspc::{CallContext, Error, ProcedureError, ResolverError};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::router::{AppCtx, AuthedCtx, OptionalAuthedCtx, OrgAuthedCtx};
 
-/// Clerk session JWT extracted from the `authorization: Bearer <jwt>` header
-/// before `ctx_fn` executes (`PROTOCOL.md` ORD-01 step 6 / CTX-03).
+/// Clerk session JWT, parsed before `ctx_fn` executes (`PROTOCOL.md` ORD-01 step 6 / CTX-03).
+/// `router::http_plan` sends it as `authorization: Bearer <jwt>`.
 #[derive(Clone)]
 pub struct ClerkSessionToken(pub String);
 
@@ -27,18 +27,13 @@ impl fmt::Debug for ClerkSessionToken {
     }
 }
 
-impl ContextHeader for ClerkSessionToken {
+impl CallContext for ClerkSessionToken {
     const KEY: &'static str = "clerkAuth";
-    const HEADER: &'static str = "authorization";
 
-    fn parse(raw: &str) -> Result<Self, ContextHeaderError> {
-        let token = raw
-            .strip_prefix("Bearer ")
-            .filter(|t| !t.is_empty())
-            .ok_or_else(|| {
-                ContextHeaderError::unauthorized("authorization header must be a Bearer token")
-            })?;
-        Ok(Self(token.to_string()))
+    fn parse(raw: &str) -> Result<Self, &'static str> {
+        // The raw token: `Bearer` framing belongs to the HTTP plan. Verification is async and
+        // lives in middleware, where it can fail with a typed error.
+        Ok(Self(raw.to_owned()))
     }
 }
 

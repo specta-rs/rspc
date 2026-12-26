@@ -10,4 +10,4 @@ pub mod typescript;
 // pub use rust::Rust; // TODO
 #[cfg(feature = "typescript")]
 #[cfg_attr(docsrs, doc(cfg(feature = "typescript")))]
-pub use typescript::{BigIntExportBehavior, Layout, Typescript};
+pub use typescript::{BigIntExportBehavior, HttpContextBinding, Layout, Typescript};

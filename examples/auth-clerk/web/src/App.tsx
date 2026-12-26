@@ -1,7 +1,8 @@
-import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { withContext } from "@rspc/client";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 
-import { type ClerkAuthLike, useClerkOptionalAuth, useClerkRequiredAuth } from "./clerk-auth";
+import { type ClerkAuthLike, dropPausedWrites, useClerkContext } from "./clerk-auth";
 import { createClerkRspc } from "./rspc";
 
 const { rspc } = createClerkRspc();
@@ -19,40 +20,31 @@ const { rspc } = createClerkRspc();
 export function ClerkDashboard({ auth }: { auth: ClerkAuthLike }) {
   const queryClient = useQueryClient();
   const [bioDraft, setBioDraft] = useState("");
-  const requiredContext = useClerkRequiredAuth(auth);
-  const optionalContext = useClerkOptionalAuth(auth);
+  // One view for the whole component. Views are cheap and compare by value: no need to memoize.
+  // While Clerk loads everything waits. When signed out, procedures with optional auth are called
+  // anonymously and those that require a session stay idle.
+  const api = withContext(rspc, { clerkAuth: useClerkContext(auth) });
 
-  // Evict private cached queries on sign-out so previous user data is not retained in memory.
+  // Drop private data and unsent writes on sign-out so nothing of the previous user is retained.
   useEffect(() => {
     if (auth.isLoaded && !auth.userId) {
       queryClient.removeQueries(rspc.me.pathFilter());
       queryClient.removeQueries(rspc.org.pathFilter());
+      dropPausedWrites(queryClient);
     }
   }, [auth.isLoaded, auth.userId, queryClient]);
 
   // Optional auth: waits while Clerk loads, caches anonymous vs signed-in independently.
-  const feed = useQuery(
-    rspc.feed.list.queryOptions(optionalContext ? { context: optionalContext } : skipToken),
-  );
+  const feed = useQuery(api.feed.list.queryOptions());
 
-  // Required auth: skips until signed in, caches by `${userId}:${orgId}`.
-  const profile = useQuery(
-    rspc.me.profile.queryOptions(requiredContext ? { context: requiredContext } : skipToken),
-  );
+  // Required auth: waits until signed in, caches by `${userId}:${orgId}`.
+  const profile = useQuery(api.me.profile.queryOptions());
 
   // Org-gated query: surfaces `ClerkAuthError::OrganizationRequired` on `error.kind === "middleware"`.
-  const orgMembers = useQuery(
-    rspc.org.members.queryOptions(requiredContext ? { context: requiredContext } : skipToken),
-  );
+  const orgMembers = useQuery(api.org.members.queryOptions());
 
-  // Mutations take `{ input, context }` at call time so clicking never captures a stale user.
   // The server invalidates this viewer's profile after a successful edit.
-  const updateBio = useMutation(rspc.me.updateBio.mutationOptions());
-
-  const onSaveBio = () => {
-    if (!requiredContext) return;
-    updateBio.mutate({ input: bioDraft, context: requiredContext });
-  };
+  const updateBio = useMutation(api.me.updateBio.mutationOptions());
 
   return (
     <main>
@@ -82,7 +74,11 @@ export function ClerkDashboard({ auth }: { auth: ClerkAuthLike }) {
             onChange={(e) => setBioDraft(e.target.value)}
             placeholder="Update bio"
           />
-          <button type="button" onClick={onSaveBio} disabled={updateBio.isPending}>
+          <button
+            type="button"
+            onClick={() => updateBio.mutate(bioDraft)}
+            disabled={updateBio.isPending}
+          >
             Save
           </button>
           {updateBio.error?.kind === "domain" && (

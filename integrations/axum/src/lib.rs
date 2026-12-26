@@ -102,9 +102,19 @@ pub use endpoint::{
 };
 pub use extractors::TCtxFunc;
 pub use response_meta::{ResponseMeta, ResponseMetaError};
+pub use rspc_http::{HttpContext, HttpContextError, HttpMapping, HttpRoutes};
 
 #[cfg(feature = "upload")]
 pub mod upload;
+
+#[cfg(any(feature = "upload", feature = "download"))]
+pub(crate) fn default_file_mapping<H: rspc_procedure::ContextArg>() -> HttpMapping {
+    #[allow(clippy::panic)]
+    match HttpContext::new().include_context::<H>().build_mapping() {
+        Ok(mapping) => mapping,
+        Err(err) => panic!("{err}"),
+    }
+}
 
 #[cfg(any(feature = "upload", feature = "download"))]
 fn static_path(path: &'static str) -> &'static str {

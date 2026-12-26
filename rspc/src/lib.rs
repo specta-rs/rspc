@@ -52,7 +52,9 @@ pub use reference::{
 pub use resume::{LastEventId, Tracked};
 pub use router::{LayeredRouter, Router, RouterBuildError, RouterPlan};
 pub use rspc_procedure::{
-    ContextHeader, ContextHeaderParseError as ContextHeaderError, FromContextHeader,
+    CallContext, ContextArg, ContextEntry, ContextErrorReason, ContextSpec, MAX_CONTEXT_BYTES,
+    MAX_CONTEXT_ENTRIES, MAX_CONTEXT_VALUE_BYTES, ParsedContext, PrepareError, PreparedCall,
+    is_valid_context_key, is_valid_context_value,
 };
 pub use stream::Stream;
 pub use testing::{TestCaller, TestError, TestItem, TestSubscription};
@@ -60,9 +62,8 @@ pub use types::{ProcedureInfo, Types};
 
 // We only re-export types that are useful for a general user.
 pub use rspc_procedure::{
-    CallEvent, CallObserver, CallOutcome, ContextHeaderSpec, DynInput, MAX_EVENT_ID_BYTES,
-    ProcedureError, ProcedureKind, ProcedureStream, Procedures, ResolverError, State,
-    is_valid_event_id,
+    CallEvent, CallObserver, CallOutcome, DynInput, MAX_EVENT_ID_BYTES, ProcedureError,
+    ProcedureKind, ProcedureStream, Procedures, ResolverError, State, is_valid_event_id,
 };
 
 // TODO: Potentially remove these once Axum stuff is sorted.

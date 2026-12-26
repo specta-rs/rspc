@@ -158,7 +158,7 @@ describe("@rspc/tanstack-query/solid createPendingView", () => {
     });
     const write = server.hold("create");
     const before = Date.now();
-    await step(() => mutate(views.acme.todos.create.mutationOptions(), { input: { title: "n" } }));
+    await step(() => mutate(views.acme.todos.create.mutationOptions(), { title: "n" }));
     expect(seen.strict).toEqual(["loading"]);
     expect(seen.eager).toEqual(["", "tmp:n"]);
 
@@ -211,7 +211,7 @@ describe("@rspc/tanstack-query/solid createPendingView", () => {
     expect(todos()).toBe(data);
 
     const write = server.hold("toggle");
-    await step(() => mutate(api.todos.toggle.mutationOptions(), { input: { id: 1, done: true } }));
+    await step(() => mutate(api.todos.toggle.mutationOptions(), { id: 1, done: true }));
     const shown = todos()!;
     expect(show(shown)).toBe("1:a+ 2:b");
     expect(shown[1]).toBe(data[1]);
@@ -219,7 +219,7 @@ describe("@rspc/tanstack-query/solid createPendingView", () => {
     // Mutations the view has no rule for change the cache, not the view.
     const before = runs;
     const unrelated = server.hold("rename");
-    await step(() => mutate(api.todos.rename.mutationOptions(), { input: { id: 2, title: "b" } }));
+    await step(() => mutate(api.todos.rename.mutationOptions(), { id: 2, title: "b" }));
     expect(runs).toBe(before);
     expect(todos()).toBe(shown);
 
@@ -256,8 +256,8 @@ describe("@rspc/tanstack-query/solid createPendingView", () => {
     const write = server.hold("create");
     // The second write restarts the count read the first one is waiting for.
     const reads = [server.hold("count"), server.hold("count")];
-    await step(() => inAction(api.todos.create.mutationOptions(), { input: { title: "c" } }));
-    await step(() => mutate(api.todos.toggle.mutationOptions(), { input: { id: 1, done: true } }));
+    await step(() => inAction(api.todos.create.mutationOptions(), { title: "c" }));
+    await step(() => mutate(api.todos.toggle.mutationOptions(), { id: 1, done: true }));
     expect(seen.view.at(-1)).toBe("1:a+ 2:b tmp:c");
 
     // The list has both writes while their mutations still wait for the count.
@@ -296,7 +296,7 @@ describe("@rspc/tanstack-query/solid createPendingView", () => {
     dispose();
     expect(cache.hasListeners()).toBe(false);
     const write = server.hold("create");
-    await step(() => mutate(api.todos.create.mutationOptions(), { input: { title: "late" } }));
+    await step(() => mutate(api.todos.create.mutationOptions(), { title: "late" }));
     expect(reads).toBe(0);
     await step(write);
   });
@@ -320,7 +320,7 @@ function createPendingViewTypeChecks(api: TodoApi, queryClient: QueryClient) {
       [
         api.todos.clear,
         (rows, { input }) => {
-          expectTypeOf(input).toEqualTypeOf<null | undefined>();
+          expectTypeOf(input).toEqualTypeOf<void>();
           return rows;
         },
       ],

@@ -15,10 +15,10 @@ use futures_util::{
     FutureExt, StreamExt,
     stream::{self, BoxStream},
 };
-use rspc_http as http;
+use rspc::{Failure, middleware::rejection};
+use rspc_http::{self as http, HeaderLookup, HeaderLookupResult, HttpMapping};
 use rspc_procedure::{
-    ConcurrencyLimiter, HeaderLookup, HeaderLookupResult, ProcedureError, ProcedureKind,
-    ResolverError,
+    ConcurrencyLimiter, ContextArg, ProcedureError, ProcedureKind, ResolverError,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::time::timeout;
@@ -50,80 +50,120 @@ fn failure(error: ProcedureError) -> Rejection {
     http::frame_response(rspc_protocol::Frame::error(error, Some(JSON_LIMIT)))
 }
 
-/// Authorize from request headers before reading input or opening the resource.
+/// Authorize before reading input or opening the resource.
 /// The body retains the authorization context and admission permit until termination.
-/// Both error types are public payloads (403 middleware and 422 domain respectively).
-pub fn route<S, C, I, M, E, A, F>(
+///
+/// `authorize` takes the same [`rspc::CallContext`] argument as a middleware function (`()` for
+/// none), and its error reaches the client as the same `middleware_error`. `E` is the public
+/// domain error, sent with status 422. Panics if `H` declares a sensitive `CallContext` without
+/// using [`route_with`].
+pub fn route<S, H, C, I, M, E, A, F>(
     limits: Limits,
-    authorize: impl FnOnce(HeaderMap) -> A + Clone + Send + Sync + 'static,
+    authorize: impl FnOnce(H, HeaderMap) -> A + Clone + Send + Sync + 'static,
     open: impl FnOnce(Arc<C>, I) -> F + Clone + Send + Sync + 'static,
 ) -> MethodRouter<S>
 where
     S: Clone + Send + Sync + 'static,
+    H: ContextArg,
     C: Send + Sync + 'static,
     I: DeserializeOwned + Send + 'static,
-    M: Serialize + Send + 'static,
+    M: Failure,
+    E: Serialize + Send + 'static,
+    A: Future<Output = Result<C, M>> + Send,
+    F: Future<Output = Result<Download, E>> + Send,
+{
+    route_with(limits, crate::default_file_mapping::<H>(), authorize, open)
+}
+
+/// Like [`route`], resolving `H` through a shared [`HttpMapping`].
+pub fn route_with<S, H, C, I, M, E, A, F>(
+    limits: Limits,
+    mapping: HttpMapping,
+    authorize: impl FnOnce(H, HeaderMap) -> A + Clone + Send + Sync + 'static,
+    open: impl FnOnce(Arc<C>, I) -> F + Clone + Send + Sync + 'static,
+) -> MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+    H: ContextArg,
+    C: Send + Sync + 'static,
+    I: DeserializeOwned + Send + 'static,
+    M: Failure,
     E: Serialize + Send + 'static,
     A: Future<Output = Result<C, M>> + Send,
     F: Future<Output = Result<Download, E>> + Send,
 {
     let limiter = Arc::new(ConcurrencyLimiter::new(limits.concurrency.get()));
-    any(move |req: Request| async move {
-        let deadline = limits.timeout;
-        let setup = async {
-            let (parts, body) = req.into_parts();
-            if parts.method != Method::POST {
-                return Err(http::method_not_allowed_response(
-                    parts.method == Method::HEAD,
-                    ProcedureKind::Mutation,
-                ));
-            }
-            let headers = http::HeaderMapLookup(&parts.headers);
-            if !matches!(headers.lookup_header("content-type"), HeaderLookupResult::Single(v)
-                if v.eq_ignore_ascii_case("application/json"))
+    any(move |req: Request| {
+        let mapping = mapping.clone();
+        let limits = limits.clone();
+        let limiter = Arc::clone(&limiter);
+        let authorize = authorize.clone();
+        let open = open.clone();
+        async move {
+            let deadline = limits.timeout;
+            let setup = async {
+                let (parts, body) = req.into_parts();
+                if parts.method != Method::POST {
+                    return Err(http::method_not_allowed_response(
+                        parts.method == Method::HEAD,
+                        ProcedureKind::Mutation,
+                    ));
+                }
+                let headers = http::HeaderMapLookup(&parts.headers);
+                if !matches!(headers.lookup_header("content-type"), HeaderLookupResult::Single(v)
+                    if v.eq_ignore_ascii_case("application/json"))
+                {
+                    return Err(http::unsupported_media_type_response());
+                }
+                if parts.headers.contains_key(header::ORIGIN)
+                    && !matches!(headers.lookup_header("origin"), HeaderLookupResult::Single(v)
+                        if limits.allowed_origin.as_ref().is_some_and(|o| o == v))
+                {
+                    return Err(http::forbidden_response());
+                }
+                let context = mapping
+                    .extract_arg::<H>(&parts.headers)
+                    .map_err(|(resp, log)| {
+                        if let Some(msg) = log {
+                            tracing::error!("{msg}");
+                        }
+                        resp
+                    })?;
+                let permit = limiter
+                    .try_acquire()
+                    .ok_or_else(http::unavailable_response)?;
+                let ctx = authorize(context, parts.headers)
+                    .await
+                    .map(Arc::new)
+                    .map_err(|e| failure(rejection(e)))?;
+                let mut reader = http::BodyReader::new(JSON_LIMIT);
+                let mut body = body.into_data_stream();
+                while let Some(chunk) = body.next().await {
+                    let Ok(chunk) = chunk else {
+                        return Err(reader.fail_io());
+                    };
+                    reader.push(&chunk)?;
+                }
+                let input = serde_json::from_str(&reader.finish()?.input)
+                    .map_err(|_| http::bad_input_response("invalid download input"))?;
+                let download = open(ctx.clone(), input)
+                    .await
+                    .map_err(|e| failure(ResolverError::from_value(e).into()))?;
+                download.response(limits, (ctx, permit)).await
+            };
+            let mut response = match timeout(deadline, AssertUnwindSafe(setup).catch_unwind()).await
             {
-                return Err(http::unsupported_media_type_response());
-            }
-            if parts.headers.contains_key(header::ORIGIN)
-                && !matches!(headers.lookup_header("origin"), HeaderLookupResult::Single(v)
-                    if limits.allowed_origin.as_ref().is_some_and(|o| o == v))
-            {
-                return Err(http::bad_input_response("origin not allowed"));
-            }
-            let permit = limiter
-                .try_acquire()
-                .ok_or_else(http::unavailable_response)?;
-            let ctx = authorize(parts.headers).await.map(Arc::new).map_err(|e| {
-                failure(ProcedureError::Middleware(
-                    ResolverError::from_value(e).with_status(403),
-                ))
-            })?;
-            let mut reader = http::BodyReader::new(JSON_LIMIT);
-            let mut body = body.into_data_stream();
-            while let Some(chunk) = body.next().await {
-                let Ok(chunk) = chunk else {
-                    return Err(reader.fail_io());
-                };
-                reader.push(&chunk)?;
-            }
-            let input = serde_json::from_str(&reader.finish()?.input)
-                .map_err(|_| http::bad_input_response("invalid download input"))?;
-            let download = open(ctx.clone(), input)
-                .await
-                .map_err(|e| failure(ResolverError::from_value(e).into()))?;
-            download.response(limits, (ctx, permit)).await
-        };
-        let mut response = match timeout(deadline, AssertUnwindSafe(setup).catch_unwind()).await {
-            Err(_) => http::timeout_response().map(Body::from),
-            Ok(Err(_)) => http::internal_error_response().map(Body::from),
-            Ok(Ok(Err(err))) => err.map(Body::from),
-            Ok(Ok(Ok(response))) => response,
-        };
-        response.headers_mut().insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static(http::JSON_PRIVATE_CACHE_CONTROL),
-        );
-        response
+                Err(_) => http::timeout_response().map(Body::from),
+                Ok(Err(_)) => http::internal_error_response().map(Body::from),
+                Ok(Ok(Err(err))) => err.map(Body::from),
+                Ok(Ok(Ok(response))) => response,
+            };
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(http::JSON_PRIVATE_CACHE_CONTROL),
+            );
+            response
+        }
     })
 }
 
@@ -232,10 +272,13 @@ async fn read(
 }
 
 /// A static POST path and limits paired with input, domain and authorization types.
-pub struct Operation<I, E, M> {
+///
+/// `H` is the [`rspc::CallContext`] argument of the authorization callback.
+pub struct Operation<I, E, M, H = ()> {
     pub(crate) path: &'static str,
     pub(crate) limits: Limits,
-    types: std::marker::PhantomData<fn(I) -> (E, M)>,
+    #[allow(clippy::type_complexity)]
+    types: std::marker::PhantomData<fn(I, H) -> (E, M)>,
 }
 
 /// Panics if the path contains non-static or URL-unsafe segments.
@@ -247,17 +290,29 @@ pub fn operation<I, E, M>(path: &'static str, limits: Limits) -> Operation<I, E,
     }
 }
 
-impl<I, E, M> Operation<I, E, M>
+impl<I, E, M> Operation<I, E, M> {
+    /// Declare the [`rspc::CallContext`] argument `H` of the authorization callback.
+    pub fn context<H: ContextArg>(self) -> Operation<I, E, M, H> {
+        Operation {
+            path: self.path,
+            limits: self.limits,
+            types: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<I, E, M, H> Operation<I, E, M, H>
 where
     I: DeserializeOwned + Send + 'static,
     E: Serialize + Send + 'static,
-    M: Serialize + Send + 'static,
+    M: Failure,
+    H: ContextArg,
 {
-    /// Mount the operation with callbacks matching the declared types.
+    /// Mount the operation with default HTTP context mapping (valid when `H` has no sensitive keys).
     pub fn mount<S, C, A, F>(
         &self,
         app: axum::Router<S>,
-        authorize: impl FnOnce(HeaderMap) -> A + Clone + Send + Sync + 'static,
+        authorize: impl FnOnce(H, HeaderMap) -> A + Clone + Send + Sync + 'static,
         open: impl FnOnce(Arc<C>, I) -> F + Clone + Send + Sync + 'static,
     ) -> axum::Router<S>
     where
@@ -267,5 +322,25 @@ where
         F: Future<Output = Result<Download, E>> + Send,
     {
         app.route(self.path, route(self.limits.clone(), authorize, open))
+    }
+
+    /// Mount resolving `H` through a shared [`HttpMapping`].
+    pub fn mount_with<S, C, A, F>(
+        &self,
+        app: axum::Router<S>,
+        mapping: &HttpMapping,
+        authorize: impl FnOnce(H, HeaderMap) -> A + Clone + Send + Sync + 'static,
+        open: impl FnOnce(Arc<C>, I) -> F + Clone + Send + Sync + 'static,
+    ) -> axum::Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+        C: Send + Sync + 'static,
+        A: Future<Output = Result<C, M>> + Send,
+        F: Future<Output = Result<Download, E>> + Send,
+    {
+        app.route(
+            self.path,
+            route_with(self.limits.clone(), mapping.clone(), authorize, open),
+        )
     }
 }

@@ -3,15 +3,20 @@ import {
   type ChangeFeedEvent,
   type ChangeFeedWireEvent,
   type ClientRuntime,
-  type ContextHeaderValue,
-  extractContextIds,
+  type ContextIds,
   type HeadersInput,
   type RefreshRequest,
   type RspcError,
   type SingleFlightOptions,
   type Unsubscribable,
 } from "@rspc/client";
-import { hashKey, type Query, type QueryClient, type QueryFilters } from "@tanstack/query-core";
+import {
+  hashKey,
+  type Mutation,
+  type Query,
+  type QueryClient,
+  type QueryFilters,
+} from "@tanstack/query-core";
 
 export const DEFAULT_BASE_KEY: readonly unknown[] = ["rspc"];
 
@@ -28,8 +33,7 @@ export const ENGINE_BRAND: unique symbol = Symbol.for("@rspc/tanstack-query/fres
 
 /**
  * A resumable `change_feed()` subscription procedure from `createTanstackQueryUtils()`
- * whose transport supports subscriptions. Context headers may be bound via `withContext(...)`
- * on the client/provider or supplied via `attachChangeFeed(..., { context })`.
+ * whose transport supports subscriptions. Bind any required context via `withContext(...)`.
  */
 export interface ChangeFeedProcedureUtils {
   readonly "~types": {
@@ -37,7 +41,7 @@ export interface ChangeFeedProcedureUtils {
     readonly output: ChangeFeedWireEvent;
     readonly error: unknown;
   };
-  subscribe(opts: { lastEventId?: string | undefined; context: never }): Unsubscribable;
+  subscribe(opts?: { lastEventId?: string | undefined }): Unsubscribable;
 }
 
 export type ChangeFeedStatus =
@@ -125,14 +129,6 @@ export interface AttachChangeFeedOptions {
   headers?: HeadersInput | undefined;
   /** Override the HTTP method (`"GET"` or `"POST"`) for the change-feed subscription. */
   method?: "GET" | "POST" | undefined;
-  /**
-   * Optional per-connection context header overrides (or dynamic getter) merged with
-   * `withContext(...)` bindings on every connect/reconnect attempt.
-   */
-  context?:
-    | Record<string, ContextHeaderValue | null>
-    | (() => Record<string, ContextHeaderValue | null> | undefined)
-    | undefined;
   /** Abort signal to close this feed handle. */
   signal?: AbortSignal | undefined;
   /**
@@ -153,7 +149,7 @@ export interface AttachChangeFeedOptions {
 export interface QueryOwner {
   runtime: ClientRuntime;
   queryHash: string;
-  contextIds: Record<string, string | null> | undefined;
+  contextIds: ContextIds | undefined;
   request: RefreshRequest;
   infinite?: boolean | undefined;
   initialPageParam?: unknown;
@@ -204,7 +200,7 @@ export type MutationAttempt = Awaited<ReturnType<ClientRuntime["tryMutation"]>>;
  */
 export const reconcileWatchers = new WeakMap<
   QueryClient,
-  (client: QueryClient, keyHash: string, variables: unknown) => void
+  (client: QueryClient, mutation: Mutation) => void
 >();
 
 /**
@@ -261,7 +257,12 @@ export function report(error: unknown) {
   } catch {}
 }
 
-type Ids = Record<string, string | null>;
+/** Whether `entry`'s context IDs agree with `scope` on every key present in both. */
+export function sharesIdentity(entry: ContextIds | undefined, scope: ContextIds): boolean {
+  return (
+    !entry || Object.entries(entry).every(([k, v]) => !Object.hasOwn(scope, k) || scope[k] === v)
+  );
+}
 
 const staleInfinite = new WeakMap<QueryClient, WeakSet<Query>>();
 
@@ -445,21 +446,20 @@ export async function invalidateMatchedQueries(
 
 export function namespaceQueryPredicate(
   baseKey: readonly unknown[],
-  ids?: Ids,
+  ids?: ContextIds,
 ): (query: Query) => boolean {
   const prefix = hashKey(baseKey);
   return ({ queryKey }) => {
     if (queryKey.length <= baseKey.length + 1) return false;
     if (hashKey(queryKey.slice(0, baseKey.length)) !== prefix) return false;
-    const meta = queryKey.at(-1) as { type?: string; skipped?: boolean; context?: Ids } | undefined;
+    const meta = queryKey.at(-1) as
+      | { type?: string; skipped?: boolean; context?: ContextIds }
+      | undefined;
     return (
       !!meta &&
       !meta.skipped &&
       (meta.type === "query" || meta.type === "infinite") &&
-      (!ids ||
-        Object.entries(meta.context ?? {}).every(
-          ([k, v]) => !Object.hasOwn(ids, k) || ids[k] === v,
-        ))
+      (!ids || sharesIdentity(meta.context, ids))
     );
   };
 }
@@ -510,7 +510,7 @@ export async function executePlainMutation({
   call,
   onAttempt,
 }: ExecuteMutationParams): Promise<MutationAttempt> {
-  const ids = extractContextIds(call?.context);
+  const ids = runtime.context.select(path).ids;
   const attempt = await runtime.tryMutation(path, input, call);
   if (attempt.ok || attempt.change || attempt.unanswered) onAttempt?.();
   const { change } = attempt.ok ? attempt.value : attempt;

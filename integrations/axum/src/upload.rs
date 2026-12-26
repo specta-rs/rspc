@@ -11,13 +11,13 @@ use axum::{
 };
 use futures_util::{StreamExt, stream};
 use multer::{Constraints, Multipart, SizeLimit, bytes::BytesMut};
-use rspc_http::{self as http, DEFAULT_RESPONSE_LIMIT, HeaderMapLookup};
-pub use rspc_procedure::ContextHeaderParseError;
-use rspc_procedure::ResolverError;
-use rspc_procedure::{
-    ConcurrencyLimiter, ContextHeaderFailure, DynOutput, HeaderLookup,
+use rspc::{Failure, middleware::rejection};
+use rspc_http::{
+    self as http, DEFAULT_RESPONSE_LIMIT, HeaderLookup,
     HeaderLookupResult::{Missing, Single},
+    HeaderMapLookup, HttpMapping,
 };
+use rspc_procedure::{ConcurrencyLimiter, ContextArg, DynOutput, ProcedureError, ResolverError};
 use rspc_protocol::{Encoder, Frame};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::time::timeout;
@@ -78,81 +78,126 @@ pub trait Stage: Send + 'static {
 
 type Reply = Response<Vec<u8>>;
 
-fn rejected(error: ContextHeaderParseError) -> Reply {
-    http::context_header_error_response(ContextHeaderFailure::Rejected(error)).0
+fn failure(error: ProcedureError) -> Reply {
+    http::frame_response(Frame::error(error, Some(DEFAULT_RESPONSE_LIMIT)))
 }
 
 fn failed<E>(error: Error<E>) -> Reply {
-    http::frame_response(Frame::error(error.0.into(), Some(DEFAULT_RESPONSE_LIMIT)))
+    failure(error.0.into())
 }
 
 /// Authenticate from headers before polling the body. Begin a private stage
-/// after validating the metadata and file header. Panics for zero concurrency.
-pub fn route<S, C, M, T, A, B>(
+/// after validating the metadata and file header. Panics for zero concurrency or if `H` declares a
+/// sensitive `CallContext` without using [`route_with`].
+///
+/// `authenticate` takes the same [`rspc::CallContext`] argument as a middleware function (`()` for
+/// none), and its error reaches the client as the same `middleware_error`.
+pub fn route<S, H, C, M, T, X, A, B>(
     config: Config,
-    authenticate: impl Fn(HeaderMap) -> A + Clone + Send + Sync + 'static,
+    authenticate: impl Fn(H, HeaderMap) -> A + Clone + Send + Sync + 'static,
     begin: impl Fn(C, M) -> B + Clone + Send + Sync + 'static,
 ) -> MethodRouter<S>
 where
     S: Clone + Send + Sync + 'static,
+    H: ContextArg,
     C: Send,
     M: DeserializeOwned + Send,
     T: Stage,
-    A: Future<Output = Result<C, ContextHeaderParseError>> + Send,
+    X: Failure,
+    A: Future<Output = Result<C, X>> + Send,
+    B: Future<Output = Result<T, Error<T::Error>>> + Send,
+{
+    route_with(
+        config,
+        crate::default_file_mapping::<H>(),
+        authenticate,
+        begin,
+    )
+}
+
+/// Like [`route`], resolving `H` through a shared [`HttpMapping`].
+pub fn route_with<S, H, C, M, T, X, A, B>(
+    config: Config,
+    mapping: HttpMapping,
+    authenticate: impl Fn(H, HeaderMap) -> A + Clone + Send + Sync + 'static,
+    begin: impl Fn(C, M) -> B + Clone + Send + Sync + 'static,
+) -> MethodRouter<S>
+where
+    S: Clone + Send + Sync + 'static,
+    H: ContextArg,
+    C: Send,
+    M: DeserializeOwned + Send,
+    T: Stage,
+    X: Failure,
+    A: Future<Output = Result<C, X>> + Send,
     B: Future<Output = Result<T, Error<T::Error>>> + Send,
 {
     let limiter = Arc::new(ConcurrencyLimiter::new(config.concurrency));
-    post(move |req: Request| async move {
-        let run = async {
-            let (parts, body) = req.into_parts();
-            let headers = HeaderMapLookup(&parts.headers);
-            let origin_ok = match headers.lookup_header("origin") {
-                Missing => true,
-                Single(origin) => Some(origin) == config.origin.as_deref(),
-                _ => false,
+    post(move |req: Request| {
+        let mapping = mapping.clone();
+        let config = config.clone();
+        let limiter = Arc::clone(&limiter);
+        let authenticate = authenticate.clone();
+        let begin = begin.clone();
+        async move {
+            let run = async {
+                let (parts, body) = req.into_parts();
+                let headers = HeaderMapLookup(&parts.headers);
+                let origin_ok = match headers.lookup_header("origin") {
+                    Missing => true,
+                    Single(origin) => Some(origin) == config.origin.as_deref(),
+                    _ => false,
+                };
+                if !origin_ok || !matches!(headers.lookup_header("x-rspc-upload"), Single("1")) {
+                    return Err(http::forbidden_response());
+                }
+                let boundary = match headers.lookup_header("content-type") {
+                    Single(value) => multer::parse_boundary(value).ok(),
+                    _ => None,
+                };
+                let Some(boundary) = boundary.filter(|b| (1..=70).contains(&b.len())) else {
+                    let mut reply = Response::new(
+                        br#"{"type":"failure","code":"UnsupportedMediaType","message":"expected multipart/form-data with boundary"}"#.to_vec(),
+                    );
+                    *reply.status_mut() = StatusCode::UNSUPPORTED_MEDIA_TYPE;
+                    reply.headers_mut().insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static(http::JSON_CONTENT_TYPE),
+                    );
+                    return Err(reply);
+                };
+                let context = mapping
+                    .extract_arg::<H>(&parts.headers)
+                    .map_err(|(resp, log)| {
+                        if let Some(msg) = log {
+                            tracing::error!("{msg}");
+                        }
+                        resp
+                    })?;
+                let _permit = limiter
+                    .try_acquire()
+                    .ok_or_else(http::unavailable_response)?;
+                let ctx = authenticate(context, parts.headers)
+                    .await
+                    .map_err(|error| failure(rejection(error)))?;
+                let mut output = receive(body, boundary, &config, |meta| begin(ctx, meta)).await?;
+                let mut encoder = Encoder::unary(Some(DEFAULT_RESPONSE_LIMIT));
+                let frame = encoder
+                    .on_next(Some(Ok(DynOutput::new_serialize(&mut output))))
+                    .or_else(|| encoder.on_next(None))
+                    .ok_or_else(http::internal_error_response)?;
+                Ok(http::frame_response(frame))
             };
-            if !origin_ok || !matches!(headers.lookup_header("x-rspc-upload"), Single("1")) {
-                return Err(rejected(ContextHeaderParseError::new(
-                    403,
-                    "upload forbidden",
-                )));
-            }
-            let boundary = match headers.lookup_header("content-type") {
-                Single(value) => multer::parse_boundary(value).ok(),
-                _ => None,
-            };
-            let Some(boundary) = boundary.filter(|b| (1..=70).contains(&b.len())) else {
-                let mut reply = Response::new(
-                    br#"{"type":"failure","code":"UnsupportedMediaType","message":"expected multipart/form-data with boundary"}"#.to_vec(),
-                );
-                *reply.status_mut() = StatusCode::UNSUPPORTED_MEDIA_TYPE;
-                reply.headers_mut().insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static(http::JSON_CONTENT_TYPE),
-                );
-                return Err(reply);
-            };
-            let _permit = limiter
-                .try_acquire()
-                .ok_or_else(http::unavailable_response)?;
-            let ctx = authenticate(parts.headers).await.map_err(rejected)?;
-            let mut output = receive(body, boundary, &config, |meta| begin(ctx, meta)).await?;
-            let mut encoder = Encoder::unary(Some(DEFAULT_RESPONSE_LIMIT));
-            let frame = encoder
-                .on_next(Some(Ok(DynOutput::new_serialize(&mut output))))
-                .or_else(|| encoder.on_next(None))
-                .ok_or_else(http::internal_error_response)?;
-            Ok(http::frame_response(frame))
-        };
-        let mut reply = timeout(config.timeout, run)
-            .await
-            .unwrap_or_else(|_| Err(http::timeout_response()))
-            .unwrap_or_else(|err| err);
-        reply.headers_mut().insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static(http::JSON_PRIVATE_CACHE_CONTROL),
-        );
-        reply.map(Body::from)
+            let mut reply = timeout(config.timeout, run)
+                .await
+                .unwrap_or_else(|_| Err(http::timeout_response()))
+                .unwrap_or_else(|err| err);
+            reply.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static(http::JSON_PRIVATE_CACHE_CONTROL),
+            );
+            reply.map(Body::from)
+        }
     })
 }
 
@@ -313,10 +358,13 @@ fn bounded_body<'a>(
 }
 
 /// A static POST path, limits and public types shared by Axum and the exporter.
-pub struct Operation<I, O, E> {
+///
+/// `H` is the [`rspc::CallContext`] argument of the authentication callback and `X` its error.
+pub struct Operation<I, O, E, H = (), X = Infallible> {
     pub(crate) path: &'static str,
     pub(crate) config: Config,
-    types: std::marker::PhantomData<fn(I) -> Result<O, E>>,
+    #[allow(clippy::type_complexity)]
+    types: std::marker::PhantomData<fn(I, H) -> (O, E, X)>,
 }
 
 /// Panics if the path contains non-static or URL-unsafe segments.
@@ -328,21 +376,53 @@ pub fn operation<I, O, E>(path: &'static str, config: Config) -> Operation<I, O,
     }
 }
 
-impl<I: DeserializeOwned + Send, O, E> Operation<I, O, E> {
-    /// Mount with the same metadata, output and public error types as the declaration.
+impl<I, O, E> Operation<I, O, E> {
+    /// Declare the [`rspc::CallContext`] argument `H` and authentication rejection error `X`.
+    pub fn context<H: ContextArg, X: Failure>(self) -> Operation<I, O, E, H, X> {
+        Operation {
+            path: self.path,
+            config: self.config,
+            types: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<I: DeserializeOwned + Send, O, E, H: ContextArg, X: Failure> Operation<I, O, E, H, X> {
+    /// Mount with default HTTP context mapping (valid when `H` has no sensitive keys).
     pub fn mount<S, C, T, A, B>(
         &self,
         app: axum::Router<S>,
-        authenticate: impl Fn(HeaderMap) -> A + Clone + Send + Sync + 'static,
+        authenticate: impl Fn(H, HeaderMap) -> A + Clone + Send + Sync + 'static,
         begin: impl Fn(C, I) -> B + Clone + Send + Sync + 'static,
     ) -> axum::Router<S>
     where
         S: Clone + Send + Sync + 'static,
         C: Send,
         T: Stage<Output = O, Error = E>,
-        A: Future<Output = Result<C, ContextHeaderParseError>> + Send,
+        A: Future<Output = Result<C, X>> + Send,
         B: Future<Output = Result<T, Error<E>>> + Send,
     {
         app.route(self.path, route(self.config.clone(), authenticate, begin))
+    }
+
+    /// Mount resolving `H` through a shared [`HttpMapping`].
+    pub fn mount_with<S, C, T, A, B>(
+        &self,
+        app: axum::Router<S>,
+        mapping: &HttpMapping,
+        authenticate: impl Fn(H, HeaderMap) -> A + Clone + Send + Sync + 'static,
+        begin: impl Fn(C, I) -> B + Clone + Send + Sync + 'static,
+    ) -> axum::Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+        C: Send,
+        T: Stage<Output = O, Error = E>,
+        A: Future<Output = Result<C, X>> + Send,
+        B: Future<Output = Result<T, Error<E>>> + Send,
+    {
+        app.route(
+            self.path,
+            route_with(self.config.clone(), mapping.clone(), authenticate, begin),
+        )
     }
 }

@@ -20,10 +20,10 @@ use axum::{
 };
 use futures_util::{StreamExt, stream};
 use rspc::{
-    ContextHeader, ContextHeaderError, Error, LastEventId, Procedure, ProcedureError,
-    ResolverError, Router, Tracked, middleware::Layer,
+    CallContext, Error, LastEventId, Procedure, ProcedureError, ResolverError, Router, Tracked,
+    middleware::Layer,
 };
-use rspc_axum::{Endpoint, ResponseMeta, ResponseMetaError};
+use rspc_axum::{Endpoint, HttpContext, ResponseMeta, ResponseMetaError};
 use serde::Serialize;
 use serde_json::{Value, json};
 use specta::Type;
@@ -48,15 +48,11 @@ impl Error for FeedError {
 
 struct AuthHeader(String);
 
-impl ContextHeader for AuthHeader {
+impl CallContext for AuthHeader {
     const KEY: &'static str = "auth";
-    const HEADER: &'static str = "authorization";
 
-    fn parse(raw: &str) -> Result<Self, ContextHeaderError> {
-        raw.strip_prefix("Bearer ")
-            .filter(|t| !t.is_empty())
-            .map(|t| Self(t.to_owned()))
-            .ok_or_else(|| ContextHeaderError::unauthorized("missing Bearer token"))
+    fn parse(raw: &str) -> Result<Self, &'static str> {
+        Ok(Self(raw.to_owned()))
     }
 }
 
@@ -166,7 +162,11 @@ async fn axum_resumable_get_post_headers_precedence_and_error_paths() {
         );
 
     let (procedures, _) = router.build().unwrap();
-    let app = Endpoint::new(procedures, move |()| {
+    let routes = HttpContext::new()
+        .bearer::<AuthHeader>()
+        .bind(procedures)
+        .unwrap();
+    let app = Endpoint::new(routes, move |()| {
         ctx_calls_clone.fetch_add(1, Ordering::SeqCst);
     })
     .mount("/rspc");
@@ -197,13 +197,13 @@ async fn axum_resumable_get_post_headers_precedence_and_error_paths() {
         format!("id: 3\ndata: {{\"type\":\"ok\",\"data\":\"ev-3\"}}\n\n{DONE}")
     );
 
-    // A resumable GET stream behind a ContextHeader follows SSE-01/RESUME-03, while its
-    // pre-stream JSON rejection varies on both the context header and Last-Event-ID.
+    // A resumable GET stream behind a CallContext follows SSE-01/CTX-05/RESUME-03: both the open
+    // SSE stream and pre-stream JSON rejections are private and vary on both headers.
     let authed = [("authorization", "Bearer ada"), ("Last-Event-ID", "c9")];
     let (head, body) = send(&app, Method::GET, "authedFeed", &authed).await;
     assert_eq!(
         head,
-        "200; private, no-store, no-transform; Vary: Last-Event-ID"
+        "200; private, no-store, no-transform; Vary: authorization, Last-Event-ID"
     );
     assert!(body.contains("id: s1\ndata: {\"type\":\"ok\",\"data\":\"ada:c9\"}\n\n"));
     let (head, _) = send(&app, Method::GET, "authedFeed", &authed[1..]).await;
@@ -221,7 +221,7 @@ async fn axum_resumable_get_post_headers_precedence_and_error_paths() {
     );
 
     // `400 BadInput` that never echoes the header value and never runs `ctx_fn`:
-    // - ORD-01 step 5a: an invalid Last-Event-ID precedes a missing required ContextHeader (401);
+    // - ORD-01 step 5a: an invalid Last-Event-ID precedes missing required call context (401);
     // - Last-Event-ID on a query, a mutation, or a non-resumable subscription;
     // - duplicate Last-Event-ID headers.
     let before_ctx = ctx_calls.load(Ordering::SeqCst);

@@ -3,7 +3,11 @@ use std::{io, time::Duration};
 
 use axum::{Router, body::Bytes};
 use futures_util::{StreamExt, stream};
-use rspc_axum::download::{self, Download, Limits};
+use rspc::CallContext;
+use rspc_axum::{
+    HttpContext, HttpMapping,
+    download::{self, Download, Limits},
+};
 use serde::Serialize;
 use specta::Type;
 use tokio::net::TcpListener;
@@ -17,7 +21,27 @@ enum AccessError {
     Denied,
 }
 
-fn photo() -> download::Operation<String, PhotoError, AccessError> {
+impl rspc::Error for AccessError {
+    fn into_procedure_error(self) -> rspc::ProcedureError {
+        rspc::ResolverError::from_value(self).into()
+    }
+
+    fn http_status(&self) -> u16 {
+        403
+    }
+}
+
+struct SessionToken(String);
+
+impl CallContext for SessionToken {
+    const KEY: &'static str = "session";
+
+    fn parse(raw: &str) -> Result<Self, &'static str> {
+        Ok(Self(raw.to_owned()))
+    }
+}
+
+fn photo() -> download::Operation<String, PhotoError, AccessError, SessionToken> {
     download::operation(
         "/files/photo",
         Limits {
@@ -27,17 +51,27 @@ fn photo() -> download::Operation<String, PhotoError, AccessError> {
             allowed_origin: None,
         },
     )
+    .context::<SessionToken>()
+}
+
+fn http_mapping() -> HttpMapping {
+    HttpContext::new()
+        .include_context::<SessionToken>()
+        .bearer::<SessionToken>()
+        .build_mapping()
+        .expect("download HTTP context mapping must be valid")
 }
 
 #[tokio::main]
 async fn main() -> io::Result<()> {
-    let app = photo().mount(
+    let mapping = http_mapping();
+    let app = photo().mount_with(
         Router::new(),
-        |headers| async move {
-            if headers.get("authorization").is_some_and(|v| v == "test") {
-                Ok(())
-            } else {
-                Err(AccessError::Denied)
+        &mapping,
+        |token: SessionToken, _headers| async move {
+            match token.0.as_str() {
+                "test" => Ok(()),
+                _ => Err(AccessError::Denied),
             }
         },
         |_, id: String| async move {
@@ -68,9 +102,10 @@ async fn main() -> io::Result<()> {
 #[cfg(all(test, feature = "file-typescript"))]
 #[test]
 fn generated_bindings_match_route() -> Result<(), Box<dyn std::error::Error>> {
+    let mapping = http_mapping();
     let source = rspc_axum::FileBindings::default()
         .download("photo", &photo())
-        .export()?;
+        .export_with(&mapping)?;
     let path = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../packages/client/test/download.ts"

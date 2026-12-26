@@ -1,6 +1,4 @@
 import {
-  type ContextHeaderValue,
-  contextHeader,
   createClient,
   type CursorDescriptor,
   type FetchLike,
@@ -16,7 +14,7 @@ import type { PendingRules } from "./pending-view";
 export type Todo = { id: number; title: string; done: boolean };
 export type TodoPage = { items: Todo[]; next: number | null };
 type AppError = { code: "Rejected" };
-type Org = { org: ContextHeaderValue<"org"> | null };
+type Org = { org?: "public" };
 type Proc<K, I, O> = { kind: K; input: I; output: O; error: AppError; context: Org };
 
 export type TodoProcedures = {
@@ -180,18 +178,17 @@ export function todoServer(seed: readonly string[] = ["a", "b"], receipts = true
   };
 
   const root = createClient<TodoProcedures>({
-    contextHeaders: { org: "x-org" },
-    procedureContext: PATHS.map((name) => [["todos", name], [["org", false]]]),
+    context: {
+      keys: { org: { secret: false, http: "x-org" } },
+      procedures: PATHS.map((name) => [["todos", name], { org: false }]),
+    },
     cursors: [[["todos", "page"], PAGE_CURSOR]],
     transport: httpTransport({ url: "http://test/rpc", fetch }),
   });
 
   return {
     /** Query utils bound to one organization, or to none. A new view on every call. */
-    utils: (org: string | null = null) =>
-      createTanstackQueryUtils(
-        withContext(root, { org: org === null ? null : contextHeader("org", org) }),
-      ),
+    utils: (org: string | null = null) => createTanstackQueryUtils(withContext(root, { org })),
     requests,
     rows,
     /** Hold the next request to a procedure in flight until the returned function is called. */
@@ -232,7 +229,7 @@ export function sharedScenarios(h: ViewHarness) {
     // The write is in flight: the row is optimistic, also when `write` runs inside an action.
     let write = server.hold("create");
     let read = server.hold("count");
-    await h.step(() => h.write(create.mutationOptions(), { input: { title: "c" } }));
+    await h.step(() => h.write(create.mutationOptions(), { title: "c" }));
     expect(seen.view.at(-1)).toBe("1:a 2:b tmp:c");
     expect(seen.total.at(-1)).toBe("3");
 
@@ -251,7 +248,7 @@ export function sharedScenarios(h: ViewHarness) {
     // Now the count catches up first and the list is slow.
     write = server.hold("create");
     read = server.hold("list");
-    await h.step(() => h.write(create.mutationOptions(), { input: { title: "d" } }));
+    await h.step(() => h.write(create.mutationOptions(), { title: "d" }));
     await h.step(write);
     expect(h.qc.isMutating()).toBe(1);
     expect(seen.total.at(-1)).toBe("4");
@@ -262,8 +259,8 @@ export function sharedScenarios(h: ViewHarness) {
     // Two more writes overlap while the count is slow again.
     read = server.hold("count");
     write = server.hold("remove");
-    await h.step(() => h.write(toggle.mutationOptions(), { input: { id: 1, done: true } }));
-    await h.step(() => h.write(remove.mutationOptions(), { input: { id: 2 } }));
+    await h.step(() => h.write(toggle.mutationOptions(), { id: 1, done: true }));
+    await h.step(() => h.write(remove.mutationOptions(), { id: 2 }));
     expect(seen.view.at(-1)).toBe("1:a+ 100:c 101:d");
     await h.step(write);
     await h.step(read);
@@ -292,7 +289,7 @@ export function sharedScenarios(h: ViewHarness) {
     server.fail("create", "reject");
     let write = server.hold("create");
     await h.step(() => {
-      result = startMutation(h.qc, create.mutationOptions(), { input: { title: "x" } });
+      result = startMutation(h.qc, create.mutationOptions(), { title: "x" });
     });
     expect(view.at(-1)).toBe("1:a 2:b tmp:x");
     server.requests.length = 0;
@@ -306,7 +303,7 @@ export function sharedScenarios(h: ViewHarness) {
     write = server.hold("create");
     const read = server.hold("count");
     await h.step(() => {
-      result = h.write(create.mutationOptions(), { input: { title: "y" } });
+      result = h.write(create.mutationOptions(), { title: "y" });
     });
     await h.step(write);
     expect(h.qc.isMutating()).toBe(1);
@@ -323,7 +320,7 @@ export function sharedScenarios(h: ViewHarness) {
       result = startMutation(
         h.qc,
         { ...rename.mutationOptions(), retry: 1, retryDelay: 0 },
-        { input: { id: 1, title: "z" } },
+        { id: 1, title: "z" },
       );
     });
     await h.step(write);

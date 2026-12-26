@@ -1,32 +1,16 @@
 use std::{borrow::Cow, sync::Arc};
 
 use http::{HeaderMap, Method, Response, header, request::Parts};
-use rspc_procedure::{HeaderLookup, HeaderLookupResult, Procedure, ProcedureKind, Procedures};
+use rspc_procedure::{Procedure, ProcedureKind, Procedures};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 
-/// Sans-I/O [`HeaderLookup`] adapter over an [`http::HeaderMap`] (`PROTOCOL.md` CTX-03).
-pub struct HeaderMapLookup<'a>(pub &'a HeaderMap);
-
-impl HeaderLookup for HeaderMapLookup<'_> {
-    fn lookup_header(&self, name: &str) -> HeaderLookupResult<'_> {
-        let mut iter = self.0.get_all(name).iter();
-        let Some(first) = iter.next() else {
-            return HeaderLookupResult::Missing;
-        };
-        if iter.next().is_some() {
-            return HeaderLookupResult::Duplicate;
-        }
-        match first.to_str() {
-            Ok(s) => HeaderLookupResult::Single(s),
-            Err(_) => HeaderLookupResult::InvalidBytes,
-        }
-    }
-}
-
-use crate::response::{
-    bad_input_response, method_not_allowed_response, not_found_response,
-    payload_too_large_response, unsupported_media_type_response,
+use crate::{
+    context::{HeaderLookupResult, HeaderMapLookup},
+    response::{
+        bad_input_response, method_not_allowed_response, not_found_response,
+        payload_too_large_response, unsupported_media_type_response,
+    },
 };
 
 /// Result of evaluating `ORD-01` steps 1 to 5 on an HTTP request head.
@@ -387,7 +371,13 @@ pub fn extract_last_event_id(
     headers: &HeaderMap,
     resumable: bool,
 ) -> Result<Option<Arc<str>>, Response<Vec<u8>>> {
-    rspc_procedure::parse_last_event_id(&HeaderMapLookup(headers), resumable)
+    let raw = match HeaderMapLookup(headers).get("last-event-id") {
+        HeaderLookupResult::Missing => Ok(None),
+        HeaderLookupResult::Single(raw) => Ok(Some(raw)),
+        HeaderLookupResult::Duplicate => Err("duplicate Last-Event-ID header"),
+        HeaderLookupResult::InvalidBytes => Err("invalid Last-Event-ID header"),
+    };
+    raw.and_then(|raw| rspc_procedure::validate_last_event_id(raw, resumable))
         .map_err(bad_input_response)
 }
 

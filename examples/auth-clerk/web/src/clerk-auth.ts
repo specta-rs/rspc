@@ -1,5 +1,6 @@
-import { type ContextHeaderValue, contextHeader } from "@rspc/client";
-import { useMemo } from "react";
+import type { ContextProvider } from "@rspc/client";
+import type { QueryClient } from "@tanstack/react-query";
+import { useLayoutEffect, useRef } from "react";
 
 /**
  * Structural match for `useAuth()` from `@clerk/clerk-react` and `@clerk/nextjs`.
@@ -15,59 +16,56 @@ export interface ClerkAuthLike {
   }) => Promise<string | null>;
 }
 
+/** One cache per account and organization, stable while Clerk rotates the JWT every 60 seconds. */
+function sessionId({ isLoaded, userId, orgId }: ClerkAuthLike): string | undefined {
+  if (!isLoaded || !userId) return undefined;
+  return orgId ? `${userId}:${orgId}` : userId;
+}
+
 /**
- * Build a branded `clerkAuth` ContextHeader value.
+ * The value to bind as `clerkAuth`. Its three states are Clerk's own:
+ * - `undefined` while Clerk loads, so queries wait instead of flashing anonymous content
+ * - `null` when signed out
+ * - a provider when signed in
  *
- * - `id` combines `userId` and active `orgId` so TanStack Query isolates caches across
- *   account and organization switches, while staying stable when Clerk rotates the JWT
- *   every 60 seconds.
- * - `value()` calls `getToken()` fresh on every call, refetch, retry, and page fetch.
+ * `latest` returns the current `useAuth()` result whenever a token is needed.
  */
-export function clerkAuthContext(
-  userId: string,
-  getToken: ClerkAuthLike["getToken"],
-  orgId?: string | null,
-): ContextHeaderValue<"clerkAuth"> {
-  return contextHeader("clerkAuth", {
-    id: orgId ? `${userId}:${orgId}` : userId,
-    value: async () => {
-      const token = await getToken();
-      // Empty string causes `@rspc/client` to reject locally with `ContextHeader`
-      // instead of sending a broken `Authorization: Bearer null` header.
-      return token ? `Bearer ${token}` : "";
-    },
+export function clerkContext(
+  auth: ClerkAuthLike,
+  latest: () => ClerkAuthLike = () => auth,
+): ContextProvider | null | undefined {
+  if (!auth.isLoaded) return undefined;
+  const id = sessionId(auth);
+  if (!id) return null;
+
+  // Clerk's `getToken()` answers for whoever is signed in when it runs. A write that was paused
+  // offline resumes through this provider, so without the check it could go out as another user.
+  // Returning null fails the call locally. Check again after waiting: the session may end meanwhile.
+  const getFreshToken = async () => {
+    if (sessionId(latest()) !== id) return null;
+    const token = await latest().getToken();
+    return sessionId(latest()) === id ? token : null;
+  };
+  return { id, value: getFreshToken };
+}
+
+/** `clerkContext` for a component: pass Clerk's `useAuth()` result. */
+export function useClerkContext(auth: ClerkAuthLike) {
+  const latest = useRef(auth);
+  useLayoutEffect(() => {
+    latest.current = auth;
   });
+  // oxlint-disable-next-line react/refs -- read when a call needs a token, never during render
+  return clerkContext(auth, () => latest.current);
 }
 
 /**
- * 3-state adapter for procedures that require Clerk auth (`require_clerk_auth`):
- * - Loading (`!isLoaded`) or signed out (`!userId`) -> `undefined`
- * - Signed in -> `{ clerkAuth }`
+ * Drop writes that are still waiting for the network. Call this on sign-out: their provider would
+ * refuse to send them anyway, and their inputs belong to the session that ended.
  */
-export function useClerkRequiredAuth(
-  auth: ClerkAuthLike,
-): { clerkAuth: ContextHeaderValue<"clerkAuth"> } | undefined {
-  const { isLoaded, userId, orgId, getToken } = auth;
-  return useMemo(() => {
-    if (!isLoaded || !userId) return undefined;
-    return { clerkAuth: clerkAuthContext(userId, getToken, orgId) };
-  }, [isLoaded, userId, orgId, getToken]);
-}
-
-/**
- * 3-state adapter for procedures that accept optional Clerk auth (`optional_clerk_auth`):
- * - Loading (`!isLoaded`) -> `undefined` (avoids flashing anonymous content during hydration)
- * - Signed out (`!userId`) -> `{ clerkAuth: null }`
- * - Signed in -> `{ clerkAuth }`
- */
-export function useClerkOptionalAuth(
-  auth: ClerkAuthLike,
-): { clerkAuth: ContextHeaderValue<"clerkAuth"> | null } | undefined {
-  const { isLoaded, userId, orgId, getToken } = auth;
-  return useMemo(() => {
-    if (!isLoaded) return undefined;
-    return {
-      clerkAuth: userId ? clerkAuthContext(userId, getToken, orgId) : null,
-    };
-  }, [isLoaded, userId, orgId, getToken]);
+export function dropPausedWrites(queryClient: QueryClient) {
+  const writes = queryClient.getMutationCache();
+  for (const write of writes.findAll({ predicate: ({ state }) => state.isPaused })) {
+    writes.remove(write);
+  }
 }

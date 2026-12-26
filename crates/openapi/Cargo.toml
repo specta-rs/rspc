@@ -6,7 +6,7 @@ publish = false # TODO: Crate metadata & publish
 
 [dependencies]
 rspc = { path = "../../rspc", features = ["specta-serde"] }
-rspc-http = { path = "../http" }
+rspc-http = { path = "../http", features = ["router"] }
 rspc-json-schema = { path = "../json-schema" }
 serde_json = { workspace = true, features = ["std"] }
 

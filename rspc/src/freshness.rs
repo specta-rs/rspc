@@ -175,7 +175,7 @@ fn map_feed_item(
 /// (`ready`, `change`, `resync`) from the router's configured [`ChangeLog`].
 ///
 /// Mount inside any router group that binds [`crate::Router::freshness_scope`]; the feed
-/// automatically inherits all surrounding auth middleware, [`crate::ContextHeader`] parsers,
+/// automatically inherits all surrounding auth middleware, [`crate::CallContext`] parsers,
 /// scope partitioning, timeouts, observability, and graceful shutdown across Axum, Tauri, and
 /// [`crate::TestCaller`].
 ///

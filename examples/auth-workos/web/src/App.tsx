@@ -1,13 +1,9 @@
-import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { withContext } from "@rspc/client";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useEffect, useState } from "react";
 
 import { createWorkOsRspc } from "./rspc";
-import {
-  useWorkOsOptionalAuth,
-  useWorkOsOrgContext,
-  useWorkOsRequiredAuth,
-  type WorkOsAuthLike,
-} from "./workos-auth";
+import { dropPausedWrites, useWorkosContext, type WorkOsAuthLike } from "./workos-auth";
 
 const { rspc } = createWorkOsRspc();
 
@@ -24,45 +20,35 @@ const { rspc } = createWorkOsRspc();
 export function WorkOsWorkspace({ auth }: { auth: WorkOsAuthLike }) {
   const queryClient = useQueryClient();
   const [projectName, setProjectName] = useState("");
-  const optionalContext = useWorkOsOptionalAuth(auth);
-  const sessionContext = useWorkOsRequiredAuth(auth);
-  const orgContext = useWorkOsOrgContext(auth);
+  // One view for the whole component. Each procedure uses only the keys it declares: while AuthKit
+  // loads, or without a session or an organization that a procedure requires, it stays idle.
+  const api = withContext(rspc, {
+    workosAuth: useWorkosContext(auth),
+    organization: auth.isLoading ? undefined : (auth.organizationId ?? null),
+  });
 
-  // Evict private cached queries on sign-out so previous session/org data is not retained.
+  // Drop private data and unsent writes on sign-out so nothing of the previous session is retained.
   useEffect(() => {
     if (!auth.isLoading && !auth.user) {
       queryClient.removeQueries(rspc.me.pathFilter());
       queryClient.removeQueries(rspc.projects.pathFilter());
+      dropPausedWrites(queryClient);
     }
   }, [auth.isLoading, auth.user, queryClient]);
 
-  const catalog = useQuery(
-    rspc.catalog.list.queryOptions(optionalContext ? { context: optionalContext } : skipToken),
-  );
-  const session = useQuery(
-    rspc.me.session.queryOptions(sessionContext ? { context: sessionContext } : skipToken),
-  );
-  // Cached under `{ workosAuth: [user.id, orgId], organization: orgId }` — switching workspaces isolates cache automatically!
-  const projects = useQuery(
-    rspc.projects.list.queryOptions(orgContext ? { context: orgContext } : skipToken),
-  );
+  const catalog = useQuery(api.catalog.list.queryOptions());
+  const session = useQuery(api.me.session.queryOptions());
+  // Cached under `{ workosAuth: [user.id, orgId], organization: orgId }`, so workspaces never share entries.
+  const projects = useQuery(api.projects.list.queryOptions());
 
-  // Mutation takes `{ input, context }` at call time and surfaces RBAC `MissingPermission` cleanly.
+  // Surfaces RBAC `MissingPermission` cleanly. The filter only covers this workspace.
   const createProject = useMutation(
-    rspc.projects.create.mutationOptions({
+    api.projects.create.mutationOptions({
       onSuccess: () => {
-        void queryClient.invalidateQueries(rspc.projects.list.pathFilter());
+        void queryClient.invalidateQueries(api.projects.list.pathFilter());
       },
     }),
   );
-
-  const onCreate = () => {
-    if (!orgContext) return;
-    createProject.mutate({
-      input: { name: projectName },
-      context: orgContext,
-    });
-  };
 
   return (
     <main>
@@ -90,7 +76,11 @@ export function WorkOsWorkspace({ auth }: { auth: WorkOsAuthLike }) {
           onChange={(e) => setProjectName(e.target.value)}
           placeholder="New project name"
         />
-        <button type="button" onClick={onCreate} disabled={createProject.isPending || !orgContext}>
+        <button
+          type="button"
+          onClick={() => createProject.mutate({ name: projectName })}
+          disabled={createProject.isPending || !auth.organizationId}
+        >
           Create project
         </button>
 

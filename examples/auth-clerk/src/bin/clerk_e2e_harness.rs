@@ -15,7 +15,7 @@ use std::{
 
 use example_auth_clerk::{
     auth::ClerkVerifier,
-    router::{AppCtx, build_router, export_bindings},
+    router::{AppCtx, export_bindings, http_plan},
 };
 use rspc_axum::Endpoint;
 use serde::Serialize;
@@ -60,10 +60,10 @@ async fn main() {
     let (jwks_addr, key1, key2, rogue_key) =
         jwks::start(jwks_path, "clerk-key-1", "clerk-key-2").await;
 
-    let (procedures, types) = build_router().build().expect("valid Clerk router");
+    let plan = http_plan();
     if std::env::var("RSPC_EXPORT_BINDINGS").as_deref() == Ok("1") {
         let bindings_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("web/src/bindings.ts");
-        export_bindings(&bindings_path, &types).expect("export Clerk bindings");
+        export_bindings(&bindings_path, &plan).expect("export Clerk bindings");
     }
 
     let verifier = ClerkVerifier::new(
@@ -77,7 +77,7 @@ async fn main() {
     };
 
     let calls = Arc::new(Calls::default());
-    let rpc_app = Endpoint::new(procedures, move |()| ctx.clone())
+    let rpc_app = Endpoint::new(plan.bind().0, move |()| ctx.clone())
         .observer(calls.clone())
         .mount("/rspc")
         .route(

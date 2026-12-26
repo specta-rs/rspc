@@ -915,14 +915,13 @@ mod axum_integration {
 }
 
 #[test]
-fn devtools_schema_exposes_context_header_and_middleware_error_schema() {
-    use rspc::{ContextHeader, ContextHeaderError, middleware::Layer};
+fn devtools_schema_exposes_call_context_and_middleware_error_schema() {
+    use rspc::{CallContext, middleware::Layer};
 
-    struct AuthHeader(String);
-    impl ContextHeader for AuthHeader {
+    struct AuthToken(String);
+    impl CallContext for AuthToken {
         const KEY: &'static str = "auth";
-        const HEADER: &'static str = "authorization";
-        fn parse(raw: &str) -> Result<Self, ContextHeaderError> {
+        fn parse(raw: &str) -> Result<Self, &'static str> {
             Ok(Self(raw.to_string()))
         }
     }
@@ -947,8 +946,8 @@ fn devtools_schema_exposes_context_header_and_middleware_error_schema() {
     let router = Router::<()>::new().procedure(
         "secret",
         Procedure::builder::<AppError>()
-            .with(Layer::<(), String, AuthHeader, AuthMwErr>::map(
-                |(), auth: AuthHeader| async move { Ok(auth.0) },
+            .with(Layer::<(), String, AuthToken, AuthMwErr>::map(
+                |(), auth: AuthToken| async move { Ok(auth.0) },
             ))
             .query(|user: String, _: ()| async move { Ok(user) }),
     );
@@ -962,10 +961,10 @@ fn devtools_schema_exposes_context_header_and_middleware_error_schema() {
         .iter()
         .find(|p| p.key == "secret")
         .unwrap();
-    assert_eq!(secret.context_header.len(), 1);
-    assert_eq!(secret.context_header[0].key, "auth");
-    assert_eq!(secret.context_header[0].header, "authorization");
-    assert!(secret.context_header[0].required);
+    assert_eq!(secret.context.len(), 1);
+    assert_eq!(secret.context[0].key, "auth");
+    assert!(secret.context[0].required);
+    assert!(secret.context[0].sensitive);
     assert_eq!(
         secret.middleware_error_schema,
         Some(json!({ "$ref": "#/$defs/AuthMwErr" }))

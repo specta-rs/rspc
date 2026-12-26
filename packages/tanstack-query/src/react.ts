@@ -1,7 +1,6 @@
 import {
   type ChangeFeedEvent,
   type Client,
-  extractContextIds,
   type Procedure,
   type Procedures,
   type RspcError,
@@ -56,7 +55,7 @@ import type {
   CreateTanstackQueryUtilsOptions,
   ProcedureTypes,
   SubscribeArgs,
-  SubscriptionProcedureUtils,
+  SubscriptionCalls,
   TanstackQueryUtils,
 } from "./types";
 
@@ -148,8 +147,8 @@ export function useChangeFeed(
     "useChangeFeed",
     UTILS_CLIENT,
   );
-  const contextIds = extractContextIds(runtime.resolveContext(path, undefined, true));
-  const identity = enabled ? hashKey([baseKey, path, contextIds ?? null]) : null;
+  const sel = runtime.context.select(path);
+  const identity = enabled && !sel.idle ? hashKey([baseKey, path, sel.ids ?? null]) : null;
 
   const callbacksRef = useRef({
     onEvent: options?.onEvent,
@@ -342,9 +341,9 @@ export function createRspcContext<
  * Normal completion and other failures are terminal by default.
  * Callbacks always see the latest render without resubscribing.
  */
-export function useSubscription<P extends Procedure, B = unknown>(
-  procedure: SubscriptionProcedureUtils<P, B>,
-  ...args: SubscribeArgs<P, B>
+export function useSubscription<P extends Procedure>(
+  procedure: SubscriptionCalls<P>,
+  ...args: SubscribeArgs<P>
 ): SubscriptionState<ProcedureTypes<P>["output"], ProcedureTypes<P>["error"]> {
   const opts = args[0] as SubscribeOptions | symbol | undefined;
   const proc = procedure as unknown as SubscribableUtils;
@@ -415,8 +414,8 @@ export interface UsePendingViewOptions {
  *
  * A call stops being applied as soon as `data` reflects it, which can be well before its mutation
  * settles, and is rolled back if the mutation fails. Reducers therefore need not be idempotent.
- * Nothing is written to the query cache. Calls made through another `withContext` identity or
- * with a per-call `context` are not shown.
+ * Nothing is written to the query cache. Calls made through another `withContext` identity are not
+ * shown.
  */
 export function usePendingView<D, const P extends readonly PendingProcedure[]>(
   data: D,

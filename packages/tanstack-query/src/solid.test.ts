@@ -1,7 +1,5 @@
 import {
   type ChangeFeedEvent,
-  type ContextHeaderValue,
-  contextHeader,
   createClient,
   type FetchLike,
   httpTransport,
@@ -262,11 +260,13 @@ it("tracks a bound procedure accessor by root and ID, reading the latest provide
   const closes: (() => void)[] = [];
   const root = createClient<{
     ticks: Procedures["ticks"] & {
-      context: { auth: ContextHeaderValue<"auth"> };
+      context: { auth: "secret" };
     };
   }>({
-    contextHeaders: { auth: "authorization" },
-    procedureContext: [[["ticks"], [["auth", true]]]],
+    context: {
+      keys: { auth: { secret: true, http: "authorization", bearer: true } },
+      procedures: [[["ticks"], { auth: true }]],
+    },
     transport: httpTransport({
       url: "/rpc",
       subscriptions: subscriptions(),
@@ -286,7 +286,7 @@ it("tracks a bound procedure accessor by root and ID, reading the latest provide
   const view = (id: string, value: string) =>
     createTanstackQueryUtils(
       withContext(root, {
-        auth: contextHeader("auth", { id, value: () => value }),
+        auth: { id, value: () => value },
       }),
     );
   const [api, setApi] = createSignal({ utils: view("alice", "one") });
@@ -301,12 +301,12 @@ it("tracks a bound procedure accessor by root and ID, reading the latest provide
     await waitFor(() => requests.length === 1);
     setApi({ utils: view("alice", "two") });
     await new Promise((resolve) => setTimeout(resolve, 10));
-    expect(requests).toEqual(["one"]);
+    expect(requests).toEqual(["Bearer one"]);
     closes[0]();
     await waitFor(() => requests.length === 2);
     setApi({ utils: view("bob", "three") });
     await waitFor(() => requests.length === 3);
-    expect(requests).toEqual(["one", "two", "three"]);
+    expect(requests).toEqual(["Bearer one", "Bearer two", "Bearer three"]);
   } finally {
     dispose();
   }
@@ -317,10 +317,9 @@ describe("createChangeFeed", () => {
     const { client: root, streams } = createLiveFeedHarness();
     const queryClient = new QueryClient();
     const makeUtils = (id: string, token: string) =>
-      createTanstackQueryUtils(
-        withContext(root, { auth: contextHeader("auth", { id, value: () => token }) }),
-        { freshness: freshness() },
-      );
+      createTanstackQueryUtils(withContext(root, { auth: { id, value: () => token } }), {
+        freshness: freshness(),
+      });
 
     const [api, setApi] = createSignal({ utils: makeUtils("alice", "tok-1") });
     const [enabled, setEnabled] = createSignal(true);
@@ -349,7 +348,7 @@ describe("createChangeFeed", () => {
 
     try {
       await waitFor(() => streams.length === 1);
-      expect([feed.status, streams[0]?.auth]).toEqual(["connecting", "tok-1"]);
+      expect([feed.status, streams[0]?.auth]).toEqual(["connecting", "Bearer tok-1"]);
 
       streams[0].send({ type: "ready", scope: "alice", rev: "e1:0" });
       await waitFor(() => feed.status === "live");
@@ -370,12 +369,12 @@ describe("createChangeFeed", () => {
 
       feed.reconnect();
       await waitFor(() => streams.length === 2);
-      expect(streams[1]?.auth).toBe("tok-2");
+      expect(streams[1]?.auth).toBe("Bearer tok-2");
 
       setApi({ utils: makeUtils("bob", "tok-b") });
       await waitFor(() => streams.length === 3);
       expect(streams[1]?.aborted).toBe(true);
-      expect(streams[2]?.auth).toBe("tok-b");
+      expect(streams[2]?.auth).toBe("Bearer tok-b");
       expect(streams[2]?.lastEventId).toBeNull();
 
       setEnabled(false);

@@ -1,16 +1,17 @@
 #![doc = include_str!("../README.md")]
 #![forbid(unsafe_code)]
 
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 use rspc::{MAX_EVENT_ID_BYTES, ProcedureInfo, ProcedureKind, Types};
 use rspc_http::{
-    JSON_CONTENT_TYPE, MAX_REFRESH_CANDIDATES, RSPC_ETAG_HEADER, SSE_CACHE_CONTROL,
-    SSE_CONTENT_TYPE, SSE_PRIVATE_CACHE_CONTROL, SSE_X_ACCEL_BUFFERING, allowed_methods,
-    http::Method, normalize_prefix, procedure_path,
+    HttpContext, HttpContract, HttpMapping, HttpPlan, HttpScheme, JSON_CONTENT_TYPE,
+    MAX_REFRESH_CANDIDATES, RSPC_ETAG_HEADER, SSE_CACHE_CONTROL, SSE_CONTENT_TYPE,
+    SSE_PRIVATE_CACHE_CONTROL, SSE_X_ACCEL_BUFFERING, allowed_methods, http::Method,
+    normalize_prefix, procedure_path,
 };
 use rspc_json_schema::SchemaConverter;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
 /// A route or wire shape that cannot be represented by this exporter.
 #[derive(Debug)]
@@ -24,19 +25,56 @@ impl fmt::Display for ExportError {
 
 impl std::error::Error for ExportError {}
 
-/// Describe the RPC routes mounted at `prefix` in OpenAPI 3.2.0 using the [`Types`] returned by
-/// [`rspc::Router::build`]. This does no I/O and registers no routes.
+/// Contract input accepted by [`export`].
+///
+/// Pass `&types` directly for routers with no sensitive `CallContext`, or pass
+/// `http_plan.contract()` / `&http_plan` to include explicit HTTP header and auth scheme
+/// bindings compiled by [`HttpContext`].
+pub enum OpenApiTarget<'a> {
+    Types(&'a Types),
+    Http(HttpContract<'a>),
+}
+
+impl<'a> From<&'a Types> for OpenApiTarget<'a> {
+    fn from(types: &'a Types) -> Self {
+        Self::Types(types)
+    }
+}
+
+impl<'a> From<HttpContract<'a>> for OpenApiTarget<'a> {
+    fn from(contract: HttpContract<'a>) -> Self {
+        Self::Http(contract)
+    }
+}
+
+impl<'a, TCtx> From<&'a HttpPlan<TCtx>> for OpenApiTarget<'a> {
+    fn from(plan: &'a HttpPlan<TCtx>) -> Self {
+        Self::Http(plan.contract())
+    }
+}
+
+/// Describe the RPC routes mounted at `prefix` in OpenAPI 3.2.0 using either [`Types`] or an
+/// [`HttpContract`] / [`HttpPlan`]. This does no I/O and registers no routes.
 ///
 /// Subscriptions use `text/event-stream` with an `itemSchema` for each event and
 /// a `contentSchema` for the JSON in its `data` string. Setup errors return JSON.
-/// Returns an error for unsupported schemas and non-literal prefixes.
+/// Returns an error for unsupported schemas, unmapped sensitive context, and non-literal prefixes.
 /// Inputs follow Serde deserialization. All results and errors follow serialization.
-pub fn export(
-    types: &Types,
+pub fn export<'a>(
+    target: impl Into<OpenApiTarget<'a>>,
     prefix: &str,
     title: &str,
     version: &str,
 ) -> Result<Value, ExportError> {
+    let (types, mapping): (&Types, Cow<'_, HttpMapping>) = match target.into() {
+        OpenApiTarget::Types(types) => {
+            let mapping = HttpContext::new()
+                .validate_contract(types)
+                .map_err(|err| ExportError(format!("HTTP context mapping: {err}")))?;
+            (types, Cow::Owned(mapping))
+        }
+        OpenApiTarget::Http(contract) => (contract.types(), Cow::Borrowed(contract.mapping())),
+    };
     let prefix = normalize_prefix(prefix);
     for part in prefix.split('/').skip(1) {
         if matches!(part, "." | "..") || !valid_name(part, b"-._~") {
@@ -65,24 +103,56 @@ pub fn export(
             )));
         }
         let mut headers = Vec::new();
-        let mut security = Vec::new();
-        for header in &info.context_headers {
-            // OpenAPI ignores Authorization in ordinary header parameters.
-            if header.header == "authorization" {
-                doc["components"]["securitySchemes"]["Authorization"] = json!({
-                    "type": "apiKey", "in": "header", "name": "Authorization"
-                });
-                security.push(json!({"Authorization": []}));
-                if !header.required {
-                    security.push(json!({}));
+        let mut required_schemes = Vec::new();
+        let mut optional_schemes = Vec::new();
+        for spec in &info.context {
+            let binding = mapping.binding(spec.key).ok_or_else(|| {
+                ExportError(format!(
+                    "{}: call context '{}' is missing from HttpMapping",
+                    info.key, spec.key
+                ))
+            })?;
+            match binding.scheme {
+                HttpScheme::Bearer => {
+                    doc["components"]["securitySchemes"][binding.key] = json!({
+                        "type": "http", "scheme": "bearer"
+                    });
+                    if spec.required {
+                        required_schemes.push(binding.key);
+                    } else {
+                        optional_schemes.push(binding.key);
+                    }
                 }
-            } else {
-                headers.push(json!({
-                    "in": "header", "name": header.header,
-                    "required": header.required, "schema": {"type": "string"}
-                }));
+                HttpScheme::ApiKey => {
+                    doc["components"]["securitySchemes"][binding.key] = json!({
+                        "type": "apiKey", "in": "header", "name": binding.header
+                    });
+                    if spec.required {
+                        required_schemes.push(binding.key);
+                    } else {
+                        optional_schemes.push(binding.key);
+                    }
+                }
+                // OpenAPI ignores Authorization in ordinary header parameters.
+                HttpScheme::Header if binding.header == "authorization" => {
+                    doc["components"]["securitySchemes"][binding.key] = json!({
+                        "type": "apiKey", "in": "header", "name": "Authorization"
+                    });
+                    if spec.required {
+                        required_schemes.push(binding.key);
+                    } else {
+                        optional_schemes.push(binding.key);
+                    }
+                }
+                HttpScheme::Header => {
+                    headers.push(json!({
+                        "in": "header", "name": binding.header,
+                        "required": spec.required, "schema": {"type": "string"}
+                    }));
+                }
             }
         }
+        let security = build_security(&required_schemes, &optional_schemes);
         if conditional {
             headers.push(json!({
                 "in": "header", "name": RSPC_ETAG_HEADER, "required": false,
@@ -142,6 +212,38 @@ pub fn export(
     }
     doc["components"]["schemas"] = json!(defs);
     Ok(doc)
+}
+
+fn build_security(required: &[&str], optional: &[&str]) -> Vec<Value> {
+    if required.is_empty() && optional.is_empty() {
+        return Vec::new();
+    }
+    let mut sets: Vec<Map<String, Value>> = vec![Map::new()];
+    for &key in required {
+        sets[0].insert(key.to_owned(), json!([]));
+    }
+    for &key in optional {
+        let mut next = Vec::with_capacity(sets.len() * 2);
+        for base in sets {
+            let mut with_key = base.clone();
+            with_key.insert(key.to_owned(), json!([]));
+            next.push(with_key);
+            next.push(base);
+        }
+        sets = next;
+    }
+    sets.into_iter().map(Value::Object).collect()
+}
+
+fn bad_context_failure() -> Value {
+    let properties = json!({
+        "type": {"const": "failure"},
+        "code": {"const": "BadContext"},
+        "reason": {"type": "string", "enum": ["missing", "invalid", "duplicate", "unknown", "too_large"]},
+        "key": {"type": "string"},
+        "message": {"type": "string"}
+    });
+    object(&["type", "code", "reason", "message"], properties)
 }
 
 fn valid_name(name: &str, punctuation: &[u8]) -> bool {
@@ -335,8 +437,8 @@ fn responses(info: &ProcedureInfo, schemas: &mut SchemaConverter<'_>, conditiona
         "MethodNotAllowed",
         "PayloadTooLarge",
         "UnsupportedMediaType",
-        "ContextHeader",
     ]));
+    client.push(bad_context_failure());
     let has_domain_error = domain != false;
     if has_domain_error {
         typed_errors.push(envelope("error", "error", domain));
@@ -359,13 +461,7 @@ fn responses(info: &ProcedureInfo, schemas: &mut SchemaConverter<'_>, conditiona
     }
     // An explicit 422 overrides 4XX, so repeat all the errors that can land there.
     if has_domain_error {
-        if !info.context_headers.is_empty() {
-            typed_errors.push(failure(&["ContextHeader"]));
-        }
-        result["422"] = response(
-            "Domain, middleware or context error",
-            json!({"oneOf": typed_errors}),
-        );
+        result["422"] = response("Domain or middleware error", json!({"oneOf": typed_errors}));
     }
     result
 }

@@ -19,7 +19,7 @@ use futures_util::{FutureExt, TryFutureExt, TryStreamExt};
 
 use specta::{Type, datatype::DataType};
 
-use rspc_procedure::{ConcurrencyLimit, ConcurrencyLimiter, ContextHeaderSpec, ProcedurePolicy};
+use rspc_procedure::{ConcurrencyLimit, ConcurrencyLimiter, ContextSpec, ProcedurePolicy};
 
 use crate::{
     Extension, Failure, ProcedureKind, State,
@@ -61,7 +61,7 @@ pub(crate) struct ProcedureType {
     pub(crate) input: DataType,
     pub(crate) output: DataType,
     pub(crate) error: DataType,
-    pub(crate) context_headers: Vec<ContextHeaderSpec>,
+    pub(crate) context: Vec<ContextSpec>,
     pub(crate) middleware_errors: Vec<DataType>,
     pub(crate) location: Location<'static>,
 }

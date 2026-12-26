@@ -1,4 +1,5 @@
 import { isRspcError, type RspcError, RspcTransportError } from "./error";
+import { applyFileContext, type FileContext, type FileView, isRoute } from "./file";
 import { decodeEnvelope } from "./protocol";
 import type { FileRoute } from "./types";
 
@@ -8,6 +9,7 @@ export type DownloadOperation = {
   input: unknown;
   error: unknown;
   middlewareError: unknown;
+  context?: { readonly [key: string]: "secret" | "public" | undefined };
 };
 
 export type DownloadResult<P extends DownloadOperation> =
@@ -78,31 +80,59 @@ function boundedBody(
   );
 }
 
-/** One HTTP POST, with no redirects, retries, batching or cache integration. */
+type DownloadConfig = { baseUrl?: string; maxBytes?: number };
+type Download<P extends DownloadOperation> = (
+  input: P["input"],
+  options?: { signal?: AbortSignal; headers?: RequestInit["headers"] },
+) => Promise<DownloadResult<P>>;
+
+/**
+ * One HTTP POST, with no redirects, retries, batching or cache integration.
+ *
+ * An operation with call context takes a view as its first argument:
+ * `createDownload(withContext(api, { session }), files.photo)`.
+ */
 export function createDownload<P extends DownloadOperation>(
-  ...args:
-    | [url: string, maxBytes: number]
-    | [route: FileRoute<P>, options?: { baseUrl?: string; maxBytes?: number }]
-) {
-  const [route, opts] = args;
-  if (typeof route === "string" && typeof opts === "number") return download<P>(route, opts);
-  if (typeof route === "string" || typeof opts === "number")
+  url: string,
+  maxBytes: number,
+): Download<P>;
+export function createDownload<P extends DownloadOperation>(
+  route: FileRoute<P> & FileContext<P, unknown>,
+  options?: DownloadConfig,
+): Download<P>;
+export function createDownload<P extends DownloadOperation, B>(
+  view: FileView<P, B>,
+  route: FileRoute<P>,
+  options?: DownloadConfig,
+): Download<P>;
+export function createDownload<P extends DownloadOperation>(
+  first: string | object,
+  second?: number | FileRoute<P> | DownloadConfig,
+  third?: DownloadConfig,
+): Download<P> {
+  if (typeof first === "string" && typeof second === "number") return download<P>(first, second);
+  if (typeof first === "string" || typeof second === "number")
     throw new TypeError("expected a file route or a URL and byte limit");
+  const [view, route, opts] =
+    second && isRoute(second) ? [first, second, third] : [undefined, first as FileRoute<P>, second];
   const url = (opts?.baseUrl ?? "").replace(/\/$/, "") + route.path;
-  return download<P>(url, Math.min(route.maxBytes, opts?.maxBytes ?? Infinity));
+  return download<P>(url, Math.min(route.maxBytes, opts?.maxBytes ?? Infinity), route, view);
 }
 
-function download<P extends DownloadOperation>(url: string, maxBytes: number) {
+function download<P extends DownloadOperation>(
+  url: string,
+  maxBytes: number,
+  route?: FileRoute<P>,
+  view?: object,
+): Download<P> {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0)
     throw new RangeError("invalid download limit");
-  return async (
-    input: P["input"],
-    { signal, headers }: { signal?: AbortSignal; headers?: RequestInit["headers"] } = {},
-  ): Promise<DownloadResult<P>> => {
+  return async (input, { signal, headers } = {}) => {
     let response: Response | undefined;
     try {
       const requestHeaders = new Headers(headers);
       requestHeaders.set("content-type", "application/json");
+      await applyFileContext(requestHeaders, route, view, signal);
       response = await fetch(url, {
         method: "POST",
         headers: requestHeaders,
@@ -146,6 +176,7 @@ function download<P extends DownloadOperation>(url: string, maxBytes: number) {
       };
     } catch (cause) {
       if (!response?.body?.locked) void response?.body?.cancel().catch(() => {});
+      if (isRspcError(cause) && cause.kind === "framework") return { ok: false, error: cause };
       return {
         ok: false,
         error: new RspcTransportError("download failed", {
