@@ -353,7 +353,7 @@ impl Drop for SourceMapOutput {
     }
 }
 
-fn export_with_source_maps(types: &Types, layout: Layout, tag: &str) -> SourceMapOutput {
+fn export_with_source_maps(types: &Types, exporter: Typescript, tag: &str) -> SourceMapOutput {
     let dir = std::env::temp_dir().join(format!(
         "rspc_sm_{tag}_{}_{}",
         std::process::id(),
@@ -365,8 +365,7 @@ fn export_with_source_maps(types: &Types, layout: Layout, tag: &str) -> SourceMa
     let _ = std::fs::remove_dir_all(&dir);
     let bindings_path = dir.join("bindings.ts");
 
-    Typescript::default()
-        .layout(layout)
+    exporter
         .enable_source_maps()
         .export_to(&bindings_path, types)
         .expect("source map export should succeed");
@@ -471,7 +470,7 @@ fn assert_typechecks(output: &SourceMapOutput) {
 fn source_maps_module_prefixed_name_imports_prefixed_types() {
     let output = export_with_source_maps(
         &build_module_layout_router(),
-        Layout::ModulePrefixedName,
+        Typescript::default().layout(Layout::ModulePrefixedName),
         "module_prefixed",
     );
 
@@ -515,7 +514,7 @@ fn source_maps_module_prefixed_name_imports_prefixed_types() {
 fn source_maps_namespaces_import_the_namespace_root() {
     let output = export_with_source_maps(
         &build_module_layout_router(),
-        Layout::Namespaces,
+        Typescript::default().layout(Layout::Namespaces),
         "namespaces",
     );
 
@@ -928,7 +927,7 @@ fn directional_export_source_maps_typecheck_across_layouts() {
         (Layout::ModulePrefixedName, "dir_prefixed"),
         (Layout::Namespaces, "dir_ns"),
     ] {
-        let output = export_with_source_maps(&types, layout, tag);
+        let output = export_with_source_maps(&types, Typescript::default().layout(layout), tag);
         assert!(output.d_ts.contains("BidirectionalProfile_Deserialize"));
         assert!(output.d_ts.contains("BidirectionalProfile_Serialize"));
         assert!(
@@ -1030,6 +1029,156 @@ fn bigint_export_behaviors_and_system_time_and_date_wrappers() {
     );
 }
 
+/// Stands in for `rust_decimal::Decimal` serialized as a JSON number: always finite.
+struct Decimal(i64);
+
+impl Serialize for Decimal {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_f64(self.0 as f64 / 100.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for Decimal {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        f64::deserialize(deserializer).map(|value| Self((value * 100.0).round() as i64))
+    }
+}
+
+#[derive(Deserialize, Serialize, Type)]
+struct FloatPayload {
+    ratio: f32,
+    price: f64,
+    #[specta(type = f64)]
+    total: Decimal,
+    maybe: Option<f64>,
+    samples: Vec<f32>,
+    point: (f64, f64),
+    by_name: std::collections::HashMap<String, f64>,
+}
+
+#[derive(Serialize, Type)]
+#[specta(inline)]
+struct FloatError(f64);
+
+impl Error for FloatError {
+    fn into_procedure_error(self) -> ProcedureError {
+        ResolverError::from_value(self).into()
+    }
+}
+
+fn float_types() -> Types {
+    Router::new()
+        .mutation("payload", |(), input: FloatPayload| async move {
+            Ok::<_, AppError>(input)
+        })
+        .query("scale", |(), input: f64| async move {
+            Ok::<_, AppError>(input as f32)
+        })
+        .query("series", |(), input: Vec<f64>| async move {
+            Ok::<_, AppError>(input.first().copied())
+        })
+        .query("reject", |()| async { Err::<(), _>(FloatError(1.0)) })
+        .build()
+        .unwrap()
+        .1
+}
+
+#[test]
+fn float_policy_applies_to_named_types_and_signatures_without_changing_the_contract() {
+    fn contract_hash(ts: &str) -> &str {
+        ts.lines()
+            .find(|line| line.starts_with("export const contractHash"))
+            .unwrap()
+    }
+
+    let types = float_types();
+    let default = Typescript::default().export(&types).unwrap();
+    let lossless = Typescript::default()
+        .enable_lossless_floats()
+        .export(&types)
+        .unwrap();
+    assert_eq!(contract_hash(&default), contract_hash(&lossless));
+
+    for (ts, scalar, array) in [
+        (&default, "number | null", "(number | null)[]"),
+        (&lossless, "number", "number[]"),
+    ] {
+        for expected in [
+            format!("ratio: {scalar},"),
+            format!("price: {scalar},"),
+            format!("total: {scalar},"),
+            "maybe: number | null,".into(),
+            format!("samples: {array},"),
+            format!("point: [{scalar}, {scalar}],"),
+            format!("by_name: {{ [key in string]: {scalar} }},"),
+            format!(
+                r#"scale: {{ kind: "query", input: {scalar}, output: {scalar}, error: AppError }}"#
+            ),
+            format!(
+                r#"series: {{ kind: "query", input: {array}, output: number | null, error: AppError }}"#
+            ),
+            format!(r#"reject: {{ kind: "query", input: null, output: null, error: {scalar} }}"#),
+        ] {
+            assert!(ts.contains(&expected), "missing {expected} in:\n{ts}");
+        }
+    }
+    // Only the two directions of `maybe` and the output of `series` remain nullable.
+    assert_eq!(lossless.matches("number | null").count(), 3, "{lossless}");
+}
+
+#[test]
+fn lossless_floats_compose_with_wide_integers() {
+    let (_, types) = Router::new()
+        .query("wide", |(), input: (u64, f64)| async move {
+            Ok::<_, AppError>(input)
+        })
+        .build()
+        .unwrap();
+    let exporter = Typescript::default().enable_lossless_floats();
+    assert!(exporter.export(&types).is_err());
+    let both = exporter
+        .bigint(rspc::BigIntExportBehavior::String)
+        .export(&types)
+        .unwrap();
+    assert!(
+        both.contains("input: [string, number], output: [string, number]"),
+        "{both}"
+    );
+}
+
+#[test]
+fn lossless_floats_apply_to_source_map_manifest_and_custom_format_exports() {
+    let types = float_types();
+    let exporter = Typescript::default().enable_lossless_floats();
+    let maps = export_with_source_maps(&types, exporter.clone(), "floats");
+    let manifest = exporter
+        .export_manifest(&types.operation_manifest().unwrap())
+        .unwrap();
+    let custom = exporter
+        .export_with_format(&types, specta_serde::Format)
+        .unwrap();
+    for (bindings, signatures) in [
+        (&maps.bindings, &maps.d_ts),
+        (&manifest, &manifest),
+        (&custom, &custom),
+    ] {
+        assert!(bindings.contains("price: number,"), "{bindings}");
+        assert!(
+            signatures.contains("input: number, output: number"),
+            "{signatures}"
+        );
+    }
+}
+
+#[test]
+fn non_finite_floats_are_null_on_the_wire_and_rejected_as_input() {
+    // Why the default is `number | null`, and what `enable_lossless_floats` asks you to rule out.
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(serde_json::to_string(&value).unwrap(), "null");
+    }
+    assert!(serde_json::from_str::<f64>("null").is_err());
+}
+
 #[test]
 fn single_flight_exports_resolved_paths_in_every_layout() {
     let child = Router::<()>::new()
@@ -1080,7 +1229,7 @@ fn single_flight_exports_resolved_paths_in_every_layout() {
                 .unwrap()
                 .contains(manifest)
         );
-        let output = export_with_source_maps(&types, layout, "sfm");
+        let output = export_with_source_maps(&types, Typescript::default().layout(layout), "sfm");
         assert!(output.bindings.contains(manifest));
         assert!(!output.d_ts.contains("singleFlight"));
     }
@@ -1188,7 +1337,11 @@ fn manifest_keeps_numeric_widths_and_map_keys_after_language_export() {
 #[test]
 fn manifest_with_source_maps_uses_the_sibling_procedure_types() {
     let types = build_module_layout_router();
-    let output = export_with_source_maps(&types, Layout::FlatFile, "manifest");
+    let output = export_with_source_maps(
+        &types,
+        Typescript::default().layout(Layout::FlatFile),
+        "manifest",
+    );
     let path = output.dir.join("bindings.ts");
     let manifest = types.operation_manifest().unwrap();
     Typescript::default()

@@ -21,6 +21,8 @@ default = []
 
 specta-serde = []
 typescript = ["dep:specta-typescript"]
+# Implement `freshness::TagSegment` for `uuid::Uuid`.
+uuid = ["rspc-procedure/uuid"]
 rust = [] # TODO: "dep:specta-rust"]
 
 [dependencies]
@@ -46,6 +48,7 @@ serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 futures-util = { workspace = true }
 futures-executor = "0.3"
+uuid = { version = "1", default-features = false }
 
 [lints]
 workspace = true

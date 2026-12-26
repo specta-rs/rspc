@@ -31,6 +31,56 @@
 //!
 //! Set timeouts on slow queries and external I/O. If a shutdown wait times out,
 //! work may still be running. Await application-owned background tasks separately.
+//!
+//! ## Tower layers around the endpoint
+//!
+//! Response layers wrap both JSON and long-lived SSE streams, including subscriptions
+//! and [`rspc::freshness::change_feed`] streams mounted under the same prefix.
+//!
+//! ### Timeouts
+//!
+//! Prefer [`Endpoint::timeout`] for typed `504 Timeout` failures on slow queries and
+//! mutations, and [`Endpoint::subscription_setup_timeout`] for subscription setup.
+//! Neither ends open streams. Configure `tower_http::timeout` layers accordingly.
+//!
+//! | Layer | Effect on rspc |
+//! | --- | --- |
+//! | `TimeoutLayer` | Bounds the time until response headers. It does not end an open stream. A call that is still running gets the layer's status with an empty body, so the client reports a transport error instead of `Timeout`. Set it above the endpoint timeouts. |
+//! | `ResponseBodyTimeoutLayer` | Ends a stream when no bytes are sent for the duration. Set [`Endpoint::keep_alive`] (default 15 seconds) below it. |
+//! | `ResponseBodyDeadlineLayer` (tower-http 0.7) | Ends every stream at the deadline, however active. Keep it off the endpoint. |
+//!
+//! `Router::layer` wraps only the routes added before it. To keep a body deadline on
+//! the rest of the application, merge the endpoint afterwards:
+//!
+//! ```
+//! # use std::time::Duration;
+//! # use tower_http::timeout::ResponseBodyDeadlineLayer;
+//! # let (procedures, _) = rspc::Router::<()>::new().build().unwrap();
+//! let rpc = rspc_axum::Endpoint::new(procedures, |()| ()).mount("/rspc");
+//! let app = axum::Router::new()
+//!     .route("/healthz", axum::routing::get(|| async { "ok" }))
+//!     .layer(ResponseBodyDeadlineLayer::new(Duration::from_secs(30)))
+//!     .merge(rpc);
+//! # let _: axum::Router = app;
+//! ```
+//!
+//! ### Compression
+//!
+//! Since tower-http 0.5.2, `CompressionLayer::new()` skips `text/event-stream`.
+//! `compress_when` replaces that predicate, so exclude SSE explicitly.
+//!
+//! ```
+//! # use tower_http::compression::{CompressionLayer, predicate::{NotForContentType, Predicate, SizeAbove}};
+//! # let (procedures, _) = rspc::Router::<()>::new().build().unwrap();
+//! let compression = CompressionLayer::new().compress_when(
+//!     SizeAbove::new(1024).and(NotForContentType::SSE),
+//! );
+//! let app = rspc_axum::Endpoint::new(procedures, |()| ()).mount("/rspc").layer(compression);
+//! # let _: axum::Router = app;
+//! ```
+//!
+//! Otherwise streams can be compressed despite `Cache-Control: no-transform`. Before
+//! async-compression 0.4.31, sparse events could stall until the encoder buffer filled.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::todo)]
 #![cfg_attr(docsrs, feature(doc_cfg))]

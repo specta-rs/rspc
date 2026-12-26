@@ -20,6 +20,7 @@ use std::{
         NonZeroU16, NonZeroU32, NonZeroU64, NonZeroU128, NonZeroUsize,
     },
     pin::Pin,
+    rc::Rc,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -168,7 +169,7 @@ pub mod __private {
     }
 }
 
-/// Canonical escaped path builder for hierarchical [`Tag`] values.
+/// Builds a hierarchical [`Tag`] from the raw values supplied by [`TagSegment`].
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct TagPath {
     segments: Vec<String>,
@@ -179,15 +180,17 @@ impl TagPath {
         Self::default()
     }
 
-    /// Append one canonical segment, escaping `%` and `/` so user values can never forge separators.
+    /// Append a raw value, escaping `%` and `/` exactly once to prevent forged separators.
     pub fn push_segment(&mut self, seg: impl AsRef<str>) {
         self.segments.push(escape_segment(seg.as_ref()));
     }
 
+    /// The escaped segments appended so far.
     pub fn segments(&self) -> &[String] {
         &self.segments
     }
 
+    /// Join the segments into the wire/storage key. An empty path is the wildcard `"*"`.
     pub fn into_wire(self) -> String {
         if self.segments.is_empty() {
             WILDCARD_TAG.to_owned()
@@ -241,17 +244,47 @@ impl<T: Tag + ?Sized> Tag for &T {
 
 /// Valid payload field inside a `#[derive(Tag)]` enum variant.
 ///
-/// Implemented for strings, booleans, integers, `char`, and nested `#[derive(Tag)]` enums.
-/// Floats and arbitrary unannotated structs are intentionally excluded.
+/// Supports strings, booleans, integers (including `NonZero*`), `char`, derived tag enums,
+/// and `&`, `Box`, `Rc` or `Arc` around any segment. Enable `uuid` for `uuid::Uuid`.
+/// Floats lack a canonical spelling. Equal zeros print as `0` and `-0`, and `NaN != NaN`.
+///
+/// For ID structs, implement this trait manually. Pass raw text to [`TagPath::push_segment`]
+/// or delegate to the wrapped value.
+///
+/// ```
+/// use rspc_procedure::freshness::{TagPath, TagSegment};
+///
+/// struct OrderId(u64);
+///
+/// impl TagSegment for OrderId {
+///     fn write_segment(&self, out: &mut TagPath) {
+///         self.0.write_segment(out);
+///     }
+/// }
+/// ```
+///
+/// Invalidation compares encoded text. Normalize equal IDs to the same segment and
+/// keep distinct IDs distinct. Clients and change logs require stable encoding across
+/// processes and releases. Write one segment per ID unless you intend a hierarchy
+/// where a shorter prefix matches every descendant.
 pub trait TagSegment {
+    /// Append this value's canonical segments to `out`.
     fn write_segment(&self, out: &mut TagPath);
 }
 
-impl<T: TagSegment + ?Sized> TagSegment for &T {
-    fn write_segment(&self, out: &mut TagPath) {
-        (**self).write_segment(out);
-    }
+macro_rules! impl_pointer_segment {
+    ($($ptr:ty),*) => {
+        $(
+            impl<T: TagSegment + ?Sized> TagSegment for $ptr {
+                fn write_segment(&self, out: &mut TagPath) {
+                    (**self).write_segment(out);
+                }
+            }
+        )*
+    };
 }
+
+impl_pointer_segment!(&T, Box<T>, Rc<T>, Arc<T>);
 
 impl TagSegment for str {
     fn write_segment(&self, out: &mut TagPath) {
@@ -281,6 +314,16 @@ impl TagSegment for char {
     fn write_segment(&self, out: &mut TagPath) {
         let mut buf = [0u8; 4];
         out.push_segment(self.encode_utf8(&mut buf));
+    }
+}
+
+/// Uses the same lowercase hyphenated text as UUID display and JSON serialization.
+#[cfg(feature = "uuid")]
+#[cfg_attr(docsrs, doc(cfg(feature = "uuid")))]
+impl TagSegment for uuid::Uuid {
+    fn write_segment(&self, out: &mut TagPath) {
+        let mut buf = uuid::Uuid::encode_buffer();
+        out.push_segment(self.as_hyphenated().encode_lower(&mut buf));
     }
 }
 
@@ -1918,6 +1961,48 @@ mod tests {
         assert!(tag_matches(&ka, "Todo"));
         assert!(tag_matches("Todo/Project/A/Rows/false", "Todo/Project/A"));
         assert!(!tag_matches("Todo/Project/A2/Rows/false", "Todo/Project/A"));
+    }
+
+    fn assert_segment(value: impl TagSegment, expected: &str) {
+        let mut path = TagPath::new();
+        value.write_segment(&mut path);
+        assert_eq!(path.segments(), [expected]);
+    }
+
+    #[test]
+    fn pointer_segments_encode_like_the_value_they_point_to() {
+        assert_segment(Box::new(7u32), "7");
+        assert_segment(Rc::new(true), "true");
+        assert_segment(Arc::new(String::from("a/b")), "a%2Fb");
+        assert_segment(Box::<str>::from("x"), "x");
+        assert_segment(Rc::<str>::from("y"), "y");
+        assert_segment(Arc::<str>::from("50%"), "50%25");
+        let shared = Arc::new(NonZeroU64::MAX);
+        assert_segment(&shared, &u64::MAX.to_string());
+        assert_segment(shared, &u64::MAX.to_string());
+    }
+
+    #[cfg(feature = "uuid")]
+    #[test]
+    fn uuid_segments_are_lowercase_hyphenated_whatever_the_input_form() {
+        use uuid::Uuid;
+        const CANONICAL: &str = "67e55044-10b1-426f-9247-bb680e5fe0c8";
+        for input in [
+            CANONICAL,
+            "67E55044-10B1-426F-9247-BB680E5FE0C8",
+            "67e5504410b1426f9247bb680e5fe0c8",
+            "{67e55044-10b1-426f-9247-bb680e5fe0c8}",
+            "urn:uuid:67e55044-10b1-426f-9247-bb680e5fe0c8",
+        ] {
+            let id = Uuid::parse_str(input).unwrap();
+            assert_segment(id, CANONICAL);
+            assert_segment(Box::new(id), CANONICAL);
+        }
+        assert_segment(Uuid::nil(), "00000000-0000-0000-0000-000000000000");
+        assert_segment(
+            Uuid::from_u128(u128::MAX),
+            "ffffffff-ffff-ffff-ffff-ffffffffffff",
+        );
     }
 
     #[test]

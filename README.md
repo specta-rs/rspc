@@ -136,6 +136,10 @@ rspc::Typescript::default()
     .unwrap();
 ```
 
+`f32` and `f64` export as `number | null`, because JSON turns `NaN` and the
+infinities into `null`. If your API never returns those, add
+`.enable_lossless_floats()` to export `number`.
+
 Mount the procedures on [Axum](integrations/axum) and supply the request
 context. Here each request gets a handle to the same in-memory list.
 
@@ -318,6 +322,54 @@ the generic message. This includes errors delivered over a subscription.
 Treat messages as server-authored text when displaying or logging them.
 Use `err.kind` and the original typed `err.error` for application logic.
 
+## Deploying
+
+Check these two before you ship. Both come from defaults outside rspc.
+
+> [!WARNING]
+> **Next.js caches server-side queries.** Queries are `GET` requests. In
+> Next.js 14 the App Router stores server `fetch` responses in its Data Cache
+> by default and ignores the `Cache-Control: no-store` that rspc sends. Unless
+> the route already renders dynamically, a Server Component keeps getting the
+> first response. Next.js 15 and later no longer cache at request time, but a
+> page prerendered at build time still contains the build-time response. Opt
+> out in the transport you use on the server:
+>
+> ```ts
+> const transport = httpTransport({
+>   url: "http://127.0.0.1:4000/rspc",
+>   fetch: (input, init) => fetch(input, { ...init, cache: "no-store" }),
+> });
+> ```
+>
+> Browser transports are unaffected. See the
+> [App Router setup](packages/tanstack-query/README.md#nextjs-app-router--rsc-prefetch).
+
+> [!WARNING]
+> **Tower layers also wrap your SSE streams.** `/rspc` serves subscriptions
+> (including `change_feed()`) as long-lived `text/event-stream` responses.
+>
+> - `CompressionLayer::new()` skips SSE. A predicate passed to `compress_when`
+>   replaces that default and must exclude SSE again:
+>
+>   ```rust
+>   let compression = CompressionLayer::new().compress_when(
+>       SizeAbove::new(1024) // Your own rule.
+>           .and(NotForContentType::SSE), // Leave subscriptions and change feeds alone.
+>   );
+>   ```
+>
+> - `ResponseBodyDeadlineLayer` (tower-http 0.7) ends every stream at its
+>   deadline. `ResponseBodyTimeoutLayer` ends a stream that sends nothing for
+>   its duration, so keep `Endpoint::keep_alive` (default 15 seconds) below it.
+> - `TimeoutLayer` only bounds the time until response headers, so it leaves
+>   open streams alone. A slower query gets its bare status and an empty body
+>   instead of a `504 Timeout` envelope. Prefer `Endpoint::timeout` and set the
+>   layer above it.
+>
+> The [rspc-axum docs](integrations/axum/src/lib.rs) explain each layer and
+> [these tests](integrations/axum/tests/tower_layers.rs) pin the behavior.
+
 ## Explore
 
 | I want to…                                               | Start here                                                                                                      |
@@ -327,6 +379,7 @@ Use `err.kind` and the original typed `err.error` for application logic.
 | Stream updates over Server-Sent Events                   | [Subscriptions](packages/tanstack-query/README.md#streamed-subscriptions-streamedqueryoptions)                  |
 | Resume an SSE subscription from the last applied event   | [Cursor recovery example](examples/cursor-recovery)                                                             |
 | Render on the server                                     | [Next.js App Router](examples/nextjs)                                                                           |
+| Deploy behind Next.js, Tower layers or a proxy           | [Deploying](#deploying)                                                                                         |
 | Fetch posts and authors in one request                   | [Dependent reads](examples/dependent-reads)                                                                     |
 | Show writes before the server answers                    | [Optimistic todos](examples/optimistic-todos) in React and Solid                                                |
 | Authenticate requests                                    | [Clerk](examples/auth-clerk) or [WorkOS](examples/auth-workos)                                                  |

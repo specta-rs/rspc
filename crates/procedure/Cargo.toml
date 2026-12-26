@@ -15,10 +15,17 @@ categories = ["web-programming", "asynchronous"]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
+[features]
+default = []
+
+# Implement `freshness::TagSegment` for `uuid::Uuid`.
+uuid = ["dep:uuid"]
+
 [dependencies]
 # Public
 futures-core = { workspace = true, default-features = false }
 serde = { workspace = true, features = ["derive", "std"] }
+uuid = { version = "1", default-features = false, optional = true }
 
 # Private
 serde_json = { workspace = true, features = ["std"] }

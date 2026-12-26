@@ -81,6 +81,7 @@ pub struct Typescript {
     inner: Exporter,
     generate_source_maps: bool,
     bigint: BigIntExportBehavior,
+    lossless_floats: bool,
 }
 
 impl Default for Typescript {
@@ -90,6 +91,7 @@ impl Default for Typescript {
                 .framework_prelude(FRAMEWORK_PRELUDE),
             generate_source_maps: false,
             bigint: BigIntExportBehavior::Fail,
+            lossless_floats: false,
         }
     }
 }
@@ -114,6 +116,28 @@ impl Typescript {
     /// Defaults to [`BigIntExportBehavior::Fail`].
     pub fn bigint(mut self, behavior: BigIntExportBehavior) -> Self {
         self.bigint = behavior;
+        self
+    }
+
+    /// Export `f32` and `f64` as TypeScript `number` instead of `number | null`.
+    ///
+    /// Only enable this if all floats crossing the wire are finite, for example when
+    /// validation or database constraints enforce it, or when a numeric
+    /// `rust_decimal::Decimal` uses `#[specta(type = f64)]`.
+    ///
+    /// Both `serde_json` and `JSON.stringify` encode `NaN` and either infinity as `null`.
+    /// A required float input then fails with `BadInput`. On output the client would
+    /// receive `null` where it expects a number. Keep the default or use `Option<f64>`
+    /// for such outputs. Options stay nullable even with this setting.
+    ///
+    /// Like `specta_typescript::semantic::Configuration::enable_lossless_floats`, this
+    /// changes only generated types. The wire format and contract hash stay the same.
+    ///
+    /// ```
+    /// let _exporter = rspc::Typescript::default().enable_lossless_floats();
+    /// ```
+    pub fn enable_lossless_floats(mut self) -> Self {
+        self.lossless_floats = true;
         self
     }
 
@@ -155,15 +179,7 @@ impl Typescript {
 
     /// Like [Self::export_manifest_to], returning the generated file as a string.
     pub fn export_manifest(&self, manifest: &OperationManifest) -> Result<String, ExportError> {
-        let contract_hash = manifest.contract_hash();
-        let freshness_enabled = manifest.freshness_enabled();
-        self.build_exporter(
-            self.procedures(&manifest.0),
-            contract_hash,
-            freshness_enabled,
-            Some(manifest.runtime()),
-        )
-        .export(manifest.specta_types(), self.format(Resolved))
+        self.export_inner(&manifest.0, Resolved, Some(manifest.runtime()))
     }
 
     pub fn export_with_format(
@@ -171,30 +187,39 @@ impl Typescript {
         types: &Types,
         format: impl Format,
     ) -> Result<String, ExportError> {
-        let contract_hash = crate::manifest::contract_hash_of(types);
-        let freshness_enabled = types.freshness_enabled;
-        self.build_exporter(
-            self.procedures(types),
-            contract_hash,
-            freshness_enabled,
-            None,
-        )
-        .export(&types.types, self.format(format))
+        self.export_inner(types, format, None)
     }
 
-    fn format<F: Format>(&self, inner: F) -> CustomFormatWithBigInt<F> {
-        CustomFormatWithBigInt {
+    fn export_inner(
+        &self,
+        types: &Types,
+        format: impl Format,
+        manifest: Option<serde_json::Value>,
+    ) -> Result<String, ExportError> {
+        let (procedures, format) = self.prepare_export(types, format);
+        self.build_exporter(procedures, types, manifest)
+            .export(&types.types, format)
+    }
+
+    fn prepare_export<F>(&self, types: &Types, inner: F) -> (ProcedureTree, NumberFormat<F>) {
+        let number = || Number::<()>::definition(&mut SpectaTypes::default());
+        let format = NumberFormat {
             inner,
-            bigint: self.bigint,
-        }
-    }
-
-    fn procedures(&self, types: &Types) -> ProcedureTree {
+            bigint: match self.bigint {
+                BigIntExportBehavior::Fail => None,
+                BigIntExportBehavior::Number => Some(number()),
+                BigIntExportBehavior::String => Some(DataType::Primitive(Primitive::str)),
+                BigIntExportBehavior::BigInt => {
+                    Some(BigInt::<()>::definition(&mut SpectaTypes::default()))
+                }
+            },
+            float: self.lossless_floats.then(number),
+        };
         let mut tree = types.procedures.clone();
-        if self.bigint != BigIntExportBehavior::Fail {
-            rewrite_procedure_tree_bigint(&mut tree, self.bigint);
+        if format.enabled() {
+            visit_signature_types(&mut tree, &mut |ty, _| format.rewrite(ty));
         }
-        tree
+        (tree, format)
     }
 
     fn export_to_inner(
@@ -204,16 +229,14 @@ impl Typescript {
         format: impl Format,
         manifest: Option<serde_json::Value>,
     ) -> Result<(), ExportError> {
-        let format = self.format(format);
-        let contract_hash = crate::manifest::contract_hash_of(types);
-        let freshness_enabled = types.freshness_enabled;
-        let procedures = self.procedures(types);
+        let (procedures, format) = self.prepare_export(types, format);
         if !self.generate_source_maps {
-            let exporter =
-                self.build_exporter(procedures, contract_hash, freshness_enabled, manifest);
+            let exporter = self.build_exporter(procedures, types, manifest);
             return exporter.export_to(path, &types.types, format);
         }
 
+        let contract_hash = crate::manifest::contract_hash_of(types);
+        let freshness_enabled = types.freshness_enabled;
         // `Layout::Files` writes one file per module, so there is no single output file for
         // the sibling source map to describe. Reject the combination up front instead of
         // writing the bindings and then failing inside the exporter.
@@ -311,10 +334,11 @@ impl Typescript {
     fn build_exporter(
         &self,
         procedures: ProcedureTree,
-        contract_hash: String,
-        freshness_enabled: bool,
+        types: &Types,
         manifest: Option<serde_json::Value>,
     ) -> Exporter {
+        let contract_hash = crate::manifest::contract_hash_of(types);
+        let freshness_enabled = types.freshness_enabled;
         self.inner.clone().framework_runtime(move |mut fw| {
             let metadata =
                 RuntimeMetadata::collect(&procedures, contract_hash.clone(), freshness_enabled);
@@ -336,24 +360,44 @@ fn wire_types(types: &Types) -> Result<Types, ExportError> {
         .map_err(|err| ExportError::framework("unable to resolve Serde wire types", err))
 }
 
-/// Wraps a caller-supplied [`Format`] to apply [`BigIntExportBehavior`] after formatting.
-struct CustomFormatWithBigInt<F> {
+/// Apply the same numeric replacements to signatures and formatted declarations.
+struct NumberFormat<F> {
     inner: F,
-    bigint: BigIntExportBehavior,
+    bigint: Option<DataType>,
+    float: Option<DataType>,
 }
 
-impl<F: Format> Format for CustomFormatWithBigInt<F> {
+impl<F> NumberFormat<F> {
+    fn enabled(&self) -> bool {
+        self.bigint.is_some() || self.float.is_some()
+    }
+
+    fn rewrite(&self, dt: &mut DataType) {
+        use Primitive::*;
+        visit_datatype(dt, &mut |node| {
+            let replacement = match node {
+                DataType::Primitive(i64 | u64 | i128 | u128 | isize | usize | f128) => &self.bigint,
+                DataType::Primitive(f16 | f32 | f64) => &self.float,
+                _ => return true,
+            };
+            if let Some(ty) = replacement {
+                *node = ty.clone();
+            }
+            false
+        });
+    }
+}
+
+impl<F: Format> Format for NumberFormat<F> {
     fn map_types<'a>(
         &'a self,
         types: &'a SpectaTypes,
     ) -> Result<Cow<'a, SpectaTypes>, FormatError> {
-        let formatted = self.inner.map_types(types)?;
-        if self.bigint == BigIntExportBehavior::Fail {
-            return Ok(formatted);
+        let mut formatted = self.inner.map_types(types)?;
+        if self.enabled() {
+            visit_declarations(formatted.to_mut(), |ty| self.rewrite(ty));
         }
-        let mut owned = formatted.into_owned();
-        rewrite_types_bigint(&mut owned, self.bigint);
-        Ok(Cow::Owned(owned))
+        Ok(formatted)
     }
 
     fn map_types_formats_declarations(&self) -> bool {
@@ -365,13 +409,11 @@ impl<F: Format> Format for CustomFormatWithBigInt<F> {
         types: &'a SpectaTypes,
         dt: &'a DataType,
     ) -> Result<Cow<'a, DataType>, FormatError> {
-        let formatted = self.inner.map_type(types, dt)?;
-        if self.bigint == BigIntExportBehavior::Fail {
-            return Ok(formatted);
+        let mut formatted = self.inner.map_type(types, dt)?;
+        if self.enabled() {
+            self.rewrite(formatted.to_mut());
         }
-        let mut owned = formatted.into_owned();
-        rewrite_datatype_bigint(&mut owned, self.bigint);
-        Ok(Cow::Owned(owned))
+        Ok(formatted)
     }
 }
 
@@ -400,53 +442,6 @@ impl Format for Resolved {
     ) -> Result<Cow<'a, DataType>, FormatError> {
         Ok(Cow::Borrowed(dt))
     }
-}
-
-fn bigint_replacement(behavior: BigIntExportBehavior) -> Option<DataType> {
-    match behavior {
-        BigIntExportBehavior::Fail => None,
-        BigIntExportBehavior::Number => {
-            let mut dummy = SpectaTypes::default();
-            Some(<Number<()> as Type>::definition(&mut dummy))
-        }
-        BigIntExportBehavior::String => Some(DataType::Primitive(Primitive::str)),
-        BigIntExportBehavior::BigInt => {
-            let mut dummy = SpectaTypes::default();
-            Some(<BigInt<()> as Type>::definition(&mut dummy))
-        }
-    }
-}
-
-fn rewrite_datatype_bigint(dt: &mut DataType, behavior: BigIntExportBehavior) {
-    let Some(replacement) = bigint_replacement(behavior) else {
-        return;
-    };
-    visit_datatype(dt, &mut |node| {
-        if matches!(
-            node,
-            DataType::Primitive(
-                Primitive::i64
-                    | Primitive::u64
-                    | Primitive::i128
-                    | Primitive::u128
-                    | Primitive::isize
-                    | Primitive::usize
-                    | Primitive::f128
-            )
-        ) {
-            *node = replacement.clone();
-            return false;
-        }
-        true
-    });
-}
-
-fn rewrite_types_bigint(types: &mut SpectaTypes, behavior: BigIntExportBehavior) {
-    visit_declarations(types, |ty| rewrite_datatype_bigint(ty, behavior));
-}
-
-fn rewrite_procedure_tree_bigint(tree: &mut ProcedureTree, behavior: BigIntExportBehavior) {
-    visit_signature_types(tree, &mut |ty, _| rewrite_datatype_bigint(ty, behavior));
 }
 
 fn render_types_block(fw: &mut FrameworkExporter<'_>) -> Result<String, ExportError> {

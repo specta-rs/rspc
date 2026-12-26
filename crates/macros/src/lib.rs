@@ -10,9 +10,10 @@ use syn::{
     Data, DeriveInput, Error, Fields, LitStr, Path, Result, parse_macro_input, spanned::Spanned,
 };
 
-/// Derive `rspc::Tag` and `rspc::TagSegment` for an **enum**.
+/// Derive `rspc::Tag` and `rspc::freshness::TagSegment` for an **enum**.
 ///
-/// Strings and structs are rejected at compile time.
+/// Strings and structs are rejected at compile time. Every variant field must implement
+/// `rspc::freshness::TagSegment`, which you can implement for your own ID types.
 ///
 /// # Attributes
 /// - `#[tag(name = "...")]` on the enum or a variant overrides its encoded segment name.

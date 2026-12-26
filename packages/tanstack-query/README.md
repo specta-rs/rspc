@@ -592,8 +592,26 @@ import { cache } from "react";
 import { createRspcClient, makeQueryClient } from "./shared";
 
 export const getQueryClient = cache(makeQueryClient);
-export const getServerRspc = cache(() => createTanstackQueryUtils(createRspcClient()));
+export const getServerRspc = cache(() =>
+  createTanstackQueryUtils(
+    createRspcClient({
+      url: "http://127.0.0.1:4000/rspc",
+      // Next.js caches server-side GET fetches unless told not to.
+      fetch: (input, init) => fetch(input, { ...init, cache: "no-store" }),
+    }),
+  ),
+);
 ```
+
+> [!WARNING]
+> Always pass `cache: "no-store"` in the server transport. Queries are `GET`
+> requests. In Next.js 14 the App Router stores server `fetch` responses in its
+> Data Cache by default and ignores the `Cache-Control: no-store` that rspc
+> sends. Unless the route already renders dynamically, `prefetchQuery` keeps
+> returning the first response, even after a mutation. Switching queries to
+> `POST` does not opt out. Next.js 15 and later no longer cache at request
+> time, but a page prerendered at build time still contains the build-time
+> response. The browser transport needs no change.
 
 ```tsx
 // app/page.tsx (Server Component)

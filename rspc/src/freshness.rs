@@ -44,6 +44,38 @@
 //!     .procedure("list", rspc::query(|_: ()| async { Ok::<_, String>(()) }).reads([AppTag::Todos(TodoTag::All)]))
 //!     .procedure("edit", rspc::mutation(|_: ()| async { Ok::<_, String>(()) }).writes([AppTag::Todos(TodoTag::Id(7))]));
 //! ```
+//!
+//! # Custom tag fields
+//!
+//! Each variant field must implement [`TagSegment`]. Enable `uuid` for `uuid::Uuid`.
+//! For your own IDs, delegate to the wrapped value or pass raw text to [`TagPath::push_segment`].
+//!
+//! ```
+//! use rspc::freshness::{Tag, TagPath, TagSegment};
+//!
+//! struct Slug(String);
+//!
+//! impl TagSegment for Slug {
+//!     fn write_segment(&self, out: &mut TagPath) {
+//!         out.push_segment(&self.0);
+//!     }
+//! }
+//!
+//! #[derive(rspc::Tag)]
+//! enum PostTag {
+//!     Slug(Slug),
+//! }
+//!
+//! assert_eq!(PostTag::Slug(Slug("a/b".into())).canonical_key(), "PostTag/Slug/a%2Fb");
+//! ```
+//!
+//! Equal floats can print differently, so the derive rejects float fields.
+//! ```compile_fail
+//! #[derive(rspc::Tag)]
+//! enum PriceTag {
+//!     Above(f64),
+//! }
+//! ```
 
 use std::{convert::Infallible, time::Duration};
 
@@ -57,7 +89,7 @@ pub use rspc_procedure::freshness::{
     BoxFuture, ChangeEvent, ChangeListener, ChangeLog, ChangeLogError, DEFAULT_CHANGE_BYTE_BUDGET,
     DEFAULT_MAX_TAGS, FreshnessScope, InMemoryChangeLog, InvalidFreshnessScope, MAX_REVISION_SEQ,
     PreparedChange, QueryFreshness, ReplayResult, Revision, SharedChangeLog, SubscriptionGuard,
-    Tag, TagSegment, conformance,
+    Tag, TagPath, TagSegment, conformance,
 };
 
 /// Wire shape of a [`ChangeEvent`] delivered inside [`ChangeFeedEvent::Change`].
