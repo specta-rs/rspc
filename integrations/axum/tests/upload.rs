@@ -15,6 +15,7 @@ use axum::{
     http::Request,
 };
 use futures_util::{StreamExt, stream};
+use rspc::{Deps, Freshness, FreshnessScope, Tag, freshness::change_feed};
 use rspc_axum::{
     HttpContext,
     upload::{self, Config, Error, Stage},
@@ -68,7 +69,7 @@ impl Stage for Pending {
         Ok(())
     }
 
-    async fn commit(mut self) -> Result<Vec<u8>, Error<Self::Error>> {
+    async fn commit(mut self, _: Deps) -> Result<Vec<u8>, Error<Self::Error>> {
         if self.log.stall_commit {
             std::future::pending::<()>().await;
         }
@@ -319,4 +320,229 @@ async fn failed_write_and_timed_out_commit_discard_the_stage() {
         assert_eq!(log.discarded.load(SeqCst), 1);
         assert_eq!(log.commits.load(SeqCst), 0);
     }
+}
+
+#[derive(Tag)]
+enum PhotoTag {
+    Album(u32),
+    Recent,
+}
+
+/// Publishes to the album `42`, then fails if asked to.
+struct Photo {
+    log: rspc::freshness::SharedChangeLog,
+    outcome: &'static str,
+}
+
+impl Stage for Photo {
+    type Output = String;
+    type Error = String;
+
+    async fn write(&mut self, bytes: Bytes) -> Result<(), Error<String>> {
+        self.outcome = match &bytes[..] {
+            b"ok" => "ok",
+            b"committed" => "committed",
+            _ => "rejected",
+        };
+        Ok(())
+    }
+
+    async fn commit(self, deps: Deps) -> Result<String, Error<String>> {
+        use rspc::freshness::ChangeLog;
+        deps.write(PhotoTag::Album(42));
+        if self.outcome == "rejected" {
+            return Err(Error::public("rejected".into()));
+        }
+        if self.outcome == "committed" {
+            // The transaction is over when thumbnailing fails.
+            let scope = deps.scope().unwrap().to_owned();
+            let event = self
+                .log
+                .record(&scope, vec!["PhotoTag/Album/42".into()], vec![])
+                .await;
+            deps.mark_committed(event.unwrap().unwrap());
+            return Err(Error::public("no thumbnail".into()));
+        }
+        Ok("photo".into())
+    }
+}
+
+#[tokio::test]
+async fn uploads_send_the_receipts_of_a_mutation_and_reach_the_change_feed() {
+    let log = rspc::freshness::SharedChangeLog::new(rspc::freshness::InMemoryChangeLog::new());
+    let (procedures, _) = rspc::Router::<()>::new()
+        .freshness(Freshness::with_changelog(log.clone()))
+        .freshness_scope(|()| FreshnessScope::new("user:7").ok())
+        .procedure("changes", change_feed())
+        .build()
+        .unwrap();
+    let routes = rspc_axum::HttpRoutes::from(procedures);
+    let photos = upload::operation::<u32, String, String>("/photos", Config::default())
+        .writes([PhotoTag::Recent]);
+    let app = photos.mount_scoped(
+        rspc_axum::Endpoint::new(routes.clone(), |()| ()).mount("/rpc"),
+        &routes,
+        |user: &u32| FreshnessScope::new(format!("user:{user}")).ok(),
+        |(), _| async { Ok::<_, std::convert::Infallible>(7u32) },
+        move |_, _: u32| {
+            let log = log.clone();
+            async move { Ok(Photo { log, outcome: "" }) }
+        },
+    );
+    let post = |body: &str| {
+        let mut req = request(format!("{HEAD}{body}{END}"));
+        *req.uri_mut() = "/photos".parse().unwrap();
+        req
+    };
+    let feed = Request::get("/rpc/changes").body(Body::empty()).unwrap();
+    let mut feed = app
+        .clone()
+        .oneshot(feed)
+        .await
+        .unwrap()
+        .into_body()
+        .into_data_stream();
+    let mut next = async || {
+        let bytes = feed.next().await.unwrap().unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        let data = text.lines().find_map(|l| l.strip_prefix("data: ")).unwrap();
+        serde_json::from_str::<Value>(data).unwrap()["data"].take()
+    };
+    assert_eq!(next().await["type"], "ready");
+
+    let reply = send(&app, post("ok"), 200).await;
+    assert_eq!(reply["data"], "photo");
+    let change = &reply["change"];
+    assert_eq!(change["scope"], "user:7");
+    assert_eq!(
+        change["tags"],
+        json!(["PhotoTag/Album/42", "PhotoTag/Recent"])
+    );
+    assert_eq!(&next().await["event"], change);
+
+    // Nothing was published, so there is nothing to invalidate.
+    let reply = send(&app, post("nope"), 422).await;
+    assert_eq!(reply, json!({"type": "error", "error": "rejected"}));
+
+    // Published, then failed: the error still says what changed.
+    let reply = send(&app, post("committed"), 422).await;
+    assert_eq!(reply["error"], "no thumbnail");
+    assert_eq!(reply["change"]["tags"], json!(["PhotoTag/Album/42"]));
+    assert_eq!(next().await["event"], reply["change"]);
+}
+
+#[tokio::test]
+async fn an_upload_outside_any_router_still_names_what_it_changed() {
+    let photos = upload::operation::<u32, Vec<u8>, ()>("/photos", Config::default())
+        .writes([PhotoTag::Recent])
+        .evicts([PhotoTag::Album(42)]);
+    let app = photos.mount(
+        Router::new(),
+        |(), _| async { Ok::<_, std::convert::Infallible>(()) },
+        |(), _| async {
+            Ok(Pending {
+                log: Arc::default(),
+                data: Some(vec![]),
+            })
+        },
+    );
+    let mut req = request(format!("{HEAD}x{END}"));
+    *req.uri_mut() = "/photos".parse().unwrap();
+    assert_eq!(
+        send(&app, req, 200).await["change"],
+        json!({"tags": ["PhotoTag/Recent"], "evict": ["PhotoTag/Album/42"]})
+    );
+}
+
+/// Both sides opt in to inline reads, as for a mutation: the route with `mount_single_flight`, the
+/// client with a `refresh` part. Each read runs as the uploader, through its own middleware.
+#[tokio::test]
+async fn an_upload_answers_refresh_offers_in_its_reply() {
+    #[derive(Clone)]
+    struct App {
+        user: u32,
+        photos: Arc<AtomicUsize>,
+    }
+    async fn count(app: App) -> Result<String, String> {
+        Ok(format!("{} for user {}", app.photos.load(SeqCst), app.user))
+    }
+    async fn admin(_: App) -> Result<(), String> {
+        Err("admins only".into())
+    }
+    struct Add(Arc<AtomicUsize>);
+    impl Stage for Add {
+        type Output = &'static str;
+        type Error = String;
+        async fn write(&mut self, _: Bytes) -> Result<(), Error<String>> {
+            Ok(())
+        }
+        async fn commit(self, deps: Deps) -> Result<&'static str, Error<String>> {
+            if self.0.fetch_add(1, SeqCst) == 2 {
+                deps.skip_single_flight();
+            }
+            Ok("stored")
+        }
+    }
+
+    let (procedures, _) = rspc::Router::<App>::new()
+        .freshness(Freshness::in_memory())
+        .freshness_scope(|app: &App| FreshnessScope::new(format!("user:{}", app.user)).ok())
+        .single_flight(true)
+        .procedure("count", rspc::query(count).reads([PhotoTag::Recent]))
+        .procedure("admin", rspc::query(admin).reads([PhotoTag::Recent]))
+        .build()
+        .unwrap();
+    let routes = rspc_axum::HttpRoutes::from(procedures);
+    let photos = Arc::new(AtomicUsize::new(0));
+    let (stage, root) = (photos.clone(), photos.clone());
+    let app = upload::operation::<u32, &'static str, String>("/photos", Config::default())
+        .writes([PhotoTag::Recent])
+        .mount_single_flight(
+            Router::new(),
+            &routes,
+            |user: &u32| FreshnessScope::new(format!("user:{user}")).ok(),
+            move |user| App {
+                user: *user,
+                photos: root.clone(),
+            },
+            |(), _| async { Ok::<_, std::convert::Infallible>(7u32) },
+            move |_, _: u32| {
+                let photos = stage.clone();
+                async move { Ok(Add(photos)) }
+            },
+        );
+    let post = |refresh: Option<Value>| {
+        let part = refresh.map_or_else(String::new, |refresh| {
+            format!(
+                "Content-Disposition: form-data; name=\"refresh\"\r\n\r\n{refresh}\r\n--abc\r\n"
+            )
+        });
+        let (meta, file) = HEAD.rsplit_once("--abc\r\n").unwrap();
+        let mut req = request(format!("{meta}--abc\r\n{part}{file}bytes{END}"));
+        *req.uri_mut() = "/photos".parse().unwrap();
+        req
+    };
+    let offers = json!({"refresh": [
+        {"path": ["count"], "input": null},
+        {"path": ["admin"], "input": null},
+    ]});
+
+    let reply = send(&app, post(Some(offers.clone())), 200).await;
+    assert_eq!(reply["data"], "stored");
+    let [slot] = reply["refreshed"].as_array().unwrap().as_slice() else {
+        panic!("a denied read must be left out: {reply}");
+    };
+    assert_eq!(
+        (&slot["index"], &slot["data"]),
+        (&json!(0), &json!("1 for user 7"))
+    );
+    assert_eq!(slot["fresh"]["rev"], reply["change"]["rev"]);
+
+    // No offers, no reads. A handler can refuse them, and malformed offers are a client bug that
+    // is rejected before anything is stored.
+    assert!(send(&app, post(None), 200).await.get("refreshed").is_none());
+    let refused = send(&app, post(Some(offers)), 200).await;
+    assert!(refused.get("refreshed").is_none() && refused.get("change").is_some());
+    send(&app, post(Some(json!({"nope": 1}))), 400).await;
+    assert_eq!(photos.load(SeqCst), 3);
 }

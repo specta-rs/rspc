@@ -1,7 +1,15 @@
 import { RspcTransportError } from "./error";
 import { applyFileContext, type FileContext, type FileView, isRoute } from "./file";
-import { decodeEnvelope } from "./protocol";
-import type { FileRoute, RequestCredentialsMode } from "./types";
+import { prepareOffers } from "./http";
+import { type MutationAttempt, settleWrite, WriteAttempt, type WriteOutcome } from "./outcome";
+import { decodeEnvelope, mutationResult } from "./protocol";
+import type {
+  FileRoute,
+  MutationResult,
+  RefreshRequest,
+  RequestCredentialsMode,
+  SingleFlightOptions,
+} from "./types";
 
 /** A separate HTTP operation. Never a JSON Procedure or a refresh target. */
 export type UploadOperation = {
@@ -13,18 +21,42 @@ export type UploadOperation = {
   context?: { readonly [key: string]: "secret" | "public" | undefined };
 };
 
-export interface UploadOptions {
-  headers?: Record<string, string>;
-  credentials?: RequestCredentialsMode;
-  signal?: AbortSignal;
+export interface UploadOptions extends SingleFlightOptions {
+  headers?: Record<string, string> | undefined;
+  credentials?: RequestCredentialsMode | undefined;
+  signal?: AbortSignal | undefined;
+  /** Queries to refresh inline, if the route was mounted with `mount_single_flight`. */
+  refresh?: readonly RefreshRequest[] | undefined;
 }
 
 type UploadConfig = { baseUrl?: string };
-type Upload<P extends UploadOperation> = (
+type MiddlewareError<P extends UploadOperation> = "middlewareError" extends keyof P
+  ? Exclude<P["middlewareError"], undefined>
+  : never;
+type UploadArgs<P extends UploadOperation> = [
   meta: P["input"],
   file: Blob,
   options?: UploadOptions,
-) => Promise<P["output"]>;
+];
+
+/** Sends one file. The call itself resolves to the output, like `mutate` of a procedure. */
+export interface Upload<P extends UploadOperation> {
+  (...args: UploadArgs<P>): Promise<P["output"]>;
+  /** Like `execute` of a mutation: also returns the `change` receipt and any refreshed reads. */
+  execute(...args: UploadArgs<P>): Promise<MutationResult<P["output"]>>;
+  /**
+   * Like `outcome` of a mutation: never rejects, and tells an upload that was certainly refused
+   * (`rejected`) from one that may have been stored (`unknown`). The file is sent once and never
+   * resubmitted.
+   */
+  outcome(
+    ...args: UploadArgs<P>
+  ): Promise<WriteOutcome<MutationResult<P["output"]>, P["error"], MiddlewareError<P>>>;
+  /** For cache adapters: the settled write with its receipt. */
+  attempt(...args: UploadArgs<P>): Promise<MutationAttempt>;
+}
+
+const track = () => new WriteAttempt(undefined);
 
 /**
  * One multipart POST. Fetch supplies the boundary and must not replay redirects.
@@ -46,17 +78,23 @@ export function createUpload<P extends UploadOperation>(
   second?: FileRoute<P> | UploadConfig,
   third?: UploadConfig,
 ): Upload<P> {
-  const [view, route, options] =
+  const [view, route, config] =
     second && isRoute(second)
       ? [first as object, second, third]
       : [undefined, first as string | FileRoute<P>, second];
   const url =
-    typeof route === "string" ? route : (options?.baseUrl ?? "").replace(/\/$/, "") + route.path;
-  return async (meta, file, { headers, credentials, signal } = {}) => {
+    typeof route === "string" ? route : (config?.baseUrl ?? "").replace(/\/$/, "") + route.path;
+
+  async function send(
+    attempt: WriteAttempt,
+    [meta, file, options = {}]: UploadArgs<P>,
+  ): Promise<MutationResult> {
+    const { headers, credentials, signal } = options;
     signal?.throwIfAborted();
     const requestHeaders = new Headers(headers);
     requestHeaders.delete("content-type");
     requestHeaders.set("x-rspc-upload", "1");
+    attempt.phase = "provider";
     await applyFileContext(
       requestHeaders,
       typeof route === "string" ? undefined : route,
@@ -64,13 +102,17 @@ export function createUpload<P extends UploadOperation>(
       signal,
     );
     signal?.throwIfAborted();
+    attempt.phase = "local";
     const body = new FormData();
     const json = JSON.stringify(meta);
     if (json === undefined) throw new TypeError("Expected JSON upload metadata");
     body.append("meta", json);
+    const prepared = prepareOffers("", options);
+    if (prepared) body.append("refresh", `{${prepared.members}}`);
     // The filename overload requires an actual Blob and prevents string coercion.
     body.append("file", file, "upload");
 
+    attempt.phase = "transport";
     let response: Response;
     try {
       response = await fetch(url, {
@@ -89,6 +131,7 @@ export function createUpload<P extends UploadOperation>(
     const type = response.headers.get("content-type")?.split(";", 1)[0];
     if (type?.trim().toLowerCase() !== "application/json") {
       void response.body?.cancel().catch(() => {});
+      attempt.phase = "protocol";
       throw new RspcTransportError("expected JSON upload response", { status });
     }
     let parsed: unknown;
@@ -96,6 +139,7 @@ export function createUpload<P extends UploadOperation>(
       parsed = await response.json();
     } catch (cause) {
       signal?.throwIfAborted();
+      attempt.phase = "protocol";
       throw new RspcTransportError("invalid upload response", {
         cause,
         status,
@@ -103,10 +147,30 @@ export function createUpload<P extends UploadOperation>(
     }
     signal?.throwIfAborted();
     const envelope = decodeEnvelope(parsed, status, false);
-    if (envelope instanceof Error) throw envelope;
+    if (envelope instanceof Error) {
+      attempt.phase = envelope instanceof RspcTransportError ? "protocol" : "response";
+      throw envelope;
+    }
     if (status !== 200) {
+      attempt.phase = "protocol";
       throw new RspcTransportError("unexpected upload status", { status });
     }
-    return envelope.data;
-  };
+    return mutationResult(envelope, prepared?.offers);
+  }
+
+  return Object.assign(async (...args: UploadArgs<P>) => (await send(track(), args)).data, {
+    execute: (...args: UploadArgs<P>) => send(track(), args),
+    async outcome(...args: UploadArgs<P>) {
+      const attempt = track();
+      try {
+        return { write: "acknowledged" as const, result: await send(attempt, args) };
+      } catch (cause) {
+        return attempt.failed(cause, args[2]?.signal);
+      }
+    },
+    attempt(...args: UploadArgs<P>) {
+      const attempt = track();
+      return settleWrite(attempt, args[2]?.signal, () => send(attempt, args));
+    },
+  }) as Upload<P>;
 }
