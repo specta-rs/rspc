@@ -2,7 +2,7 @@
 
 This guide covers involved client/server patterns built on top of `rspc`'s
 [causal freshness](../packages/tanstack-query/README.md#single-flight-mutations),
-warm single-flight mutations, `withContext`, and optimistic pending views —
+warm single-flight mutations, `withContext`, and optimistic writes,
 without custom wire DSLs or patching TanStack Query.
 
 ---
@@ -201,57 +201,48 @@ first response.
 | Keeps `create` decoupled from detail projection     | Shares `load_todo_detail` helper             | Fully decoupled                                     |
 | Certified ETag & dynamic tags before first refetch  | Promoted on first invalidation/refetch       | Immediate on first GET                              |
 
-> **Note on server-derived single-flight reads (`.fromResult()`):** Automatically
-> cold-seeding a query from inside `mutationFn` without changing the mutation's
-> return type requires `@tanstack/query-core` to expose `mutationId` on
-> `MutationFunctionContext` so `queryClient.clear()` during `async onMutate` can
-> never leak pre-logout data into a new session. Upstream proposal:
-> [TanStack/query#12870](https://github.com/TanStack/query/discussions/12870) ·
-> rspc tracking issue: [specta-rs/rspc#411](https://github.com/specta-rs/rspc/issues/411).
+> **Why the mutation does not name the query itself:** that would couple every mutation to every
+> query that shows its data, a permanent [non-goal](../NON-GOALS.md). A client-driven version, where
+> the page that needs the read asks for it, waits for `mutationId` on TanStack's
+> `MutationFunctionContext` ([TanStack/query#12870](https://github.com/TanStack/query/discussions/12870),
+> [specta-rs/rspc#411](https://github.com/specta-rs/rspc/issues/411)).
 
 ---
 
-## 2. Combining Create → Navigate with an Optimistic Row & `scope`
+## 2. Combining Create → Navigate with an Optimistic Row
 
 When a user creates items rapidly from a list view (or stays on the list while a
-create is in flight), combine a pending view, `scope`, and warm SFM so the list
-shows the optimistic row immediately and hands off to authoritative server data
-without a flash or a duplicate:
+create is in flight), say on the mutation what it changes. The list shows the row
+immediately and hands off to authoritative server data without a flash or a duplicate:
 
 ```tsx
-import { usePendingView } from "@rspc/tanstack-query/react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+
+const createTodo = (api: Api) =>
+  api.todos.create.mutationOptions({
+    optimistic: ({ input, seq }, update) =>
+      update(api.todos.list, (todos, { org_id }) =>
+        // The reducer runs for every cached input of the list, and gets that input.
+        org_id === input.org_id
+          ? [...todos, { id: -seq, org_id, title: input.title, done: false }]
+          : todos,
+      ),
+  });
 
 function TodoWorkspace({ orgId }: { orgId: string }) {
   const queryClient = useQueryClient();
   const navigate = useNavigate();
-
-  const list = useQuery(api.todos.list.queryOptions({ input: { org_id: orgId } }));
-
-  const createTodo = useMutation({
-    ...api.todos.create.mutationOptions({
-      onSuccess: (created) => {
-        queryClient.setQueryData(
-          api.todos.byId.queryKey({ input: { org_id: created.org_id, todo_id: created.id } }),
-          created,
-        );
-        navigate(`/orgs/${created.org_id}/todos/${created.id}`);
-      },
-    }),
-    // Serialize writes in the same entity family so overlapping mutations don't race.
-    scope: { id: `todos:${orgId}` },
+  const { data: todos = [] } = useQuery(api.todos.list.queryOptions({ input: { org_id: orgId } }));
+  const create = useMutation({
+    ...createTodo(api),
+    onSuccess: (created) => {
+      queryClient.setQueryData(
+        api.todos.byId.queryKey({ input: { org_id: created.org_id, todo_id: created.id } }),
+        created,
+      );
+      navigate(`/orgs/${created.org_id}/todos/${created.id}`);
+    },
   });
-
-  const todos = usePendingView(list.data ?? [], [
-    [
-      api.todos.create,
-      (todos, { input, seq, paused }) =>
-        input.org_id === orgId
-          ? // `-seq` is a deterministic temporary key from `Mutation.mutationId`.
-            [...todos, { id: -seq, org_id: orgId, title: input.title, done: false, paused }]
-          : todos,
-    ],
-  ]);
 
   return (
     <ul>
@@ -267,10 +258,9 @@ function TodoWorkspace({ orgId }: { orgId: string }) {
 
 `rspc` keeps the mutation in `status: "pending"` until warm SFM (or a
 reconciliation refetch) has updated every matched query, and TanStack then
-awaits `onSuccess`. The list usually has the real row well before that. The
-view drops the optimistic row on the render where the list first contains the
-real one, not when the mutation settles, so the row is never shown twice — and
-if you navigate inside `onSuccess`, `todos.byId` is already populated before
+awaits `onSuccess`. The list usually has the real row well before that, and drops
+the optimistic one in the same step. Overlapping creates need no TanStack `scope`.
+If you navigate inside `onSuccess`, `todos.byId` is already populated before
 the detail route renders. See
 [Optimistic UI](../packages/tanstack-query/README.md#optimistic-ui) for the
 full contract.
