@@ -320,15 +320,18 @@ fresh query data in the same response.
 
 - **SFM-01** The client opts in by sending `refresh`. Each offer has a
   segmented `path` (a nonempty array of nonempty router segments in order;
-  literal dots stay within their segment), an explicit `input`, and optional
-  freshness fields `etag`, `tags`, `pages` (positive integer; `0` is invalid),
-  and `etags` (FRESH-06). Unknown candidate fields are rejected as invalid
-  offers. Credentials remain in HTTP headers. Only a mutation with `refresh`
-  MAY include `maxReads` (maximum matching reads to attempt) and `timeoutMs`
-  (total optional read budget in milliseconds after the write), both optional
-  unsigned 64-bit JSON integers. Omission leaves server limits in force; zero
-  disables reads. Malformed framing produces `400 BadInput` before dispatch.
-  The `refresh` array, optional integers, and their JSON field markers
+  literal dots stay within their segment) and EITHER an explicit `input` with
+  optional freshness fields `etag`, `tags`, `pages` (positive integer; `0` is
+  invalid), and `etags` (FRESH-06), OR a result-derived source `from` (an array
+  of 0–4 non-empty JSON object member names leading to one scalar in the
+  mutation's `ok` `data` payload) with no `input`, `etag`, `tags`, `pages`, or
+  `etags` fields. Unknown candidate fields are rejected as invalid offers.
+  Credentials remain in HTTP headers. Only a mutation with `refresh` MAY
+  include `maxReads` (maximum matching reads to attempt) and `timeoutMs` (total
+  optional read budget in milliseconds after the write), both optional unsigned
+  64-bit JSON integers. Omission leaves server limits in force; zero disables
+  reads. Malformed framing produces `400 BadInput` before dispatch. The
+  `refresh` array, optional integers, and their JSON field markers
   (`,"refresh":`, `,"maxReads":`, `,"timeoutMs":`) MUST together fit within
   8,192 UTF-8 bytes; excess bytes produce `413 PayloadTooLarge`. All other
   request bytes count against IN-05. A server with SFM disabled MUST ignore
@@ -338,13 +341,22 @@ fresh query data in the same response.
 - **SFM-02** Inline reads run only after a successful mutation passes RES-02,
   its response (including `change`) fits LIM-02, and mutation permits and
   supervision have ended. Both the mutation and target query MUST opt in.
-  Offers match against freshness `change.tags` (FRESH-04) using target static
-  reads or candidate `tags`, EXCEPT that any match against `change.evict` (via
-  candidate `tags` or target static reads) MUST suppress inline refresh
-  (FRESH-05). JSON object key order has no effect; missing keys and explicit
-  `null` differ. Ambiguous inputs are skipped, and identical
-  `(path, input, pages)` offers are deduplicated by keeping only the first
-  index.
+  Before matching, any `from` result offers are resolved against the confirmed
+  `ok` `data` JSON token: the resolved value MUST be a bounded scalar — either
+  a valid JSON string of at most 258 raw JSON bytes (at most 256 UTF-8 bytes
+  unquoted) or a canonical decimal integer with `|n| < 2^53` — and becomes the
+  target query's whole input, byte for byte. Any unresolved or out-of-bounds
+  result offer is dropped, and any mutation emitting non-empty `change.evict`
+  MUST drop all result offers. Resolved result offers are explicit and run
+  without requiring a tag match (while still verifying canonical segmented path
+  equality and context header containment). Ordinary offers match against
+  freshness `change.tags` (FRESH-04) using target static reads or candidate
+  `tags`, EXCEPT that any match against `change.evict` (via candidate `tags` or
+  target static reads) MUST suppress inline refresh (FRESH-05). JSON object key
+  order has no effect; missing keys and explicit `null` differ. Ambiguous inputs
+  are skipped, and identical `(path, input, pages)` offers (including resolved
+  result offers colliding with warm offers) are deduplicated by keeping only the
+  first index.
 - **SFM-03** Each inline read MUST execute a query with a fresh context cloned
   from a root context snapshot captured before mutation middleware ran (skip
   reads if cloning fails). Every declared context header of the target query,
@@ -362,17 +374,22 @@ fresh query data in the same response.
   carry `refreshed`. Each entry contains the zero-based offer `index`, optional
   `fresh` metadata (FRESH-01), and one of `data` (which MAY be `null`),
   `unchanged: true` (FRESH-06), or `pages` (cursor-chained infinite pages per
-  FRESH-07). Entry order has no meaning; omit `refreshed` when empty. Responses
-  containing inline reads MUST set `Cache-Control: private, no-store`.
-  Additional bytes including framing MUST fit within both the configured
-  optional response limit (default 256 KiB) and the remaining space under
-  LIM-02. A failed, denied, cancelled, or oversized read MUST NOT alter the
-  mutation outcome or drop other successful reads.
+  FRESH-07). For a `from` result offer, the entry MUST echo the exact resolved
+  scalar as `input` alongside whole `data` (`unchanged: true` and `pages` are
+  forbidden on result-offer entries). Entry order has no meaning; omit
+  `refreshed` when empty. Responses containing inline reads MUST set
+  `Cache-Control: private, no-store`. Additional bytes including framing MUST
+  fit within both the configured optional response limit (default 256 KiB) and
+  the remaining space under LIM-02. A failed, denied, cancelled, or oversized
+  read MUST NOT alter the mutation outcome or drop other successful reads.
 - **SFM-05** Inline results belong strictly to their mutation reply. Clients
   MUST NOT replay a write or resume its inline reads. Clients MUST ignore
-  malformed, duplicate, out-of-range, unmatched (not triggered by `change`), or
-  evicted (FRESH-05) entries. Cache adapters MUST apply inline data only to the
-  same unchanged entry and cache identity, discarding results on conflicting
+  malformed, duplicate, out-of-range, unmatched (not triggered by `change`,
+  except resolved `from` result offers with a valid bounded scalar `input` echo
+  on non-evicting writes), or evicted (FRESH-05) entries. Cache adapters MUST
+  apply inline data only to the same unchanged entry and cache identity (or
+  cold-insert a `from` result slot only while the key is absent and the
+  originating mutation is still live), discarding results on conflicting
   overlapping writes or intervening cache updates (adapters MAY skip conflict
   tracking for mutations whose generated metadata explicitly marks them
   non-invalidating, but MUST still honor any `change` received on the wire).

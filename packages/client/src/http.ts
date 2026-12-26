@@ -62,20 +62,25 @@ function prepareOffers(
   const items: string[] = [];
   let remaining = Math.min(8192, available) - ',"refresh":[]'.length - limit.length;
   if (!(remaining > 0)) return;
-  refresh.forEach(({ path, input, etag, tags, pages, etags }, slot) => {
+  refresh.forEach(({ path, input, from, etag, tags, pages, etags }, slot) => {
     try {
-      const raw = JSON.stringify(input ?? null);
+      // A result offer names its source instead of an input, and carries nothing else.
+      const raw = JSON.stringify(from ?? input ?? null);
       if (raw === undefined || raw.length > 8192) return;
       const value: unknown = JSON.parse(raw);
       const same = offers.find(
-        (o) => equalJson(o.path, path) && equalJson(o.input, value) && o.pages === pages,
+        (o) =>
+          equalJson(o.path, path) &&
+          !o.from === !from &&
+          equalJson(o.from ?? o.input, value) &&
+          o.pages === pages,
       );
       if (same) {
         same.slots.push(slot);
         return;
       }
       if (offers.length >= count) return;
-      let item = `{"path":${JSON.stringify(path)},"input":${raw}`;
+      let item = `{"path":${JSON.stringify(path)},"${from ? "from" : "input"}":${raw}`;
       if (etag) item += `,"etag":${JSON.stringify(etag)}`;
       if (tags?.length) item += `,"tags":${JSON.stringify(tags)}`;
       if (pages !== undefined && pages > 0) item += `,"pages":${pages}`;
@@ -87,7 +92,7 @@ function prepareOffers(
       items.push(item);
       offers.push({
         path,
-        input: value,
+        ...(from ? { from: value as string[] } : { input: value }),
         ...(etag ? { etag } : {}),
         ...(tags?.length ? { tags } : {}),
         ...(pages !== undefined ? { pages } : {}),

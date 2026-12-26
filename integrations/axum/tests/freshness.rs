@@ -1216,3 +1216,228 @@ async fn degraded_or_declined_delta_returns_uncertified_wildcard_and_skips_inlin
     assert!(body.get("refreshed").is_none());
     assert_eq!(reads.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn result_derived_single_flight_offers_echo_input_dedup_warm_and_honor_evict() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[derive(Tag)]
+    enum RTag {
+        #[tag(all)]
+        All,
+        Id(u32),
+        Secret,
+    }
+
+    #[derive(Clone, Serialize, Deserialize, specta::Type)]
+    struct Created {
+        id: u32,
+    }
+
+    #[derive(Clone, Serialize, Deserialize, specta::Type)]
+    struct NestedCreated {
+        todo: Created,
+    }
+
+    #[derive(Clone, Serialize, Deserialize, specta::Type)]
+    struct Detail {
+        id: u32,
+        title: String,
+    }
+
+    #[derive(Clone)]
+    struct Ctx {
+        by_id_reads: Arc<AtomicU32>,
+        list_reads: Arc<AtomicU32>,
+    }
+
+    let log = Arc::new(InMemoryChangeLog::new());
+    let by_id_reads = Arc::new(AtomicU32::new(0));
+    let list_reads = Arc::new(AtomicU32::new(0));
+    let (procedures, _) = Router::<Ctx>::new()
+        .freshness(Freshness::with_changelog(log))
+        .freshness_scope(|_: &Ctx| Some(FreshnessScope::new("s").unwrap()))
+        .single_flight(true)
+        .query("byId", |ctx: Ctx, id: u32, deps: Deps| async move {
+            ctx.by_id_reads.fetch_add(1, Ordering::SeqCst);
+            deps.read(RTag::Id(id));
+            Ok::<_, String>(Detail {
+                id,
+                title: format!("todo-{id}"),
+            })
+        })
+        .procedure(
+            "byIdNoSfm",
+            query(|ctx: Ctx, id: u32| async move {
+                ctx.by_id_reads.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, String>(Detail {
+                    id,
+                    title: format!("no-sfm-{id}"),
+                })
+            })
+            .single_flight(false),
+        )
+        .procedure(
+            "list",
+            query(|ctx: Ctx, _: ()| async move {
+                ctx.list_reads.fetch_add(1, Ordering::SeqCst);
+                Ok::<_, String>(vec![42u32])
+            })
+            .reads([RTag::All]),
+        )
+        .mutation("create", |_: Ctx, _: (), deps: Deps| async move {
+            deps.write(RTag::All);
+            Ok::<_, String>(Created { id: 42 })
+        })
+        .mutation("createScalar", |_: Ctx, _: (), deps: Deps| async move {
+            deps.write(RTag::All);
+            Ok::<_, String>(7u32)
+        })
+        .mutation("createNested", |_: Ctx, _: (), deps: Deps| async move {
+            deps.write(RTag::All);
+            Ok::<_, String>(NestedCreated {
+                todo: Created { id: 9 },
+            })
+        })
+        .mutation("createNoChange", |_: Ctx, _: ()| async move {
+            Ok::<_, String>(Created { id: 55 })
+        })
+        .mutation("createAndEvict", |_: Ctx, _: (), deps: Deps| async move {
+            deps.write(RTag::All);
+            deps.evict(RTag::Secret);
+            Ok::<_, String>(Created { id: 99 })
+        })
+        .build()
+        .unwrap();
+
+    let ctx = Ctx {
+        by_id_reads: Arc::clone(&by_id_reads),
+        list_reads: Arc::clone(&list_reads),
+    };
+    let app = Endpoint::new(procedures, move |_: HeaderMap| ctx.clone())
+        .single_flight(SingleFlight::new().max_reads(8))
+        .mount("/rpc");
+
+    // 1. Happy path: result offer + warm offer in one POST, echoed input + certified fresh.
+    let body = post_json(
+        &app,
+        "/rpc/create",
+        json!({
+            "input": null,
+            "refresh": [
+                { "path": ["byId"], "from": ["id"] },
+                { "path": ["list"], "input": null, "tags": ["RTag"] }
+            ]
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(body["data"], json!({ "id": 42 }));
+    let mut slots = body["refreshed"].as_array().unwrap().clone();
+    slots.sort_by_key(|s| s["index"].as_u64().unwrap());
+    assert_eq!(slots.len(), 2);
+    assert_eq!(slots[0]["index"], json!(0));
+    assert_eq!(slots[0]["input"], json!(42));
+    assert_eq!(slots[0]["data"], json!({ "id": 42, "title": "todo-42" }));
+    assert!(slots[0]["fresh"]["rev"].is_string());
+    assert_eq!(slots[1]["index"], json!(1));
+    assert!(slots[1].get("input").is_none());
+    assert_eq!(slots[1]["data"], json!([42]));
+    assert_eq!(by_id_reads.load(Ordering::SeqCst), 1);
+    assert_eq!(list_reads.load(Ordering::SeqCst), 1);
+
+    // 2. Warm deduplication: result offer + warm offer for the same (path, input) run once.
+    by_id_reads.store(0, Ordering::SeqCst);
+    let body = post_json(
+        &app,
+        "/rpc/create",
+        json!({
+            "input": null,
+            "refresh": [
+                { "path": ["byId"], "from": ["id"] },
+                { "path": ["byId"], "input": 42, "tags": ["RTag/Id/42"] }
+            ]
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(by_id_reads.load(Ordering::SeqCst), 1);
+    let slots = body["refreshed"].as_array().unwrap();
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0]["index"], json!(0));
+    assert_eq!(slots[0]["input"], json!(42));
+
+    // 2b. An earlier unmatched ordinary offer must NOT shadow a later explicit result offer.
+    by_id_reads.store(0, Ordering::SeqCst);
+    let body = post_json(
+        &app,
+        "/rpc/createNoChange",
+        json!({
+            "input": null,
+            "refresh": [
+                { "path": ["byId"], "input": 55 },
+                { "path": ["byId"], "from": ["id"] }
+            ]
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(by_id_reads.load(Ordering::SeqCst), 1);
+    let slots = body["refreshed"].as_array().unwrap();
+    assert_eq!(slots.len(), 1);
+    assert_eq!(slots[0]["index"], json!(1));
+    assert_eq!(slots[0]["input"], json!(55));
+
+    // 3. Bare scalar (`from: []`), nested (`from: ["todo", "id"]`), and no-change mutation.
+    let scalar = post_json(
+        &app,
+        "/rpc/createScalar",
+        json!({ "input": null, "refresh": [{ "path": ["byId"], "from": [] }] }),
+        &[],
+    )
+    .await;
+    assert_eq!(scalar["refreshed"][0]["input"], json!(7));
+    assert_eq!(scalar["refreshed"][0]["data"]["title"], json!("todo-7"));
+
+    let nested = post_json(
+        &app,
+        "/rpc/createNested",
+        json!({ "input": null, "refresh": [{ "path": ["byId"], "from": ["todo", "id"] }] }),
+        &[],
+    )
+    .await;
+    assert_eq!(nested["refreshed"][0]["input"], json!(9));
+    assert_eq!(nested["refreshed"][0]["data"]["title"], json!("todo-9"));
+
+    let no_change = post_json(
+        &app,
+        "/rpc/createNoChange",
+        json!({ "input": null, "refresh": [{ "path": ["byId"], "from": ["id"] }] }),
+        &[],
+    )
+    .await;
+    assert_eq!(no_change["refreshed"][0]["input"], json!(55));
+    assert_eq!(no_change["refreshed"][0]["data"]["title"], json!("todo-55"));
+
+    // 4. Evicting write drops all result offers; non-SFM query is skipped.
+    by_id_reads.store(0, Ordering::SeqCst);
+    let evicted = post_json(
+        &app,
+        "/rpc/createAndEvict",
+        json!({ "input": null, "refresh": [{ "path": ["byId"], "from": ["id"] }] }),
+        &[],
+    )
+    .await;
+    assert!(evicted.get("refreshed").is_none());
+    assert_eq!(by_id_reads.load(Ordering::SeqCst), 0);
+
+    let disabled = post_json(
+        &app,
+        "/rpc/create",
+        json!({ "input": null, "refresh": [{ "path": ["byIdNoSfm"], "from": ["id"] }] }),
+        &[],
+    )
+    .await;
+    assert!(disabled.get("refreshed").is_none());
+    assert_eq!(by_id_reads.load(Ordering::SeqCst), 0);
+}

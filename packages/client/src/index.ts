@@ -8,6 +8,7 @@ import {
   type ProcedureCodecs,
   requireSubscriptions,
   subscribe,
+  type WireOf,
 } from "./codec";
 import { isRspcError, type RspcMutationError } from "./error";
 import { dynamicHeadersKey, requiredContextKey } from "./http-kit";
@@ -119,36 +120,51 @@ type SubscriptionResolver<P extends Procedure, B> = Resolver<
 >;
 
 declare const descriptor: unique symbol;
+declare const source: unique symbol;
 type Context<P extends Procedure> =
   HasProcedureContext<P> extends true ? inferProcedureContext<P> : unknown;
 
-/** Pass the object returned by this client's .at() directly to .execute(). */
-export type QueryRequest<Output, C = unknown> = RefreshRequest & {
+/**
+ * Pass the object returned by this client's .at() or .fromResult() directly to .execute().
+ * `S` is what the mutation's wire result must look like for a result offer.
+ */
+export type QueryRequest<Output, C = unknown, S = unknown> = RefreshRequest & {
   readonly [descriptor]: (context: C) => Output;
+  readonly [source]: (result: S) => void;
 };
+
+type Nested<K extends readonly string[], V> = K extends readonly [
+  infer H extends string,
+  ...infer T extends readonly string[],
+]
+  ? { readonly [X in H]: Nested<T, V> }
+  : V;
+
+/** Result offers a mutation accepts: their source must exist on its wire result. */
+export type MutationRefresh<P extends Procedure> = readonly QueryRequest<
+  unknown,
+  Context<P>,
+  WireOf<P>["output"]
+>[];
 
 type ExecuteOptions<P extends Procedure, R, B> = Omit<CallOptions, "context" | "contextHeaders"> &
   SingleFlightOptions & { refresh?: R } & ContextField<P, B>;
 
-type ExecuteResult<
-  P extends Procedure,
-  R extends readonly QueryRequest<unknown, Context<P>>[],
-> = Omit<MutationResult<P["output"]>, "refreshed"> & {
+type ExecuteResult<P extends Procedure, R extends MutationRefresh<P>> = Omit<
+  MutationResult<P["output"]>,
+  "refreshed"
+> & {
   refreshed: {
     [K in keyof R]: ReturnType<R[K][typeof descriptor]> | undefined;
   };
 };
 
-type Execute<P extends Procedure, B> = <
-  const R extends readonly QueryRequest<unknown, Context<P>>[] = [],
->(
+type Execute<P extends Procedure, B> = <const R extends MutationRefresh<P> = []>(
   input: P["input"],
   options: ExecuteOptions<P, R, B>,
 ) => Promise<ExecuteResult<P, R>>;
 
-type Outcome<P extends Procedure, B> = <
-  const R extends readonly QueryRequest<unknown, Context<P>>[] = [],
->(
+type Outcome<P extends Procedure, B> = <const R extends MutationRefresh<P> = []>(
   input: P["input"],
   ...args: ContextField<P, B> extends { context: unknown }
     ? [options: ExecuteOptions<P, R, B>]
@@ -163,6 +179,15 @@ export type ProcedureProxyMethods<
   ? {
       query: UnaryResolver<P, B>;
       at: (input: P["input"]) => QueryRequest<P["output"], Context<P>>;
+      /**
+       * Offer this query with one scalar of the mutation's wire result as its whole input:
+       * `fromResult("id")` reads `result.id`, `fromResult()` the result itself.
+       */
+      fromResult: <const K extends readonly string[]>(
+        ...field: WireOf<P>["input"] extends string | number ? K : never
+      ) => QueryRequest<P["output"], Context<P>, Nested<K, WireOf<P>["input"]>> & {
+        readonly from: K;
+      };
     }
   : P["kind"] extends "mutation"
     ? {
@@ -280,6 +305,7 @@ type ProxyCallback = (opts: ProxyCallbackOptions) => unknown;
 const clientMethodMap = {
   query: "query",
   at: "at",
+  fromResult: "fromResult",
   execute: "execute",
   outcome: "outcome",
   mutate: "mutation",
@@ -390,6 +416,8 @@ export interface ClientRuntime {
   singleFlight: SingleFlight | undefined;
   freshness: FreshnessMetadata | undefined;
   writes: WeakMap<object, { generation: number; active: number }>;
+  /** Whether this client view issued the descriptor through .at() or .fromResult(). */
+  owns(request: RefreshRequest): boolean;
 }
 export function clientRuntime(client: object): ClientRuntime {
   const state = (client as { [runtime]?: ClientRuntime })[runtime];
@@ -586,6 +614,7 @@ export function createClient<
       singleFlight,
       freshness,
       writes,
+      owns: (request) => descriptors.has(request),
     };
 
     function resolve(target: readonly string[], callOpts?: TrackedOptions) {
@@ -596,7 +625,9 @@ export function createClient<
       const refresh = opts?.refresh?.slice() ?? [];
       const size = refresh.length;
       if (refresh.some((request) => !descriptors.has(request))) {
-        throw new TypeError("Pass .at() results from this rspc client directly to refresh");
+        throw new TypeError(
+          "Pass .at() or .fromResult() results from this rspc client directly to refresh",
+        );
       }
       opts = resolve(target, opts);
       if (opts?.refresh) opts = { ...opts, refresh };
@@ -629,11 +660,18 @@ export function createClient<
       }
       const target = path.slice(0, -1);
       const [input, callOpts] = args as [unknown, MutationCallOptions?];
-      if (method === "at") {
+      if (method === "at" || method === "fromResult") {
         state.operation?.(target, "query");
+        if (
+          method === "fromResult" &&
+          (args.length > 4 || args.some((n) => !n || typeof n !== "string"))
+        )
+          throw new TypeError("fromResult takes at most 4 non-empty member names");
         const request = Object.freeze({
           path: Object.freeze(target),
-          input: state.encodeInput(target, input),
+          ...(method === "at"
+            ? { input: state.encodeInput(target, input) }
+            : { from: Object.freeze([...args] as string[]) }),
         });
         descriptors.add(request);
         return request;

@@ -193,6 +193,12 @@ export interface ExecuteMutationParams {
   call?: CallOptions | undefined;
   /** Called once the write attempt is over, before any read is reconciled with it. */
   onAttempt?: (() => void) | undefined;
+  /** Result offers from `mutationOptions({ refresh })`. */
+  refresh?: readonly RefreshRequest[] | undefined;
+  /** Per-call context overrides from `mutate({ context })`, used to key each target. */
+  overrides?: CallOptions["context"];
+  /** Unique `Mutation.mutationId` from `MutationFunctionContext` (requires patched/upstream query-core). */
+  mutationId?: number | undefined;
 }
 
 /** Settled `ClientRuntime.tryMutation` result, returned after cache reconciliation. */
@@ -219,6 +225,18 @@ export interface FreshnessEngine {
   executeQuery(params: ExecuteQueryParams): Promise<unknown>;
   markQuery(fn: object, owner: QueryOwner): void;
   executeMutation(params: ExecuteMutationParams): Promise<MutationAttempt>;
+  /**
+   * Validate `mutationOptions({ refresh })` offers and fail fast unless `@tanstack/query-core`
+   * exposes `mutationId` on `MutationFunctionContext`. Calling with no arguments throws the
+   * missing-`mutationId` `TypeError` unconditionally.
+   */
+  validateRefresh(
+    runtime?: ClientRuntime,
+    manifestQueries?: readonly (readonly string[])[],
+    mode?: SingleFlightOptions | "invalidate" | "nonInvalidating",
+    path?: readonly string[],
+    asks?: readonly RefreshRequest[],
+  ): void;
   acquireChangeFeed(
     queryClient: QueryClient,
     runtime: ClientRuntime,

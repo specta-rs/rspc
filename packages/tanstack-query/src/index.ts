@@ -6,6 +6,7 @@ import {
   extractContextIds,
   isRspcError,
   type Procedures,
+  type RefreshRequest,
   type RspcMutationError,
   RspcTransportError,
   singleFlightEnabled,
@@ -580,7 +581,8 @@ export function createTanstackQueryUtils<
         return mutationKey(path);
 
       case "mutationOptions": {
-        const { rspc, context: _ignoredContext, singleFlight, ...rest } = opts;
+        const { rspc, context: _ignoredContext, singleFlight, refresh, ...rest } = opts;
+        const asks = refresh ? Array.from(refresh as readonly RefreshRequest[]) : [];
         const headers = rspc?.headers;
         const rspcOpts = {
           method: rspc?.method,
@@ -594,6 +596,10 @@ export function createTanstackQueryUtils<
             : includesPath(runtime.singleFlight?.nonInvalidatingMutations, path)
               ? "nonInvalidating"
               : "invalidate";
+        if (asks.length) {
+          if (!engine) throw new TypeError("refresh needs freshness({ singleFlight })");
+          engine.validateRefresh(runtime, manifest?.queries, mode, path, asks);
+        }
         const key = mutationKey(path, headers);
         const issued = mutationOwners.get(mutationMarker(key));
         const mutationFn = async (variables?: CallFields, mutation?: MutationFunctionContext) => {
@@ -606,6 +612,10 @@ export function createTanstackQueryUtils<
               ),
               { write: "rejected" as const },
             );
+          }
+          const mutationId = (mutation as { mutationId?: unknown } | undefined)?.mutationId;
+          if (asks.length && mutation && typeof mutationId !== "number") {
+            engine!.validateRefresh();
           }
           const input = variables?.input;
           let call: typeof rspcOpts & { context: ReturnType<typeof runtime.resolveContext> };
@@ -621,7 +631,7 @@ export function createTanstackQueryUtils<
             attempt = await runtime.tryMutation(path, input, call);
           } else {
             // Pending views on this client stop projecting a write once their data reflects it.
-            const params = {
+            const params: ExecuteMutationParams = {
               runtime,
               client: mutation.client,
               baseKey,
@@ -636,6 +646,9 @@ export function createTanstackQueryUtils<
                   issued.keyHash,
                   variables,
                 ),
+              refresh: asks,
+              overrides: variables?.context,
+              mutationId: typeof mutationId === "number" ? mutationId : undefined,
             };
             attempt = await (engine
               ? engine.executeMutation(params)

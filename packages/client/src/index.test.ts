@@ -2640,3 +2640,171 @@ describe("tryMutation, output-codec change preservation, and admission rejection
     }
   });
 });
+
+describe("result-derived single-flight offers (.fromResult())", () => {
+  const json = (body: unknown, status = 200) =>
+    new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+  type ResultProcs = {
+    todos: {
+      byId: { kind: "query"; input: number; output: { id: number; title: string }; error: never };
+      byWideId: { kind: "query"; input: string; output: { id: string }; error: never };
+      list: { kind: "query"; input: { page: number }; output: number[]; error: never };
+      create: { kind: "mutation"; input: { title: string }; output: { id: number }; error: never };
+      createNested: {
+        kind: "mutation";
+        input: null;
+        output: { todo: { id: number } };
+        error: never;
+      };
+      createWide: { kind: "mutation"; input: null; output: { item: { id: string } }; error: never };
+      createScalar: { kind: "mutation"; input: null; output: number; error: never };
+    };
+  };
+
+  it("serializes `from` offers, mixes with `.at()`, decodes u64 codecs, and validates bounds", async () => {
+    const codecs = {
+      todos: {
+        byWideId: {
+          input: u64,
+          output: { decode: (w: { id: string }) => ({ id: u64.decode(w.id) }) },
+        },
+        createWide: {
+          output: {
+            decode: (w: { item: { id: string } }) => ({ item: { id: u64.decode(w.item.id) } }),
+          },
+        },
+      },
+    } satisfies ProcedureCodecs<ResultProcs>;
+
+    const bodies: unknown[] = [];
+    let nextReply: () => Response = () => json({ type: "ok", data: { id: 1 } });
+    const client = createClient<ResultProcs, typeof codecs>({
+      codecs,
+      transport: httpTransport({
+        url: "http://test/rpc",
+        fetch: async (_url, init) => {
+          bodies.push(JSON.parse(String(init?.body)));
+          return nextReply();
+        },
+      }),
+    });
+
+    // 1. Mix `.fromResult("id")` and `.at({ page: 1 })`
+    nextReply = () =>
+      json({
+        type: "ok",
+        data: { id: 42 },
+        change: { tags: ["Todos/List"] },
+        refreshed: [
+          { index: 0, input: 42, data: { id: 42, title: "created" } },
+          { index: 1, data: [42], fresh: { etag: "list-1", tags: ["Todos/List"] } },
+        ],
+      });
+    const res = await client.todos.create.execute(
+      { title: "created" },
+      { refresh: [client.todos.byId.fromResult("id"), client.todos.list.at({ page: 1 })] },
+    );
+    expect(bodies[0]).toEqual({
+      input: { title: "created" },
+      refresh: [
+        { path: ["todos", "byId"], from: ["id"] },
+        { path: ["todos", "list"], input: { page: 1 } },
+      ],
+    });
+    expect(res.data).toEqual({ id: 42 });
+    expect(res.refreshed).toEqual([{ id: 42, title: "created" }, [42]]);
+
+    // 2. Wire codecs (`u64` / `bigint`) with nested `.fromResult("item", "id")`
+    const wide = "9007199254740993";
+    nextReply = () =>
+      json({
+        type: "ok",
+        data: { item: { id: wide } },
+        refreshed: [{ index: 0, input: wide, data: { id: wide } }],
+      });
+    const wideRes = await client.todos.createWide.execute(null, {
+      refresh: [client.todos.byWideId.fromResult("item", "id")],
+    });
+    expect(wideRes.data.item.id).toBe(9007199254740993n);
+    expect(wideRes.refreshed[0]?.id).toBe(9007199254740993n);
+
+    // 3. Bare scalar `.fromResult()`
+    nextReply = () =>
+      json({
+        type: "ok",
+        data: 7,
+        refreshed: [{ index: 0, input: 7, data: { id: 7, title: "seven" } }],
+      });
+    const scalarRes = await client.todos.createScalar.execute(null, {
+      refresh: [client.todos.byId.fromResult()],
+    });
+    expect(scalarRes.refreshed[0]).toEqual({ id: 7, title: "seven" });
+
+    // 4. Rejects malformed/out-of-bounds echoed slots and evicting writes
+    for (const bad of [
+      {
+        type: "ok",
+        data: { id: 1 },
+        refreshed: [{ index: 0, input: "x".repeat(257), data: { id: 1, title: "a" } }],
+      },
+      {
+        type: "ok",
+        data: { id: 1 },
+        refreshed: [{ index: 0, input: "€".repeat(86), data: { id: 1, title: "a" } }],
+      },
+      {
+        type: "ok",
+        data: { id: 1 },
+        refreshed: [{ index: 0, input: 9007199254740992, data: { id: 1, title: "a" } }],
+      },
+      { type: "ok", data: { id: 1 }, refreshed: [{ index: 0, input: 1, unchanged: true }] },
+      {
+        type: "ok",
+        data: { id: 1 },
+        refreshed: [{ index: 0, input: 1, data: { id: 1, title: "a" }, pages: [] }],
+      },
+      { type: "ok", data: { id: 1 }, refreshed: [{ index: 0, data: { id: 1, title: "a" } }] },
+      {
+        type: "ok",
+        data: { id: 1 },
+        change: { tags: [], evict: ["Secret"] },
+        refreshed: [{ index: 0, input: 1, data: { id: 1, title: "a" } }],
+      },
+    ]) {
+      nextReply = () => json(bad);
+      const r = await client.todos.create.execute(
+        { title: "bad" },
+        { refresh: [client.todos.byId.fromResult("id")] },
+      );
+      expect(r.refreshed[0]).toBeUndefined();
+    }
+
+    // 5. Runtime validation of `.fromResult` arguments and foreign client offers
+    const fromResult = client.todos.byId.fromResult as (...args: unknown[]) => unknown;
+    expect(() => fromResult("a", "b", "c", "d", "e")).toThrow(TypeError);
+    expect(() => fromResult("")).toThrow(TypeError);
+    expect(() => fromResult(123)).toThrow(TypeError);
+
+    const other = createClient<ResultProcs>({
+      transport: httpTransport({ url: "http://test/rpc", fetch: async () => nextReply() }),
+    });
+    expect(() =>
+      client.todos.create.execute(
+        { title: "foreign" },
+        { refresh: [other.todos.byId.fromResult("id")] },
+      ),
+    ).toThrow(TypeError);
+
+    // 6. Compile-time type checks (verified by tsc --noEmit)
+    if (false as boolean) {
+      void client.todos.create.execute(
+        { title: "x" },
+        // @ts-expect-error -- missing property on mutation wire result
+        { refresh: [client.todos.byId.fromResult("missing")] },
+      );
+      // @ts-expect-error -- non-scalar query input cannot use fromResult
+      void client.todos.list.fromResult("id");
+    }
+  });
+});
