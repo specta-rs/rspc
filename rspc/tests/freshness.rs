@@ -466,6 +466,85 @@ fn user_scope(id: &u32) -> Option<FreshnessScope> {
 }
 
 #[test]
+fn unary_freshness_includes_finish_observers_and_held_guards() {
+    use rspc::{CallOutcome, ProcedureKind, middleware::StreamObserver};
+
+    struct Finish(Deps, ProcedureKind);
+    impl StreamObserver for Finish {
+        fn on_finish(&mut self, outcome: CallOutcome) {
+            if outcome == CallOutcome::Ok {
+                match self.1 {
+                    ProcedureKind::Query => self.0.read(AppTag::Item(2)),
+                    ProcedureKind::Mutation => self.0.write(AppTag::Item(2)),
+                    ProcedureKind::Subscription => unreachable!(),
+                }
+            }
+        }
+    }
+
+    struct Held(Deps, ProcedureKind);
+    impl Drop for Held {
+        fn drop(&mut self) {
+            match self.1 {
+                ProcedureKind::Query => self.0.unversioned(),
+                ProcedureKind::Mutation => self.0.evict(AppTag::Item(3)),
+                ProcedureKind::Subscription => unreachable!(),
+            }
+        }
+    }
+
+    let log = Arc::new(InMemoryChangeLog::new());
+    let caller = TestCaller::new(
+        Router::new()
+            .freshness(Freshness::with_changelog(log.clone()))
+            .freshness_scope(|_| Some(FreshnessScope::shared()))
+            .then(|| {
+                Layer::<()>::around(|ctx, _, meta, next| async move {
+                    let deps = meta.deps().unwrap();
+                    Ok(next
+                        .exec(ctx)
+                        .await?
+                        .observe_stream(Finish(deps.clone(), meta.kind()))
+                        .hold(Held(deps, meta.kind())))
+                })
+            })
+            .query("read", |(), deps: Deps| async move {
+                deps.read(AppTag::Item(1));
+                Ok::<_, String>(())
+            })
+            .mutation("write", |(), deps: Deps| async move {
+                deps.write(AppTag::Item(1));
+                Ok::<_, String>(())
+            }),
+    )
+    .unwrap();
+
+    let ((), fresh) = read_fresh(&caller, (), "read");
+    assert_eq!(fresh.tags, ["AppTag/Item/1", "AppTag/Item/2"]);
+    assert_eq!(fresh.rev, None);
+
+    // Even when the data alone exceeds LIM-02, the receipt must include finish-time tags.
+    for (limit, outcome) in [
+        (None, rspc_protocol::Outcome::Ok),
+        (Some(1), rspc_protocol::Outcome::Internal),
+    ] {
+        let before = log.head_sync("default");
+        let stream =
+            caller.procedures()["write"].exec_with_deserializer((), serde_json::Value::Null);
+        let call = rspc_protocol::Call::new(stream, ProcedureKind::Mutation, limit);
+        let frame = block_on(call.unary(None::<std::future::Pending<()>>));
+        assert_eq!(frame.outcome, outcome);
+        let change = frame.change.unwrap();
+        assert_eq!(change.tags, ["AppTag/Item/1", "AppTag/Item/2"]);
+        assert_eq!(change.evict, ["AppTag/Item/3"]);
+        assert_eq!(
+            log.since_sync("default", &before),
+            ReplayResult::Events(vec![change])
+        );
+    }
+}
+
+#[test]
 fn stateless_partition_is_optional_and_wrapping_a_root_keeps_its_change_log() {
     let scoped = || {
         Router::new()
@@ -2620,6 +2699,7 @@ fn sibling_scopes_are_independent_and_precede_synchronous_reads() {
     assert_watermark(&caller, "private", &log);
     let ((), fresh) = read_fresh(&caller, true, "public");
     assert_eq!(fresh.scope.as_deref(), Some("shared"));
+    assert_eq!(fresh.rev, Some(log.head_sync("shared")));
 }
 
 #[test]

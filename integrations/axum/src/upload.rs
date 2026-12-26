@@ -1,7 +1,9 @@
 //! Opt-in HTTP uploads. Mount [`route`] separately from the JSON endpoint.
 //! The adapter owns the parser. Only [`Stage::commit`] may publish data.
 
-use std::{convert::Infallible, future::Future, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible, future::Future, panic::AssertUnwindSafe, sync::Arc, time::Duration,
+};
 
 use axum::{
     body::{Body, Bytes},
@@ -9,7 +11,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Response, StatusCode, header},
     routing::{MethodRouter, post},
 };
-use futures_util::{StreamExt, stream};
+use futures_util::{FutureExt, StreamExt, stream};
 use multer::{Constraints, Multipart, SizeLimit, bytes::BytesMut};
 use rspc_http::{self as http, DEFAULT_RESPONSE_LIMIT, HeaderMapLookup};
 pub use rspc_procedure::ContextHeaderParseError;
@@ -87,7 +89,8 @@ fn failed<E>(error: Error<E>) -> Reply {
 }
 
 /// Authenticate from headers before polling the body. Begin a private stage
-/// after validating the metadata and file header. Panics for zero concurrency.
+/// after validating the metadata and file header. A callback that unwinds returns
+/// a fixed `Internal` response. Route construction panics for zero concurrency.
 pub fn route<S, C, M, T, A, B>(
     config: Config,
     authenticate: impl Fn(HeaderMap) -> A + Clone + Send + Sync + 'static,
@@ -144,10 +147,11 @@ where
                 .ok_or_else(http::internal_error_response)?;
             Ok(http::frame_response(frame))
         };
-        let mut reply = timeout(config.timeout, run)
-            .await
-            .unwrap_or_else(|_| Err(http::timeout_response()))
-            .unwrap_or_else(|err| err);
+        let mut reply = match timeout(config.timeout, AssertUnwindSafe(run).catch_unwind()).await {
+            Err(_) => http::timeout_response(),
+            Ok(Err(_)) => http::internal_error_response(),
+            Ok(Ok(Ok(reply) | Err(reply))) => reply,
+        };
         reply.headers_mut().insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static(http::JSON_PRIVATE_CACHE_CONTROL),

@@ -50,6 +50,33 @@ fn unary_requires_one_item_and_preserves_change_after_execution() {
 }
 
 #[test]
+fn committed_receipt_bounds_escaped_tags_even_on_an_internal_frame() {
+    use rspc_procedure::freshness::{ChangeEvent, DEFAULT_CHANGE_BYTE_BUDGET};
+    let mut frame = Frame::internal("private");
+    frame.attach_change(
+        ChangeEvent {
+            tags: vec!["Items/1".into()],
+            evict: vec![format!("Secret/{}", "\0".repeat(1_000))],
+            ..ChangeEvent::default()
+        },
+        Some(1),
+    );
+    assert_eq!(frame.outcome, Outcome::Internal);
+    let json: serde_json::Value = serde_json::from_str(&frame.json).unwrap();
+    assert_eq!(
+        json["change"],
+        serde_json::json!({"tags":["Items/1"],"evict":["Secret"]})
+    );
+    let change = frame.change.unwrap();
+    assert!(
+        serde_json::to_vec(&(change.tags, change.evict))
+            .unwrap()
+            .len()
+            <= DEFAULT_CHANGE_BYTE_BUDGET
+    );
+}
+
+#[test]
 fn stream_emits_one_terminal_frame_including_shutdown() {
     for outcome in [
         Outcome::Done,

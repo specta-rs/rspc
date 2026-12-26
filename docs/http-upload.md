@@ -35,6 +35,9 @@ let app = photos.mount(app, authenticate, begin_photo);
   extra fields or epilogue are allowed. Keep rollback armed until publication,
   including when a write or commit future is dropped. A lost response after
   publication leaves the outcome unknown.
+- If authentication, staging, writing or commit unwinds, the adapter drops
+  any pending stage and returns the fixed `500 Internal` JSON response.
+  The stage owns cleanup. A panic after publication cannot undo the write.
 
 Defaults allow 64 KiB of metadata, a 16 MiB file and 17 MiB total including
 framing. The parser bounds outstanding input to the metadata limit plus

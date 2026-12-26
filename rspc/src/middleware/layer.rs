@@ -58,6 +58,7 @@ impl<T> LayerOutput<T> {
     }
 
     /// Keep a resource alive across subscription setup, polling and cancellation.
+    /// On unary EOF, guards drop after finish observers and before freshness is finalized.
     pub fn hold(mut self, guard: impl Send + 'static) -> Self {
         self.guards.push(Box::new(guard));
         self
