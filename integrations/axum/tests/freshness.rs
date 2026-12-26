@@ -1255,7 +1255,8 @@ async fn result_derived_single_flight_offers_echo_input_dedup_warm_and_honor_evi
     let by_id_reads = Arc::new(AtomicU32::new(0));
     let list_reads = Arc::new(AtomicU32::new(0));
     let (procedures, _) = Router::<Ctx>::new()
-        .freshness(Freshness::with_changelog(log).scope(|_: &Ctx| Some("s".into())))
+        .freshness(Freshness::with_changelog(log))
+        .freshness_scope(|_: &Ctx| Some(FreshnessScope::new("s").unwrap()))
         .single_flight(true)
         .query("byId", |ctx: Ctx, id: u32, deps: Deps| async move {
             ctx.by_id_reads.fetch_add(1, Ordering::SeqCst);
