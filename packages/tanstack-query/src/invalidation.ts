@@ -164,9 +164,21 @@ class FreshnessStore {
           return;
         }
         case "setState": {
-          if (!this.rspcManualWrites.has(query)) {
-            const entry = this.entries.get(query);
-            if (entry) entry.staged = undefined;
+          if (this.rspcManualWrites.has(query)) return;
+          const entry = this.entries.get(query);
+          if (!entry) return;
+          entry.staged = undefined;
+          // `hydrate()` and `setState()` can replace the data of a live query. The ETag, tags and
+          // revision of the old data say nothing about the new data: a conditional read would
+          // answer "unchanged" and certify it forever. Reverting a cancelled fetch keeps the data.
+          const { data } = query.state;
+          const fresh = baseFresh(entry.committed);
+          if (!fresh || data === undefined) return;
+          if (isSameCacheValue(data, fresh.lastKnownData)) {
+            entry.committed = fresh;
+          } else {
+            this.clearMaxAgeTimer(query);
+            entry.committed = { kind: "hydrated" };
           }
           return;
         }

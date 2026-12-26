@@ -746,6 +746,38 @@ describe("@rspc/tanstack-query freshness engine", () => {
     feed.unsubscribe();
   });
 
+  it("drops the certification of data that hydrate() or setState() replaced under a live query", async () => {
+    const etags: (string | undefined)[] = [];
+    const { transport } = mockTransport({
+      async queryFresh(_path, _input, opts) {
+        etags.push(opts?.etag);
+        return opts?.etag === "v1"
+          ? freshUnchanged("e1:1", ["Todo"], "v1")
+          : freshOk({ total: 1 }, "e1:1", ["Todo"], "v1");
+      },
+    });
+    const { utils, qc } = setupFreshness<TestProcedures>(transport, { queries: { staleTime: 0 } });
+    const opts = utils.todos.count.queryOptions();
+    const replaceWith = async (total: number) => {
+      const server = new QueryClient();
+      server.setQueryData(opts.queryKey, { total }, { updatedAt: Date.now() + 1 });
+      hydrate(qc, dehydrate(server));
+      expect(qc.getQueryData(opts.queryKey)).toEqual({ total });
+      await tick(5);
+    };
+    await qc.fetchQuery(opts);
+
+    // A navigation streams in newer data. The old ETag would certify it as "unchanged" forever.
+    await replaceWith(2);
+    expect(await qc.fetchQuery(opts)).toEqual({ total: 1 });
+    expect(etags).toEqual([undefined, undefined]);
+
+    // Equal data is what the ETag describes, wherever it came from.
+    qc.getQueryCache().find({ queryKey: opts.queryKey })!.setState({ data: { total: 1 } });
+    await qc.fetchQuery(opts);
+    expect(etags).toEqual([undefined, undefined, "v1"]);
+  });
+
   it("conservatively evicts SSR-hydrated queries whose dynamic-only tags are not yet in WeakMap metadata", async () => {
     const { transport, emit } = mockTransport({
       async queryFresh() {
