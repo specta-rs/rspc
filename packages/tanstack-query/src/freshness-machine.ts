@@ -1,4 +1,10 @@
-import { type ChangeEvent, parseRevision, type QueryFreshness, tagsHit } from "@rspc/client";
+import {
+  type ChangeEvent,
+  type ParsedRevision,
+  parseRevision,
+  type QueryFreshness,
+  tagsHit,
+} from "@rspc/client";
 
 export type Ids = Record<string, string | null>;
 
@@ -52,10 +58,11 @@ function deepEq(a: unknown, b: unknown, seen: WeakMap<object, WeakSet<object>>):
     return ba.every((v, i) => v === bb[i]);
   }
   if (Array.isArray(a) && Array.isArray(b)) {
-    return (
-      a.length === b.length &&
-      a.every((v, i) => Object.hasOwn(a, i) === Object.hasOwn(b, i) && deepEq(v, b[i], seen))
-    );
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (Object.hasOwn(a, i) !== Object.hasOwn(b, i) || !deepEq(a[i], b[i], seen)) return false;
+    }
+    return true;
   }
   if (a instanceof Map && b instanceof Map) {
     if (a.size !== b.size) return false;
@@ -101,7 +108,7 @@ export type ScopePhase =
       readonly epoch: string;
       readonly observedMinSeq: number;
       readonly observedMaxSeq: number;
-      /** Lowest replay cursor requested on the `change_feed()` subscription before first SSE event arrives. */
+      /** Highest requested replay cursor, below which late reads are unmonitored until the first frame. */
       readonly monitoredFromSeq?: number | undefined;
       readonly seenOldEpochs: readonly string[];
       readonly epochGen: number;
@@ -130,15 +137,15 @@ export interface FeedConnection {
   readonly syncedEpochGen: number;
 }
 
-/** Complete pure state of a freshness scope (causal watermarks + active feed connection). */
+/** Complete pure state of a freshness scope (causal watermarks + active feed connections). */
 export interface ScopeMachineState {
   readonly phase: ScopePhase | undefined;
-  readonly conn: FeedConnection | undefined;
+  readonly connections: readonly FeedConnection[];
 }
 
 export const EMPTY_SCOPE_MACHINE: ScopeMachineState = {
   phase: undefined,
-  conn: undefined,
+  connections: [],
 };
 
 /** Remote SSE events never carry local mutation `ids` (compile-time isolation). */
@@ -213,7 +220,12 @@ export type ScopeEffect =
       readonly tags: readonly string[];
       readonly origin: ChangeOrigin;
     }
-  | { readonly kind: "resync-all"; readonly scope: string }
+  | {
+      readonly kind: "resync-all";
+      readonly scope: string;
+      /** An explicit resync abandoned history through this revision. */
+      readonly clearBelow?: ParsedRevision;
+    }
   | { readonly kind: "resync-hydrated"; readonly scope: string }
   | {
       readonly kind: "resync-below";
@@ -371,6 +383,19 @@ function appendRing(
   };
 }
 
+/**
+ * A single insertion or split can add at most one range. Widen the newest pair
+ * on overflow: this may replay an already seen eviction, but never hides an
+ * unresolved one, and ordered replay can still drain the oldest ranges first.
+ */
+function boundGapRanges(ranges: SeqRange[]): readonly SeqRange[] {
+  if (ranges.length > MAX_GAP_RANGES) {
+    const last = ranges.pop()!;
+    ranges[MAX_GAP_RANGES - 1] = { from: ranges[MAX_GAP_RANGES - 1].from, to: last.to };
+  }
+  return ranges;
+}
+
 function addGapRange(existing: readonly SeqRange[], range: SeqRange): readonly SeqRange[] {
   if (range.from >= range.to) return existing;
   const merged: SeqRange[] = [];
@@ -385,7 +410,7 @@ function addGapRange(existing: readonly SeqRange[], range: SeqRange): readonly S
       merged.push(cur);
     }
   }
-  return merged.length > MAX_GAP_RANGES ? merged.slice(-MAX_GAP_RANGES) : merged;
+  return boundGapRanges(merged);
 }
 
 function exciseFromGapRanges(
@@ -406,7 +431,7 @@ function exciseFromGapRanges(
   if (!found) return { found: false, next: existing };
   return {
     found: true,
-    next: next.length > MAX_GAP_RANGES ? next.slice(-MAX_GAP_RANGES) : next,
+    next: boundGapRanges(next),
   };
 }
 
@@ -434,35 +459,6 @@ export function isQueryRevStale(
   );
 }
 
-function isConnStale(conn: FeedConnection | undefined, eventConnId: number | undefined): boolean {
-  return eventConnId !== undefined && (!conn || eventConnId !== conn.id);
-}
-
-function connSyncedEpochGen(
-  conn: FeedConnection | undefined,
-  eventConnId: number | undefined,
-): number | undefined {
-  if (eventConnId === undefined || !conn || conn.id !== eventConnId) {
-    return undefined;
-  }
-  return conn.syncedEpochGen;
-}
-
-function syncConn(
-  conn: FeedConnection | undefined,
-  eventConnId: number | undefined,
-  epochGen: number,
-): FeedConnection | undefined {
-  if (eventConnId !== undefined && conn && conn.id === eventConnId) {
-    return {
-      ...conn,
-      handshakePending: false,
-      syncedEpochGen: Math.max(conn.syncedEpochGen, epochGen),
-    };
-  }
-  return conn;
-}
-
 /**
  * Unified pure causal reducer for a single freshness scope.
  * Centralizes connection-ID filtering, handshake-generation tracking, branded epoch admission,
@@ -473,17 +469,26 @@ export function reduceScope(
   epochGen: number,
   event: ScopeEvent,
 ): ScopeReduction {
-  const { phase, conn } = machine;
+  const { phase, connections } = machine;
+  // Distinct live identities may discover the same scope in either order. Only
+  // disconnect retires an ID. Each handshake keeps its own epoch barrier.
+  const connId = "connId" in event ? event.connId : undefined;
+  const conn = connId === undefined ? undefined : connections.find((c) => c.id === connId);
+  if (event.kind === "feed-connect" ? conn !== undefined : connId !== undefined && !conn) {
+    return { nextMachine: machine, nextEpochGen: epochGen, effects: [], decision: undefined };
+  }
+  const syncConnections = (gen: number) => {
+    if (!conn || (!conn.handshakePending && conn.syncedEpochGen >= gen)) return connections;
+    const synced = {
+      ...conn,
+      handshakePending: false,
+      syncedEpochGen: Math.max(conn.syncedEpochGen, gen),
+    };
+    return connections.map((c) => (c === conn ? synced : c));
+  };
+
   switch (event.kind) {
     case "feed-connect": {
-      if (conn && event.connId < conn.id) {
-        return {
-          nextMachine: machine,
-          nextEpochGen: epochGen,
-          effects: [],
-          decision: undefined,
-        };
-      }
       const isFreshConnect = event.handshakeStartEpochGen >= epochGen;
       const nextEpochGen = isFreshConnect ? event.handshakeStartEpochGen + 1 : epochGen;
       const nextConn: FeedConnection = {
@@ -497,10 +502,10 @@ export function reduceScope(
       const rev = parseRevision(event.after);
       const nextPhase =
         rev && phase?.kind === "unattached" && phase.epoch === rev.epoch
-          ? { ...phase, monitoredFromSeq: rev.seq }
+          ? { ...phase, monitoredFromSeq: Math.max(phase.monitoredFromSeq ?? 0, rev.seq) }
           : phase;
       return {
-        nextMachine: { phase: nextPhase, conn: nextConn },
+        nextMachine: { phase: nextPhase, connections: [...connections, nextConn] },
         nextEpochGen,
         effects: [],
         decision: undefined,
@@ -508,16 +513,8 @@ export function reduceScope(
     }
 
     case "feed-disconnect": {
-      if (!conn || conn.id !== event.connId) {
-        return {
-          nextMachine: machine,
-          nextEpochGen: epochGen,
-          effects: [],
-          decision: undefined,
-        };
-      }
       return {
-        nextMachine: { phase, conn: undefined },
+        nextMachine: { phase, connections: connections.filter((c) => c !== conn) },
         nextEpochGen: epochGen,
         effects: [],
         decision: undefined,
@@ -553,7 +550,7 @@ export function reduceScope(
           };
         case "advance":
           return {
-            nextMachine: { phase: unattachScope(adm.proof, qRev.seq), conn },
+            nextMachine: { phase: unattachScope(adm.proof, qRev.seq), connections },
             nextEpochGen: adm.proof.epochGen,
             effects: phase ? [{ kind: "resync-all", scope: event.scope }] : [],
             decision: phase ? { kind: "accept-new-epoch", scope: event.scope } : { kind: "accept" },
@@ -567,7 +564,7 @@ export function reduceScope(
                   observedMinSeq: Math.min(adm.phase.observedMinSeq, qRev.seq),
                   observedMaxSeq: Math.max(adm.phase.observedMaxSeq, qRev.seq),
                 },
-                conn,
+                connections,
               },
               nextEpochGen: epochGen,
               effects: [],
@@ -580,7 +577,7 @@ export function reduceScope(
                 qRev.seq > adm.phase.observedMaxSeq
                   ? { ...adm.phase, observedMaxSeq: qRev.seq }
                   : adm.phase,
-              conn,
+              connections,
             },
             nextEpochGen: epochGen,
             effects: [],
@@ -592,14 +589,6 @@ export function reduceScope(
     }
 
     case "ready": {
-      if (isConnStale(conn, event.connId)) {
-        return {
-          nextMachine: machine,
-          nextEpochGen: epochGen,
-          effects: [],
-          decision: undefined,
-        };
-      }
       const rev = parseRevision(event.rev);
       if (!rev) {
         return {
@@ -609,7 +598,7 @@ export function reduceScope(
           decision: undefined,
         };
       }
-      const originGen = connSyncedEpochGen(conn, event.connId);
+      const originGen = conn?.syncedEpochGen;
       // A `ready` frame can only transition epochs during the initial handshake before a newer
       // epoch was observed; a late `ready` after handshake completion on a different epoch is stale.
       if (
@@ -636,7 +625,7 @@ export function reduceScope(
             decision: undefined,
           };
         case "advance": {
-          const nextConn = syncConn(conn, event.connId, adm.proof.epochGen);
+          const nextConnections = syncConnections(adm.proof.epochGen);
           const effects: readonly ScopeEffect[] = phase
             ? [{ kind: "resync-all", scope: event.scope }]
             : event.hasHydratedQueries
@@ -645,7 +634,7 @@ export function reduceScope(
           return {
             nextMachine: {
               phase: attachScope(adm.proof, rev.seq),
-              conn: nextConn,
+              connections: nextConnections,
             },
             nextEpochGen: adm.proof.epochGen,
             effects,
@@ -653,11 +642,11 @@ export function reduceScope(
           };
         }
         case "same": {
-          const nextConn = syncConn(conn, event.connId, adm.proof.epochGen);
+          const nextConnections = syncConnections(adm.proof.epochGen);
           if (adm.phase.kind === "attached") {
             if (rev.seq <= adm.phase.appliedSeq) {
               return {
-                nextMachine: { phase: adm.phase, conn: nextConn },
+                nextMachine: { phase: adm.phase, connections: nextConnections },
                 nextEpochGen: epochGen,
                 effects: event.hasHydratedQueries
                   ? [{ kind: "resync-hydrated", scope: event.scope }]
@@ -674,7 +663,7 @@ export function reduceScope(
                     to: rev.seq,
                   }),
                 }),
-                conn: nextConn,
+                connections: nextConnections,
               },
               nextEpochGen: epochGen,
               effects: [{ kind: "resync-all", scope: event.scope }],
@@ -699,7 +688,7 @@ export function reduceScope(
                 observedMaxSeq: adm.phase.observedMaxSeq,
                 gapRanges: rev.seq > oldestSeq ? [{ from: oldestSeq, to: rev.seq }] : [],
               }),
-              conn: nextConn,
+              connections: nextConnections,
             },
             nextEpochGen: epochGen,
             effects,
@@ -712,28 +701,20 @@ export function reduceScope(
     }
 
     case "resync": {
-      if (isConnStale(conn, event.connId)) {
-        return {
-          nextMachine: machine,
-          nextEpochGen: epochGen,
-          effects: [],
-          decision: undefined,
-        };
-      }
       const effects: readonly ScopeEffect[] = [{ kind: "resync-all", scope: event.scope }];
       const rev = parseRevision(event.rev);
       if (!rev) {
         return {
           nextMachine: {
             phase: undefined,
-            conn: syncConn(conn, event.connId, epochGen),
+            connections: syncConnections(epochGen),
           },
           nextEpochGen: epochGen,
           effects,
           decision: undefined,
         };
       }
-      const originGen = connSyncedEpochGen(conn, event.connId);
+      const originGen = conn?.syncedEpochGen;
       const adm = admitEpoch(phase, epochGen, rev.epoch, originGen, true);
       switch (adm.kind) {
         case "reject":
@@ -748,7 +729,7 @@ export function reduceScope(
             return {
               nextMachine: {
                 phase: adm.phase,
-                conn: syncConn(conn, event.connId, adm.proof.epochGen),
+                connections: syncConnections(adm.proof.epochGen),
               },
               nextEpochGen: epochGen,
               effects: [],
@@ -756,13 +737,23 @@ export function reduceScope(
             };
           }
           const bumped = bumpEpochGen(adm.proof, epochGen);
+          // The server may no longer be able to replay these changes. Before
+          // forgetting a gap, clear data that could predate a missed eviction,
+          // even if the observer is disabled or its refetch will fail.
+          const previous =
+            adm.phase.kind === "attached"
+              ? adm.phase.appliedSeq
+              : Math.min(adm.phase.observedMinSeq, adm.phase.monitoredFromSeq ?? Infinity);
+          const lastGap = adm.phase.kind === "attached" ? adm.phase.gapRanges.at(-1) : undefined;
+          const clearBelow =
+            rev.seq > previous ? rev : lastGap && { epoch: rev.epoch, seq: lastGap.to };
           return {
             nextMachine: {
               phase: attachScope(bumped, rev.seq),
-              conn: syncConn(conn, event.connId, bumped.epochGen),
+              connections: syncConnections(bumped.epochGen),
             },
             nextEpochGen: bumped.epochGen,
-            effects,
+            effects: [{ kind: "resync-all", scope: event.scope, clearBelow }],
             decision: undefined,
           };
         }
@@ -770,7 +761,7 @@ export function reduceScope(
           return {
             nextMachine: {
               phase: attachScope(adm.proof, rev.seq),
-              conn: syncConn(conn, event.connId, adm.proof.epochGen),
+              connections: syncConnections(adm.proof.epochGen),
             },
             nextEpochGen: adm.proof.epochGen,
             effects,
@@ -782,14 +773,6 @@ export function reduceScope(
     }
 
     case "change": {
-      if (isConnStale(conn, event.connId)) {
-        return {
-          nextMachine: machine,
-          nextEpochGen: epochGen,
-          effects: [],
-          decision: undefined,
-        };
-      }
       const { scope, change, origin } = event;
       const emit = (resync: boolean): ScopeEffect[] => [
         ...(change.evict.length
@@ -816,7 +799,7 @@ export function reduceScope(
         return {
           nextMachine: {
             phase,
-            conn: syncConn(conn, event.connId, phase?.epochGen ?? epochGen),
+            connections: syncConnections(phase?.epochGen ?? epochGen),
           },
           nextEpochGen: epochGen,
           effects: emit(false),
@@ -836,7 +819,7 @@ export function reduceScope(
       // A local receipt is ordered by its dispatch generation, like a query response: one from an
       // epoch the scope left after dispatch must not move the scope back.
       const local = origin.kind === "local";
-      const originGen = local ? origin.epochGen : connSyncedEpochGen(conn, event.connId);
+      const originGen = local ? origin.epochGen : conn?.syncedEpochGen;
       const adm = admitEpoch(phase, epochGen, rev.epoch, originGen, !local);
       switch (adm.kind) {
         case "reject":
@@ -853,20 +836,20 @@ export function reduceScope(
                 ring: [entry],
                 minCoveredSeq: entryMin,
               }),
-              conn: syncConn(conn, event.connId, adm.proof.epochGen),
+              connections: syncConnections(adm.proof.epochGen),
             },
             nextEpochGen: adm.proof.epochGen,
             effects: emit(phase !== undefined),
             decision: undefined,
           };
         case "same": {
-          const nextConn = syncConn(conn, event.connId, adm.proof.epochGen);
+          const nextConnections = syncConnections(adm.proof.epochGen);
           if (adm.phase.kind === "attached") {
             if (rev.seq <= adm.phase.appliedSeq) {
               const { found, next } = exciseFromGapRanges(adm.phase.gapRanges, rev.seq);
               if (!found) {
                 return {
-                  nextMachine: { phase: adm.phase, conn: nextConn },
+                  nextMachine: { phase: adm.phase, connections: nextConnections },
                   nextEpochGen: epochGen,
                   effects: [{ kind: "duplicate" }],
                   decision: undefined,
@@ -875,7 +858,7 @@ export function reduceScope(
               return {
                 nextMachine: {
                   phase: { ...adm.phase, gapRanges: next },
-                  conn: nextConn,
+                  connections: nextConnections,
                 },
                 nextEpochGen: epochGen,
                 effects: change.evict.length
@@ -896,7 +879,7 @@ export function reduceScope(
                       to: entry.fromSeq,
                     }),
                   }),
-                  conn: nextConn,
+                  connections: nextConnections,
                 },
                 nextEpochGen: epochGen,
                 effects: emit(true),
@@ -917,7 +900,7 @@ export function reduceScope(
                   ring,
                   minCoveredSeq,
                 },
-                conn: nextConn,
+                connections: nextConnections,
               },
               nextEpochGen: epochGen,
               effects: emit(false),
@@ -942,7 +925,7 @@ export function reduceScope(
                 minCoveredSeq: entryMin,
                 gapRanges,
               }),
-              conn: nextConn,
+              connections: nextConnections,
             },
             nextEpochGen: epochGen,
             effects: emit(needsResync),
@@ -982,7 +965,7 @@ export function computeReconnectAfter(
 
 export interface StagedPage {
   readonly paramHash: string;
-  readonly fresh: QueryFreshness;
+  readonly fresh: QueryFreshness | undefined;
   readonly effectiveTags: readonly string[];
 }
 
@@ -1003,7 +986,7 @@ export interface FreshCommitted {
   readonly rev?: string | undefined;
   readonly tags: readonly string[];
   readonly etag?: string | undefined;
-  readonly pageEtagsByParam?: ReadonlyMap<string, string> | undefined;
+  readonly pageFreshByParam?: ReadonlyMap<string, QueryFreshness> | undefined;
   readonly maxAgeMs?: number | undefined;
   readonly lastKnownData: unknown;
 }
@@ -1038,7 +1021,7 @@ export function conditionalEtagFor(
 ): string | undefined {
   if (committed.kind !== "fresh") return undefined;
   return pageParamHash !== undefined
-    ? committed.pageEtagsByParam?.get(pageParamHash)
+    ? committed.pageFreshByParam?.get(pageParamHash)?.etag
     : committed.etag;
 }
 
@@ -1072,7 +1055,7 @@ export function transitionEvictCommitted(entry: QueryEntry | undefined): Committ
   const scope =
     (entry ? committedScope(entry.committed) : undefined) ??
     entry?.staged?.single?.fresh.scope ??
-    entry?.staged?.pages?.[0]?.fresh.scope;
+    entry?.staged?.pages?.[0]?.fresh?.scope;
   return {
     kind: "evicted",
     scope,
@@ -1165,6 +1148,12 @@ export function classifyQueryEffects(
       case "resync-all":
       case "resync-below": {
         if (qScope !== undefined && qScope !== effect.scope) break;
+        if (effect.kind === "resync-all" && effect.clearBelow) {
+          const rev = deps.committed.kind === "fresh" && parseRevision(deps.committed.rev);
+          if (!rev || rev.epoch !== effect.clearBelow.epoch || rev.seq < effect.clearBelow.seq) {
+            return "evict";
+          }
+        }
         if (effect.kind === "resync-below") {
           const parsed = parseRevision(committedRev(deps.committed));
           if (parsed && parsed.epoch === effect.epoch && parsed.seq >= effect.seq) {

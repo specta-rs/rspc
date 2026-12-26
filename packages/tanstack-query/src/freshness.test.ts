@@ -1,5 +1,6 @@
 import {
   type ChangeFeedEvent,
+  clientRuntime,
   type ContextHeaderValue,
   contextHeader,
   createClient,
@@ -26,7 +27,7 @@ import {
 import { describe, expect, it, vi } from "vitest";
 
 import { attachChangeFeed, freshness } from "./freshness";
-import { EMPTY_SCOPE_MACHINE, reduceScope } from "./freshness-machine";
+import { EMPTY_SCOPE_MACHINE, MAX_GAP_RANGES, reduceScope } from "./freshness-machine";
 import {
   type ChangeFeedTestProcedure,
   changeEv,
@@ -39,6 +40,7 @@ import {
   tick,
 } from "./freshness.test-helpers";
 import { createTanstackQueryUtils } from "./index";
+import { getFreshnessStore } from "./invalidation";
 
 type TestProcedures = {
   changes: ChangeFeedTestProcedure;
@@ -81,6 +83,130 @@ const listOptsFor = (
   });
 
 describe("@rspc/tanstack-query freshness engine", () => {
+  it("shares one pending handshake and releases its scope with the last lease", async () => {
+    const { transport } = mockTransport({
+      async queryFresh() {
+        return freshOk("secret", "e1:0", ["Secret"], "sec");
+      },
+    });
+    const { utils, qc, client } = setupFreshness<TestProcedures>(transport);
+    await qc.fetchQuery(utils.todos.secret.queryOptions());
+    const store = getFreshnessStore(qc, clientRuntime(client));
+    const headers = async () => ({});
+    const first = attachChangeFeed(qc, utils.changes, { headers });
+    const second = attachChangeFeed(qc, utils.changes, { headers });
+    expect(store.getScopeMachine("s1")?.connections).toHaveLength(1);
+    first.unsubscribe();
+    expect(store.getScopeMachine("s1")?.connections).toHaveLength(1);
+    second.unsubscribe();
+    expect(store.getScopeMachine("s1")?.connections).toHaveLength(0);
+  });
+
+  it("applies a surviving feed's eviction after a second path bound to the same scope closes", async () => {
+    const feeds: ((ev: ChangeFeedEvent) => void)[] = [];
+    const { transport } = mockTransport({
+      async queryFresh() {
+        return freshOk("secret", "e1:0", ["Secret"], "sec");
+      },
+      subscription(_path, _input, opts) {
+        feeds.push(opts!.onData!);
+        return { unsubscribe() {} };
+      },
+    });
+    const { utils, qc } = setupFreshness<TestProcedures>(transport);
+    const opts = utils.todos.secret.queryOptions();
+    await qc.fetchQuery(opts);
+    const observer = new QueryObserver(qc, { ...opts, enabled: false });
+    const stop = observer.subscribe(() => {});
+    const older = attachChangeFeed(qc, utils.user.changes);
+    feeds[0]({ type: "ready", scope: "s1", rev: "e1:0" });
+    const newer = attachChangeFeed(qc, utils.org.changes);
+    feeds[1]({ type: "ready", scope: "s1", rev: "e1:0" });
+    await vi.waitFor(() => {
+      expect(older.getSnapshot().status).toBe("live");
+      expect(newer.getSnapshot().status).toBe("live");
+    });
+    newer.unsubscribe();
+    expect(observer.getCurrentResult().data).toBe("secret");
+    feeds[0]({ type: "change", event: changeEv("e1:0", "e1:1", [], ["Secret"]) });
+    expect(observer.getCurrentResult().data).toBeUndefined();
+    expect(older.getSnapshot().status).toBe("live");
+    older.unsubscribe();
+    stop();
+  });
+
+  describe.each(["disabled", "failed refetch"])("mounted secret with %s", (mode) => {
+    async function mountSecret() {
+      let revoked = false;
+      const cursors: (string | undefined)[] = [];
+      const { transport, emit } = mockTransport({
+        async queryFresh() {
+          if (revoked) throw new RspcTransportError("read failed");
+          return freshOk("secret", "e1:0", ["Secret"], "sec");
+        },
+        async mutation(_path, input) {
+          const seq = Number(input);
+          return mutOk(
+            changeEv(`e1:${seq - 1}`, `e1:${seq}`, ["Todo"], seq === 1 ? ["Secret"] : []),
+          );
+        },
+        subscription(_path, _input, opts) {
+          cursors.push(opts?.lastEventId);
+          return { unsubscribe() {} };
+        },
+      });
+      const { utils, qc } = setupFreshness<TestProcedures>(transport, {
+        queries: { retry: false },
+      });
+      const opts = utils.todos.secret.queryOptions();
+      await qc.fetchQuery(opts);
+      const observer = new QueryObserver(qc, { ...opts, enabled: mode !== "disabled" });
+      const stop = observer.subscribe(() => {});
+      revoked = true;
+      const feed = attachChangeFeed(qc, utils.changes);
+      emit({ type: "ready", scope: "s1", rev: "e1:0" });
+      const mutation = new MutationObserver(qc, utils.todos.complete.mutationOptions());
+      const receipt = (input: number) => mutation.mutate({ input });
+      return { observer, stop, feed, emit, cursors, receipt };
+    }
+
+    it.each(["insert", "split"])(
+      "replays the oldest eviction after gap %s overflow",
+      async (overflow) => {
+        const { observer, stop, feed, cursors, receipt } = await mountSecret();
+        // Skipping 2 leaves (0, 3] to split once all 32 ranges are occupied.
+        for (let seq = overflow === "split" ? 4 : 2; seq <= 2 * (MAX_GAP_RANGES + 1); seq += 2) {
+          await receipt(seq);
+        }
+        if (overflow === "split") await receipt(2);
+        expect(observer.getCurrentResult().data).toBe("secret");
+        if (mode === "failed refetch") expect(observer.getCurrentResult().isError).toBe(true);
+        feed.reconnect();
+        expect(cursors.at(-1)).toBe("e1:0");
+        await receipt(1);
+        expect(observer.getCurrentResult().data).toBeUndefined();
+        feed.unsubscribe();
+        stop();
+      },
+    );
+
+    it("clears pre-gap data before resync advances reconnect past the missing eviction", async () => {
+      const { observer, stop, feed, emit, cursors } = await mountSecret();
+      emit({ type: "change", event: changeEv("e1:0", "e1:1", ["Todo"]) });
+      emit({ type: "change", event: changeEv("e1:2", "e1:3", ["Todo"]) });
+      if (mode === "failed refetch")
+        await vi.waitFor(() => expect(observer.getCurrentResult().isError).toBe(true));
+      expect(observer.getCurrentResult().data).toBe("secret");
+      emit({ type: "resync", scope: "s1", rev: "e1:3" });
+      expect(observer.getCurrentResult().data).toBeUndefined();
+      feed.reconnect();
+      expect(cursors.at(-1)).toBe("e1:3");
+      expect(observer.getCurrentResult().data).toBeUndefined();
+      feed.unsubscribe();
+      stop();
+    });
+  });
+
   it("preserves exact JS object ref on unchanged: true and drops/restores ETag on manual optimistic setQueryData", async () => {
     const seenEtags: (string | undefined)[] = [];
     let serverValue = { total: 5 };
@@ -122,6 +248,103 @@ describe("@rspc/tanstack-query freshness engine", () => {
     serverEtag = "etag-v2";
     expect(await qc.fetchQuery(opts)).toEqual({ total: 7 });
   });
+
+  it("distinguishes a sparse rollback from a certified dense array", async () => {
+    const etags: (string | undefined)[] = [];
+    const { transport } = mockTransport({
+      async queryFresh(_path, _input, opts) {
+        etags.push(opts?.etag);
+        return opts?.etag
+          ? freshUnchanged("e1:1", ["Todo"], "dense")
+          : freshOk([1], "e1:1", ["Todo"], "dense");
+      },
+    });
+    const { utils, qc } = setupFreshness<{
+      values: { kind: "query"; input: null; output: number[]; error: string };
+    }>(transport, { queries: { structuralSharing: false, staleTime: 0 } });
+    const opts = utils.values.queryOptions();
+    await qc.fetchQuery(opts);
+    qc.setQueryData(opts.queryKey, [2]);
+    const sparse: number[] = [];
+    sparse.length = 1;
+    qc.setQueryData(opts.queryKey, sparse);
+    expect(await qc.fetchQuery(opts)).toStrictEqual([1]);
+    expect(etags).toEqual([undefined, undefined]);
+  });
+
+  it("demotes validators on data-changing setState and restores only an exact rollback", async () => {
+    const etags: (string | undefined)[] = [];
+    const { transport } = mockTransport({
+      async queryFresh(_path, _input, opts) {
+        etags.push(opts?.etag);
+        return opts?.etag
+          ? freshUnchanged("e1:1", ["Todo"], "original")
+          : freshOk({ total: 1 }, "e1:1", ["Todo"], "original");
+      },
+    });
+    const { utils, qc } = setupFreshness<TestProcedures>(transport, { queries: { staleTime: 0 } });
+    const opts = utils.todos.count.queryOptions();
+    await qc.fetchQuery(opts);
+    const q = qc.getQueryCache().find({ queryKey: opts.queryKey })!;
+    q.setState({ dataUpdatedAt: 1 });
+    await qc.fetchQuery(opts);
+    q.setState({ data: { total: 2 } });
+    expect(await qc.fetchQuery(opts)).toEqual({ total: 1 });
+    q.setState({ data: { total: 3 } });
+    q.setState({ data: { total: 1 } });
+    await qc.fetchQuery(opts);
+    expect(etags).toEqual([undefined, "original", undefined, "original"]);
+  });
+
+  it.each(["nested write", "no fresh metadata"])(
+    "never reuses a validator after SFM with %s",
+    async (mode) => {
+      const etags: (string | undefined)[] = [];
+      const { transport } = mockTransport({
+        async queryFresh(_path, _input, opts) {
+          etags.push(opts?.etag);
+          return etags.length === 1
+            ? freshOk({ total: 1 }, "e1:0", ["Todo"], "original")
+            : freshOk({ total: 2 }, "e1:1", ["Todo"], "current");
+        },
+        async mutation(_path, _input, opts) {
+          expect(opts?.refresh?.[0]?.etag).toBe("original");
+          const fresh = { scope: "s1", rev: "e1:1", tags: ["Todo"], etag: "inline" };
+          return mode === "nested write"
+            ? mutOk(changeEv("e1:0", "e1:1", ["Todo"]), [{ index: 0, data: { total: 2 }, fresh }])
+            : mutOk({ tags: ["Todo"], evict: [] }, [{ index: 0, data: { total: 2 } }]);
+        },
+      });
+      const { utils, qc } = setupFreshness<TestProcedures>(transport, {
+        client: {
+          singleFlight: { queries: [["todos", "count"]], mutations: [["todos", "complete"]] },
+          freshness: { queries: [{ path: ["todos", "count"], reads: ["Todo"] }] },
+        },
+        utils: { singleFlight: true },
+      });
+      const opts = utils.todos.count.queryOptions();
+      await qc.fetchQuery(opts);
+      const observer = new QueryObserver(qc, opts);
+      const stop = observer.subscribe(() => {});
+      const unsubscribe = qc.getQueryCache().subscribe((event) => {
+        if (
+          mode === "nested write" &&
+          event.type === "updated" &&
+          event.action.type === "success" &&
+          event.action.manual
+        ) {
+          unsubscribe();
+          qc.setQueryData(opts.queryKey, { total: 3 });
+        }
+      });
+      await new MutationObserver(qc, utils.todos.complete.mutationOptions()).mutate({ input: 1 });
+      expect(qc.getQueryData(opts.queryKey)).toEqual({ total: mode === "nested write" ? 3 : 2 });
+      await observer.refetch({ throwOnError: true });
+      expect(etags).toEqual([undefined, undefined]);
+      unsubscribe();
+      stop();
+    },
+  );
 
   it("rejects causally stale responses BEFORE inserting into cache while accepting disjoint writes", async () => {
     let resolveSlow!: (v: QueryResult) => void;
@@ -313,6 +536,91 @@ describe("@rspc/tanstack-query freshness engine", () => {
     expect(attempts).toBe(3);
     expect(qc.getQueryData(qOpts.queryKey)).toBeUndefined();
   });
+
+  it.each(["replace", "append"])(
+    "resumes at the oldest retained infinite page after %s",
+    async (mode) => {
+      const { transport, emit } = mockTransport({
+        async queryFresh(_path, input) {
+          const cursor = (input as { cursor: number | null }).cursor ?? 0;
+          const rev = cursor === 0 ? "e1:9" : "e1:3";
+          return freshOk({ items: [cursor], nextCursor: cursor + 1 }, rev, ["Todo"], `p${cursor}`);
+        },
+        subscription(_path, _input, opts) {
+          cursors.push(opts?.lastEventId);
+          return { unsubscribe() {} };
+        },
+      });
+      const cursors: (string | undefined)[] = [];
+      const { utils, qc, client } = setupFreshness<TestProcedures>(transport);
+      const opts = listOptsFor(utils, { maxPages: 2 });
+      await qc.fetchInfiniteQuery({ ...opts, pages: mode === "replace" ? 2 : 1 });
+      const observer = new InfiniteQueryObserver(qc, { ...opts, enabled: false });
+      const stop = observer.subscribe(() => {});
+      if (mode === "append") await observer.fetchNextPage();
+      const store = getFreshnessStore(qc, clientRuntime(client));
+      const query = qc.getQueryCache().find({ queryKey: opts.queryKey })!;
+      expect(store.getCommitted(query)).toMatchObject({ scope: "s1", rev: "e1:3" });
+      const feed = attachChangeFeed(qc, utils.changes);
+      expect(cursors).toEqual(["e1:3"]);
+      emit({ type: "change", event: changeEv("e1:3", "e1:4", [], ["Todo"]) });
+      expect(observer.getCurrentResult().data).toBeUndefined();
+      feed.unsubscribe();
+      stop();
+    },
+  );
+
+  it("drops the old minimum when maxPages shifts the certified window", async () => {
+    const { transport } = mockTransport({
+      async queryFresh(_path, input) {
+        const cursor = (input as { cursor: number | null }).cursor ?? 0;
+        return freshOk(
+          { items: [cursor], nextCursor: cursor + 1 },
+          `e1:${cursor + 1}`,
+          ["Todo"],
+          `p${cursor}`,
+        );
+      },
+    });
+    const { utils, qc, client } = setupFreshness<TestProcedures>(transport);
+    const opts = listOptsFor(utils, { maxPages: 2 });
+    await qc.fetchInfiniteQuery({ ...opts, pages: 2 });
+    const observer = new InfiniteQueryObserver(qc, opts);
+    await observer.fetchNextPage();
+    expect(getFreshnessStore(qc, clientRuntime(client)).reconnectAfterRev("s1")).toBe("e1:2");
+  });
+
+  it.each(["absent", "unversioned", "different scope", "different epoch"])(
+    "leaves a mixed window uncertified when page metadata is %s",
+    async (mode) => {
+      const { transport } = mockTransport({
+        async queryFresh(_path, input) {
+          const cursor = (input as { cursor: number | null }).cursor ?? 0;
+          const data = { items: [cursor], nextCursor: cursor + 1 };
+          if (!cursor) return freshOk(data, "e1:9", ["Todo"], "p0");
+          if (mode === "absent") return { data };
+          if (mode === "unversioned")
+            return { data, fresh: { scope: "s1", tags: ["Todo"], etag: "p1" } };
+          return freshOk(
+            data,
+            mode === "different epoch" ? "e2:3" : "e1:3",
+            ["Todo"],
+            "p1",
+            mode === "different scope" ? "s2" : "s1",
+          );
+        },
+      });
+      const { utils, qc, client } = setupFreshness<TestProcedures>(transport);
+      const opts = listOptsFor(utils);
+      await qc.fetchInfiniteQuery(opts);
+      const observer = new InfiniteQueryObserver(qc, opts);
+      await observer.fetchNextPage({ throwOnError: true });
+      const query = qc.getQueryCache().find({ queryKey: opts.queryKey })!;
+      const store = getFreshnessStore(qc, clientRuntime(client));
+      expect(store.getCommitted(query).kind).toBe("hydrated");
+      expect(store.reconnectAfterRev("s1")).toBe(mode === "different epoch" ? "e2:0" : "e1:0");
+    },
+  );
 
   it("does NOT poison page 0 ETag when a multi-page infinite refetch fails on page 1", async () => {
     let phase: "initial" | "fail-p1" | "recover" = "initial";

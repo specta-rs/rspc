@@ -30,7 +30,6 @@ import {
 } from "./engine";
 import {
   assertNever,
-  baseFresh,
   type ChangeOrigin,
   type CommittedMeta,
   clampSafeTimeoutMs,
@@ -106,13 +105,12 @@ function resolveExecutingQuery(
 
 class FreshnessStore {
   readonly machines = new Map<string, ScopeMachineState>();
-  /** Maps feed identity key (`[baseKey, boundContextIds]`) to its observed server scope. */
+  /** Maps feed identity key (`[baseKey, path, boundContextIds]`) to its observed server scope. */
   readonly scopeByIdentity = new Map<string, string>();
   /** Unified per-Query WeakMap (committed + staged) — zero string-hash drift or leaks. */
   readonly entries = new WeakMap<Query, QueryEntry>();
   readonly ambiguous = new WeakSet<Query>();
   readonly fetched = new WeakSet<Query>();
-  readonly rspcManualWrites = new WeakSet<Query>();
   readonly maxAgeTimers = new WeakMap<Query, ReturnType<typeof setTimeout>>();
   epochGeneration = 0;
   feedGeneration = 0;
@@ -165,9 +163,15 @@ class FreshnessStore {
           return;
         }
         case "setState": {
-          if (!this.rspcManualWrites.has(query)) {
-            const entry = this.entries.get(query);
-            if (entry) entry.staged = undefined;
+          const entry = this.entries.get(query);
+          if (!entry) return;
+          entry.staged = undefined;
+          if (
+            Object.hasOwn(event.action.state, "data") &&
+            (entry.committed.kind !== "fresh" ||
+              !Object.is(entry.committed.lastKnownData, query.state.data))
+          ) {
+            entry.committed = transitionManualWrite(entry.committed, query.state.data);
           }
           return;
         }
@@ -191,13 +195,16 @@ class FreshnessStore {
               entry.staged = undefined;
               const committed = this.commitStagedMeta(query, entry.committed, staged);
               if (committed) {
-                const fullReplace =
-                  !staged.infinite ||
-                  (staged.pages?.length ?? 0) >=
-                    ((query.state.data as InfiniteData<unknown> | undefined)?.pages?.length ?? 0);
-                if (fullReplace) this.ambiguous.delete(query);
+                this.ambiguous.delete(query);
                 entry.committed = committed;
                 this.scheduleMaxAge(query, committed.maxAgeMs);
+                return;
+              }
+              if (
+                staged.infinite &&
+                (staged.pages?.some((p) => p.fresh) || entry.committed.kind === "fresh")
+              ) {
+                this.markUncertified(query);
                 return;
               }
             }
@@ -217,8 +224,8 @@ class FreshnessStore {
             }
             return;
           }
-          if (!this.rspcManualWrites.has(query) && entry) {
-            entry.committed = transitionManualWrite(entry.committed, event.action.data);
+          if (entry) {
+            entry.committed = transitionManualWrite(entry.committed, query.state.data);
           }
           return;
         }
@@ -230,15 +237,6 @@ class FreshnessStore {
           return assertNever(event.action);
       }
     });
-  }
-
-  withManualWrite<T>(query: Query, fn: () => T): T {
-    this.rspcManualWrites.add(query);
-    try {
-      return fn();
-    } finally {
-      this.rspcManualWrites.delete(query);
-    }
   }
 
   private commitStagedMeta(
@@ -263,43 +261,48 @@ class FreshnessStore {
     const pages = staged.pages;
     if (!pages?.length) return undefined;
     const infData = query.state.data as InfiniteData<unknown> | undefined;
-    const prevFresh = baseFresh(prev);
-    const fullReplace = pages.length >= (infData?.pages?.length ?? pages.length);
-    const pageEtagsByParam =
-      !fullReplace && prevFresh?.pageEtagsByParam
-        ? new Map(prevFresh.pageEtagsByParam)
-        : new Map<string, string>();
-    let tags: readonly string[] = !fullReplace ? (prevFresh?.tags ?? []) : [];
-    let scope = fullReplace ? undefined : prevFresh?.scope;
-    let rev = fullReplace ? undefined : prevFresh?.rev;
-    let maxAgeMs = fullReplace ? undefined : prevFresh?.maxAgeMs;
-    let etag = prevFresh?.etag;
-
-    for (const item of pages) {
-      pageEtagsByParam.set(item.paramHash, item.fresh.etag);
-      tags = mergeTags(tags, item.effectiveTags);
-      if (item.fresh.scope !== undefined) scope = item.fresh.scope;
-      if (rev === undefined && item.fresh.rev !== undefined) rev = item.fresh.rev;
-      if (item.fresh.maxAgeMs !== undefined) {
-        maxAgeMs =
-          maxAgeMs !== undefined ? Math.min(maxAgeMs, item.fresh.maxAgeMs) : item.fresh.maxAgeMs;
-      }
-      etag = item.fresh.etag;
+    if (!infData?.pageParams?.length || infData.pages.length !== infData.pageParams.length)
+      return undefined;
+    const pageFreshByParam = new Map(prev.kind === "fresh" ? prev.pageFreshByParam : undefined);
+    for (const { paramHash, fresh, effectiveTags } of pages) {
+      if (fresh) pageFreshByParam.set(paramHash, { ...fresh, tags: effectiveTags });
+      else pageFreshByParam.delete(paramHash);
     }
-    // Exact bijection: retain ETags only for `pageParams` present in the loaded window.
-    if (infData?.pageParams) {
-      const live = new Set(infData.pageParams.map((p) => hashKey([p])));
-      for (const k of pageEtagsByParam.keys()) {
-        if (!live.has(k)) pageEtagsByParam.delete(k);
+    // Exact bijection: retain certificates only for params in the loaded window.
+    // A shifted maxPages window can drop the old minimum as well as add a new one.
+    const live = new Set(infData.pageParams.map((p) => hashKey([p])));
+    for (const k of pageFreshByParam.keys()) {
+      if (!live.has(k)) pageFreshByParam.delete(k);
+    }
+    if (live.size !== infData.pageParams.length || pageFreshByParam.size !== live.size)
+      return undefined;
+
+    const first = pageFreshByParam.values().next().value!;
+    let min = parseRevision(first.rev);
+    let rev = first.rev;
+    let maxAgeMs: number | undefined;
+    const tags = new Set<string>();
+    for (const page of pageFreshByParam.values()) {
+      const parsed = parseRevision(page.rev);
+      if (
+        page.scope !== first.scope ||
+        parsed?.epoch !== min?.epoch ||
+        (page.rev !== undefined && (!parsed || !page.scope))
+      )
+        return undefined;
+      if (parsed && min && parsed.seq < min.seq) {
+        min = parsed;
+        rev = page.rev;
       }
+      for (const tag of page.tags) tags.add(tag);
+      if (page.maxAgeMs !== undefined) maxAgeMs = Math.min(maxAgeMs ?? Infinity, page.maxAgeMs);
     }
     return {
       kind: "fresh",
-      scope,
+      scope: first.scope,
       rev,
-      tags,
-      etag,
-      pageEtagsByParam,
+      tags: [...tags],
+      pageFreshByParam,
       maxAgeMs,
       lastKnownData: query.state.data,
     };
@@ -316,7 +319,7 @@ class FreshnessStore {
       signal: AbortSignal | undefined;
       infinite: boolean;
       paramHash: string;
-      fresh: QueryFreshness;
+      fresh: QueryFreshness | undefined;
       effectiveTags: readonly string[];
     },
   ) {
@@ -328,6 +331,7 @@ class FreshnessStore {
     }
     const promise = query.promise;
     if (!item.infinite) {
+      if (!item.fresh) return;
       entry.staged = {
         signal: item.signal,
         promise,
@@ -465,6 +469,9 @@ class FreshnessStore {
   private minCachedSeqInScope(scope: string, epoch: string): number | undefined {
     let minSeq: number | undefined;
     for (const query of this.client.getQueryCache().getAll()) {
+      // An ambiguous window may contain an older page from this scope even
+      // when other queries have newer, well-formed certificates.
+      if (this.ambiguous.has(query) && query.state.data !== undefined) return 0;
       const committed = this.getCommitted(query);
       if (committedScope(committed) !== scope) continue;
       const parsed = parseRevision(committedRev(committed));
@@ -487,7 +494,7 @@ class FreshnessStore {
     const res = reduceScope(prev, this.epochGeneration, event);
     this.epochGeneration = res.nextEpochGen;
     if (scope !== undefined) {
-      if (res.nextMachine.phase || res.nextMachine.conn) {
+      if (res.nextMachine.phase || res.nextMachine.connections.length) {
         this.machines.set(scope, res.nextMachine);
       } else {
         this.machines.delete(scope);
@@ -759,7 +766,7 @@ export async function executeFreshQuery(params: ExecuteFreshQueryParams): Promis
         staged.promise === activeQuery.promise &&
         staged.pages?.some(
           (p) =>
-            p.fresh.scope !== undefined &&
+            p.fresh?.scope !== undefined &&
             p.fresh.rev !== undefined &&
             store.isResponseStale(p.fresh.scope, p.fresh.rev, p.effectiveTags),
         )
@@ -775,7 +782,7 @@ export async function executeFreshQuery(params: ExecuteFreshQueryParams): Promis
       if (attempt < 2) continue;
       throw new RspcTransportError("rspc conditional query returned unchanged without cached data");
     }
-    if (fresh) {
+    if (fresh || infinite) {
       store.stageFetchResult(activeQuery, {
         signal,
         infinite,
@@ -817,7 +824,7 @@ function resolveQueryDeps(
     for (const item of items) {
       hasStaged = true;
       tags = mergeTags(tags, item.effectiveTags);
-      stagedScope ??= item.fresh.scope;
+      stagedScope ??= item.fresh?.scope;
     }
   }
   return {
@@ -904,7 +911,7 @@ function snapshot(
               ? owner.request.input
               : owner.inputFor(firstParam);
           const mapped =
-            committed.kind === "fresh" && committed.pageEtagsByParam?.size
+            committed.kind === "fresh" && committed.pageFreshByParam?.size
               ? data.pageParams.map((p) => conditionalEtagFor(committed, hashKey([p])) ?? null)
               : undefined;
           const etags = mapped?.some((e) => e !== null) ? mapped : undefined;
@@ -1032,10 +1039,20 @@ function applyRefreshedSlot(
   const commitSlot = (
     nextData: unknown,
     writeData: boolean,
-    pageEtagsByParam?: ReadonlyMap<string, string>,
+    pageFreshByParam?: ReadonlyMap<string, QueryFreshness>,
   ) => {
     if (writeData) {
-      store.withManualWrite(query, () => query.setData(nextData, { manual: true }));
+      // Observers run synchronously inside setData and may replace the value
+      // (or start another read) before the cache even notifies this store.
+      store.markUncertified(query);
+      const written = query.setData(nextData, { manual: true });
+      if (
+        client.getQueryCache().get(query.queryHash) !== query ||
+        query.state.dataUpdateCount !== state.dataUpdateCount + 1 ||
+        !Object.is(query.state.data, written) ||
+        !isSameCacheValue(written, nextData)
+      )
+        return true;
     }
     if (slot.fresh) {
       if (slot.fresh.scope && slot.fresh.rev) {
@@ -1047,9 +1064,9 @@ function applyRefreshedSlot(
         rev: slot.fresh.rev,
         tags: effectiveTags,
         etag: slot.fresh.etag,
-        ...(pageEtagsByParam ? { pageEtagsByParam } : {}),
+        pageFreshByParam,
         maxAgeMs: slot.fresh.maxAgeMs,
-        lastKnownData: nextData,
+        lastKnownData: query.state.data,
       });
     }
     return true;
@@ -1068,7 +1085,7 @@ function applyRefreshedSlot(
       return false;
     const pages: unknown[] = [];
     const pageParams: unknown[] = [];
-    const pageEtags = new Map<string, string>();
+    const pageFresh = new Map<string, QueryFreshness>();
     for (let i = 0; i < slot.pages.length; i++) {
       const pageSlot = slot.pages[i];
       if (!pageSlot) return false;
@@ -1089,9 +1106,15 @@ function applyRefreshedSlot(
       } else {
         pages.push(pageSlot.data);
       }
-      pageEtags.set(hashKey([param]), pageSlot.etag);
+      // Inline reads carry one conservative certificate for the whole window.
+      if (slot.fresh)
+        pageFresh.set(hashKey([param]), {
+          ...slot.fresh,
+          tags: effectiveTags,
+          etag: pageSlot.etag,
+        });
     }
-    return commitSlot({ pages, pageParams }, true, pageEtags);
+    return commitSlot({ pages, pageParams }, true, pageFresh);
   }
 
   if (slot.unchanged) return commitSlot(query.state.data, false);
@@ -1383,7 +1406,8 @@ class SharedChangeFeed {
 
     this.leases.add(lease);
     this.teardownScheduled = false;
-    if (!this.activeSub && !this.retryTimer && !this.disposed) {
+    // A connection can already own a scope while its async headers are pending.
+    if (!this.activeConnId && !this.retryTimer && !this.disposed) {
       this.openConnection();
     }
 

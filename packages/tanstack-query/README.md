@@ -202,6 +202,24 @@ TanStack mutation context skips this integration.
   writes (such as timeouts, dropped sockets, or domain/500 errors) after SFM,
   invalidation, eviction, and lost-ack recovery have run.
 
+### Change feeds and replay
+
+Feeds attached through different procedure paths or public context IDs can
+share a server scope. They share its replay history. Closing one feed leaves
+the other feeds active.
+
+On first attachment, an infinite query contributes the oldest certified
+revision among its retained pages. As `maxPages` shifts the window, dropped
+pages no longer affect that minimum. A window with missing or incompatible
+page metadata has no shared revision or reusable validators.
+
+If changes arrive out of order, reconnect requests replay from before the
+oldest gap. The client tracks up to 32 ranges and merges ranges on overflow,
+so replay can repeat an eviction. When a same-epoch `resync` skips history
+that might contain an eviction, the client clears values it cannot verify
+through that history. This includes mounted queries with disabled or failed
+refetches. Active queries can then reload.
+
 ### Single-flight mutations
 
 Both sides opt in. Enable `.single_flight(true)` on the Rust router and
@@ -270,6 +288,12 @@ Events give a reason and, when available, a trace ID and an index into
 `refresh`. For example, `no-match` means no offer matched the write's
 `change` tags. `included` means Axum returned a result in `refreshed`. The client
 can still discard it if the cache changed during the write.
+
+The adapter only reuses an ETag for the value it certifies. A data change via
+`setQueryData` or `Query.setState` suspends conditional reads until a fresh
+result arrives or you roll back to the exact previous value. If an inline
+result lacks freshness metadata or a synchronous subscriber replaces it,
+the next read runs without the old ETag.
 
 Eligible inputs such as search terms can appear in an unrelated mutation's
 POST body and in any logs that record that body. Use `singleFlight: false`

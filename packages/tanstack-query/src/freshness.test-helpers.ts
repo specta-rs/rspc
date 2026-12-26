@@ -149,15 +149,18 @@ export function assertScopeInvariants(
   if (!input) return;
   let state: ScopePhase | undefined;
   if ("phase" in input) {
-    if (input.conn) {
+    const ids = new Set<number>();
+    for (const conn of input.connections) {
       if (
-        input.conn.id < 0 ||
-        input.conn.attempt < 0 ||
-        input.conn.syncedEpochGen < 0 ||
-        input.conn.syncedEpochGen > currentEpochGen
+        ids.has(conn.id) ||
+        conn.id < 0 ||
+        conn.attempt < 0 ||
+        conn.syncedEpochGen < 0 ||
+        conn.syncedEpochGen > currentEpochGen
       ) {
         throw new Error("Invariant violation: invalid FeedConnection bounds");
       }
+      ids.add(conn.id);
     }
     state = input.phase;
   } else {

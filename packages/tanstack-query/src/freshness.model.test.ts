@@ -3,12 +3,15 @@ import { describe, expect, it } from "vitest";
 
 import {
   assertNever,
+  classifyQueryEffects,
   type CommittedMeta,
   computeReconnectAfter,
   conditionalEtagFor,
   EMPTY_SCOPE_MACHINE,
+  MAX_GAP_RANGES,
   reduceScope,
   type ScopeEffect,
+  type ScopeEvent,
   type ScopeMachineState,
   transitionEvictCommitted,
   transitionManualWrite,
@@ -181,6 +184,8 @@ function applyClientEffects(
         }
         break;
       case "resync-all":
+        if (eff.clearBelow && revBelow(secretRev, eff.clearBelow.epoch, eff.clearBelow.seq))
+          evictSecret();
         resyncResources();
         break;
       case "resync-hydrated":
@@ -217,7 +222,7 @@ function applyClientEffects(
  */
 function canonicalFingerprint(s: ModelState): string {
   const phase = s.client.machine.phase;
-  const conn = s.client.machine.conn;
+  const conn = s.client.machine.connections[0];
   const gens: number[] = [s.client.epochGen];
   if (phase) {
     gens.push(phase.epochGen, phase.establishedByStartGen);
@@ -266,7 +271,8 @@ function canonicalFingerprint(s: ModelState): string {
     .map((c) => `${connTag(c.connId)}:${c.kind[0]}:${c.rev}`)
     .join(";");
 
-  return `${s.server.epochIdx},${s.server.seq},${s.server.secretRevoked ? 1 : 0}|${phaseStr}|${connStr}|${todoSt},${s.client.todoRev ?? "-"},${s.client.todoHydrated ? 1 : 0},${s.client.secretVal ?? "-"},${s.client.secretRev ?? "-"},${s.client.secretMeta.kind[0]}|${qParts.join(";")}|${sseStr}|${ctrlStr}`;
+  const revokedAt = s.server.history.find((e) => e.evict.includes("Secret"))?.rev;
+  return `${s.server.epochIdx},${s.server.seq},${revokedAt ?? (s.server.secretRevoked ? "retired" : "-")}|${phaseStr}|${connStr}|${todoSt},${s.client.todoRev ?? "-"},${s.client.todoHydrated ? 1 : 0},${s.client.secretVal ?? "-"},${s.client.secretRev ?? "-"},${s.client.secretMeta.kind[0]}|${qParts.join(";")}|${sseStr}|${ctrlStr}`;
 }
 
 function checkAllSafetyAndLivenessInvariants(
@@ -282,7 +288,7 @@ function checkAllSafetyAndLivenessInvariants(
   }
 
   const currentEp = epochName(server.epochIdx);
-  const activeConn = client.machine.conn;
+  const activeConn = client.machine.connections[0];
   const phase = client.machine.phase;
 
   const activeControlPending =
@@ -311,6 +317,14 @@ function checkAllSafetyAndLivenessInvariants(
       const reconnectAfter = computeReconnectAfter(phase);
       const gapFrom = phase.gapRanges[0].from;
       expect(reconnectAfter).toBe(`${phase.epoch}:${Math.min(phase.appliedSeq, gapFrom)}`);
+      if (client.secretVal !== undefined) {
+        const revokedAt = server.history.find((e) => e.evict.includes("Secret"))?.rev;
+        const seq = Number(revokedAt?.split(":")[1]);
+        expect(
+          phase.gapRanges.some((g) => g.from < seq && seq <= g.to),
+          trace(),
+        ).toBe(true);
+      }
     } else {
       expect(client.secretVal, `Revoked secret survived!\nTrace:\n  ${trace()}`).toBeUndefined();
     }
@@ -452,7 +466,7 @@ function runFreshnessBfs(opts: {
       const { server, client, inFlightQueries, pendingSse, pendingControl } = s;
       const curEpoch = epochName(server.epochIdx);
       const curHead = headRev(server);
-      const activeConn = client.machine.conn;
+      const activeConn = client.machine.connections[0];
 
       // Action 1: Start a Todo or Secret query snapshot (deduplicated against identical in-flight).
       if (inFlightQueries.length < 2) {
@@ -752,6 +766,36 @@ function runFreshnessBfs(opts: {
         }
       }
 
+      // The server can also exhaust retention in the current epoch. A failed
+      // refetch cannot clear a revoked secret, so only eviction counts here.
+      if (
+        activeConn &&
+        client.machine.phase?.kind === "attached" &&
+        client.machine.phase.epoch === curEpoch &&
+        client.machine.phase.gapRanges.length
+      ) {
+        const res = reduceScope(client.machine, client.epochGen, {
+          kind: "resync",
+          connId: activeConn.id,
+          scope: SCOPE,
+          rev: curHead,
+        });
+        enqueue(
+          {
+            ...s,
+            client: applyClientEffects(
+              client,
+              res.nextMachine,
+              res.nextEpochGen,
+              res.effects,
+              server,
+              opts.clearOnAuthError,
+            ),
+          },
+          "resync with missing history",
+        );
+      }
+
       // Action 8: Server restart (e0 -> e1) — queues async `resync` if attached, keeping old in-flight control frames alive!
       if (opts.allowEpochRestart && server.epochIdx === 0 && server.seq > 0) {
         const restarted: ModelServer = {
@@ -858,6 +902,166 @@ describe("formal exhaustive BFS model checker for freshness-machine", () => {
     expect(evicted).toEqual({ kind: "evicted", scope: "s1", tags: ["Todo"] });
     expect(conditionalEtagFor(evicted)).toBeUndefined();
     expect(transitionManualWrite(evicted, { count: 1 })).toBe(evicted);
+  });
+});
+
+describe("scope replay with mounted data that survives invalidation", () => {
+  function trace(hasHydratedQueries = false) {
+    let machine = EMPTY_SCOPE_MACHINE;
+    let gen = 0;
+    const step = (event: ScopeEvent) => {
+      const { nextMachine, nextEpochGen, effects } = reduceScope(machine, gen, event);
+      machine = nextMachine;
+      gen = nextEpochGen;
+      assertScopeInvariants(machine, gen);
+      return effects;
+    };
+    const connect = (connId: number) => {
+      const after = computeReconnectAfter(machine.phase);
+      step({ kind: "feed-connect", connId, attempt: 0, after, handshakeStartEpochGen: gen });
+      return after;
+    };
+    const ready = (connId: number) =>
+      step({
+        kind: "ready",
+        connId,
+        scope: SCOPE,
+        rev: "e1:0",
+        cachedMinSeq: undefined,
+        hasHydratedQueries,
+      });
+    const change = (seq: number, connId?: number, evict: string[] = []) =>
+      step({
+        kind: "change",
+        connId,
+        scope: SCOPE,
+        change: changeEv(`e1:${seq - 1}`, `e1:${seq}`, ["Todo"], evict),
+        origin: connId === undefined ? { kind: "local" } : { kind: "remote" },
+        cachedMinSeq: undefined,
+        hasHydratedQueries,
+      });
+    return {
+      step,
+      connect,
+      ready,
+      change,
+      get phase() {
+        return machine.phase;
+      },
+    };
+  }
+
+  it("accepts either live connection and retires only the disconnected ID in either binding order", () => {
+    for (const [first, second] of [
+      [1, 2],
+      [2, 1],
+    ]) {
+      for (const survivor of [1, 2]) {
+        const t = trace();
+        t.connect(first);
+        t.ready(first);
+        t.connect(second);
+        t.ready(second);
+        const closed = 3 - survivor;
+        expect(t.change(1, survivor)[0]?.kind).toBe("invalidate-tags");
+        expect(t.change(1, closed)).toEqual([{ kind: "duplicate" }]);
+        t.step({ kind: "feed-disconnect", connId: closed });
+        expect(t.change(2, closed, ["Secret"])).toEqual([]);
+        expect(t.change(2, survivor, ["Secret"])[0]?.kind).toBe("evict");
+      }
+    }
+  });
+
+  it("keeps every missing revision replayable after insertion or splitting any full-capacity range", () => {
+    // Independent oracle: deliver even receipts, holding one back to split a
+    // three-revision gap at capacity. Holding none exercises insertion instead.
+    const head = 2 * (MAX_GAP_RANGES + 1);
+    for (let held = 0; held < head; held += 2) {
+      const t = trace();
+      t.connect(1);
+      t.ready(1);
+      for (let seq = 2; seq <= head; seq += 2) {
+        if (seq !== held) t.change(seq);
+      }
+      if (held) t.change(held);
+      const phase = t.phase;
+      if (phase?.kind !== "attached") throw new Error("expected attached scope");
+      expect(phase.gapRanges.length).toBeLessThanOrEqual(MAX_GAP_RANGES);
+      expect(computeReconnectAfter(phase)).toBe("e1:0");
+      for (let seq = 1; seq <= head; seq += 2) {
+        expect(phase.gapRanges.some((g) => g.from < seq && seq <= g.to)).toBe(true);
+      }
+      // Every missing receipt could be destructive. Ordered replay must both
+      // apply each one and drain any extra revisions covered by widening.
+      for (let seq = 1; seq <= head; seq++) {
+        const effects = t.change(seq, 1, seq % 2 ? ["Secret"] : []);
+        if (seq % 2) expect(effects[0]?.kind).toBe("evict");
+      }
+      expect(computeReconnectAfter(t.phase)).toBe(`e1:${head}`);
+    }
+  });
+
+  it.each(["disabled", "failed refetch"])(
+    "cannot skip revision 2 on resync to 3 with %s",
+    (mode) => {
+      const t = trace(mode === "disabled");
+      const committed: CommittedMeta =
+        mode === "disabled"
+          ? { kind: "hydrated" }
+          : {
+              kind: "fresh",
+              scope: SCOPE,
+              rev: "e1:1",
+              tags: ["Secret"],
+              lastKnownData: "secret",
+            };
+      const action = (effects: readonly ScopeEffect[]) =>
+        classifyQueryEffects(
+          {
+            committed,
+            tags: ["Secret"],
+            hasStaged: false,
+            staticTagCount: 1,
+          },
+          effects,
+        );
+      t.connect(1);
+      t.change(1, 1);
+      expect(action(t.change(3, 1))).toBe("resync");
+      // Neither observer replaces the old value on this first invalidation.
+      expect(computeReconnectAfter(t.phase)).toBe("e1:1");
+      const effects = t.step({ kind: "resync", scope: SCOPE, rev: "e1:3", connId: 1 });
+      expect(action(effects)).toBe("evict");
+      t.step({ kind: "feed-disconnect", connId: 1 });
+      expect(t.connect(2)).toBe("e1:3");
+    },
+  );
+
+  it("limits destructive resync to the affected scope and the last unreplayed revision", () => {
+    const t = trace();
+    t.connect(1);
+    t.ready(1);
+    t.change(3, 1);
+    const action = (effects: readonly ScopeEffect[], scope: string, rev: string) =>
+      classifyQueryEffects(
+        {
+          committed: { kind: "fresh", scope, rev, tags: ["Secret"], lastKnownData: "secret" },
+          tags: ["Secret"],
+          hasStaged: false,
+          staticTagCount: 1,
+        },
+        effects,
+      );
+    const resync = (rev: string) => t.step({ kind: "resync", scope: SCOPE, rev, connId: 1 });
+    expect(resync("e1:1")).toEqual([]);
+    expect(computeReconnectAfter(t.phase)).toBe("e1:0");
+    const same = resync("e1:3");
+    expect(action(same, SCOPE, "e1:1")).toBe("evict");
+    expect(action(same, SCOPE, "e1:2")).toBe("resync");
+    expect(action(same, "other", "e1:0")).toBe("none");
+    const jump = resync("e1:5");
+    expect(action(jump, SCOPE, "e1:4")).toBe("evict");
+    expect(action(jump, SCOPE, "e1:5")).toBe("resync");
   });
 });
 
