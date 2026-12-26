@@ -150,6 +150,7 @@ export interface SingleFlightOptions {
 }
 
 export interface MutationCallOptions extends CallOptions, SingleFlightOptions {
+  /** Queries to refresh inline. */
   refresh?: readonly RefreshRequest[];
 }
 
@@ -293,7 +294,7 @@ export type HasSubscriptions<P extends Procedures> =
                 ? true
                 : never
               : never;
-        }[keyof P] extends never
+        }[keyof P & string] extends never
       ? false
       : true;
 
@@ -336,14 +337,23 @@ export type inferProcedureContext<P extends { context?: unknown }> = "context" e
   ? Exclude<P["context"], undefined>
   : {};
 
+declare const routeContext: unique symbol;
+/**
+ * Context keys that only file routes declare. Generated onto `Procedures` when one `HttpPlan` covers
+ * both, so that `withContext` accepts every key of the deployment.
+ */
+export type RouteContext<C> = { readonly [routeContext]?: C };
+
 // The union over a router. Its members are queried below, so the tree is walked only once.
-type RouterContexts<P extends Procedures> = {
-  [K in keyof P]: P[K] extends Procedure
-    ? inferProcedureContext<P[K]>
-    : P[K] extends Procedures
-      ? RouterContexts<P[K]>
-      : never;
-}[keyof P];
+type RouterContexts<P extends Procedures> =
+  | {
+      [K in keyof P]: P[K] extends Procedure
+        ? inferProcedureContext<P[K]>
+        : P[K] extends Procedures
+          ? RouterContexts<P[K]>
+          : never;
+    }[keyof P & string]
+  | (typeof routeContext extends keyof P ? Exclude<P[typeof routeContext], undefined> : never);
 type KeysOf<C> = C extends unknown ? keyof C & string : never;
 type SpecOf<C, K extends string> = C extends { readonly [Key in K]?: infer Spec }
   ? K extends keyof C
@@ -431,12 +441,15 @@ export type IdleContext<P extends { context?: unknown }, B, C = inferProcedureCo
 }[keyof C & keyof B] &
   string;
 
-declare const required: unique symbol;
-
-/** Takes the place of a method whose context is missing, so that the compiler names the key. */
-export interface ContextRequired<K extends string> {
-  readonly [required]: `Bind this first: withContext(view, { ${K}: ... })`;
-}
+/**
+ * Takes the place of a method whose context is missing. Calling it is an error that states the fix.
+ * The compiler prints the type of `this` in full, whatever the arguments, where it would print only
+ * the name of an alias or interface.
+ */
+export type ContextRequired<K extends string> = (
+  this: `Bind this first: withContext(view, { ${K}: ... })`,
+  ...args: any[]
+) => never;
 
 /** Standalone HTTP route. The generated marker carries only type information. */
 export type FileRoute<P extends { kind: "upload" | "download" }> = {

@@ -19,7 +19,8 @@ pub use specta_serde::Phased;
 pub use specta_typescript::{Any, BigInt, Layout, Never, Number, Unknown};
 
 use crate::{
-    OperationManifest, ProcedureKind, Types,
+    HttpContextBindings, OperationManifest, ProcedureKind, Types,
+    manifest::{http_plan_hash, route_context},
     procedure::ProcedureType,
     types::{TypesOrType, visit_procedures},
 };
@@ -59,15 +60,6 @@ pub enum BigIntExportBehavior {
     BigInt,
 }
 
-/// HTTP transport binding for one [`crate::CallContext`] key, attached by `rspc-http` when
-/// exporting TypeScript bindings from an HTTP plan.
-#[doc(hidden)]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HttpContextBinding {
-    pub header: String,
-    pub bearer: bool,
-}
-
 /// TypeScript bindings exporter for an rspc [`Types`] graph.
 ///
 /// By default, [`Typescript::export`] and [`Typescript::export_to`] use direction-aware serde
@@ -91,7 +83,7 @@ pub struct Typescript {
     generate_source_maps: bool,
     bigint: BigIntExportBehavior,
     lossless_floats: bool,
-    http_context: Option<BTreeMap<String, HttpContextBinding>>,
+    http_context: Option<HttpContextBindings>,
 }
 
 impl Default for Typescript {
@@ -157,24 +149,16 @@ impl Typescript {
         self
     }
 
-    /// Attach resolved HTTP header and bearer bindings from an `rspc-http` plan.
+    /// Attach the resolved context mapping of an `rspc-http` plan. It may name keys that no
+    /// procedure declares. Those belong to file routes, and `withContext` accepts them too.
     #[doc(hidden)]
-    pub fn with_http_context(mut self, bindings: BTreeMap<String, HttpContextBinding>) -> Self {
+    pub fn with_http_context(mut self, bindings: HttpContextBindings) -> Self {
         self.http_context = Some(bindings);
         self
     }
 
     fn manifest_runtime(&self, manifest: &OperationManifest) -> serde_json::Value {
-        match &self.http_context {
-            Some(bindings) => {
-                let map: BTreeMap<String, (String, bool)> = bindings
-                    .iter()
-                    .map(|(k, b)| (k.clone(), (b.header.clone(), b.bearer)))
-                    .collect();
-                manifest.runtime_with_http_context(Some(&map))
-            }
-            None => manifest.runtime(),
-        }
+        manifest.runtime_with_http_context(self.http_context.as_ref())
     }
 
     pub fn export_to(&self, path: impl AsRef<Path>, types: &Types) -> Result<(), ExportError> {
@@ -298,6 +282,10 @@ impl Typescript {
 
         let header = self.inner.header.clone();
         let http_context = self.http_context.clone();
+        let http_plan_hash = http_context
+            .as_ref()
+            .map(|http| http_plan_hash(types, http));
+        let route_keys = self.route_keys(types);
         let d_ts_out = Arc::new(Mutex::new(None::<(String, String)>));
         let d_ts_out_clone = d_ts_out.clone();
 
@@ -305,8 +293,10 @@ impl Typescript {
             let metadata = RuntimeMetadata::collect(
                 &procedures,
                 contract_hash.clone(),
+                http_plan_hash.clone(),
                 freshness_enabled,
                 http_context.as_ref(),
+                &route_keys,
             );
             let mut out = render_types_block(&mut fw)?;
             out += &format!("export type {{ Procedures }} from './{stem}_t';");
@@ -326,7 +316,7 @@ impl Typescript {
             let mut referenced = BTreeSet::new();
             {
                 let mut probe = String::new();
-                generate_bindings(&mut probe, &fw, &procedures, |rendered| {
+                generate_bindings(&mut probe, &fw, &procedures, &route_keys, |rendered| {
                     for reference in [rendered.input, rendered.output, rendered.error] {
                         collect_reference_roots(reference, &mut referenced);
                     }
@@ -338,7 +328,7 @@ impl Typescript {
             let imports = render_imports(&fw, &referenced, &stem);
             d_ts_file += &imports;
 
-            generate_bindings(&mut d_ts_file, &fw, &procedures, |rendered| {
+            generate_bindings(&mut d_ts_file, &fw, &procedures, &route_keys, |rendered| {
                 source_map.insert(rendered);
             })?;
             d_ts_file += &format!("\n//# sourceMappingURL={d_ts_map_file_name}\n");
@@ -361,6 +351,14 @@ impl Typescript {
         Ok(())
     }
 
+    fn route_keys(&self, types: &Types) -> Vec<(String, serde_json::Value)> {
+        self.http_context
+            .iter()
+            .flat_map(|http| route_context(types, http))
+            .map(|(key, binding)| (key.to_owned(), binding.metadata()))
+            .collect()
+    }
+
     fn build_exporter(
         &self,
         procedures: ProcedureTree,
@@ -370,15 +368,21 @@ impl Typescript {
         let contract_hash = crate::manifest::contract_hash_of(types);
         let freshness_enabled = types.freshness_enabled;
         let http_context = self.http_context.clone();
+        let http_plan_hash = http_context
+            .as_ref()
+            .map(|http| http_plan_hash(types, http));
+        let route_keys = self.route_keys(types);
         self.inner.clone().framework_runtime(move |mut fw| {
             let metadata = RuntimeMetadata::collect(
                 &procedures,
                 contract_hash.clone(),
+                http_plan_hash.clone(),
                 freshness_enabled,
                 http_context.as_ref(),
+                &route_keys,
             );
             let mut out = render_types_block(&mut fw)?;
-            generate_bindings(&mut out, &fw, &procedures, |_| {})?;
+            generate_bindings(&mut out, &fw, &procedures, &route_keys, |_| {})?;
             metadata.render(&mut out, manifest.as_ref(), "Procedures");
             Ok(Cow::Owned(out))
         })
@@ -501,8 +505,9 @@ struct RenderedProcedure<'a> {
 #[derive(Default)]
 struct RuntimeMetadata<'a> {
     contract_hash: String,
+    http_plan_hash: Option<String>,
     freshness_enabled: bool,
-    context_keys: BTreeMap<&'static str, serde_json::Value>,
+    context_keys: BTreeMap<String, serde_json::Value>,
     context_procedures: Vec<(Vec<&'a str>, BTreeMap<&'static str, bool>)>,
     queries: Vec<Vec<&'a str>>,
     mutations: Vec<Vec<&'a str>>,
@@ -515,29 +520,27 @@ impl<'a> RuntimeMetadata<'a> {
     fn collect(
         tree: &'a ProcedureTree,
         contract_hash: String,
+        http_plan_hash: Option<String>,
         freshness_enabled: bool,
-        http_context: Option<&BTreeMap<String, HttpContextBinding>>,
+        http_context: Option<&HttpContextBindings>,
+        route_keys: &[(String, serde_json::Value)],
     ) -> Self {
         let mut metadata = Self {
+            http_plan_hash,
             contract_hash,
             freshness_enabled,
+            context_keys: route_keys.iter().cloned().collect(),
             ..Self::default()
         };
         visit_procedures(tree, &mut Vec::new(), &mut |path, ty| {
             for spec in &ty.context {
-                metadata.context_keys.entry(spec.key).or_insert_with(|| {
-                    let mut obj = serde_json::Map::new();
-                    obj.insert("secret".into(), json!(spec.sensitive));
-                    if let Some(binding) = http_context.and_then(|m| m.get(spec.key)) {
-                        obj.insert("http".into(), json!(binding.header));
-                        if binding.bearer {
-                            obj.insert("bearer".into(), json!(true));
-                        }
-                    }
-                    let mut val = serde_json::Value::Object(obj);
-                    val.sort_all_objects();
-                    val
-                });
+                metadata
+                    .context_keys
+                    .entry(spec.key.to_owned())
+                    .or_insert_with(|| match http_context.and_then(|m| m.get(spec.key)) {
+                        Some(binding) => binding.metadata(),
+                        None => json!({ "secret": spec.sensitive }),
+                    });
             }
             if !ty.context.is_empty() {
                 let reqs: BTreeMap<&'static str, bool> =
@@ -584,6 +587,9 @@ impl<'a> RuntimeMetadata<'a> {
         let quoted_hash = serde_json::to_string(&self.contract_hash)
             .unwrap_or_else(|_| format!("\"{}\"", self.contract_hash));
         *out += &format!("\n\nexport const contractHash = {quoted_hash} as const;");
+        if let Some(hash) = &self.http_plan_hash {
+            *out += &format!("\nexport const httpPlanHash = \"{hash}\" as const;");
+        }
 
         if let Some(manifest) = manifest {
             *out += &format!(
@@ -595,6 +601,9 @@ impl<'a> RuntimeMetadata<'a> {
         let has_freshness = self.has_freshness();
         *out += "\n\nexport const rpc = {\n";
         *out += "\tcontractHash,\n";
+        if self.http_plan_hash.is_some() {
+            *out += "\thttpPlanHash,\n";
+        }
         if self.freshness_enabled {
             *out += "\tfeatures: { freshness: true },\n";
         }
@@ -643,6 +652,7 @@ fn generate_bindings(
     out: &mut String,
     fw: &FrameworkExporter<'_>,
     procedures: &ProcedureTree,
+    route_keys: &[(String, serde_json::Value)],
     mut on_procedure: impl FnMut(&RenderedProcedure<'_>),
 ) -> Result<(), ExportError> {
     fn inner(
@@ -772,7 +782,20 @@ fn generate_bindings(
     }
 
     *out += "export type Procedures = ";
-    inner(out, fw, &mut on_procedure, procedures, 0)
+    inner(out, fw, &mut on_procedure, procedures, 0)?;
+    if !route_keys.is_empty() {
+        *out += " & import(\"@rspc/client\").RouteContext<{ ";
+        for (key, meta) in route_keys {
+            push_ts_property_key(out, key);
+            *out += if meta["secret"] == true {
+                r#": "secret"; "#
+            } else {
+                r#": "public"; "#
+            };
+        }
+        *out += "}>";
+    }
+    Ok(())
 }
 
 /// Collect the identifiers used by a rendered type reference. Imports must only name

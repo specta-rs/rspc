@@ -27,8 +27,9 @@ export type Procedures = {
 }
 
 export const contractHash = "v1-f0755d2bfef238a36d0ccbe6" as const;
+export const httpPlanHash = "http-v1-35b13ca30655f74db89fc81a" as const;
 
-export const manifest: import("@rspc/client").OperationManifest<Procedures> = {"contractHash":"v1-f0755d2bfef238a36d0ccbe6","features":{"freshness":true},"operations":[{"kind":"subscription","path":["events"]},{"invalidates":false,"kind":"mutation","path":["plain"]},{"context":[{"bearer":true,"http":"authorization","key":"auth","required":true,"secret":true},{"http":"x-tenant-id","key":"tenant","required":false,"secret":false}],"kind":"query","path":["todos","get.tree"],"singleFlight":true},{"context":[{"bearer":true,"http":"authorization","key":"auth","required":true,"secret":true},{"http":"x-tenant-id","key":"tenant","required":false,"secret":false}],"invalidates":true,"kind":"mutation","path":["todos","save"],"singleFlight":true}],"schemaVersion":3};
+export const manifest: import("@rspc/client").OperationManifest<Procedures> = {"contractHash":"v1-f0755d2bfef238a36d0ccbe6","features":{"freshness":true},"httpPlanHash":"http-v1-35b13ca30655f74db89fc81a","operations":[{"kind":"subscription","path":["events"]},{"invalidates":false,"kind":"mutation","path":["plain"]},{"context":[{"bearer":true,"http":"authorization","key":"auth","required":true,"secret":true},{"http":"x-tenant-id","key":"tenant","required":false,"secret":false}],"kind":"query","path":["todos","get.tree"],"singleFlight":true},{"context":[{"bearer":true,"http":"authorization","key":"auth","required":true,"secret":true},{"http":"x-tenant-id","key":"tenant","required":false,"secret":false}],"invalidates":true,"kind":"mutation","path":["todos","save"],"singleFlight":true}],"schemaVersion":3};
 
 type Read = Procedures["todos"]["get.tree"];
 export const request = {"children":[{"children":[],"value":{"count":255,"draft":"leaf"}}],"value":{"draft":"root"}} satisfies Read["input"];

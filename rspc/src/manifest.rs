@@ -16,6 +16,77 @@ use crate::{
     ProcedureInfo, ProcedureKind, Types, procedure::ProcedureType, types::visit_procedures,
 };
 
+/// How an HTTP plan sends one [`crate::CallContext`] key. Attached by `rspc-http` on export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpContextBinding {
+    /// Lowercase header name.
+    pub header: String,
+    /// `"bearer"`, `"api-key"` or `"header"`.
+    pub scheme: &'static str,
+    /// Mirrors [`crate::CallContext::SENSITIVE`].
+    pub sensitive: bool,
+}
+
+impl HttpContextBinding {
+    /// Client metadata of the key.
+    fn describe(&self, entry: &mut Value) {
+        entry["http"] = json!(self.header);
+        if self.scheme == "bearer" {
+            entry["bearer"] = json!(true);
+        }
+    }
+
+    pub(crate) fn metadata(&self) -> Value {
+        let mut entry = json!({ "secret": self.sensitive });
+        self.describe(&mut entry);
+        entry.sort_all_objects();
+        entry
+    }
+}
+
+/// Every context key an HTTP plan maps, by name.
+pub type HttpContextBindings = BTreeMap<String, HttpContextBinding>;
+
+/// Digest (`"http-v1-<24 lowercase hex>"`) of how one HTTP plan serves a router.
+///
+/// [`OperationManifest::contract_hash`] stays transport-neutral: a router has the same contract over
+/// HTTP and IPC. This digest covers what only HTTP adds: the methods and context keys of each
+/// procedure, the header, scheme and sensitivity of each key, and which keys only file routes use.
+/// Compare both to find out whether two builds can talk to each other over HTTP.
+pub(crate) fn http_plan_hash(types: &Types, http: &HttpContextBindings) -> String {
+    let mut procedures = Vec::new();
+    visit_procedures(&types.procedures, &mut Vec::new(), &mut |path, op| {
+        let methods: &[&str] = match op.kind {
+            ProcedureKind::Query | ProcedureKind::Subscription => &["GET", "POST"],
+            ProcedureKind::Mutation => &["POST"],
+        };
+        let mut keys: Vec<_> = op.context.iter().map(|c| (c.key, c.required)).collect();
+        keys.sort_unstable();
+        procedures.push(json!([path, methods, keys]).to_string());
+    });
+    procedures.sort_unstable();
+    let route_only: Vec<_> = route_context(types, http).map(|(key, _)| key).collect();
+    let mut hash = Sha256::new();
+    hash.update(b"rspc-http-plan-v1");
+    for procedure in procedures {
+        hash.update(
+            b"
+",
+        );
+        hash.update(procedure.as_bytes());
+    }
+    for (key, b) in http {
+        let route_only = route_only.contains(&key.as_str());
+        let row = json!({ "key": [key, b.header, b.scheme, b.sensitive, route_only] });
+        hash.update(
+            b"
+",
+        );
+        hash.update(row.to_string().as_bytes());
+    }
+    format!("http-v1-{}", &hex_encode(&hash.finalize())[..24])
+}
+
 /// Directional operation signatures and the single registry that resolves their references.
 /// Construct with [Types::operation_manifest]. Explicit Specta overrides need separate
 /// tests against the actual Serde implementation.
@@ -64,10 +135,18 @@ impl OperationManifest {
     ///
     /// Changes whenever an operation path, kind, input/output/error wire shape, context requirement,
     /// or declarative pagination cursor changes; ignores doc comments, source locations, Rust type
-    /// names, generic parameter names, struct field declaration order, registration order, and
-    /// runtime freshness tuning knobs (`reads`, `maxAgeMs`, `singleFlight`).
+    /// names, generic parameter names, struct field declaration order, registration order,
+    /// runtime freshness tuning knobs (`reads`, `maxAgeMs`, `singleFlight`), and how a transport
+    /// carries call context. [`Self::http_plan_hash`] covers the last one.
     pub fn contract_hash(&self) -> String {
         contract_hash_of(&self.0)
+    }
+
+    /// Digest (`"http-v1-<24 lowercase hex>"`) of how an HTTP plan serves this contract. Use
+    /// `rspc_http::HttpContract::http_plan_hash`.
+    #[doc(hidden)]
+    pub fn http_plan_hash(&self, http: &HttpContextBindings) -> String {
+        http_plan_hash(&self.0, http)
     }
 
     fn canonical_operations(&self) -> Vec<(Vec<String>, String, Value)> {
@@ -82,10 +161,7 @@ impl OperationManifest {
     /// Like [`Self::runtime`], enriching declared context entries with HTTP header/bearer bindings
     /// resolved by an `rspc-http` plan.
     #[doc(hidden)]
-    pub fn runtime_with_http_context(
-        &self,
-        http_context: Option<&BTreeMap<String, (String, bool)>>,
-    ) -> Value {
+    pub fn runtime_with_http_context(&self, http_context: Option<&HttpContextBindings>) -> Value {
         let mut operations = Vec::new();
         visit_procedures(&self.0.procedures, &mut Vec::new(), &mut |path, op| {
             let mut descriptor = json!({ "path": path, "kind": kind_str(op.kind) });
@@ -99,11 +175,8 @@ impl OperationManifest {
                             "required": spec.required,
                             "secret": spec.sensitive,
                         });
-                        if let Some((header, bearer)) = http_context.and_then(|m| m.get(spec.key)) {
-                            entry["http"] = json!(header);
-                            if *bearer {
-                                entry["bearer"] = json!(true);
-                            }
+                        if let Some(binding) = http_context.and_then(|m| m.get(spec.key)) {
+                            binding.describe(&mut entry);
                         }
                         entry
                     })
@@ -140,10 +213,34 @@ impl OperationManifest {
             "features": { "freshness": self.0.freshness_enabled },
             "operations": operations,
         });
+        if let Some(http) = http_context {
+            runtime["httpPlanHash"] = json!(http_plan_hash(&self.0, http));
+            let routes: Vec<Value> = route_context(&self.0, http)
+                .map(|(key, binding)| {
+                    let mut entry = binding.metadata();
+                    entry["key"] = json!(key);
+                    entry
+                })
+                .collect();
+            if !routes.is_empty() {
+                runtime["routeContext"] = json!(routes);
+            }
+        }
         // serde_json's preserve_order feature can be enabled by other workspace crates.
         runtime.sort_all_objects();
         runtime
     }
+}
+
+/// Keys of an HTTP plan that no procedure declares: only its file routes use them.
+pub(crate) fn route_context<'a>(
+    types: &Types,
+    http: &'a HttpContextBindings,
+) -> impl Iterator<Item = (&'a str, &'a HttpContextBinding)> + use<'a> {
+    let declared: Vec<_> = types.context_specs().iter().map(|spec| spec.key).collect();
+    http.iter()
+        .map(|(key, binding)| (key.as_str(), binding))
+        .filter(move |(key, _)| !declared.contains(key))
 }
 
 const fn kind_str(kind: ProcedureKind) -> &'static str {

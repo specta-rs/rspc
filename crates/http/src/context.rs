@@ -64,6 +64,15 @@ impl HttpScheme {
     pub const fn is_auth(self) -> bool {
         matches!(self, Self::Bearer | Self::ApiKey)
     }
+
+    /// Stable name used in contract hashes.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Header => "header",
+            Self::Bearer => "bearer",
+            Self::ApiKey => "api-key",
+        }
+    }
 }
 
 /// Resolved HTTP header mapping for one declared [`rspc_procedure::CallContext`] key.

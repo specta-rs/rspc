@@ -19,9 +19,11 @@ export type Procedures = {
 }
 
 export const contractHash = "v1-ca47f1d0ba52bd751b3ebdaa" as const;
+export const httpPlanHash = "http-v1-3a654f5b0c3bce1f405e3d05" as const;
 
 export const rpc = {
 	contractHash,
+	httpPlanHash,
 	context: {
 		keys: {
 			auth: {"bearer":true,"http":"authorization","secret":true},

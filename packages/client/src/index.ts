@@ -18,14 +18,15 @@ import {
   type ViewType,
   viewRuntimeKey,
 } from "./context";
-import { isRspcError, type RspcMutationError } from "./error";
+import { isRspcError } from "./error";
 import { dynamicHeadersKey } from "./http-kit";
 import { compileManifest, type OperationDescriptor, type OperationManifest } from "./manifest";
 import {
   type AttemptPhase,
   attemptKey,
+  type MutationAttempt,
   mutationAttempt,
-  stampMutationError,
+  settleWrite,
   type TrackedOptions,
   WriteAttempt,
   type WriteOutcome,
@@ -34,7 +35,6 @@ import { reportCallbackError } from "./protocol";
 import { subscriptionIterator } from "./stream";
 import type {
   CallOptions,
-  ChangeEvent,
   ContextRequired,
   CursorDescriptor,
   CursorEntry,
@@ -84,6 +84,7 @@ export {
   type ContextKey,
   type ContextProvider,
   type ContextSelection,
+  type ContextTarget,
   type ContextValueArgs,
   type ContextView,
   type RouterContext,
@@ -95,6 +96,7 @@ export {
 } from "./context";
 export * from "./download";
 export * from "./error";
+export type { FileContext, FileView } from "./file";
 export * from "./http";
 export type {
   OperationContextDescriptor,
@@ -103,6 +105,7 @@ export type {
 } from "./manifest";
 export {
   type AttemptPhase,
+  type MutationAttempt,
   mutationAttempt,
   stampMutationError,
   type WriteAttempt,
@@ -250,6 +253,7 @@ export type ClientOptions<
         transport: T;
         manifest: OperationManifest<P>;
         contractHash?: never;
+        httpPlanHash?: never;
         features?: never;
         cursors?: never;
         context?: never;
@@ -260,6 +264,8 @@ export type ClientOptions<
         manifest?: never;
         /** Generated structural contract digest (`contractHash` / `rpc.contractHash`). */
         contractHash?: string | undefined;
+        /** Generated digest of how an HTTP plan serves the contract (`rpc.httpPlanHash`). */
+        httpPlanHash?: string | undefined;
         /** Generated router-level runtime feature flags (`rpc.features`). */
         features?: RuntimeFeatures | undefined;
         /** Generated declarative pagination cursor descriptors (`rpc.cursors`). */
@@ -351,6 +357,8 @@ export interface ClientRuntime {
   readonly root: object;
   /** Generated structural contract digest, if supplied via `...rpc` or `manifest`. */
   readonly contractHash: string | undefined;
+  /** Generated digest of how an HTTP plan serves the contract. Compare it to detect skew. */
+  readonly httpPlanHash: string | undefined;
   /** Generated router-level runtime feature flags, if supplied via `...rpc` or `manifest`. */
   readonly features: RuntimeFeatures | undefined;
   /** Look up a generated declarative pagination cursor descriptor by path segments. */
@@ -389,15 +397,7 @@ export interface ClientRuntime {
     path: readonly string[],
     input: unknown,
     opts?: MutationCallOptions,
-  ): Promise<
-    | { ok: true; value: MutationResult }
-    | {
-        ok: false;
-        error: RspcMutationError<unknown, unknown>;
-        change: ChangeEvent | undefined;
-        unanswered: boolean;
-      }
-  >;
+  ): Promise<MutationAttempt>;
   /** True when the underlying transport supports subscriptions. */
   readonly hasSubscriptions: boolean;
   /** True when the underlying transport resolves headers dynamically per request. */
@@ -434,6 +434,7 @@ export function createClient<
   const compiled = options.manifest && compileManifest(options.manifest);
   const {
     contractHash,
+    httpPlanHash,
     features,
     cursors,
     context: metadata,
@@ -499,6 +500,7 @@ export function createClient<
         return client;
       },
       contractHash,
+      httpPlanHash,
       features,
       cursorOf: (path) => cursorMap?.get(JSON.stringify(path)),
       bind: (bindings) => view(context.bind(bindings)),
@@ -562,22 +564,7 @@ export function createClient<
         // oxlint-disable-next-line typescript/unbound-method -- compares transport identity
         const attempt = new WriteAttempt(transport.mutation);
         const tracked: TrackedOptions = { ...opts, [attemptKey]: attempt };
-        try {
-          if (opts?.signal?.aborted) throw opts.signal.reason;
-          return { ok: true, value: await state.mutation(path, input, tracked) };
-        } catch (error) {
-          const writeOutcome = attempt.failed(error, opts?.signal);
-          const unknown = writeOutcome.write === "unknown";
-          const response = unknown && isRspcError(error) ? error : undefined;
-          const answered =
-            attempt.answered || response?.kind === "domain" || response?.kind === "middleware";
-          return {
-            ok: false,
-            error: stampMutationError(error, writeOutcome.write),
-            change: response?.change,
-            unanswered: unknown && !answered,
-          };
-        }
+        return settleWrite(attempt, opts?.signal, () => state.mutation(path, input, tracked));
       },
       async mutation(path, input, opts) {
         compiled?.operation(path, "mutation");

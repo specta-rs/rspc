@@ -706,7 +706,7 @@ fn router_build_validates_call_context_invariants() {
 #[cfg(feature = "typescript")]
 #[test]
 fn typescript_export_emits_context_middleware_error_and_source_maps() {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
 
     let router = Router::<BaseCtx>::new()
         .procedure(
@@ -760,14 +760,16 @@ fn typescript_export_emits_context_middleware_error_and_source_maps() {
             "auth".to_owned(),
             rspc::HttpContextBinding {
                 header: "authorization".to_owned(),
-                bearer: true,
+                scheme: "bearer",
+                sensitive: true,
             },
         ),
         (
             "tenant".to_owned(),
             rspc::HttpContextBinding {
                 header: "x-tenant-id".to_owned(),
-                bearer: false,
+                scheme: "header",
+                sensitive: false,
             },
         ),
     ]);
@@ -780,6 +782,53 @@ fn typescript_export_emits_context_middleware_error_and_source_maps() {
             && exported.contains(r#"tenant: {"http":"x-tenant-id","secret":false},"#),
         "expected HTTP context metadata:\n{exported}"
     );
+
+    // The contract hash ignores how HTTP carries the keys. The plan hash covers every part of it.
+    let manifest = types.operation_manifest().unwrap();
+    let contract = manifest.contract_hash();
+    let hash = manifest.http_plan_hash(&http_bindings);
+    assert!(exported.contains(&format!("export const httpPlanHash = \"{hash}\" as const;")));
+    assert!(exported.contains("\tcontractHash,\n\thttpPlanHash,\n"));
+    assert!(exported.contains(&contract) && neutral.contains(&contract));
+    assert!(!neutral.contains("httpPlanHash"));
+    let changed = |change: fn(&mut rspc::HttpContextBinding)| {
+        let mut bindings = http_bindings.clone();
+        change(bindings.get_mut("tenant").unwrap());
+        manifest.http_plan_hash(&bindings)
+    };
+    let hashes = [
+        hash,
+        changed(|b| b.header = "x-org-id".into()),
+        changed(|b| b.scheme = "api-key"),
+        changed(|b| b.sensitive = true),
+    ];
+    assert_eq!(BTreeSet::from(hashes).len(), 4);
+
+    // A key that only file routes use has no procedure to carry it. The type and the runtime
+    // metadata still name it, so `withContext` can bind it.
+    let mut with_route = http_bindings.clone();
+    with_route.insert(
+        "uploadKey".to_owned(),
+        rspc::HttpContextBinding {
+            header: "x-upload-key".to_owned(),
+            scheme: "api-key",
+            sensitive: true,
+        },
+    );
+    let exporter = rspc::Typescript::default().with_http_context(with_route);
+    let route = r#"uploadKey: {"http":"x-upload-key","secret":true},"#;
+    let marker = r#"} & import("@rspc/client").RouteContext<{ uploadKey: "secret"; }>"#;
+    let bindings = exporter.export(&types).unwrap();
+    assert!(bindings.contains(route) && bindings.contains(marker));
+    let manifest = exporter
+        .export_manifest(&types.operation_manifest().unwrap())
+        .unwrap();
+    assert!(
+        manifest.contains(
+            r#""routeContext":[{"http":"x-upload-key","key":"uploadKey","secret":true}]"#
+        )
+    );
+    assert!(manifest.contains(marker) && !exported.contains("RouteContext"));
 
     // Source maps mode: `rpc.context` in bindings.ts, no `@rspc/client` import in `_t.d.ts`
     let dir = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
@@ -1039,14 +1088,16 @@ fn generated_manifest_matches_serde_and_the_client_fixture() {
             "auth".to_owned(),
             rspc::HttpContextBinding {
                 header: "authorization".to_owned(),
-                bearer: true,
+                scheme: "bearer",
+                sensitive: true,
             },
         ),
         (
             "tenant".to_owned(),
             rspc::HttpContextBinding {
                 header: "x-tenant-id".to_owned(),
-                bearer: false,
+                scheme: "header",
+                sensitive: false,
             },
         ),
     ]));

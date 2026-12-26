@@ -7,7 +7,13 @@ import {
   type RspcMutationError,
   RspcTransportError,
 } from "./error";
-import type { MutationCallOptions, Transport, TransportCall } from "./types";
+import type {
+  ChangeEvent,
+  MutationCallOptions,
+  MutationResult,
+  Transport,
+  TransportCall,
+} from "./types";
 
 /** Application failures retain their declared payloads. Local causes are opaque. */
 export type WriteFailure<E = unknown, M = never> =
@@ -22,6 +28,19 @@ export type WriteOutcome<Result, E = unknown, M = never> =
   | { write: "acknowledged"; result: Result }
   | { write: "rejected"; failure: WriteFailure<E, M> }
   | { write: "unknown"; failure: WriteFailure<E, M> };
+
+/** One settled write, however it was sent. Cache adapters reconcile from it. */
+export type MutationAttempt =
+  | { ok: true; value: MutationResult }
+  | {
+      ok: false;
+      /** Stamped with `write`, and safe to throw. */
+      error: RspcMutationError<unknown, unknown>;
+      /** What the server says it committed before it failed. */
+      change: ChangeEvent | undefined;
+      /** The write may have happened and no answer says what it changed. */
+      unanswered: boolean;
+    };
 
 export type AttemptPhase =
   | "local"
@@ -38,6 +57,9 @@ function admissionRejected(error: RspcFrameworkError): boolean {
   switch (error.code) {
     case "NotFound":
       return error.status === 404 || error.status === undefined;
+    case "Forbidden":
+      // File routes refuse an origin before they read the request.
+      return error.status === 403;
     case "MethodNotAllowed":
       return error.status === 405;
     case "UnsupportedMediaType":
@@ -75,7 +97,7 @@ export function mutationAttempt(
 export class WriteAttempt {
   // A wrapper may make other calls before or after forwarding these options.
   // Only the mutation method invoked directly by the client can attest dispatch.
-  constructor(readonly mutation: Transport["mutation"]) {}
+  constructor(readonly mutation: Transport["mutation"] | undefined) {}
 
   #phase: AttemptPhase = "local";
   /** Sticky once any dispatch enters transport or protocol; never resets across retries. */
@@ -132,6 +154,29 @@ export class WriteAttempt {
       failure: isRspcError(cause)
         ? cause
         : new RspcTransportError("rspc mutation failed", { cause }),
+    };
+  }
+}
+
+/** Settle a write tracked by `attempt`. Never rejects. */
+export async function settleWrite(
+  attempt: WriteAttempt,
+  signal: AbortSignal | undefined,
+  run: () => Promise<MutationResult>,
+): Promise<MutationAttempt> {
+  try {
+    if (signal?.aborted) throw signal.reason;
+    return { ok: true, value: await run() };
+  } catch (error) {
+    const { write } = attempt.failed(error, signal);
+    const response = write === "unknown" && isRspcError(error) ? error : undefined;
+    const answered =
+      attempt.answered || response?.kind === "domain" || response?.kind === "middleware";
+    return {
+      ok: false,
+      error: stampMutationError(error, write),
+      change: response?.change,
+      unanswered: write === "unknown" && !answered,
     };
   }
 }

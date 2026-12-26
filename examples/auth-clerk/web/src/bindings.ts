@@ -59,9 +59,11 @@ export type Procedures = {
 }
 
 export const contractHash = "v1-eba0d5dc03401ee336940e22" as const;
+export const httpPlanHash = "http-v1-9e1b9c56025d1436f71e22ac" as const;
 
 export const rpc = {
 	contractHash,
+	httpPlanHash,
 	features: { freshness: true },
 	context: {
 		keys: {
