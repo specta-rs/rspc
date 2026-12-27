@@ -1,4 +1,46 @@
-# Mutation outcomes
+# @rspc/client
+
+## What goes into a browser bundle
+
+For plain HTTP calls, import `createClient`, `httpTransport` and
+[`withContext`](#call-context) from `@rspc/client`. An ESM bundler can drop
+the file helpers and change-feed parser from that same entry point.
+
+For HTTP subscriptions, add `subscriptions()` from `@rspc/client/sse`.
+This example assumes the router exposes `change_feed()` as `changes`.
+
+```ts
+import { createClient, httpTransport, parseChangeFeedEvent } from "@rspc/client";
+import { subscriptions } from "@rspc/client/sse";
+
+import { rpc, type Procedures } from "./bindings";
+
+const client = createClient<Procedures>({
+  ...rpc,
+  transport: httpTransport({ url: "/rspc", subscriptions: subscriptions() }),
+});
+
+const feed = client.changes.subscribe(null, {
+  onData(raw) {
+    const event = parseChangeFeedEvent(raw);
+    if (event) console.log(event);
+  },
+});
+// Call feed.unsubscribe() when the view closes.
+```
+
+For ordinary events, subscribe to the procedure directly and omit
+`parseChangeFeedEvent`. For file routes, import `createUpload` or
+`createDownload` from `@rspc/client`. Both work without the SSE transport.
+
+From the repository root, `pnpm bundle:check` builds the packages and reports
+tree-shaken browser ESM sizes before minification, after minification and
+after gzip compression. The [budgets](../../scripts/bundle-budgets.json)
+apply to minified gzip bytes. Framework and platform peers are external.
+The [consumer examples](../../scripts/bundle-size.mjs) also check that
+optional features stay out of bundles that do not use them.
+
+## Mutation outcomes
 
 Keep using `.mutate()` for data or `.execute()` for data, `change` metadata and
 refreshes. Both still throw on failure. To handle uncertainty explicitly,

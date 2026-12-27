@@ -48,6 +48,23 @@ const utils = createTanstackQueryUtils(client);
 useQuery(utils.post.byId.queryOptions({ input: { id: 1 } }));
 ```
 
+## Optional entry points
+
+Use the root import above for plain query and mutation options. The adapter
+handles conservative invalidation without loading either optional engine.
+
+- `@rspc/tanstack-query/freshness` supplies `freshness()` and `attachChangeFeed`.
+  Live updates need a subscription-capable transport, such as
+  [HTTP with SSE](../client/README.md#what-goes-into-a-browser-bundle).
+- `@rspc/tanstack-query/optimistic` supplies `optimistic()`. You can enable it
+  alongside freshness or on its own.
+- `@rspc/tanstack-query/react` supplies `createRspcContext` and `useChangeFeed`.
+- `@rspc/tanstack-query/solid` supplies `createChangeFeed` and `optimisticReads`.
+
+Run `pnpm bundle:check` from the repository root to compare these imports.
+The `tq/plain-only` row measures the adapter with `@rspc/client` external.
+The other TanStack rows include the client and exclude TanStack and framework peers.
+
 ## Bind context once per identity
 
 Pass the generated `rpc` object to the root client. It lists the context every

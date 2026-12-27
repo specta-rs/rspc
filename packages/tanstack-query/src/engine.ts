@@ -80,7 +80,7 @@ export interface ChangeFeedHandle extends Unsubscribable {
   reconnect(): void;
 }
 
-export const IDLE_CHANGE_FEED_SNAPSHOT: ChangeFeedSnapshot = Object.freeze({
+export const IDLE_CHANGE_FEED_SNAPSHOT: ChangeFeedSnapshot = /* @__PURE__ */ Object.freeze({
   status: "idle",
   scope: undefined,
   error: null,

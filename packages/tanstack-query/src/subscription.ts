@@ -17,7 +17,7 @@ export interface SubscriptionState<TData, TError> {
   error: TError | undefined;
 }
 
-export const IDLE_STATE: SubscriptionState<never, never> = Object.freeze({
+export const IDLE_STATE: SubscriptionState<never, never> = /* @__PURE__ */ Object.freeze({
   status: "idle",
   data: undefined,
   error: undefined,
@@ -33,7 +33,7 @@ export interface TaggedSubscriptionState {
   state: SubscriptionState<unknown, unknown>;
 }
 
-const CONNECTING_STATE: SubscriptionState<never, never> = Object.freeze({
+const CONNECTING_STATE: SubscriptionState<never, never> = /* @__PURE__ */ Object.freeze({
   status: "connecting",
   data: undefined,
   error: undefined,
