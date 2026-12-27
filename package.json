@@ -43,7 +43,8 @@
       "@rollup/plugin-terser": "^1.0.2",
       "css-what": "^8.1.0",
       "@tanstack/solid-query>@tanstack/query-core": "^5.108.7",
-      "parse5": "^8.1.1"
+      "parse5": "^8.1.1",
+      "domutils": "^4.1.0"
     }
   }
 }
