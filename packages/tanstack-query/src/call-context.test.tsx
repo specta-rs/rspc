@@ -352,7 +352,7 @@ it("keeps an in-flight mutation while an unrelated key loads or switches", async
     expect(write).toMatchObject({ status: "pending", variables: "draft" });
   }
   await step(() => response.resolve(reply("saved")));
-  expect(write.data).toBe("saved");
+  await vi.waitFor(() => expect(write.data).toBe("saved"));
   // A declared key is part of the mutation's identity: another user starts clean.
   await render(<Editor id="bob" org="acme" />);
   expect(write.status).toBe("idle");

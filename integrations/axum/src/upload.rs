@@ -1,7 +1,10 @@
 //! Opt-in HTTP uploads. Mount [`route`] separately from the JSON endpoint.
 //! The adapter owns the parser. Only [`Stage::commit`] may publish data.
 
-use std::{convert::Infallible, future::Future, pin::Pin, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible, future::Future, panic::AssertUnwindSafe, pin::Pin, sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     body::{Body, Bytes},
@@ -9,7 +12,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Response, StatusCode, header},
     routing::{MethodRouter, post},
 };
-use futures_util::{StreamExt, stream};
+use futures_util::{FutureExt, StreamExt, stream};
 use multer::{Constraints, Multipart, SizeLimit, bytes::BytesMut};
 use rspc::{Deps, Failure, FreshnessScope, Tag, middleware::rejection};
 use rspc_http::{
@@ -206,7 +209,8 @@ fn failed<E>(error: Error<E>) -> Reply {
 }
 
 /// Authenticate from headers before polling the body. Begin a private stage
-/// after validating the metadata and file header. Panics for zero concurrency or if `H` declares a
+/// after validating the metadata and file header. A callback that unwinds returns
+/// a fixed `Internal` response. Panics for zero concurrency or if `H` declares a
 /// sensitive `CallContext` without using [`route_with`].
 ///
 /// `authenticate` takes the same [`rspc::CallContext`] argument as a middleware function (`()` for
@@ -329,37 +333,42 @@ where
                     receive(body, boundary, &config, |meta| begin(ctx, meta)).await?;
                 Ok((permit, receipt, stage, refresher.zip(offers)))
             };
-            let mut reply = match timeout_at(deadline, run)
-                .await
-                .unwrap_or_else(|_| Err(http::timeout_response()))
-            {
-                Err(reply) => reply,
-                Ok((permit, receipt, stage, refresh)) => {
-                    let deps = rspc::freshness::__private::deps(receipt.deps.clone());
-                    // From here on this is a mutation: one future that yields one value. The same
-                    // driver records its change and keeps the receipt of a committed write, even
-                    // if the reply is too large or the deadline passes afterwards.
-                    let commit = ProcedureStream::from_future(async move {
-                        stage.commit(deps).await.map_err(|error| error.0.into())
-                    })
-                    .with_freshness(Some(receipt));
-                    let limit = Some(DEFAULT_RESPONSE_LIMIT);
-                    let mut frame = Call::new(commit, ProcedureKind::Mutation, limit)
-                        .unary(Some(tokio::time::sleep_until(deadline)))
-                        .await;
-                    // The write is over. Optional reads must not hold up the next upload.
-                    drop(permit);
-                    if frame.outcome == Outcome::Ok
-                        && !frame.skip_single_flight
-                        && let Some((refresher, offers)) = refresh
-                        && let Some(change) = frame.change.clone()
-                    {
-                        let reads = refresher(offers, change, frame.json.len()).await;
-                        frame.attach_refreshed(reads);
+            let mut reply = AssertUnwindSafe(async {
+                match timeout_at(deadline, run)
+                    .await
+                    .unwrap_or_else(|_| Err(http::timeout_response()))
+                {
+                    Err(reply) => reply,
+                    Ok((permit, receipt, stage, refresh)) => {
+                        let deps = rspc::freshness::__private::deps(receipt.deps.clone());
+                        // From here on this is a mutation: one future that yields one value. The same
+                        // driver records its change and keeps the receipt of a committed write, even
+                        // if the reply is too large or the deadline passes afterwards.
+                        let commit = ProcedureStream::from_future(async move {
+                            stage.commit(deps).await.map_err(|error| error.0.into())
+                        })
+                        .with_freshness(Some(receipt));
+                        let limit = Some(DEFAULT_RESPONSE_LIMIT);
+                        let mut frame = Call::new(commit, ProcedureKind::Mutation, limit)
+                            .unary(Some(tokio::time::sleep_until(deadline)))
+                            .await;
+                        // The write is over. Optional reads must not hold up the next upload.
+                        drop(permit);
+                        if frame.outcome == Outcome::Ok
+                            && !frame.skip_single_flight
+                            && let Some((refresher, offers)) = refresh
+                            && let Some(change) = frame.change.clone()
+                        {
+                            let reads = refresher(offers, change, frame.json.len()).await;
+                            frame.attach_refreshed(reads);
+                        }
+                        respond(frame)
                     }
-                    respond(frame)
                 }
-            };
+            })
+            .catch_unwind()
+            .await
+            .unwrap_or_else(|_| http::internal_error_response());
             reply.headers_mut().insert(
                 header::CACHE_CONTROL,
                 HeaderValue::from_static(http::JSON_PRIVATE_CACHE_CONTROL),
