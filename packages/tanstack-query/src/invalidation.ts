@@ -22,11 +22,13 @@ import {
   type ChangeFeedHandle,
   type ChangeFeedSnapshot,
   type ExecuteMutationParams,
+  evictQueries,
   IDLE_CHANGE_FEED_SNAPSHOT,
   invalidateMatchedQueries,
   namespaceQueryPredicate,
   type QueryOwner,
   report,
+  samePath,
 } from "./engine";
 import {
   assertNever,
@@ -44,6 +46,7 @@ import {
   type Ids,
   isQueryRevStale,
   isSameCacheValue,
+  MAX_SET_TIMEOUT_MS,
   type QueryEntry,
   type QueryEvalDecision,
   type ResolvedQueryDeps,
@@ -62,6 +65,27 @@ export { isSameCacheValue };
 const DEFAULT_MAX_INFINITE_SFM_PAGES = 5;
 const REMOTE: ChangeOrigin = { kind: "remote" };
 const MAX_DEFERRED_EVENTS_PER_SCOPE = 128;
+const SUBSCRIPTION_TRANSPORT_ERROR =
+  'Live change feeds require a subscription-capable transport. Configure `subscriptions: subscriptions()` from "@rspc/client/sse" on httpTransport(), or use tauriTransport().';
+
+function unrefTimer(timer: ReturnType<typeof setTimeout>) {
+  if (typeof timer === "object" && timer !== null && "unref" in timer) {
+    (timer as { unref?: () => void }).unref?.();
+  }
+}
+
+function getNested<V>(
+  outer: WeakMap<QueryClient, WeakMap<object, V>>,
+  client: QueryClient,
+  root: object,
+  init: () => V,
+): V {
+  let inner = outer.get(client);
+  if (!inner) outer.set(client, (inner = new WeakMap()));
+  let val = inner.get(root);
+  if (!val) inner.set(root, (val = init()));
+  return val;
+}
 
 interface DeferredFeedItem {
   runtime: ClientRuntime;
@@ -169,11 +193,14 @@ class FreshnessStore {
       if (event.type !== "updated") return;
 
       switch (event.action.type) {
-        case "error": {
-          this.clearStaged(query);
+        case "error":
+        case "failed":
+        case "pause":
+          // Preserve staged pages across TanStack's retryable `failed` action,
+          // but never hold unverified post-resync data across retry backoff or pause.
+          if (event.action.type === "error") this.clearStaged(query);
           if (this.clearOnResyncFailure.has(query)) this.clearUnverifiedData(query);
           return;
-        }
         case "setState": {
           if (!Object.hasOwn(event.action.state, "data")) return;
           const entry = this.entries.get(query);
@@ -187,12 +214,6 @@ class FreshnessStore {
           }
           return;
         }
-        case "failed":
-        case "pause":
-          // Preserve staged pages across TanStack's retryable `failed` action,
-          // but never hold unverified post-resync data across retry backoff or pause.
-          if (this.clearOnResyncFailure.has(query)) this.clearUnverifiedData(query);
-          return;
         case "fetch": {
           // TanStack only dispatches `"fetch"` on a new fetch attempt (never on retries).
           this.fetched.delete(query);
@@ -476,9 +497,7 @@ class FreshnessStore {
         void query.fetch().catch(() => undefined);
       }
     }, safeDelay);
-    if (typeof timer === "object" && timer !== null && "unref" in timer) {
-      (timer as { unref?: () => void }).unref?.();
-    }
+    unrefTimer(timer);
     this.maxAgeTimers.set(query, timer);
   }
 
@@ -549,7 +568,7 @@ class FreshnessStore {
     return minSeq;
   }
 
-  private dispatchScope(
+  dispatch(
     scope: string | undefined,
     event: ScopeEvent,
   ): {
@@ -570,22 +589,6 @@ class FreshnessStore {
     return { effects: res.effects, decision: res.decision };
   }
 
-  evaluateQuery(
-    scope: string,
-    rev: string,
-    tags: readonly string[],
-    fetchStartEpochGen: number,
-  ): { readonly decision: QueryEvalDecision; readonly effects: readonly ScopeEffect[] } {
-    const res = this.dispatchScope(scope, {
-      kind: "query-response",
-      scope,
-      rev,
-      tags,
-      fetchStartEpochGen,
-    });
-    return { decision: res.decision ?? { kind: "accept" }, effects: res.effects };
-  }
-
   isResponseStale(
     scope: string,
     rev: string,
@@ -595,69 +598,19 @@ class FreshnessStore {
     return isQueryRevStale(this.machines.get(scope)?.phase, rev, tags, fetchStartEpochGen);
   }
 
-  private cachedMinFor(scope: string | undefined, rev: string | undefined): number | undefined {
+  cachedMinFor(scope: string | undefined, rev: string | undefined): number | undefined {
     const parsed = scope !== undefined ? parseRevision(rev) : undefined;
     return scope !== undefined && parsed
       ? this.minCachedSeqInScope(scope, parsed.epoch)
       : undefined;
   }
 
-  applyReady(
-    scope: string,
-    rev: string,
-    opts: {
-      connId: number | undefined;
-      hasHydratedQueries: boolean;
-    },
-  ): readonly ScopeEffect[] {
-    return this.dispatchScope(scope, {
-      kind: "ready",
-      connId: opts.connId,
-      scope,
-      rev,
-      cachedMinSeq: this.cachedMinFor(scope, rev),
-      hasHydratedQueries: opts.hasHydratedQueries,
-    }).effects;
-  }
-
-  applyResync(scope: string, rev: string, connId: number | undefined): readonly ScopeEffect[] {
-    return this.dispatchScope(scope, {
-      kind: "resync",
-      connId,
-      scope,
-      rev,
-      cachedMinSeq: this.cachedMinFor(scope, rev),
-    }).effects;
-  }
-
-  markFeedConnect(
-    scope: string,
-    connId: number,
-    attempt: number,
-    after: string | undefined,
-    handshakeStartEpochGen = this.epochGeneration,
-  ): void {
-    this.dispatchScope(scope, {
-      kind: "feed-connect",
-      connId,
-      attempt,
-      after,
-      handshakeStartEpochGen,
-    });
-  }
-
-  markFeedDisconnect(scope: string, connId: number): void {
-    this.dispatchScope(scope, {
-      kind: "feed-disconnect",
-      connId,
-    });
-  }
-
   hasHydratedQueries(runtime: ClientRuntime, baseKey: readonly unknown[]): boolean {
     for (const query of this.client.getQueryCache().getAll()) {
       if (query.state.status !== "success") continue;
-      const deps = resolveQueryDeps(this, runtime, baseKey, query);
-      if (deps?.committed.kind === "hydrated") return true;
+      if (resolveQueryDeps(this, runtime, baseKey, query)?.committed.kind === "hydrated") {
+        return true;
+      }
     }
     return false;
   }
@@ -666,19 +619,18 @@ class FreshnessStore {
     scope: string | undefined,
     change: ChangeEvent,
     origin: ChangeOrigin,
-    opts: {
-      connId: number | undefined;
-      hasHydratedQueries: boolean;
-    },
+    runtime: ClientRuntime,
+    baseKey: readonly unknown[],
+    connId?: number,
   ): readonly ScopeEffect[] {
-    return this.dispatchScope(scope, {
+    return this.dispatch(scope, {
       kind: "change",
-      connId: opts.connId,
+      connId,
       scope,
       change,
       origin,
       cachedMinSeq: this.cachedMinFor(scope, change.rev),
-      hasHydratedQueries: opts.hasHydratedQueries,
+      hasHydratedQueries: this.hasHydratedQueries(runtime, baseKey),
     }).effects;
   }
 
@@ -721,21 +673,8 @@ class FreshnessStore {
 const stores = new WeakMap<QueryClient, WeakMap<object, FreshnessStore>>();
 
 export function getFreshnessStore(client: QueryClient, runtime: ClientRuntime): FreshnessStore {
-  let byRuntime = stores.get(client);
-  if (!byRuntime) {
-    byRuntime = new WeakMap();
-    stores.set(client, byRuntime);
-  }
-  let store = byRuntime.get(runtime.root);
-  if (!store) {
-    store = new FreshnessStore(client);
-    byRuntime.set(runtime.root, store);
-  }
-  return store;
+  return getNested(stores, client, runtime.root, () => new FreshnessStore(client));
 }
-
-const samePath = (a: readonly string[], b: readonly string[]) =>
-  a.length === b.length && a.every((seg, i) => seg === b[i]);
 
 const queryStaticReads = (runtime: ClientRuntime, path: readonly string[]) =>
   runtime.freshness?.queries.find((q) => samePath(q.path, path))?.reads ?? [];
@@ -839,12 +778,13 @@ export async function executeFreshQuery(params: ExecuteFreshQueryParams): Promis
     const effectiveTags = mergeTags(fresh?.tags, staticReads);
 
     if (fresh?.scope && fresh.rev) {
-      const { decision, effects } = store.evaluateQuery(
-        fresh.scope,
-        fresh.rev,
-        effectiveTags,
-        epochGenBefore,
-      );
+      const { decision = { kind: "accept" as const }, effects } = store.dispatch(fresh.scope, {
+        kind: "query-response",
+        scope: fresh.scope,
+        rev: fresh.rev,
+        tags: effectiveTags,
+        fetchStartEpochGen: epochGenBefore,
+      });
       switch (decision.kind) {
         case "reject-stale":
           if (attempt < 2) continue;
@@ -1009,6 +949,7 @@ function snapshot(
         const dynTags = committedTags(committed);
         const tags = dynTags.length ? dynTags : undefined;
 
+        let request: RefreshRequest;
         if (owner.infinite) {
           if (maxInfinitePages <= 0 || !owner.inputFor || !owner.getNextPageParam) return [];
           const data = query.state.data as InfiniteData<unknown> | undefined;
@@ -1031,34 +972,22 @@ function snapshot(
               ? data.pageParams.map((p) => liveEtag(query, committed, hashKey([p])) ?? null)
               : undefined;
           const etags = mapped?.some((e) => e !== null) ? mapped : undefined;
-          return [
-            {
-              query,
-              state: query.state,
-              owner,
-              request: {
-                ...owner.request,
-                input: startInput,
-                pages: pageCount,
-                ...(etags ? { etags } : {}),
-                ...(tags ? { tags } : {}),
-              },
-            },
-          ];
+          request = {
+            ...owner.request,
+            input: startInput,
+            pages: pageCount,
+            ...(etags ? { etags } : {}),
+            ...(tags ? { tags } : {}),
+          };
+        } else {
+          const etag = liveEtag(query, committed);
+          request = {
+            ...owner.request,
+            ...(etag ? { etag } : {}),
+            ...(tags ? { tags } : {}),
+          };
         }
-        const etag = liveEtag(query, committed);
-        return [
-          {
-            query,
-            state: query.state,
-            owner,
-            request: {
-              ...owner.request,
-              ...(etag ? { etag } : {}),
-              ...(tags ? { tags } : {}),
-            },
-          },
-        ];
+        return [{ query, state: query.state, owner, request }];
       })
       .toSorted(
         (a, b) =>
@@ -1074,34 +1003,6 @@ function snapshot(
     report(err);
     return [];
   }
-}
-
-async function evictMatchedQueries(
-  client: QueryClient,
-  store: FreshnessStore,
-  predicate: (query: Query) => boolean,
-): Promise<Set<Query>> {
-  const matched = client.getQueryCache().findAll({ predicate });
-  const evicted = new Set<Query>(matched);
-  if (!matched.length) return evicted;
-  const toRemove: Query[] = [];
-  for (const query of matched) {
-    const observed = query.getObserversCount() > 0;
-    void query.cancel({ silent: true });
-    store.markEvicted(query, observed);
-    query.setState({
-      data: undefined,
-      dataUpdatedAt: 0,
-      status: "pending",
-      fetchStatus: "idle",
-      error: null,
-      isInvalidated: true,
-    });
-    if (!observed) toRemove.push(query);
-    else if (query.isActive() && !query.isStatic()) void query.fetch().catch(() => undefined);
-  }
-  if (toRemove.length) client.removeQueries({ predicate: (q) => toRemove.includes(q) });
-  return evicted;
 }
 
 function applyRefreshedSlot(
@@ -1126,23 +1027,18 @@ function applyRefreshedSlot(
     return false;
   }
   const prevScope = committedScope(store.getCommitted(query));
+  const slotRev = slot.fresh?.rev ? parseRevision(slot.fresh.rev) : undefined;
   if (mutationChange?.scope) {
-    if (slot.fresh?.scope !== mutationChange.scope) {
-      return false;
-    }
+    if (slot.fresh?.scope !== mutationChange.scope) return false;
     const mutRev = mutationChange.rev ? parseRevision(mutationChange.rev) : undefined;
-    if (mutRev) {
-      const slotRev = slot.fresh.rev ? parseRevision(slot.fresh.rev) : undefined;
-      if (!slotRev || slotRev.epoch !== mutRev.epoch || slotRev.seq < mutRev.seq) {
-        return false;
-      }
+    if (mutRev && (!slotRev || slotRev.epoch !== mutRev.epoch || slotRev.seq < mutRev.seq)) {
+      return false;
     }
   } else if (prevScope && slot.fresh?.scope && slot.fresh.scope !== prevScope) {
     return false;
   }
   const effectiveTags = mergeTags(slot.fresh?.tags, queryStaticReads(runtime, owner.request.path));
   if (slot.fresh?.scope && slot.fresh.rev) {
-    const slotRev = parseRevision(slot.fresh.rev);
     const phaseEpoch = store.getScopeMachine(slot.fresh.scope)?.phase?.epoch;
     if (
       (phaseEpoch !== undefined && slotRev && phaseEpoch !== slotRev.epoch) ||
@@ -1172,7 +1068,13 @@ function applyRefreshedSlot(
     }
     if (slot.fresh) {
       if (slot.fresh.scope && slot.fresh.rev) {
-        store.evaluateQuery(slot.fresh.scope, slot.fresh.rev, effectiveTags, dispatchEpochGen);
+        store.dispatch(slot.fresh.scope, {
+          kind: "query-response",
+          scope: slot.fresh.scope,
+          rev: slot.fresh.rev,
+          tags: effectiveTags,
+          fetchStartEpochGen: dispatchEpochGen,
+        });
       }
       store.setFreshCommitted(query, {
         kind: "fresh",
@@ -1294,33 +1196,54 @@ async function runScopeEffects(
   }
 
   if (toEvict.length) {
-    const evictSet = new Set(toEvict);
-    const evicted = await evictMatchedQueries(client, store, (q) => evictSet.has(q));
-    for (const q of evicted) applied.add(q);
+    evictQueries(client, toEvict, (q, observed) => {
+      store.markEvicted(q, observed);
+      applied.add(q);
+    });
   }
   if (toDropInactive.length) {
+    const dropSet = new Set(toDropInactive);
     for (const q of toDropInactive) {
       store.markEvicted(q, false);
       applied.add(q);
     }
-    client.removeQueries({ predicate: (q) => toDropInactive.includes(q) });
+    client.removeQueries({ predicate: (q) => dropSet.has(q) });
   }
   const matches = (q: Query) => toInvalidate.has(q);
   opts?.beforeInvalidate?.(matches, applied);
   if (toInvalidate.size) {
     await invalidateMatchedQueries(client, matches, applied);
   }
-  if (toResyncClear.length) {
-    for (const q of toResyncClear) {
-      if (
-        client.getQueryCache().get(q.queryHash) === q &&
-        store.clearOnResyncFailure.has(q) &&
-        q.state.fetchStatus !== "fetching"
-      ) {
-        store.clearUnverifiedData(q);
-      }
+  for (const q of toResyncClear) {
+    if (
+      client.getQueryCache().get(q.queryHash) === q &&
+      store.clearOnResyncFailure.has(q) &&
+      q.state.fetchStatus !== "fetching"
+    ) {
+      store.clearUnverifiedData(q);
     }
   }
+}
+
+function reconcileEffects(
+  client: QueryClient,
+  store: FreshnessStore,
+  runtime: ClientRuntime,
+  baseKey: readonly unknown[],
+  effects: readonly ScopeEffect[],
+  scope: string | undefined,
+  revStr: string | undefined,
+  opts?: {
+    resync?: boolean;
+    beforeInvalidate?: (matches: (q: Query) => boolean, applied: Set<Query>) => void;
+  },
+): Promise<void> {
+  const parsed = parseRevision(revStr);
+  const resync =
+    opts?.resync || effects.some((e) => e.kind === "resync-all" || e.kind === "resync-below");
+  return store.trackReconcile({ scope, epoch: parsed?.epoch, seq: parsed?.seq, resync }, () =>
+    runScopeEffects(client, store, runtime, baseKey, effects, opts),
+  );
 }
 
 function collectMutationChangeEffects(
@@ -1335,25 +1258,10 @@ function collectMutationChangeEffects(
     const { earlier, overflowed } = store.takeDeferredBefore(change.scope, change.rev);
     if (overflowed) effects.push({ kind: "resync-all", scope: change.scope, clearBelow: "all" });
     for (const prevChange of earlier) {
-      effects.push(
-        ...store.applyChange(
-          change.scope,
-          prevChange,
-          { kind: "remote" },
-          {
-            connId: undefined,
-            hasHydratedQueries: store.hasHydratedQueries(runtime, baseKey),
-          },
-        ),
-      );
+      effects.push(...store.applyChange(change.scope, prevChange, REMOTE, runtime, baseKey));
     }
   }
-  effects.push(
-    ...store.applyChange(change.scope, change, localOrigin, {
-      connId: undefined,
-      hasHydratedQueries: store.hasHydratedQueries(runtime, baseKey),
-    }),
-  );
+  effects.push(...store.applyChange(change.scope, change, localOrigin, runtime, baseKey));
   return effects;
 }
 
@@ -1398,89 +1306,54 @@ export async function executeMutation({
       offer && entries.length ? { ...mode, refresh: entries.map((e) => e.request) } : undefined,
     );
     onAttempt?.(attempt);
-    if (!attempt.ok) {
-      const { change, unanswered } = attempt;
-      try {
-        if (change) {
-          if (!tracked) writes.generation++;
-          const effects = collectMutationChangeEffects(
-            store,
-            runtime,
-            baseKey,
-            change,
-            localOrigin,
-          );
-          const parsed = parseRevision(change.rev);
-          await store.trackReconcile(
-            {
-              scope: change.scope,
-              epoch: parsed?.epoch,
-              seq: parsed?.seq,
-              resync: effects.some((e) => e.kind === "resync-all"),
-            },
-            () => runScopeEffects(client, store, runtime, baseKey, effects),
-          );
-        } else if (tracked && unanswered) {
-          await invalidateMatchedQueries(
-            client,
-            namespaceQueryPredicate(baseKey, ids),
-            new Set(),
-            true,
-          );
-        }
-      } catch (reconcileErr) {
-        report(reconcileErr);
-      }
-      return attempt;
-    }
-    const { refreshed, change } = attempt.value;
-    if (!change) return attempt;
-    if (!tracked) writes.generation++;
+    const change = attempt.ok ? attempt.value.change : attempt.change;
     try {
-      const effects = collectMutationChangeEffects(store, runtime, baseKey, change, localOrigin);
-      const parsed = parseRevision(change.rev);
-      await store.trackReconcile(
-        {
-          scope: change.scope,
-          epoch: parsed?.epoch,
-          seq: parsed?.seq,
-          resync: effects.some((e) => e.kind === "resync-all"),
-        },
-        () =>
-          runScopeEffects(client, store, runtime, baseKey, effects, {
-            beforeInvalidate: (matches, applied) => {
-              // A pass that must resync the scope lost events; no inline slot can be trusted fresh.
-              if (effects.some((e) => e.kind === "resync-all")) return;
-              for (const slot of refreshed) {
-                const entry = entries[slot.index];
-                if (!entry || writes.generation !== generation) continue;
-                try {
-                  if (
-                    applyRefreshedSlot(
-                      client,
-                      store,
-                      runtime,
-                      entry,
-                      slot,
-                      baseKey,
-                      ids,
-                      matches,
-                      change,
-                      dispatchEpochGen,
-                    )
-                  ) {
-                    applied.add(entry.query);
-                    onRefreshed?.(entry.query);
+      if (change) {
+        if (!tracked) writes.generation++;
+        const effects = collectMutationChangeEffects(store, runtime, baseKey, change, localOrigin);
+        const refreshed = attempt.ok ? attempt.value.refreshed : undefined;
+        await reconcileEffects(client, store, runtime, baseKey, effects, change.scope, change.rev, {
+          beforeInvalidate:
+            refreshed?.length && !effects.some((e) => e.kind === "resync-all")
+              ? (matches, applied) => {
+                  for (const slot of refreshed) {
+                    const entry = entries[slot.index];
+                    if (!entry || writes.generation !== generation) continue;
+                    try {
+                      if (
+                        applyRefreshedSlot(
+                          client,
+                          store,
+                          runtime,
+                          entry,
+                          slot,
+                          baseKey,
+                          ids,
+                          matches,
+                          change,
+                          dispatchEpochGen,
+                        )
+                      ) {
+                        applied.add(entry.query);
+                        onRefreshed?.(entry.query);
+                      }
+                    } catch (err) {
+                      report(err);
+                    }
                   }
-                } catch (err) {
-                  report(err);
                 }
-              }
-            },
-          }),
-      );
-    } catch (err) {
-      report(err);
+              : undefined,
+        });
+      } else if (!attempt.ok && tracked && attempt.unanswered) {
+        await invalidateMatchedQueries(
+          client,
+          namespaceQueryPredicate(baseKey, ids),
+          new Set(),
+          true,
+        );
+      }
+    } catch (reconcileErr) {
+      report(reconcileErr);
     }
     return attempt;
   } finally {
@@ -1514,7 +1387,6 @@ export type { AttachChangeFeedOptions };
 
 const DEFAULT_RECONNECT_BASE_MS = 250;
 const DEFAULT_RECONNECT_MAX_MS = 30_000;
-const MAX_SAFE_TIMER_MS = 2_147_483_647;
 
 function defaultFeedBackoff(attempt: number): number {
   const exp = Math.min(
@@ -1524,8 +1396,16 @@ function defaultFeedBackoff(attempt: number): number {
   return Math.round(exp * (0.75 + Math.random() * 0.25));
 }
 
-function isDefaultTerminalStatus(status: number): boolean {
-  return status >= 400 && status < 500 && status !== 408 && status !== 429;
+function isDefaultTerminalFeedError(err: RspcError<unknown, unknown>): boolean {
+  if (err.status !== undefined && err.status >= 400) {
+    return err.status < 500 && err.status !== 408 && err.status !== 429;
+  }
+  return (
+    err.kind === "framework" ||
+    err.kind === "domain" ||
+    err.kind === "middleware" ||
+    err.message === "no fetch implementation available"
+  );
 }
 
 interface FeedLeaseRecord {
@@ -1660,7 +1540,9 @@ class SharedChangeFeed {
     this.clearRetryTimer();
     const store = getFreshnessStore(this.client, this.runtime);
     const prevTarget = this.boundScope ?? this.tentativeScope;
-    if (prevTarget && this.activeConnId) store.markFeedDisconnect(prevTarget, this.activeConnId);
+    if (prevTarget && this.activeConnId) {
+      store.dispatch(prevTarget, { kind: "feed-disconnect", connId: this.activeConnId });
+    }
     const sub = this.activeSub;
     this.activeSub = undefined;
     this.activeConnId = 0;
@@ -1680,9 +1562,7 @@ class SharedChangeFeed {
 
   private latestRuntime(): ClientRuntime {
     let rt = this.runtime;
-    for (const lease of this.leases) {
-      if (lease.getRuntime) rt = lease.getRuntime();
-    }
+    for (const lease of this.leases) if (lease.getRuntime) rt = lease.getRuntime();
     return rt;
   }
 
@@ -1696,11 +1576,7 @@ class SharedChangeFeed {
 
   private openConnection() {
     if (this.disposed || this.leases.size === 0) return;
-    if (!this.runtime.hasSubscriptions) {
-      throw new TypeError(
-        'Live change feeds require a subscription-capable transport. Configure `subscriptions: subscriptions()` from "@rspc/client/sse" on httpTransport(), or use tauriTransport().',
-      );
-    }
+    if (!this.runtime.hasSubscriptions) throw new TypeError(SUBSCRIPTION_TRANSPORT_ERROR);
     const gen = ++this.connectionGen;
     const store = getFreshnessStore(this.client, this.runtime);
     let attempt = 0;
@@ -1716,18 +1592,16 @@ class SharedChangeFeed {
       const attachStartEpochGen = store.epochGeneration;
       const targetScope =
         this.boundScope ?? this.tentativeScope ?? store.tentativeScopeFor(this.identityKey);
-      if (!this.boundScope) {
-        this.tentativeScope = targetScope;
-      }
+      if (!this.boundScope) this.tentativeScope = targetScope;
       const lastEventId = targetScope ? store.reconnectAfterRev(targetScope) : undefined;
       if (targetScope) {
-        store.markFeedConnect(
-          targetScope,
-          activeConnId,
-          attemptNum,
-          lastEventId,
-          attachStartEpochGen,
-        );
+        store.dispatch(targetScope, {
+          kind: "feed-connect",
+          connId: activeConnId,
+          attempt: attemptNum,
+          after: lastEventId,
+          handshakeStartEpochGen: attachStartEpochGen,
+        });
       } else {
         store.epochGeneration++;
       }
@@ -1742,9 +1616,10 @@ class SharedChangeFeed {
         typeof this.options?.headers === "function" ||
         rt.context.hasProvider(this.path);
       let attemptEnded = false;
+      const stale = () => this.disposed || gen !== this.connectionGen || attemptEnded;
 
       const finishAttempt = (err: RspcError<unknown, unknown> | null, forceTerminal = false) => {
-        if (this.disposed || gen !== this.connectionGen || attemptEnded) return;
+        if (stale()) return;
         attemptEnded = true;
         this.closeActiveSub(false);
         if (err !== null) {
@@ -1754,24 +1629,16 @@ class SharedChangeFeed {
         }
 
         let defaultTerminal = forceTerminal;
-        if (!defaultTerminal && err !== null) {
-          if (err.kind === "framework" && err.code === "Unavailable") {
-            defaultTerminal = false;
-          } else if (err.kind === "transport" && err.reconnectable) {
-            defaultTerminal = false;
-          } else if (err.status === 401 && hasDynamicAuth && !authRetried) {
+        if (
+          !defaultTerminal &&
+          err !== null &&
+          !(err.kind === "framework" && err.code === "Unavailable") &&
+          !(err.kind === "transport" && err.reconnectable)
+        ) {
+          if (err.status === 401 && hasDynamicAuth && !authRetried) {
             authRetried = true;
-            defaultTerminal = false;
-          } else if (err.status !== undefined && err.status >= 400) {
-            defaultTerminal = isDefaultTerminalStatus(err.status);
-          } else if (
-            err.kind === "framework" ||
-            err.kind === "domain" ||
-            err.kind === "middleware"
-          ) {
-            defaultTerminal = true;
           } else {
-            defaultTerminal = err.message === "no fetch implementation available";
+            defaultTerminal = isDefaultTerminalFeedError(err);
           }
         }
 
@@ -1786,62 +1653,54 @@ class SharedChangeFeed {
             report(policyErr);
             delay = false;
           }
-        } else if (defaultTerminal) {
-          attempt++;
-          delay = false;
         } else {
-          delay = defaultFeedBackoff(attempt++);
+          const nextAttempt = attempt++;
+          delay = defaultTerminal ? false : defaultFeedBackoff(nextAttempt);
         }
 
         if (this.disposed || gen !== this.connectionGen) return;
-        if (delay === false || !Number.isFinite(delay) || delay < 0) {
-          this.setSnapshot({
-            status: "error",
-            failureCount: this.snapshot.failureCount + (err ? 1 : 0),
-            ...(err ? { error: err } : {}),
-          });
-          return;
-        }
+        const stop = delay === false || !Number.isFinite(delay) || delay < 0;
         this.setSnapshot({
-          status: "reconnecting",
-          failureCount: this.snapshot.failureCount + 1,
+          status: stop ? "error" : "reconnecting",
+          failureCount: this.snapshot.failureCount + (!stop || err ? 1 : 0),
           ...(err ? { error: err } : {}),
         });
-        const timer = setTimeout(openAttempt, Math.min(Math.max(0, delay), MAX_SAFE_TIMER_MS));
-        if (typeof timer === "object" && timer !== null && "unref" in timer) {
-          (timer as { unref?: () => void }).unref?.();
-        }
+        if (delay === false || !Number.isFinite(delay) || delay < 0) return;
+        const timer = setTimeout(openAttempt, Math.min(Math.max(0, delay), MAX_SET_TIMEOUT_MS));
+        unrefTimer(timer);
         this.retryTimer = timer;
       };
 
       try {
         rt.context.transport(this.path);
       } catch (cause) {
-        const err = isRspcError(cause)
-          ? cause
-          : new RspcTransportError("failed to resolve freshness feed context", { cause });
-        finishAttempt(err, true);
+        finishAttempt(
+          isRspcError(cause)
+            ? cause
+            : new RspcTransportError("failed to resolve freshness feed context", { cause }),
+          true,
+        );
         return;
       }
 
       const handleEvent = (ev: ChangeFeedEvent) => {
-        if (this.disposed || gen !== this.connectionGen || attemptEnded) return;
+        if (stale()) return;
         attempt = 0;
         authRetried = false;
         const eventScope = ev.type === "change" ? ev.event.scope : ev.scope || undefined;
         if (!this.boundScope && eventScope) {
           const prevTentative = this.tentativeScope;
           if (prevTentative && prevTentative !== eventScope) {
-            store.markFeedDisconnect(prevTentative, activeConnId);
+            store.dispatch(prevTentative, { kind: "feed-disconnect", connId: activeConnId });
           }
           if (prevTentative !== eventScope) {
-            store.markFeedConnect(
-              eventScope,
-              activeConnId,
-              attemptNum,
-              prevTentative ? undefined : lastEventId,
-              attachStartEpochGen,
-            );
+            store.dispatch(eventScope, {
+              kind: "feed-connect",
+              connId: activeConnId,
+              attempt: attemptNum,
+              after: prevTentative ? undefined : lastEventId,
+              handshakeStartEpochGen: attachStartEpochGen,
+            });
           }
           this.boundScope = eventScope;
           store.scopeByIdentity.set(this.identityKey, eventScope);
@@ -1883,41 +1742,36 @@ class SharedChangeFeed {
       };
 
       const startSub = (headers: HeadersRecord | undefined) => {
-        if (this.disposed || gen !== this.connectionGen || attemptEnded) return;
+        if (stale()) return;
         const sub = rt.subscription(this.path, null, {
           ...(headers !== undefined ? { headers } : {}),
           ...(this.options?.method !== undefined ? { method: this.options.method } : {}),
           ...(lastEventId !== undefined ? { lastEventId } : {}),
           onData: (raw) => {
-            if (this.disposed || gen !== this.connectionGen || attemptEnded) return;
+            if (stale()) return;
             const ev = parseChangeFeedEvent(raw);
             if (ev) handleEvent(ev);
           },
           onError: (err) => finishAttempt(err),
           onComplete: () => finishAttempt(null),
         });
-        if (this.disposed || gen !== this.connectionGen || attemptEnded) {
-          sub.unsubscribe();
-        } else {
-          this.activeSub = sub;
-        }
+        if (stale()) sub.unsubscribe();
+        else this.activeSub = sub;
       };
 
       const rawHeaders = this.options?.headers;
       if (typeof rawHeaders === "function") {
         void Promise.resolve()
           .then(() => rawHeaders())
-          .then(
-            (headers) => startSub(headers),
-            (cause) => {
-              const err = isRspcError(cause)
+          .then(startSub, (cause) =>
+            finishAttempt(
+              isRspcError(cause)
                 ? cause
                 : new RspcTransportError("failed to resolve freshness feed headers", {
                     cause,
                     reconnectable: true,
-                  });
-              finishAttempt(err);
-            },
+                  }),
+            ),
           );
       } else {
         startSub(rawHeaders);
@@ -1963,32 +1817,15 @@ export function acquireSharedChangeFeed(
   getRuntime?: () => ClientRuntime,
   getReconnect?: () => AttachChangeFeedOptions["reconnect"],
 ): ChangeFeedHandle {
-  if (!runtime.hasSubscriptions) {
-    throw new TypeError(
-      'Live change feeds require a subscription-capable transport. Configure `subscriptions: subscriptions()` from "@rspc/client/sse" on httpTransport(), or use tauriTransport().',
-    );
-  }
-  const boundIds = runtime.context.select(path).ids;
-  const identityKey = hashKey([baseKey, path, boundIds ?? null]);
-  const key = identityKey;
-
-  let byRoot = feedRegistry.get(client);
-  if (!byRoot) {
-    byRoot = new WeakMap();
-    feedRegistry.set(client, byRoot);
-  }
-  let byIdentity = byRoot.get(runtime.root);
-  if (!byIdentity) {
-    byIdentity = new Map();
-    byRoot.set(runtime.root, byIdentity);
-  }
-  let shared = byIdentity.get(key);
+  if (!runtime.hasSubscriptions) throw new TypeError(SUBSCRIPTION_TRANSPORT_ERROR);
+  const identityKey = hashKey([baseKey, path, runtime.context.select(path).ids ?? null]);
+  const byIdentity = getNested(feedRegistry, client, runtime.root, () => new Map());
+  let shared = byIdentity.get(identityKey);
   if (!shared) {
-    const mapRef = byIdentity;
     shared = new SharedChangeFeed(client, runtime, baseKey, path, identityKey, options, () => {
-      if (mapRef.get(key) === shared) mapRef.delete(key);
+      if (byIdentity.get(identityKey) === shared) byIdentity.delete(identityKey);
     });
-    byIdentity.set(key, shared);
+    byIdentity.set(identityKey, shared);
   }
   return shared.acquire(
     {
@@ -2017,34 +1854,34 @@ export async function applyChangeFeedEvent(
     case "ready":
       effects =
         feedEvent.scope && feedEvent.rev
-          ? store.applyReady(feedEvent.scope, feedEvent.rev, {
+          ? store.dispatch(feedEvent.scope, {
+              kind: "ready",
               connId,
+              scope: feedEvent.scope,
+              rev: feedEvent.rev,
+              cachedMinSeq: store.cachedMinFor(feedEvent.scope, feedEvent.rev),
               hasHydratedQueries: store.hasHydratedQueries(runtime, baseKey),
-            })
+            }).effects
           : [];
       break;
     case "resync":
-      effects = feedEvent.scope ? store.applyResync(feedEvent.scope, feedEvent.rev, connId) : [];
+      effects = feedEvent.scope
+        ? store.dispatch(feedEvent.scope, {
+            kind: "resync",
+            connId,
+            scope: feedEvent.scope,
+            rev: feedEvent.rev,
+            cachedMinSeq: store.cachedMinFor(feedEvent.scope, feedEvent.rev),
+          }).effects
+        : [];
       break;
     case "change": {
       const change = feedEvent.event;
       if (store.inFlightLocalWrites > 0 && change.evict.length === 0) {
-        store.deferFeedEvent(change.scope, {
-          runtime,
-          baseKey,
-          event: feedEvent,
-        });
+        store.deferFeedEvent(change.scope, { runtime, baseKey, event: feedEvent });
         return;
       }
-      effects = store.applyChange(
-        change.scope,
-        change,
-        { kind: "remote" },
-        {
-          connId,
-          hasHydratedQueries: store.hasHydratedQueries(runtime, baseKey),
-        },
-      );
+      effects = store.applyChange(change.scope, change, REMOTE, runtime, baseKey, connId);
       break;
     }
     default:
@@ -2054,13 +1891,9 @@ export async function applyChangeFeedEvent(
     const scope =
       feedEvent.type === "change" ? feedEvent.event.scope : feedEvent.scope || undefined;
     const revStr = feedEvent.type === "change" ? feedEvent.event.rev : feedEvent.rev;
-    const parsed = parseRevision(revStr);
-    const resync =
-      feedEvent.type === "resync" ||
-      effects.some((e) => e.kind === "resync-all" || e.kind === "resync-below");
-    await store.trackReconcile({ scope, epoch: parsed?.epoch, seq: parsed?.seq, resync }, () =>
-      runScopeEffects(client, store, runtime, baseKey, effects),
-    );
+    await reconcileEffects(client, store, runtime, baseKey, effects, scope, revStr, {
+      resync: feedEvent.type === "resync",
+    });
   }
 }
 
@@ -2079,19 +1912,9 @@ export async function reconcileOutOfBandChange(
   if (writes) writes.generation++;
   const store = getFreshnessStore(client, runtime);
   const effects = collectMutationChangeEffects(store, runtime, baseKey, change, REMOTE);
-  const hasAction = effects.some((e) => e.kind !== "duplicate");
-  if (!hasAction) {
+  if (!effects.some((e) => e.kind !== "duplicate")) {
     await store.waitForReconcile(change.scope, change.rev);
     return;
   }
-  const parsed = parseRevision(change.rev);
-  await store.trackReconcile(
-    {
-      scope: change.scope,
-      epoch: parsed?.epoch,
-      seq: parsed?.seq,
-      resync: effects.some((e) => e.kind === "resync-all"),
-    },
-    () => runScopeEffects(client, store, runtime, baseKey, effects),
-  );
+  await reconcileEffects(client, store, runtime, baseKey, effects, change.scope, change.rev);
 }

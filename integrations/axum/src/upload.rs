@@ -21,16 +21,15 @@ use rspc_http::{
     HeaderMapLookup, HttpMapping, HttpRoutes,
 };
 use rspc_procedure::{
-    ConcurrencyLimiter, ContextArg, ContextEntry, DynInput, ProcedureError, ProcedureKind,
-    ProcedureStream, ResolverError, StreamFreshness,
+    ConcurrencyLimiter, ContextArg, ContextEntry, ProcedureError, ProcedureKind, ProcedureStream,
+    ResolverError, StreamFreshness,
     freshness::{self, ChangeEvent, DEFAULT_MAX_TAGS, FreshnessRuntime},
 };
 use rspc_protocol::{
     Call, Frame, Outcome,
-    refresh::{Candidate, Epilogue, Read, ReadReply, RefreshBudget, RefreshLimits},
+    refresh::{Epilogue, MAX_REFRESH_BYTES, Offers, Read, ReadReply, RefreshBudget},
 };
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use serde_json::value::RawValue;
+use serde::{Serialize, de::DeserializeOwned};
 use tokio::time::{Instant, timeout, timeout_at};
 
 /// Per-route limits, shared across clones of the router.
@@ -115,48 +114,6 @@ type Refresher = Box<
 >;
 type RefresherOf<C> = Arc<dyn Fn(&C, &HeaderMap) -> Refresher + Send + Sync>;
 
-/// The optional `refresh` part: what a mutation puts next to its `input` (SFM-01).
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct RawOffers<'a> {
-    #[serde(borrow)]
-    refresh: &'a RawValue,
-    #[serde(default, deserialize_with = "deserialize_present_u64")]
-    max_reads: Option<u64>,
-    #[serde(default, deserialize_with = "deserialize_present_u64")]
-    timeout_ms: Option<u64>,
-}
-
-fn deserialize_present_u64<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<Option<u64>, D::Error> {
-    u64::deserialize(d).map(Some)
-}
-
-struct Offers {
-    candidates: Vec<Candidate>,
-    max_reads: Option<u64>,
-    timeout_ms: Option<u64>,
-}
-
-impl Offers {
-    fn parse(bytes: &[u8]) -> Result<Self, Reply> {
-        let raw: RawOffers<'_> = serde_json::from_slice(bytes).map_err(|_| malformed())?;
-        if !raw.refresh.get().starts_with('[') {
-            return Err(malformed());
-        }
-        let candidates = Candidate::parse_all(raw.refresh.get()).ok_or_else(malformed)?;
-        Ok(Self {
-            candidates,
-            max_reads: raw.max_reads,
-            timeout_ms: raw.timeout_ms,
-        })
-    }
-}
-
-/// SFM-01 allowance for the serialized offers.
-const MAX_REFRESH_BYTES: usize = 8192;
-
 type ScopeOf<C> = Arc<dyn Fn(&C) -> Option<FreshnessScope> + Send + Sync>;
 
 /// How the receipts of a route are recorded. By default they carry tags alone.
@@ -168,8 +125,8 @@ struct Receipts<C> {
     refresher: Option<RefresherOf<C>>,
 }
 
-impl<C> Default for Receipts<C> {
-    fn default() -> Self {
+impl<C> Receipts<C> {
+    fn empty() -> Self {
         Self {
             writes: Vec::new(),
             evicts: Vec::new(),
@@ -178,9 +135,7 @@ impl<C> Default for Receipts<C> {
             refresher: None,
         }
     }
-}
 
-impl<C> Receipts<C> {
     fn start(&self, principal: &C) -> StreamFreshness {
         let runtime = self.runtime.as_ref();
         let deps = freshness::Deps::with_context(
@@ -255,7 +210,7 @@ where
     A: Future<Output = Result<C, X>> + Send,
     B: Future<Output = Result<T, Error<T::Error>>> + Send,
 {
-    mount_route(config, mapping, Receipts::default(), authenticate, begin)
+    mount_route(config, mapping, Receipts::empty(), authenticate, begin)
 }
 
 fn mount_route<S, H, C, M, T, X, A, B>(
@@ -464,7 +419,7 @@ async fn receive<M: DeserializeOwned, T: Stage, B: Future<Output = Result<T, Err
     let mut offers = None;
     if is_part(&file, "refresh", false) {
         let bytes = input.parse(file.bytes()).await?;
-        offers = Some(Offers::parse(&bytes)?);
+        offers = Some(Offers::parse_object(&bytes).map_err(|_| malformed())?);
         file = input
             .parse(parts.next_field())
             .await?
@@ -608,7 +563,7 @@ impl<I, O, E, H, X> Operation<I, O, E, H, X> {
         Receipts {
             writes: self.writes.clone(),
             evicts: self.evicts.clone(),
-            ..Receipts::default()
+            ..Receipts::empty()
         }
     }
 }
@@ -651,16 +606,7 @@ impl<I: DeserializeOwned + Send, O, E, H: ContextArg, X: Failure> Operation<I, O
         A: Future<Output = Result<C, X>> + Send,
         B: Future<Output = Result<T, Error<E>>> + Send,
     {
-        app.route(
-            self.path,
-            mount_route(
-                self.config.clone(),
-                mapping.clone(),
-                self.receipts(),
-                authenticate,
-                begin,
-            ),
-        )
+        self.mount_receipts(app, mapping, self.receipts(), authenticate, begin)
     }
 
     /// Mount next to the router that `routes` serves, sharing its context mapping and its change
@@ -682,12 +628,12 @@ impl<I: DeserializeOwned + Send, O, E, H: ContextArg, X: Failure> Operation<I, O
         A: Future<Output = Result<C, X>> + Send,
         B: Future<Output = Result<T, Error<E>>> + Send,
     {
-        let receipts = self.scoped(routes, scope);
-        let mapping = routes.mapping().clone();
-        let config = self.config.clone();
-        app.route(
-            self.path,
-            mount_route(config, mapping, receipts, authenticate, begin),
+        self.mount_receipts(
+            app,
+            routes.mapping(),
+            self.scoped(routes, scope),
+            authenticate,
+            begin,
         )
     }
 
@@ -731,11 +677,33 @@ impl<I: DeserializeOwned + Send, O, E, H: ContextArg, X: Failure> Operation<I, O
             })),
             ..self.scoped(routes, scope)
         };
-        let mapping = routes.mapping().clone();
-        let config = self.config.clone();
+        self.mount_receipts(app, routes.mapping(), receipts, authenticate, begin)
+    }
+
+    fn mount_receipts<S, C, T, A, B>(
+        &self,
+        app: axum::Router<S>,
+        mapping: &HttpMapping,
+        receipts: Receipts<C>,
+        authenticate: impl Fn(H, HeaderMap) -> A + Clone + Send + Sync + 'static,
+        begin: impl Fn(C, I) -> B + Clone + Send + Sync + 'static,
+    ) -> axum::Router<S>
+    where
+        S: Clone + Send + Sync + 'static,
+        C: Send + 'static,
+        T: Stage<Output = O, Error = E>,
+        A: Future<Output = Result<C, X>> + Send,
+        B: Future<Output = Result<T, Error<E>>> + Send,
+    {
         app.route(
             self.path,
-            mount_route(config, mapping, receipts, authenticate, begin),
+            mount_route(
+                self.config.clone(),
+                mapping.clone(),
+                receipts,
+                authenticate,
+                begin,
+            ),
         )
     }
 
@@ -770,36 +738,27 @@ impl<TCtx: Clone> Reads<TCtx> {
         change: ChangeEvent,
         reply_len: usize,
     ) -> RefreshBudget {
+        let (limits, timeout) = offers.clamp(self.limits.limits, self.limits.timeout);
         let budget = RefreshBudget::new(
             reply_len,
             Some(DEFAULT_RESPONSE_LIMIT),
-            self.limits.response_limit,
+            limits.response_limit,
         );
-        let max_reads = offers.max_reads.map_or(self.limits.max_reads, |n| {
-            usize::try_from(n).map_or(self.limits.max_reads, |n| n.min(self.limits.max_reads))
-        });
-        let timeout = offers.timeout_ms.map_or(self.limits.timeout, |ms| {
-            Duration::from_millis(ms).min(self.limits.timeout)
-        });
-        if max_reads == 0 || timeout.is_zero() || self.limits.response_limit == 0 {
+        if !limits.enabled(timeout) {
             return budget;
         }
         let read = |read: Read<'_, TCtx>| {
-            let policy = read.procedure.policy();
-            let own = policy
-                .response_limit
-                .unwrap_or(Some(DEFAULT_RESPONSE_LIMIT));
-            let limit = own.map_or(read.budget, |limit| limit.min(read.budget));
-            let timeout = policy.timeout.flatten();
-            let call = self.routes.mapping().prepare(read.procedure, &headers).ok();
-            let call = call.map(|call| {
-                let input = DynInput::new_json(read.input.into_owned());
-                let stream = call.exec(root.clone(), input);
-                Call::new_with_etag(stream, ProcedureKind::Query, Some(limit), read.etag)
-            });
+            let call = self
+                .routes
+                .mapping()
+                .prepare(read.procedure, &headers)
+                .ok()
+                .map(|call| read.into_call(call, root.clone(), Some(DEFAULT_RESPONSE_LIMIT)));
             async move {
                 match call {
-                    Some(call) => call.unary(timeout.map(tokio::time::sleep)).await.into(),
+                    Some((call, timeout)) => {
+                        call.unary(timeout.map(tokio::time::sleep)).await.into()
+                    }
                     None => ReadReply::default(),
                 }
             }
@@ -814,12 +773,7 @@ impl<TCtx: Clone> Reads<TCtx> {
             change: Some(&change),
             candidates: &offers.candidates,
             skip: false,
-            limits: RefreshLimits {
-                max_reads,
-                concurrency: self.limits.concurrency,
-                max_infinite_pages: self.limits.max_infinite_pages,
-                response_limit: self.limits.response_limit,
-            },
+            limits,
         }
         .run(
             budget,
@@ -830,22 +784,7 @@ impl<TCtx: Clone> Reads<TCtx> {
                 "deadline"
             },
             |index, reason, detail| {
-                if reason == "read-panicked" {
-                    tracing::warn!(
-                        target: "rspc::single_flight",
-                        index,
-                        reason,
-                        "single-flight read panicked"
-                    );
-                } else {
-                    tracing::debug!(
-                        target: "rspc::single_flight",
-                        index,
-                        reason,
-                        detail,
-                        "single-flight read"
-                    );
-                }
+                crate::endpoint::refresh_diagnostic(None, index, reason, detail)
             },
         )
         .await

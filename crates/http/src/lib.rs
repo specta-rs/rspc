@@ -27,6 +27,7 @@ pub use host::{HostBody, HostDecision, HttpHost, ReadyCall, Rejection};
 pub use http;
 pub use plan::{
     HttpContext, HttpContextError, HttpMapping, HttpRoutes, PrepareRejection, RSPC_UPLOAD_HEADER,
+    clamp_prepare_rejection,
 };
 #[cfg(feature = "router")]
 pub use plan::{HttpContract, HttpPlan};

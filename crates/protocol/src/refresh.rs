@@ -6,7 +6,7 @@
 //! checks of those reads. A driver supplies three things: how to run one query for the caller, when
 //! to stop, and where diagnostics go.
 
-use std::{borrow::Cow, future::Future, panic::AssertUnwindSafe, pin::pin};
+use std::{borrow::Cow, future::Future, panic::AssertUnwindSafe, pin::pin, time::Duration};
 
 use futures_util::{
     FutureExt, StreamExt,
@@ -27,12 +27,120 @@ use crate::{Frame, Outcome};
 
 /// Maximum number of offers inspected in one mutation (SFM-01).
 pub const MAX_REFRESH_CANDIDATES: usize = 32;
-
+/// Maximum serialized byte allowance for refresh offers and budgets (SFM-01).
+pub const MAX_REFRESH_BYTES: usize = 8192;
 /// Default number of extra reply bytes that inline reads may use.
 pub const DEFAULT_REFRESH_OUTPUT_LIMIT: usize = 256 * 1024;
-
 /// Default number of cursor-chained pages refreshed inline for one infinite query.
 pub const DEFAULT_MAX_INFINITE_PAGES: usize = 5;
+/// Default total time a mutation spends on optional inline reads.
+pub const DEFAULT_REFRESH_TIMEOUT: Duration = Duration::from_millis(100);
+/// Default shared cap on concurrent inline reads across one endpoint or host.
+pub const DEFAULT_MAX_CONCURRENT_READS: usize = 64;
+
+/// Parsed single-flight refresh offers and client budgets (`PROTOCOL.md` SFM-01).
+#[derive(Debug, Default)]
+pub struct Offers {
+    pub candidates: Vec<Candidate>,
+    pub max_reads: usize,
+    pub timeout_ms: Option<u64>,
+}
+
+/// Why parsing single-flight refresh offers failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OffersError {
+    TooLarge,
+    Invalid(&'static str),
+}
+
+fn present_raw<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<&'de RawValue>, D::Error> {
+    <&RawValue>::deserialize(d).map(Some)
+}
+
+impl Offers {
+    /// Parse optional `refresh`, `maxReads`, and `timeoutMs` envelope fields, returning
+    /// `Ok(Some((offers, extra_bytes)))` or `Ok(None)` when absent.
+    pub fn parse_parts(
+        refresh: Option<&RawValue>,
+        max_reads: Option<&RawValue>,
+        timeout_ms: Option<&RawValue>,
+        allow_offers: bool,
+        parse_candidates: bool,
+    ) -> Result<Option<(Self, usize)>, OffersError> {
+        let Some(refresh) = refresh else {
+            return (max_reads.is_none() && timeout_ms.is_none())
+                .then_some(None)
+                .ok_or(OffersError::Invalid("read budgets require refresh offers"));
+        };
+        if !allow_offers {
+            return Err(OffersError::Invalid("only mutations accept refresh offers"));
+        }
+        if !refresh.get().starts_with('[') {
+            return Err(OffersError::Invalid("refresh must be an array"));
+        }
+        let mut bytes = r#","refresh":"#.len() + refresh.get().len();
+        let mut u64_field = |raw: Option<&RawValue>, prefix: &str, msg: &'static str| {
+            raw.map(|raw| {
+                bytes += prefix.len() + raw.get().len();
+                serde_json::from_str::<u64>(raw.get()).map_err(|_| OffersError::Invalid(msg))
+            })
+            .transpose()
+        };
+        let max_reads = u64_field(
+            max_reads,
+            r#","maxReads":"#,
+            "maxReads must be a non-negative integer",
+        )?
+        .unwrap_or(MAX_REFRESH_CANDIDATES as u64)
+        .min(MAX_REFRESH_CANDIDATES as u64) as usize;
+        let timeout_ms = u64_field(
+            timeout_ms,
+            r#","timeoutMs":"#,
+            "timeoutMs must be a non-negative integer",
+        )?;
+        if bytes > MAX_REFRESH_BYTES {
+            return Err(OffersError::TooLarge);
+        }
+        let candidates = if parse_candidates && max_reads > 0 && timeout_ms != Some(0) {
+            Candidate::parse_all(refresh.get())
+                .ok_or(OffersError::Invalid("refresh must be an array"))?
+        } else {
+            Vec::new()
+        };
+        Ok(Some((
+            Self {
+                candidates,
+                max_reads,
+                timeout_ms,
+            },
+            bytes,
+        )))
+    }
+
+    /// Parse a standalone JSON object carrying `{ refresh, maxReads?, timeoutMs? }`.
+    pub fn parse_object(bytes: &[u8]) -> Result<Self, OffersError> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields, rename_all = "camelCase")]
+        struct RawOffers<'a> {
+            #[serde(borrow)]
+            refresh: &'a RawValue,
+            #[serde(default, borrow, deserialize_with = "present_raw")]
+            max_reads: Option<&'a RawValue>,
+            #[serde(default, borrow, deserialize_with = "present_raw")]
+            timeout_ms: Option<&'a RawValue>,
+        }
+        let raw: RawOffers<'_> =
+            serde_json::from_slice(bytes).map_err(|_| OffersError::Invalid("invalid offers"))?;
+        Self::parse_parts(Some(raw.refresh), raw.max_reads, raw.timeout_ms, true, true)?
+            .map(|(offers, _)| offers)
+            .ok_or(OffersError::Invalid("invalid offers"))
+    }
+
+    /// Clamp a host's default limits and timeout to the client's requested budgets.
+    pub fn clamp(&self, limits: RefreshLimits, timeout: Duration) -> (RefreshLimits, Duration) {
+        limits.for_request(self.max_reads, timeout, self.timeout_ms)
+    }
+}
 
 /// One query input a client offers to have refreshed.
 #[derive(Debug, Clone)]
@@ -189,32 +297,21 @@ pub fn classify_candidate<TCtx>(
     let Some(change) = change else {
         return CandidateAction::Ignore;
     };
-    let target = procedures.get(c.path.join(".").as_str());
-    // Eviction ALWAYS dominates freshness write tags.
-    if !change.evict.is_empty() {
-        if tags_hit(&c.tags, &change.evict) {
-            return CandidateAction::Evict;
-        }
-        if let Some(target) = target
-            && (target.canonical_path().is_empty() || target.canonical_path() == c.path.as_slice())
-            && tags_hit(target.freshness().static_reads.as_ref(), &change.evict)
-        {
-            return CandidateAction::Evict;
-        }
-    }
-    if change.tags.is_empty() {
-        return CandidateAction::Ignore;
-    }
-    let Some(target) = target else {
-        return CandidateAction::Ignore;
-    };
     // Verify canonical segmented path equality so literal dots cannot collide.
-    if !target.canonical_path().is_empty() && target.canonical_path() != c.path.as_slice() {
-        return CandidateAction::Ignore;
+    let target = procedures
+        .get(c.path.join(".").as_str())
+        .filter(|t| t.canonical_path().is_empty() || t.canonical_path() == c.path.as_slice());
+    let static_reads = target.map_or(&[][..], |t| t.freshness().static_reads.as_ref());
+    // Eviction ALWAYS dominates freshness write tags.
+    if !change.evict.is_empty()
+        && (tags_hit(&c.tags, &change.evict) || tags_hit(static_reads, &change.evict))
+    {
+        return CandidateAction::Evict;
     }
-    let static_reads = target.freshness().static_reads.as_ref();
-    let tag_match = tags_hit(static_reads, &change.tags) || tags_hit(&c.tags, &change.tags);
-    if tag_match {
+    if target.is_some()
+        && !change.tags.is_empty()
+        && (tags_hit(static_reads, &change.tags) || tags_hit(&c.tags, &change.tags))
+    {
         CandidateAction::Refresh
     } else {
         CandidateAction::Ignore
@@ -267,6 +364,27 @@ impl Default for RefreshLimits {
     }
 }
 
+impl RefreshLimits {
+    /// Narrow limits and timeout by a client's requested read count and deadline.
+    pub fn for_request(
+        mut self,
+        max_reads: usize,
+        mut timeout: Duration,
+        timeout_ms: Option<u64>,
+    ) -> (Self, Duration) {
+        self.max_reads = self.max_reads.min(max_reads);
+        if let Some(ms) = timeout_ms {
+            timeout = timeout.min(Duration::from_millis(ms));
+        }
+        (self, timeout)
+    }
+
+    /// Whether any inline read can run under these limits and `timeout`.
+    pub fn enabled(&self, timeout: Duration) -> bool {
+        self.max_reads > 0 && !timeout.is_zero() && self.response_limit > 0
+    }
+}
+
 /// One query for the driver to run exactly like a call from the same client: a fresh root context,
 /// the caller's call context, every middleware and all limits.
 pub struct Read<'a, TCtx> {
@@ -277,6 +395,30 @@ pub struct Read<'a, TCtx> {
     pub etag: Option<String>,
     /// Bytes left for all remaining reads. A larger reply is useless.
     pub budget: usize,
+}
+
+impl<TCtx> Read<'_, TCtx> {
+    /// Build a unary single-flight [`crate::Call`] and its optional timeout under `self.budget` and `self.etag`.
+    pub fn into_call(
+        self,
+        call: rspc_procedure::PreparedCall<TCtx>,
+        ctx: TCtx,
+        default_limit: Option<usize>,
+    ) -> (crate::Call, Option<Duration>) {
+        let policy = self.procedure.policy();
+        let limit = policy
+            .response_limit
+            .unwrap_or(default_limit)
+            .map_or(self.budget, |limit| limit.min(self.budget));
+        let stream = call.exec(
+            ctx,
+            rspc_procedure::DynInput::new_json(self.input.into_owned()),
+        );
+        (
+            crate::Call::new_with_etag(stream, ProcedureKind::Query, Some(limit), self.etag),
+            policy.timeout.flatten(),
+        )
+    }
 }
 
 /// What the driver got from a [`Read`].
@@ -613,14 +755,10 @@ async fn refresh_one<'a, TCtx, Fut: Future<Output = ReadReply>>(
 ) -> Result<String, &'static str> {
     #[derive(Deserialize)]
     struct Success<'a> {
-        #[serde(default, borrow, deserialize_with = "present")]
+        #[serde(default, borrow, deserialize_with = "present_raw")]
         data: Option<&'a RawValue>,
         #[serde(default, borrow)]
         fresh: Option<&'a RawValue>,
-    }
-    // Tell `"data": null` from an absent field.
-    fn present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<&'de RawValue>, D::Error> {
-        <&RawValue>::deserialize(d).map(Some)
     }
 
     let reply = run(read).await;

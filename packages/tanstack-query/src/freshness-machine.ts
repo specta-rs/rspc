@@ -322,13 +322,6 @@ function admitEpoch(
   };
 }
 
-function bumpEpochGen(proof: EpochProof, epochGen: number): EpochProof {
-  return {
-    ...proof,
-    epochGen: epochGen + 1,
-  };
-}
-
 function unattachScope(
   proof: EpochProof,
   seq: number,
@@ -667,7 +660,7 @@ export function reduceScope(
           if (adm.phase.kind === "attached" && rev.seq < adm.phase.appliedSeq) {
             return next(adm.phase, [], { conns: syncConnections(adm.proof.epochGen) });
           }
-          const bumped = bumpEpochGen(adm.proof, epochGen);
+          const bumped: EpochProof = { ...adm.proof, epochGen: epochGen + 1 };
           // The server may no longer be able to replay these changes. Before forgetting a
           // gap, flag unverified data predating the abandoned history so disabled or failing
           // queries cannot retain a missed eviction.
@@ -973,37 +966,25 @@ export interface ResolvedQueryDeps {
 }
 
 export function matchesFreshnessTarget(
-  params: ResolvedQueryDeps & {
-    readonly origin: ChangeOrigin;
-    readonly changeScope: string | undefined;
-    readonly targetTags: readonly string[];
-    readonly mode: "evict" | "invalidate";
-  },
+  deps: ResolvedQueryDeps,
+  origin: ChangeOrigin,
+  changeScope: string | undefined,
+  targetTags: readonly string[],
+  mode: "evict" | "invalidate",
 ): boolean {
-  const {
-    committed,
-    stagedScope,
-    tags,
-    hasStaged,
-    staticTagCount,
-    queryContext,
-    origin,
-    changeScope,
-    targetTags,
-    mode,
-  } = params;
   if (!targetTags.length) return false;
-  const qScope = committedScope(committed) ?? stagedScope;
+  const qScope = committedScope(deps.committed) ?? deps.stagedScope;
   if (changeScope !== undefined && qScope !== undefined && qScope !== changeScope) {
     return false;
   }
-  if (!matchesContextForScope(queryContext, origin, changeScope)) return false;
-  if (tags.length === 0) {
+  if (!matchesContextForScope(deps.queryContext, origin, changeScope)) return false;
+  if (deps.tags.length === 0) {
     return (
-      mode === "invalidate" || (committed.kind === "hydrated" && staticTagCount === 0 && !hasStaged)
+      mode === "invalidate" ||
+      (deps.committed.kind === "hydrated" && deps.staticTagCount === 0 && !deps.hasStaged)
     );
   }
-  return tagsHit(tags, targetTags);
+  return tagsHit(deps.tags, targetTags);
 }
 
 /**
@@ -1021,23 +1002,15 @@ export function classifyQueryEffects(
       case "duplicate":
         break;
       case "evict":
-        if (
-          matchesFreshnessTarget({
-            ...deps,
-            origin: effect.origin,
-            changeScope: effect.scope,
-            targetTags: effect.tags,
-            mode: "evict",
-          })
-        ) {
+        if (matchesFreshnessTarget(deps, effect.origin, effect.scope, effect.tags, "evict")) {
           return "evict";
         }
         break;
       case "resync-all":
       case "resync-below": {
         if (qScope !== undefined && qScope !== effect.scope) break;
+        const rev = parseRevision(committedRev(deps.committed));
         if (effect.kind === "resync-all" && effect.clearBelow) {
-          const rev = parseRevision(committedRev(deps.committed));
           if (
             effect.clearBelow === "all" ||
             !rev ||
@@ -1048,11 +1021,13 @@ export function classifyQueryEffects(
             break;
           }
         }
-        if (effect.kind === "resync-below") {
-          const parsed = parseRevision(committedRev(deps.committed));
-          if (parsed && parsed.epoch === effect.epoch && parsed.seq >= effect.seq) {
-            break;
-          }
+        if (
+          effect.kind === "resync-below" &&
+          rev &&
+          rev.epoch === effect.epoch &&
+          rev.seq >= effect.seq
+        ) {
+          break;
         }
         if (action !== "resync-clear") action = "resync";
         break;
@@ -1069,13 +1044,7 @@ export function classifyQueryEffects(
       case "invalidate-tags":
         if (
           action === "none" &&
-          matchesFreshnessTarget({
-            ...deps,
-            origin: effect.origin,
-            changeScope: effect.scope,
-            targetTags: effect.tags,
-            mode: "invalidate",
-          })
+          matchesFreshnessTarget(deps, effect.origin, effect.scope, effect.tags, "invalidate")
         ) {
           action = "invalidate";
         }

@@ -32,6 +32,7 @@ import {
   type FreshnessEngine,
   isFreshnessEngine,
   type OptimisticSubmit,
+  samePath,
   sharesIdentity,
   UTILS_BASE_KEY,
   UTILS_ENGINE,
@@ -123,10 +124,6 @@ function snapshotInput(input: unknown): unknown {
 
 function hasOverrides({ method, headers }: RspcCallOptions) {
   return method !== undefined || (headers && Object.keys(headers).length > 0);
-}
-
-function samePath(a: readonly string[], b: readonly string[]) {
-  return a.length === b.length && a.every((part, i) => part === b[i]);
 }
 
 function includesPath(paths: readonly (readonly string[])[] | undefined, path: readonly string[]) {

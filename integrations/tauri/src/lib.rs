@@ -13,7 +13,6 @@ use std::{
     collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{Arc, Mutex, MutexGuard, PoisonError},
-    time::Duration,
 };
 
 mod flow;
@@ -24,8 +23,11 @@ use rspc_procedure::{
     ProcedureKind, Procedures,
 };
 use rspc_protocol::{
-    Call, Frame, Outcome,
-    refresh::{Candidate, Epilogue, Read, ReadReply, RefreshBudget, RefreshLimits, is_versioned},
+    Call, DEFAULT_RESPONSE_LIMIT, Frame, Outcome,
+    refresh::{
+        DEFAULT_MAX_CONCURRENT_READS, DEFAULT_REFRESH_TIMEOUT, Epilogue, Offers, OffersError, Read,
+        ReadReply, RefreshBudget, RefreshLimits, is_versioned,
+    },
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -36,15 +38,10 @@ use tauri::{
     ipc::Channel,
     plugin::{Builder, TauriPlugin},
 };
+#[cfg(test)]
+use {rspc_protocol::refresh::MAX_REFRESH_BYTES, std::time::Duration};
 
 type CallId = (String, u32);
-
-/// Inline reads in flight across all calls, and the time one mutation spends on them. The same
-/// defaults as the HTTP endpoint.
-const MAX_CONCURRENT_READS: usize = 64;
-const REFRESH_TIMEOUT: Duration = Duration::from_millis(100);
-/// SFM-01 allowance for the serialized offers.
-const MAX_REFRESH_BYTES: usize = 8192;
 
 struct Subscription {
     handle: Option<JoinHandle<()>>,
@@ -68,7 +65,7 @@ impl<F, C> RpcHandler<F, C> {
         Self {
             subscriptions: Mutex::default(),
             supervised_limit: Arc::new(ConcurrencyLimiter::new(max_mutations)),
-            refresh_limit: Arc::new(ConcurrencyLimiter::new(MAX_CONCURRENT_READS)),
+            refresh_limit: Arc::new(ConcurrencyLimiter::new(DEFAULT_MAX_CONCURRENT_READS)),
             ctx_fn,
             procedures,
         }
@@ -78,74 +75,6 @@ impl<F, C> RpcHandler<F, C> {
         self.subscriptions
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
-/// What a mutation's request says about inline reads.
-struct Offers {
-    candidates: Vec<Candidate>,
-    max_reads: usize,
-    timeout: Duration,
-}
-
-impl Offers {
-    fn parse(
-        refresh: Option<Box<RawValue>>,
-        max_reads: Option<Box<RawValue>>,
-        timeout_ms: Option<Box<RawValue>>,
-        kind: ProcedureKind,
-    ) -> Result<Option<Self>, &'static str> {
-        let Some(refresh) = refresh else {
-            return if max_reads.is_some() || timeout_ms.is_some() {
-                Err("read budgets require refresh offers")
-            } else {
-                Ok(None)
-            };
-        };
-        if kind != ProcedureKind::Mutation {
-            return Err("only mutations accept refresh offers");
-        }
-        let mut bytes = r#","refresh":"#.len() + refresh.get().len();
-        if let Some(raw) = &max_reads {
-            bytes += r#","maxReads":"#.len() + raw.get().len();
-        }
-        if let Some(raw) = &timeout_ms {
-            bytes += r#","timeoutMs":"#.len() + raw.get().len();
-        }
-        if bytes > MAX_REFRESH_BYTES {
-            return Err("refresh offers are too large");
-        }
-        if !refresh.get().starts_with('[') {
-            return Err("refresh must be an array");
-        }
-        let max_reads = match max_reads {
-            None => None,
-            Some(raw) => Some(
-                serde_json::from_str::<u64>(raw.get())
-                    .map_err(|_| "maxReads must be a non-negative integer")?,
-            ),
-        };
-        let timeout_ms = match timeout_ms {
-            None => None,
-            Some(raw) => Some(
-                serde_json::from_str::<u64>(raw.get())
-                    .map_err(|_| "timeoutMs must be a non-negative integer")?,
-            ),
-        };
-        let limits = RefreshLimits::default();
-        Ok(Some(Self {
-            candidates: Candidate::parse_all(refresh.get()).ok_or("refresh must be an array")?,
-            max_reads: max_reads.map_or(limits.max_reads, |n| {
-                usize::try_from(n).map_or(limits.max_reads, |n| n.min(limits.max_reads))
-            }),
-            timeout: timeout_ms.map_or(REFRESH_TIMEOUT, |ms| {
-                Duration::from_millis(ms).min(REFRESH_TIMEOUT)
-            }),
-        }))
-    }
-
-    fn enabled(&self) -> bool {
-        self.max_reads > 0 && !self.timeout.is_zero()
     }
 }
 
@@ -162,34 +91,21 @@ impl<F, C: Send + 'static> RpcHandler<F, C> {
     ) where
         F: Fn(Window<R>) -> C,
     {
-        let limits = RefreshLimits {
-            max_reads: offers.max_reads,
-            ..RefreshLimits::default()
-        };
+        let (limits, timeout) = offers.clamp(RefreshLimits::default(), DEFAULT_REFRESH_TIMEOUT);
         let read = |read: Read<'_, C>| {
             let pairs = context
                 .iter()
                 .filter(|(key, _)| read.procedure.context().iter().any(|e| e.spec.key == key))
                 .map(|(key, value)| (key.as_str(), value.as_str()));
-            let policy = read.procedure.policy();
-            let limit = policy
-                .response_limit
-                .unwrap_or(Some(rspc_protocol::DEFAULT_RESPONSE_LIMIT));
-            let limit = limit.map_or(read.budget, |limit| limit.min(read.budget));
-            let timeout = policy.timeout.flatten();
             let call = read.procedure.prepare(pairs, None).ok().and_then(|call| {
                 let ctx = catch_unwind(AssertUnwindSafe(|| (self.ctx_fn)(window.clone()))).ok()?;
-                let stream = call.exec(ctx, DynInput::new_json(read.input.into_owned()));
-                Some(Call::new_with_etag(
-                    stream,
-                    ProcedureKind::Query,
-                    Some(limit),
-                    read.etag,
-                ))
+                Some(read.into_call(call, ctx, Some(DEFAULT_RESPONSE_LIMIT)))
             });
             async move {
                 match call {
-                    Some(call) => call.unary(timeout.map(tokio::time::sleep)).await.into(),
+                    Some((call, timeout)) => {
+                        call.unary(timeout.map(tokio::time::sleep)).await.into()
+                    }
                     None => ReadReply::default(),
                 }
             }
@@ -197,7 +113,7 @@ impl<F, C: Send + 'static> RpcHandler<F, C> {
         let limit = mutation
             .policy()
             .response_limit
-            .unwrap_or(Some(rspc_protocol::DEFAULT_RESPONSE_LIMIT));
+            .unwrap_or(Some(DEFAULT_RESPONSE_LIMIT));
         let reads = Epilogue {
             procedures: &self.procedures,
             context: mutation.context(),
@@ -212,7 +128,7 @@ impl<F, C: Send + 'static> RpcHandler<F, C> {
             || self.refresh_limit.try_acquire(),
             read,
             async {
-                tokio::time::sleep(offers.timeout).await;
+                tokio::time::sleep(timeout).await;
                 "deadline"
             },
             |index, reason, detail| {
@@ -300,10 +216,25 @@ where
                 if requested != expected {
                     return CommandResult::failed(Frame::bad_input("wrong procedure kind"));
                 }
-                let offers = match Offers::parse(refresh, max_reads, timeout_ms, kind) {
+                let single_flight = procedure.policy().single_flight == Some(true);
+                let offers = match Offers::parse_parts(
+                    refresh.as_deref(),
+                    max_reads.as_deref(),
+                    timeout_ms.as_deref(),
+                    kind == ProcedureKind::Mutation,
+                    single_flight,
+                ) {
                     Ok(offers) => offers
-                        .filter(|o| o.enabled() && procedure.policy().single_flight == Some(true)),
-                    Err(message) => return CommandResult::failed(Frame::bad_input(message)),
+                        .map(|(offers, _)| offers)
+                        .filter(|o| single_flight && o.max_reads > 0 && o.timeout_ms != Some(0)),
+                    Err(OffersError::TooLarge) => {
+                        return CommandResult::failed(Frame::bad_input(
+                            "refresh offers are too large",
+                        ));
+                    }
+                    Err(OffersError::Invalid(message)) => {
+                        return CommandResult::failed(Frame::bad_input(message));
+                    }
                 };
                 let last_event_id = match last_event_id.as_ref() {
                     None => None,
@@ -586,19 +517,10 @@ where
 }
 
 /// Keeps an explicit `null` distinguishable from an absent field.
-fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    serde_json::Value::deserialize(deserializer).map(Some)
-}
-
-/// Keeps an explicit `null` distinguishable from an absent raw JSON field.
-fn deserialize_present_raw<'de, D>(deserializer: D) -> Result<Option<Box<RawValue>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Box::<RawValue>::deserialize(deserializer).map(Some)
+fn deserialize_present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -613,13 +535,13 @@ enum Request {
         #[serde(
             default,
             rename = "lastEventId",
-            deserialize_with = "deserialize_present_value",
+            deserialize_with = "deserialize_present",
             skip_serializing_if = "Option::is_none"
         )]
         last_event_id: Option<serde_json::Value>,
         #[serde(
             default,
-            deserialize_with = "deserialize_present_value",
+            deserialize_with = "deserialize_present",
             skip_serializing_if = "Option::is_none"
         )]
         context: Option<serde_json::Value>,
@@ -629,21 +551,21 @@ enum Request {
         /// Refresh offers of a mutation, in the same shape as over HTTP (SFM-01).
         #[serde(
             default,
-            deserialize_with = "deserialize_present_raw",
+            deserialize_with = "deserialize_present",
             skip_serializing_if = "Option::is_none"
         )]
         refresh: Option<Box<RawValue>>,
         #[serde(
             default,
             rename = "maxReads",
-            deserialize_with = "deserialize_present_raw",
+            deserialize_with = "deserialize_present",
             skip_serializing_if = "Option::is_none"
         )]
         max_reads: Option<Box<RawValue>>,
         #[serde(
             default,
             rename = "timeoutMs",
-            deserialize_with = "deserialize_present_raw",
+            deserialize_with = "deserialize_present",
             skip_serializing_if = "Option::is_none"
         )]
         timeout_ms: Option<Box<RawValue>>,

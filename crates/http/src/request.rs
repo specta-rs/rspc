@@ -2,7 +2,9 @@ use std::{borrow::Cow, sync::Arc};
 
 use http::{HeaderMap, Method, Response, header, request::Parts};
 use rspc_procedure::{Procedure, ProcedureKind, Procedures};
-use rspc_protocol::refresh::{Candidate, MAX_REFRESH_CANDIDATES};
+use rspc_protocol::refresh::{
+    Candidate, MAX_REFRESH_BYTES, MAX_REFRESH_CANDIDATES, Offers, OffersError,
+};
 use serde::{Deserialize, de::IgnoredAny};
 use serde_json::value::RawValue;
 
@@ -101,48 +103,39 @@ impl BodyReader {
             return Err(bad());
         }
         let envelope: Envelope = serde_json::from_str(text).map_err(|_| bad())?;
-        let mut limit_bytes = 0;
-        let mut limit = |field: Option<&RawValue>, prefix: &str| -> Result<Option<u64>, _> {
-            let Some(raw) = field else { return Ok(None) };
-            if envelope.refresh.is_none() {
-                return Err(bad());
-            }
-            limit_bytes += prefix.len() + raw.get().len();
-            serde_json::from_str(raw.get()).map(Some).map_err(|_| bad())
-        };
-        let max_reads = limit(envelope.max_reads, r#","maxReads":"#)?
-            .unwrap_or(u64::MAX)
-            .min(MAX_REFRESH_CANDIDATES as u64) as usize;
-        let timeout_ms = limit(envelope.timeout_ms, r#","timeoutMs":"#)?;
-        let mut candidates = Vec::new();
-        let extra = if let Some(raw) = envelope.refresh {
-            if !self.mutation || !raw.get().starts_with('[') {
-                return Err(bad());
-            }
-            let bytes = raw.get().len() + r#","refresh":"#.len() + limit_bytes;
-            if bytes > MAX_REFRESH_BYTES {
-                return Err(payload_too_large_response());
-            }
-            if self.single_flight && max_reads > 0 && timeout_ms != Some(0) {
-                candidates = Candidate::parse_all(raw.get()).ok_or_else(bad)?;
-            }
-            bytes
-        } else {
-            0
+        let parsed = Offers::parse_parts(
+            envelope.refresh,
+            envelope.max_reads,
+            envelope.timeout_ms,
+            self.mutation,
+            self.single_flight,
+        )
+        .map_err(|err| match err {
+            OffersError::TooLarge => payload_too_large_response(),
+            OffersError::Invalid(_) => bad(),
+        })?;
+        let (offers, extra) = match parsed {
+            Some((offers, extra)) => (offers, extra),
+            None => (
+                Offers {
+                    candidates: Vec::new(),
+                    max_reads: MAX_REFRESH_CANDIDATES,
+                    timeout_ms: None,
+                },
+                0,
+            ),
         };
         if text.len().saturating_sub(extra) > self.base_limit {
             return Err(payload_too_large_response());
         }
         Ok(Post {
             input: envelope.input.get().to_owned(),
-            candidates,
-            max_reads,
-            timeout_ms,
+            candidates: offers.candidates,
+            max_reads: offers.max_reads,
+            timeout_ms: offers.timeout_ms,
         })
     }
 }
-
-const MAX_REFRESH_BYTES: usize = 8192;
 
 #[derive(Debug)]
 pub struct Post {

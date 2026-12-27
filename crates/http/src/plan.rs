@@ -616,6 +616,23 @@ impl HttpMapping {
     }
 }
 
+/// Replace an oversized context rejection with `500 Internal` (`PROTOCOL.md` LIM-02).
+pub fn clamp_prepare_rejection(
+    (mut response, mut log_error): PrepareRejection,
+    limit: Option<usize>,
+) -> PrepareRejection {
+    if let Some(limit) = limit
+        && response.body().len() > limit
+    {
+        log_error = Some(format!(
+            "context error response ({} bytes) exceeded response limit ({limit} bytes)",
+            response.body().len()
+        ));
+        response = crate::internal_error_response();
+    }
+    (response, log_error)
+}
+
 /// Bound [`Procedures`] paired with its validated [`HttpMapping`], ready to mount on an HTTP
 /// integration endpoint (such as `rspc_axum::Endpoint::new`).
 #[derive(Clone)]

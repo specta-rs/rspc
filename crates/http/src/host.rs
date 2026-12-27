@@ -9,9 +9,9 @@ use rspc_protocol::{Call, Frame};
 use crate::{
     BodyReader, Candidate, DEFAULT_BODY_LIMIT, DEFAULT_RESPONSE_LIMIT, HeadDecision, HttpMapping,
     HttpRoutes, SSE_CONTENT_TYPE, SseFrame, apply_context_headers, apply_context_sse_headers,
-    apply_resumable_headers, apply_resumable_sse_headers, apply_sse_headers, evaluate_head,
-    extract_validator_etag, frame_response, internal_error_response, lookup_procedure,
-    normalize_prefix,
+    apply_resumable_headers, apply_resumable_sse_headers, apply_sse_headers,
+    clamp_prepare_rejection, evaluate_head, extract_validator_etag, frame_response,
+    lookup_procedure, normalize_prefix,
 };
 
 /// A complete response to send instead of running a procedure.
@@ -239,20 +239,12 @@ impl<TCtx> HttpHost<TCtx> {
                 etag: extract_validator_etag(headers)
                     .filter(|_| procedure.kind() == ProcedureKind::Query),
             }),
-            Err((mut response, mut log_error)) => {
+            Err(rejection) => {
                 let limit = procedure
                     .policy()
                     .response_limit
                     .unwrap_or(self.response_limit);
-                if let Some(limit) = limit
-                    && response.body().len() > limit
-                {
-                    log_error = Some(format!(
-                        "context error response ({} bytes) exceeded response limit ({limit} bytes)",
-                        response.body().len()
-                    ));
-                    response = internal_error_response();
-                }
+                let (mut response, log_error) = clamp_prepare_rejection(rejection, limit);
                 self.json_headers(response.headers_mut(), method, procedure);
                 Err(Rejection {
                     response,

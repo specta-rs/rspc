@@ -30,9 +30,9 @@ use http_body_util::BodyExt;
 use rspc_http::{
     HeadDecision, HttpMapping, HttpRoutes, JSON_PRIVATE_CACHE_CONTROL, PrepareRejection, SseFramer,
     apply_context_headers, apply_context_sse_headers, apply_refreshed, apply_resumable_headers,
-    apply_resumable_sse_headers, apply_sse_headers, evaluate_head, extract_validator_etag,
-    format_panic, frame_response, internal_error_response, lookup_procedure,
-    lookup_procedure_with_key, normalize_prefix, unavailable_response,
+    apply_resumable_sse_headers, apply_sse_headers, clamp_prepare_rejection, evaluate_head,
+    extract_validator_etag, format_panic, frame_response, internal_error_response,
+    lookup_procedure, lookup_procedure_with_key, normalize_prefix, unavailable_response,
 };
 use rspc_procedure::{
     CallEvent, CallObserver, CallOutcome, ConcurrencyLimiter, PreparedCall, Procedure,
@@ -41,7 +41,10 @@ use rspc_procedure::{
 };
 use rspc_protocol::{
     Frame,
-    refresh::{Candidate, Epilogue, Read, ReadReply, RefreshBudget, RefreshLimits, is_versioned},
+    refresh::{
+        Candidate, DEFAULT_MAX_CONCURRENT_READS, DEFAULT_REFRESH_TIMEOUT, Epilogue, Read,
+        ReadReply, RefreshBudget, RefreshLimits, is_versioned,
+    },
 };
 use tokio::sync::{Notify, oneshot, watch};
 
@@ -352,33 +355,24 @@ enum EndpointMutationLimiter {
 /// enable a procedure or request a read on behalf of a client.
 #[derive(Clone, Copy, Debug)]
 pub struct SingleFlight {
-    pub(crate) max_reads: usize,
-    pub(crate) concurrency: usize,
+    pub(crate) limits: RefreshLimits,
     pub(crate) max_concurrent_reads: usize,
     pub(crate) timeout: Duration,
-    pub(crate) response_limit: usize,
-    pub(crate) max_infinite_pages: usize,
 }
 
 impl Default for SingleFlight {
     fn default() -> Self {
         Self {
-            max_reads: rspc_http::MAX_REFRESH_CANDIDATES,
-            concurrency: 2,
-            max_concurrent_reads: 64,
-            timeout: Duration::from_millis(100),
-            response_limit: rspc_http::DEFAULT_REFRESH_OUTPUT_LIMIT,
-            max_infinite_pages: DEFAULT_MAX_INFINITE_SFM_PAGES,
+            limits: RefreshLimits::default(),
+            max_concurrent_reads: DEFAULT_MAX_CONCURRENT_READS,
+            timeout: DEFAULT_REFRESH_TIMEOUT,
         }
     }
 }
 
 impl SingleFlight {
     fn for_request(mut self, max_reads: usize, timeout_ms: Option<u64>) -> Self {
-        self.max_reads = self.max_reads.min(max_reads);
-        if let Some(ms) = timeout_ms {
-            self.timeout = self.timeout.min(Duration::from_millis(ms));
-        }
+        (self.limits, self.timeout) = self.limits.for_request(max_reads, self.timeout, timeout_ms);
         self
     }
 
@@ -389,14 +383,14 @@ impl SingleFlight {
 
     /// Maximum matches per write (default 32). Zero disables inline reads.
     pub fn max_reads(mut self, count: usize) -> Self {
-        self.max_reads = count;
+        self.limits.max_reads = count;
         self
     }
 
     /// Parallel reads per write (default 2). Panics if zero.
     pub fn concurrency(mut self, count: usize) -> Self {
         assert!(count > 0, "single-flight concurrency must be positive");
-        self.concurrency = count;
+        self.limits.concurrency = count;
         self
     }
 
@@ -420,14 +414,14 @@ impl SingleFlight {
     /// Maximum additional bytes including framing (default 256 KiB).
     /// The mutation response limit still applies. Zero disables inline reads.
     pub fn response_limit(mut self, bytes: usize) -> Self {
-        self.response_limit = bytes;
+        self.limits.response_limit = bytes;
         self
     }
 
     /// Maximum cursor-chained pages refreshed inline for a paginated infinite query (default 5).
     /// Zero disables inline infinite-query refresh.
     pub fn max_infinite_pages(mut self, pages: usize) -> Self {
-        self.max_infinite_pages = pages;
+        self.limits.max_infinite_pages = pages;
         self
     }
 }
@@ -899,10 +893,7 @@ where
     });
 
     let mut snapshot = None;
-    let refresh = !candidates.is_empty()
-        && limits.max_reads > 0
-        && !limits.timeout.is_zero()
-        && limits.response_limit > 0;
+    let refresh = !candidates.is_empty() && limits.limits.enabled(limits.timeout);
     let prepared = config.mapping.prepare(procedure, &parts.headers);
     let response = run_call(
         &config,
@@ -980,7 +971,7 @@ where
 }
 
 // Keep the event schema independent of application data and request metadata.
-fn refresh_diagnostic(
+pub(crate) fn refresh_diagnostic(
     trace_id: Option<u64>,
     index: Option<usize>,
     reason: &'static str,
@@ -994,21 +985,13 @@ fn refresh_diagnostic(
             reason,
             "single-flight read panicked"
         );
-    } else if let Some(detail) = detail {
-        tracing::debug!(
-            target: "rspc::single_flight",
-            trace_id,
-            index,
-            reason,
-            detail,
-            "single-flight read"
-        );
     } else {
         tracing::debug!(
             target: "rspc::single_flight",
             trace_id,
             index,
             reason,
+            detail,
             "single-flight read"
         );
     }
@@ -1093,15 +1076,10 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
         change: meta.change.as_ref(),
         candidates,
         skip: meta.skip_single_flight,
-        limits: RefreshLimits {
-            max_reads: limits.max_reads,
-            concurrency: limits.concurrency,
-            max_infinite_pages: limits.max_infinite_pages,
-            response_limit: limits.response_limit,
-        },
+        limits: limits.limits,
     }
     .run(
-        RefreshBudget::new(response.body().len(), limit, limits.response_limit),
+        RefreshBudget::new(response.body().len(), limit, limits.limits.response_limit),
         || config.refresh_limiter.try_acquire(),
         read,
         stop,
@@ -1188,16 +1166,8 @@ where
     // polling the context.
     let prepared_call = match prepared {
         Ok(call) => call,
-        Err((mut resp, mut log_err)) => {
-            if let Some(limit) = effective_response_limit
-                && resp.body().len() > limit
-            {
-                log_err = Some(format!(
-                    "context error response ({} bytes) exceeded response limit ({limit} bytes)",
-                    resp.body().len()
-                ));
-                resp = internal_error_response();
-            }
+        Err(rejection) => {
+            let (resp, log_err) = clamp_prepare_rejection(rejection, effective_response_limit);
             record_json_response(recorder, &resp, log_err);
             return CallResponse::Json(resp, Box::default());
         }

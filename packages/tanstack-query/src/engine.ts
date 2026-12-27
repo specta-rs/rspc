@@ -310,6 +310,36 @@ export function report(error: unknown) {
   } catch {}
 }
 
+/** Whether two procedure path tuples are segment-for-segment equal. */
+export const samePath = (a: readonly string[], b: readonly string[]) =>
+  a.length === b.length && a.every((seg, i) => seg === b[i]);
+
+/** Cancel, clear, and either remove (unobserved) or refetch (active) each evicted query. */
+export function evictQueries(
+  client: QueryClient,
+  queries: readonly Query[],
+  onEvict?: (query: Query, observed: boolean) => void,
+): void {
+  if (!queries.length) return;
+  const toRemove = new Set<Query>();
+  for (const query of queries) {
+    const observed = query.getObserversCount() > 0;
+    void query.cancel({ silent: true });
+    onEvict?.(query, observed);
+    query.setState({
+      data: undefined,
+      dataUpdatedAt: 0,
+      status: "pending",
+      fetchStatus: "idle",
+      error: null,
+      isInvalidated: true,
+    });
+    if (!observed) toRemove.add(query);
+    else if (query.isActive() && !query.isStatic()) void query.fetch().catch(() => undefined);
+  }
+  if (toRemove.size) client.removeQueries({ predicate: (q) => toRemove.has(q) });
+}
+
 /** Whether `entry`'s context IDs agree with `scope` on every key present in both. */
 export function sharesIdentity(entry: ContextIds | undefined, scope: ContextIds): boolean {
   return (
@@ -524,23 +554,7 @@ async function conservativeNamespaceReconcile(
 ): Promise<void> {
   const predicate = namespaceQueryPredicate(baseKey);
   if (hasEvict) {
-    const matched = client.getQueryCache().findAll({ predicate });
-    const toRemove: Query[] = [];
-    for (const query of matched) {
-      const observed = query.getObserversCount() > 0;
-      void query.cancel({ silent: true });
-      query.setState({
-        data: undefined,
-        dataUpdatedAt: 0,
-        status: "pending",
-        fetchStatus: "idle",
-        error: null,
-        isInvalidated: true,
-      });
-      if (!observed) toRemove.push(query);
-      else if (query.isActive() && !query.isStatic()) void query.fetch().catch(() => undefined);
-    }
-    if (toRemove.length) client.removeQueries({ predicate: (q) => toRemove.includes(q) });
+    evictQueries(client, client.getQueryCache().findAll({ predicate }));
     return;
   }
   await invalidateMatchedQueries(client, predicate, new Set());
