@@ -1,18 +1,22 @@
 [package]
 name = "rspc-devtools"
-description = "Schema introspection, redacted trace ring buffer, and runtime stats for rspc"
-version = "0.5.0-alpha.0"
-authors = ["Oscar Beaumont <oscar@otbeaumont.me>"]
-edition = "2024"
-license = "MIT"
-repository = "https://github.com/specta-rs/rspc"
-publish = false
+description = "Schema inspection, redacted traces and latency statistics for rspc"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/rspc-devtools"
+readme = "README.md"
+keywords = ["rspc", "rpc", "tracing", "debugging"]
+categories = ["development-tools::debugging"]
 
 [dependencies]
-rspc-json-schema = { path = "../json-schema" }
+rspc-json-schema = { version = "0.5.0-alpha.0", path = "../json-schema" }
 rspc-protocol = { version = "0.5.0-alpha.0", path = "../protocol" }
 rspc = { version = "0.5.0-alpha.0", path = "../../rspc", features = ["specta-serde"] }
-rspc-procedure = { version = "0.5.0-alpha.0", path = "../../crates/procedure" }
+rspc-procedure = { version = "0.5.0-alpha.0", path = "../procedure" }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
 specta = { workspace = true, features = ["derive", "std"] }

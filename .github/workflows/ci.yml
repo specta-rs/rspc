@@ -64,10 +64,10 @@ jobs:
         run: cargo test -p rspc-devtools
 
       - name: Clippy (strict on rspc-procedure, rspc-protocol, rspc-http, rspc-axum, rspc-tracing & rspc-devtools)
-        run: cargo clippy --no-deps -p rspc-procedure -p rspc-protocol -p rspc-http -p rspc-axum -p rspc-tracing -p rspc-devtools -p rspc-json-schema -p rspc-openapi -p cargo-rspc --all-features --all-targets -- -D warnings -A clippy::cargo_common_metadata -A clippy::multiple_crate_versions
+        run: cargo clippy --no-deps -p rspc-procedure -p rspc-protocol -p rspc-http -p rspc-axum -p rspc-tracing -p rspc-devtools -p rspc-json-schema -p rspc-openapi -p cargo-rspc --all-features --all-targets -- -D warnings -A clippy::multiple_crate_versions
 
       - name: Clippy (rspc)
-        run: cargo clippy -p rspc --all-features --all-targets -- -A clippy::cargo_common_metadata -A clippy::multiple_crate_versions
+        run: cargo clippy -p rspc --all-features --all-targets -- -A clippy::multiple_crate_versions
 
   tauri:
     name: Tauri and cross-adapter conformance

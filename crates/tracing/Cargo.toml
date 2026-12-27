@@ -1,14 +1,22 @@
 [package]
 name = "rspc-tracing"
-version = "0.0.0"
-edition = "2024"
-publish = false # TODO: Crate metadata & publish
+description = "Tracing middleware for rspc procedures and subscription streams"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/rspc-tracing"
+readme = "README.md"
+keywords = ["rspc", "rpc", "tracing", "middleware"]
+categories = ["development-tools::debugging", "asynchronous"]
 
 [dependencies]
-rspc = { path = "../../rspc" }
+rspc = { version = "0.5.0-alpha.0", path = "../../rspc" }
 tracing = { workspace = true, features = ["std"] }
 futures = { workspace = true }
-rspc-procedure = { path = "../procedure", features = ["tracing"] }
+rspc-procedure = { version = "0.5.0-alpha.0", path = "../procedure", features = ["tracing"] }
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }

@@ -1,7 +1,7 @@
 # cargo rspc
 
 Install from the repository root with `cargo install --path crates/cli`.
-Try the [fixture](tests/fixture/src/main.rs) from its own directory.
+Try the [fixture](https://github.com/specta-rs/rspc/blob/main/crates/cli/tests/fixture/src/main.rs) from its own directory.
 
 ```sh
 cd crates/cli/tests/fixture

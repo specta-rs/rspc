@@ -1,20 +1,28 @@
 [package]
 name = "rspc-openapi"
-version = "0.0.0"
-edition = "2024"
-publish = false # TODO: Crate metadata & publish
+description = "OpenAPI 3.2 export for rspc queries, mutations and subscriptions"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/rspc-openapi"
+readme = "README.md"
+keywords = ["rspc", "rpc", "openapi", "json-schema", "sse"]
+categories = ["web-programming", "development-tools"]
 
 [dependencies]
-rspc = { path = "../../rspc", features = ["specta-serde"] }
-rspc-http = { path = "../http", features = ["router"] }
-rspc-json-schema = { path = "../json-schema" }
+rspc = { version = "0.5.0-alpha.0", path = "../../rspc", features = ["specta-serde"] }
+rspc-http = { version = "0.5.0-alpha.0", path = "../http", features = ["router"] }
+rspc-json-schema = { version = "0.5.0-alpha.0", path = "../json-schema" }
 serde_json = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 futures-util = { workspace = true }
 jsonschema = { version = "0.37", default-features = false }
-rspc-axum = { path = "../../integrations/axum" }
+rspc-axum = { version = "0.5.0-alpha.0", path = "../../integrations/axum" }
 serde = { workspace = true, features = ["derive"] }
 specta = { workspace = true, features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }

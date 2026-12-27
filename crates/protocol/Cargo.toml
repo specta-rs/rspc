@@ -1,14 +1,18 @@
 [package]
 name = "rspc-protocol"
-description = "Transport-independent sans-I/O protocol for rspc"
-version = "0.5.0-alpha.0"
-authors = ["Oscar Beaumont <oscar@otbeaumont.me>"]
-edition = "2024"
-license = "MIT"
-repository = "https://github.com/specta-rs/rspc"
-documentation = "https://docs.rs/rspc-protocol/latest/rspc-protocol"
-keywords = ["protocol", "sans-io", "rpc", "rspc"]
+description = "Transport-independent RPC messages and stream handling for rspc"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/rspc-protocol"
+readme = "README.md"
+keywords = ["rspc", "rpc", "protocol", "sans-io"]
 categories = ["web-programming", "network-programming"]
+# The message tests depend on rspc, which itself depends on rspc-protocol.
+exclude = ["/tests/message.rs"]
 
 [package.metadata."docs.rs"]
 all-features = true

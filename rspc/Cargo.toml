@@ -1,15 +1,17 @@
 [package]
 name = "rspc"
-description = "A blazing fast and easy to use TRPC server for Rust."
-version = "0.5.0-alpha.0"
-authors = ["Oscar Beaumont <oscar@otbeaumont.me>"]
-edition = "2024"
-license = "MIT"
-include = ["/src", "/middleware.md"]
-repository = "https://github.com/specta-rs/rspc"
-documentation = "https://docs.rs/rspc/latest/rspc"
-keywords = ["async", "specta", "rust-to-ts", "typescript", "typesafe"]
+description = "End-to-end typed RPC for Rust servers and TypeScript clients"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/rspc"
+readme = "README.md"
+keywords = ["rpc", "typescript", "specta", "async"]
 categories = ["web-programming", "asynchronous"]
+include = ["/src", "/benches", "/middleware.md", "/Cargo.toml", "/README.md", "/LICENSE"]
 
 # /bin/sh RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --all-features
 [package.metadata."docs.rs"]

@@ -1,13 +1,15 @@
 [package]
 name = "rspc-http"
-description = "Sans-I/O HTTP + SSE protocol implementation for rspc (PROTOCOL.md v3)"
-version = "0.5.0-alpha.0"
-authors = ["Oscar Beaumont <oscar@otbeaumont.me>"]
-edition = "2024"
-license = "MIT"
-repository = "https://github.com/specta-rs/rspc"
-documentation = "https://docs.rs/rspc-http/latest/rspc-http"
-keywords = ["http", "sse", "sans-io", "rpc", "rspc"]
+description = "Sans-I/O HTTP and Server-Sent Events support for rspc"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/rspc-http"
+readme = "README.md"
+keywords = ["rspc", "rpc", "http", "sse", "sans-io"]
 categories = ["web-programming", "network-programming"]
 
 [package.metadata."docs.rs"]
@@ -32,7 +34,7 @@ serde_json = { workspace = true, features = ["std", "raw_value"] }
 [dev-dependencies]
 futures-executor = "0.3"
 futures-util = { workspace = true, features = ["std"] }
-rspc = { path = "../../rspc", features = ["typescript", "contract-diff"] }
+rspc = { version = "0.5.0-alpha.0", path = "../../rspc", features = ["typescript", "contract-diff"] }
 serde = { workspace = true, features = ["derive", "std"] }
 specta = { workspace = true, features = ["derive"] }
 
