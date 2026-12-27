@@ -19,6 +19,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = []
 
+contract-diff = []
 specta-serde = []
 typescript = ["dep:specta-typescript"]
 # Implement `freshness::TagSegment` for `uuid::Uuid`.

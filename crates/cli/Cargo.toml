@@ -8,5 +8,7 @@ publish = false
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
+rspc = { path = "../../rspc", features = ["contract-diff"] }
+serde_json = { workspace = true, features = ["std"] }
 tempfile = "3"
 walkdir = "2"

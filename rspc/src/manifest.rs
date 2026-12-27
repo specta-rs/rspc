@@ -122,12 +122,38 @@ impl OperationManifest {
 
     /// Deterministic, doc-free, name-free canonical JSON representation of the wire contract.
     pub fn canonical_contract(&self) -> String {
-        let rows: Vec<Value> = self
-            .canonical_operations()
-            .into_iter()
-            .map(|(path, digest, canonical)| json!([path, digest, canonical]))
-            .collect();
-        serde_json::to_string_pretty(&json!(["rspc-contract-v1", rows]))
+        self.snapshot(None)
+    }
+
+    /// Used by `rspc_http::HttpContract` to attach transport metadata outside the hashed rows.
+    #[doc(hidden)]
+    pub fn canonical_contract_with_http_context(
+        &self,
+        http: &HttpContextBindings,
+        routes: &BTreeMap<&str, bool>,
+    ) -> String {
+        let declared = self.0.context_specs();
+        let mut metadata = json!({ "http": {} });
+        for (key, binding) in http {
+            metadata["http"][key] = json!({
+                "header": binding.header,
+                "scheme": binding.scheme,
+                "sensitive": binding.sensitive,
+                "route_only": !declared.iter().any(|spec| spec.key == key),
+                "route_required": routes.get(key.as_str()),
+            });
+        }
+        metadata.sort_all_objects();
+        self.snapshot(Some(metadata))
+    }
+
+    fn snapshot(&self, metadata: Option<Value>) -> String {
+        let mut snapshot = vec![
+            json!(CONTRACT_VERSION),
+            json!(canonical_operations_of(&self.0)),
+        ];
+        snapshot.extend(metadata);
+        serde_json::to_string_pretty(&snapshot)
             .expect("canonical contract is always serializable JSON")
     }
 
@@ -147,10 +173,6 @@ impl OperationManifest {
     #[doc(hidden)]
     pub fn http_plan_hash(&self, http: &HttpContextBindings) -> String {
         http_plan_hash(&self.0, http)
-    }
-
-    fn canonical_operations(&self) -> Vec<(Vec<String>, String, Value)> {
-        canonical_operations_of(&self.0)
     }
 
     /// Small, deterministic client projection. The type graph and source locations stay in tooling.
@@ -253,9 +275,20 @@ const fn kind_str(kind: ProcedureKind) -> &'static str {
 
 /// Compute the structural contract hash directly from resolved directional [`Types`].
 pub(crate) fn contract_hash_of(types: &Types) -> String {
+    contract_root(
+        canonical_operations_of(types)
+            .into_iter()
+            .map(|(path, digest, _)| (path, digest)),
+    )
+}
+
+pub(crate) const CONTRACT_VERSION: &str = "rspc-contract-v1";
+
+pub(crate) fn contract_root(rows: impl IntoIterator<Item = (Vec<String>, String)>) -> String {
     let mut root = Sha256::new();
-    root.update(b"rspc-contract-v1\n");
-    for (path, op_digest, _) in canonical_operations_of(types) {
+    root.update(CONTRACT_VERSION);
+    root.update(b"\n");
+    for (path, op_digest) in rows {
         let path_json = serde_json::to_string(&path).expect("path segments are JSON strings");
         root.update(path_json.as_bytes());
         root.update(b" ");
@@ -271,11 +304,15 @@ fn canonical_operations_of(types: &Types) -> Vec<(Vec<String>, String, Value)> {
     visit_procedures(&types.procedures, &mut Vec::new(), &mut |path, op| {
         let owned_path: Vec<String> = path.iter().map(|s| (*s).to_owned()).collect();
         let canonical = canonical_operation(&owned_path, op, types.specta_types());
-        let bytes = serde_json::to_vec(&canonical).expect("canonical operation is valid JSON");
-        let op_digest = hex_encode(&Sha256::digest(&bytes));
+        let op_digest = operation_digest(&canonical);
         out.push((owned_path, op_digest, canonical));
     });
     out
+}
+
+pub(crate) fn operation_digest(canonical: &Value) -> String {
+    let bytes = serde_json::to_vec(canonical).expect("canonical operation is valid JSON");
+    hex_encode(&Sha256::digest(&bytes))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {

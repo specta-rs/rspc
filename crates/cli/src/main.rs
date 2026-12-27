@@ -1,10 +1,12 @@
+mod diff;
+
 use std::{
     collections::BTreeMap,
     env,
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    process::{Child, Command},
+    process::{Child, Command, ExitCode, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, SystemTime},
@@ -20,6 +22,8 @@ use walkdir::WalkDir;
 enum Cli {
     /// Compare a fresh export with the entire bindings directory, read-only.
     Check(Export),
+    /// Compare a base contract against a saved head or a fresh generator.
+    Diff(diff::Diff),
     /// Rebuild, publish bindings and restart the server on source changes.
     Dev {
         #[command(flatten)]
@@ -42,7 +46,7 @@ struct Export {
     command: Vec<OsString>,
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     // Cargo passes the subcommand name as argv[1].
     let mut args = env::args_os();
     if env::args_os().nth(1).is_some_and(|arg| arg == "rspc") {
@@ -55,13 +59,17 @@ fn main() -> Result<()> {
                 !export.generate(stage.path(), false)?,
                 "bindings are out of date"
             );
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
+        Cli::Diff(diff) => Ok(diff.run().unwrap_or_else(|error| {
+            eprintln!("error: {error:#}");
+            ExitCode::from(2)
+        })),
         Cli::Dev {
             export,
             server,
             watch,
-        } => dev(export, server, watch),
+        } => dev(export, server, watch).map(|()| ExitCode::SUCCESS),
     }
 }
 
@@ -87,16 +95,22 @@ fn files(root: &Path) -> Result<Files> {
     Ok(files)
 }
 
+fn run_generator(command: &[OsString], stage: &Path, stdout: Stdio) -> Result<()> {
+    let (program, args) = command.split_first().context("missing generator command")?;
+    let status = Command::new(program)
+        .args(args)
+        .env("RSPC_OUT_DIR", stage)
+        .stdout(stdout)
+        .status()
+        .context("running generator")?;
+    ensure!(status.success(), "generator failed ({status})");
+    ensure!(stage.is_dir(), "generator removed staging directory");
+    Ok(())
+}
+
 impl Export {
     fn generate(&self, stage: &Path, publish: bool) -> Result<bool> {
-        let status = Command::new(&self.command[0])
-            .args(&self.command[1..])
-            .env("RSPC_OUT_DIR", stage)
-            .status()
-            .context("running generator")?;
-        ensure!(status.success(), "generator failed ({status})");
-
-        ensure!(stage.is_dir(), "generator removed staging directory");
+        run_generator(&self.command, stage, Stdio::inherit())?;
         let generated = files(stage)?;
         ensure!(!generated.is_empty(), "generator produced no bindings");
         let mut current = match self.out.symlink_metadata() {

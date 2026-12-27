@@ -388,6 +388,15 @@ impl HttpContext {
         }
 
         Ok(HttpMapping(Arc::new(HttpMappingInner {
+            #[cfg(feature = "router")]
+            route_requirements: {
+                // The same key may be optional on one file route and required on another.
+                let mut required = BTreeMap::new();
+                for entry in self.extra_entries {
+                    *required.entry(entry.spec.key).or_default() |= entry.spec.required;
+                }
+                required
+            },
             bindings,
             by_key,
             has_resumable,
@@ -400,7 +409,10 @@ impl HttpContext {
 /// A ready failure response, with detail for the server log that must not reach the client.
 pub type PrepareRejection = (Response<Vec<u8>>, Option<String>);
 
+#[derive(Default)]
 struct HttpMappingInner {
+    #[cfg(feature = "router")]
+    route_requirements: BTreeMap<&'static str, bool>,
     bindings: Vec<HttpContextBinding>,
     by_key: HashMap<&'static str, usize>,
     has_resumable: bool,
@@ -427,13 +439,7 @@ impl fmt::Debug for HttpMapping {
 impl HttpMapping {
     /// An empty mapping with no context keys.
     pub fn empty() -> Self {
-        Self(Arc::new(HttpMappingInner {
-            bindings: Vec::new(),
-            by_key: HashMap::new(),
-            has_resumable: false,
-            has_freshness: false,
-            has_uploads: false,
-        }))
+        Self(Arc::default())
     }
 
     /// All resolved context bindings in deterministic key order.
@@ -844,6 +850,16 @@ impl<'a> HttpContract<'a> {
     /// Borrow the validated [`HttpMapping`].
     pub fn mapping(&self) -> &'a HttpMapping {
         self.mapping
+    }
+
+    /// Canonical snapshot for `cargo rspc diff`, including HTTP bindings and file-route
+    /// requirements. The operation hash remains transport-neutral.
+    pub fn canonical_contract(&self) -> Result<String, rspc::FormatError> {
+        let manifest = self.types.operation_manifest()?;
+        Ok(manifest.canonical_contract_with_http_context(
+            &self.mapping.context_bindings(),
+            &self.mapping.0.route_requirements,
+        ))
     }
 
     /// Digest (`"http-v1-<24 lowercase hex>"`) of how this plan serves the router over HTTP: the

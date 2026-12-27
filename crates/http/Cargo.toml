@@ -32,7 +32,7 @@ serde_json = { workspace = true, features = ["std", "raw_value"] }
 [dev-dependencies]
 futures-executor = "0.3"
 futures-util = { workspace = true, features = ["std"] }
-rspc = { path = "../../rspc", features = ["typescript"] }
+rspc = { path = "../../rspc", features = ["typescript", "contract-diff"] }
 serde = { workspace = true, features = ["derive", "std"] }
 specta = { workspace = true, features = ["derive"] }
 

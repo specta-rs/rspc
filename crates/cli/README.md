@@ -42,3 +42,56 @@ The replacement uses two directory renames. Readers may briefly see a missing
 directory. Dev rolls back on rename or spawn failure, with no crash recovery
 or readiness check. It kills and waits for the direct child on restart or
 exit. There is no request draining or live patching.
+
+## Compare contracts
+
+`diff` checks whether a **head server can serve base clients**. Have your generator
+save the canonical snapshot alongside the bindings.
+
+```rust
+let snapshot = plan.contract().operation_manifest()?.canonical_contract();
+std::fs::write(out.join("contract.json"), snapshot)?;
+```
+
+Use `http_plan.contract().canonical_contract()?` on both sides to compare HTTP
+headers, schemes, sensitivity and file-route context. These can change even
+when the transport-neutral operation hashes match.
+
+```sh
+cargo rspc diff base.json head.json
+cargo rspc diff base.json --fail-on breaking -- cargo run -- generate
+cargo rspc diff base.json --contract nested/contract.json --format json --fail-on warning -- cargo run -- generate
+```
+
+`diff` runs the generator once, redirects its stdout to stderr and reads
+`contract.json` (or the relative `--contract` path) from the temporary
+`RSPC_OUT_DIR`. It leaves the base and published bindings untouched.
+
+- `--format text` (default) groups findings by operation and severity.
+  `--format json` prints `baseHash`, `headHash`, a `summary` with `breaking`,
+  `warning` and `safe` counts, and `findings`. Each finding includes the original
+  `operation` path segments (empty for HTTP), `path`, `severity`, `code` and `message`.
+- `--fail-on none` (default) exits 0. `--fail-on breaking` exits 1 for breaks,
+  `--fail-on warning` for warnings or breaks. Both still print the full report.
+  Invalid snapshots, usage and generator failures exit 2.
+- Rust callers can enable the `rspc` feature `contract-diff` and call
+  `rspc::diff::diff_contracts(&base_json, &head_json)` for the same report.
+
+### How to read findings
+
+Servers can safely accept more inputs or return fewer possible outputs,
+domain errors and middleware errors. The comparison follows recursive types
+and generic arguments, ignoring Rust names, docs and named-field order.
+It cannot verify application behavior or hidden custom serialization.
+
+| Rule codes                                                                                                                                                                                            | Compatibility                                                                                                                                                                                                                                                        |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OperationAdded`, `OperationRemoved`, `OperationKindChanged`, `ResumableAdded`, `ResumableRemoved`                                                                                                    | Adding an operation or resume support is safe. Removal or a kind change breaks callers.                                                                                                                                                                              |
+| `CursorAdded`, `CursorRemoved`, `CursorChanged`                                                                                                                                                       | Adding pagination or a previous path is safe. Removing pagination, moving paths, rejecting the old first cursor or allowing a missing next cursor breaks callers.                                                                                                    |
+| `ContextAdded`, `ContextOptional`, `ContextRequired`, `ContextRemoved`, `ContextSensitivityChanged`                                                                                                   | Adding an optional key or relaxing a requirement is safe. Portable calls reject undeclared keys. Removing keys, requiring new values or changing provider sensitivity breaks callers.                                                                                |
+| `HttpHeaderChanged`, `HttpSchemeChanged`, `HttpSensitivityChanged`, `HttpRouteContextAdded`, `HttpRouteContextRemoved`, `HttpRouteContextRequired`, `HttpRouteContextOptional`, `HttpMetadataChanged` | Binding changes and lost bindings break callers. A file key is required if any included route requires it. Adding an optional key or relaxing a requirement is safe. One-sided HTTP metadata gives a warning.                                                        |
+| `FieldAdded`, `FieldRemoved`, `FieldRequired`, `FieldOptional`, `NullableAdded`, `NullableRemoved`                                                                                                    | New required inputs and lost output fields break callers. Removed inputs are safe unless the new object rejects unknown keys. Additional output fields are safe. Omission and nullability are checked separately.                                                    |
+| `VariantAdded`, `VariantRemoved`, `OutputEnumWidened`, `MiddlewareErrorAdded`, `MiddlewareErrorRemoved`                                                                                               | Losing an input variant breaks callers. New output or error variants and new middleware errors warn about exhaustive clients. The reverse changes are safe.                                                                                                          |
+| `EnumRepresentationChanged`, `VariantSkipChanged`, `VariantOrderChanged`                                                                                                                              | Changed tags and skip flags break callers. Reordering untagged variants warns about matching order.                                                                                                                                                                  |
+| `PrimitiveChanged`, `IntegerPrecision`, `TypeChanged`, `TupleArityChanged`, `ListLengthChanged`, `ListUniquenessChanged`                                                                              | Type and tuple arity changes break callers. Numeric ranges and list constraints follow direction, including inside maps and tuples. Platform widths warn only between integers. Outputs widening past JavaScript's safe integer range break with `IntegerPrecision`. |
+| `OpaqueCodecChanged`, `AttributesChanged`, `UnresolvedType`, `IntersectionChanged`                                                                                                                    | Review warnings for custom codecs, unfamiliar attributes, unresolved types or changed intersection membership.                                                                                                                                                       |

@@ -13,6 +13,9 @@
     html_favicon_url = "https://github.com/specta-rs/rspc/raw/main/.github/logo.png"
 )]
 
+#[cfg(feature = "contract-diff")]
+#[cfg_attr(docsrs, doc(cfg(feature = "contract-diff")))]
+pub mod diff;
 pub mod freshness;
 pub mod middleware;
 
