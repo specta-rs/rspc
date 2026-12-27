@@ -1,0 +1,28 @@
+[package]
+name = "postgres-changelog"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+rspc = { path = "../../rspc" }
+rspc-axum = { path = "../../integrations/axum" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-postgres = "0.7"
+
+[dev-dependencies]
+eventsource-stream = "0.2"
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+panic = "warn"
+todo = "warn"
+panic_in_result_fn = "warn"

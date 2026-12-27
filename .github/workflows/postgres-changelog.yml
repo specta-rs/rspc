@@ -1,0 +1,69 @@
+name: PostgreSQL ChangeLog
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "examples/postgres-changelog/**"
+      - "crates/procedure/src/freshness*"
+      - "crates/protocol/src/refresh*"
+      - "crates/protocol/src/lib.rs"
+      - "rspc/src/freshness*"
+      - "rspc/src/procedure/**"
+      - "integrations/axum/src/endpoint.rs"
+      - "docs/transactional-changelog.md"
+      - ".github/workflows/postgres-changelog.yml"
+  pull_request:
+    paths:
+      - "examples/postgres-changelog/**"
+      - "crates/procedure/src/freshness*"
+      - "crates/protocol/src/refresh*"
+      - "crates/protocol/src/lib.rs"
+      - "rspc/src/freshness*"
+      - "rspc/src/procedure/**"
+      - "integrations/axum/src/endpoint.rs"
+      - "docs/transactional-changelog.md"
+      - ".github/workflows/postgres-changelog.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  postgres:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: rspc
+          POSTGRES_PASSWORD: rspc
+          POSTGRES_DB: rspc
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U rspc -d rspc"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      DATABASE_URL: postgres://rspc:rspc@localhost:5432/rspc
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: examples/postgres-changelog
+      - name: Check formatting
+        run: cargo fmt --manifest-path examples/postgres-changelog/Cargo.toml -- --check
+      - name: Clippy
+        run: cargo clippy --manifest-path examples/postgres-changelog/Cargo.toml --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test --manifest-path examples/postgres-changelog/Cargo.toml
+      - name: PostgreSQL conformance and HTTP failover
+        run: cargo test --manifest-path examples/postgres-changelog/Cargo.toml -- --ignored --nocapture
+      - name: PostgreSQL conformance and HTTP failover without debug assertions
+        run: cargo test --manifest-path examples/postgres-changelog/Cargo.toml --release -- --ignored --nocapture
