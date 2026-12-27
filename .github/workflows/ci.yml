@@ -133,17 +133,14 @@ jobs:
       - name: Generate and run the OpenAPI TypeScript consumer against Axum
         run: cargo test -p rspc-openapi --test rpc -- --include-ignored
 
-      - name: Build & typecheck TypeScript packages
-        run: |
-          pnpm --filter @rspc/client build
-          pnpm --filter @rspc/client typecheck
-          pnpm --filter @rspc/tauri build
-          pnpm --filter @rspc/tauri typecheck
-          pnpm --filter @rspc/tanstack-query build
-          pnpm --filter @rspc/tanstack-query typecheck
+      - name: Build TypeScript packages and check bundle budgets and tree-shaking isolation
+        run: pnpm bundle:check
 
-      - name: Check bundle budgets and tree-shaking isolation
-        run: node scripts/bundle-size.mjs
+      - name: Typecheck TypeScript packages
+        run: |
+          pnpm --filter @rspc/client typecheck
+          pnpm --filter @rspc/tauri typecheck
+          pnpm --filter @rspc/tanstack-query typecheck
 
       - name: Type-check a router of 100 procedures within a fixed budget
         run: node scripts/ts-stress.mjs

@@ -204,7 +204,7 @@ function toProvider(key: string, meta: ContextKey, binding: ContextProvider | st
   return binding;
 }
 
-const NO_KEYS: Readonly<Record<string, boolean>> = Object.freeze({});
+const NO_KEYS: Readonly<Record<string, boolean>> = /* @__PURE__ */ Object.freeze({});
 const isPath = (target: ContextTarget): target is readonly string[] => Array.isArray(target);
 
 export function contextView(metadata: RouterContext | undefined): ContextView {
