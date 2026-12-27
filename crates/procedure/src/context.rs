@@ -57,7 +57,9 @@ pub const MAX_CONTEXT_BYTES: usize = 64 * 1024;
 /// }
 /// ```
 pub trait CallContext: Sized + Send + 'static {
-    /// Lower camelCase identifier (`^[a-z][A-Za-z0-9]{0,63}$`), unique per router.
+    /// Context key identifier (1..=64 ASCII bytes, starts with `a-z`, ends with `A-Za-z0-9`,
+    /// optional single interior `-`, `_`, or `.` separators, not a reserved JavaScript identifier),
+    /// unique per router.
     const KEY: &'static str;
 
     /// Sensitive by default (`true`).
@@ -398,16 +400,22 @@ const RESERVED_CONTEXT_KEYS: &[&str] = &[
     "yield",
 ];
 
-/// Validate a [`CallContext::KEY`]: strict lower camelCase (`^[a-z][A-Za-z0-9]{0,63}$`) excluding
-/// JavaScript reserved keywords and prototype/thenable property names.
+/// Validate a [`CallContext::KEY`]: 1..=64 ASCII bytes starting with `[a-z]`, ending with
+/// `[A-Za-z0-9]`, containing only ASCII alphanumerics or single interior `-`, `_`, or `.`
+/// separators, and excluding JavaScript reserved keywords and prototype/thenable property names.
 ///
-/// The narrow alphabet guarantees every key is a safe unquoted JS/TS property name and maps
-/// injectively to kebab-case HTTP headers.
+/// Every valid key is also a valid OpenAPI `components.securitySchemes` key and normalizes to a
+/// valid RFC 9110 HTTP header token in `rspc-http`.
 pub fn is_valid_context_key(key: &str) -> bool {
+    let is_sep = |b: u8| matches!(b, b'-' | b'_' | b'.');
     let bytes = key.as_bytes();
     (1..=64).contains(&bytes.len())
         && bytes[0].is_ascii_lowercase()
-        && bytes.iter().all(|b| b.is_ascii_alphanumeric())
+        && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || is_sep(b))
+        && !bytes.windows(2).any(|w| is_sep(w[0]) && is_sep(w[1]))
         && !RESERVED_CONTEXT_KEYS.contains(&key)
 }
 
@@ -544,15 +552,37 @@ mod tests {
 
     #[test]
     fn key_and_value_validation() {
-        for ok in ["a", "clerkAuth", "org2", "a".repeat(64).as_str()] {
+        for ok in [
+            "a",
+            "clerkAuth",
+            "org2",
+            "tenant-id",
+            "org_id",
+            "acme.tenant",
+            "auth.org_2-id",
+            "a-B",
+            "a".repeat(64).as_str(),
+        ] {
             assert!(is_valid_context_key(ok), "{ok:?}");
         }
         for bad in [
             "",
             "Auth",
             "1a",
-            "a_b",
-            "a-b",
+            "-a",
+            "_a",
+            ".a",
+            "a-",
+            "a_",
+            "a.",
+            "a--b",
+            "a__b",
+            "a..b",
+            "a-_b",
+            "a.-b",
+            "a:b",
+            "a/b",
+            "a b",
             "$a",
             "then",
             "toString",

@@ -899,7 +899,7 @@ fn validate_router_context<TCtx>(
             let key = spec.key;
             if !is_valid_context_key(key) {
                 invalid(format!(
-                    "context key '{key}' must be lowerCamelCase (1..=64 ASCII alphanumeric characters) and not a reserved JavaScript identifier"
+                    "context key '{key}' must be 1..=64 ASCII characters starting with a-z, ending with alphanumeric, using only alphanumerics or single interior '-', '_', '.' separators, and not a reserved JavaScript identifier"
                 ));
             }
             if !seen_in_chain.insert(key) {

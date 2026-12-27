@@ -542,13 +542,15 @@ sensitive, and how to parse a raw value. It knows nothing about headers or
 authentication schemes. How values travel is configured per transport.
 
 - **CTX-01** A procedure MAY declare zero or more call context keys, each
-  required or optional. A key matches `[a-z][A-Za-z0-9]{0,63}`, is not a reserved
-  JavaScript identifier, and is unique across the router together with its
-  sensitivity. Router construction MUST reject invalid keys, a key taken twice in
-  one chain, and conflicting declarations of a key. Keys are sensitive unless
-  declared otherwise. Generated bindings record sensitivity, so that TypeScript
-  accepts only a provider with a separate public ID for a sensitive key and its
-  value cannot enter a cache key.
+  required or optional. A key is 1 to 64 ASCII bytes matching
+  `[a-z](?:[A-Za-z0-9]|[-_.](?=[A-Za-z0-9]))*` (starts with `a-z`, ends with
+  `A-Za-z0-9`, optional single interior `-`, `_`, or `.` separators), is not a
+  reserved JavaScript identifier, and is unique across the router together with
+  its sensitivity. Router construction MUST reject invalid keys, a key taken
+  twice in one chain, and conflicting declarations of a key. Keys are sensitive
+  unless declared otherwise. Generated bindings record sensitivity, so that
+  TypeScript accepts only a provider with a separate public ID for a sensitive
+  key and its value cannot enter a cache key.
 - **CTX-02** Tauri IPC sends raw values by key (IPC-01). HTTP sends them
   exclusively in request headers, as mapped by the server's `HttpPlan`. The
   server MUST NOT read them from query parameters, JSON bodies, or cookies.
@@ -560,7 +562,9 @@ authentication schemes. How values travel is configured per transport.
   | header     | a declared header               | `400`              |
   | (unmapped) | `x-rspc-ctx-<kebab-key>`        | `400`              |
 
-  An unmapped `clerkAuth` travels in `x-rspc-ctx-clerk-auth`. A sensitive key
+  An unmapped `clerkAuth`, `clerk_auth`, or `clerk.auth` travels in
+  `x-rspc-ctx-clerk-auth` (with `_` and `.` normalized to `-`, and header
+  collisions rejected when building the plan). A sensitive key
   MUST be mapped explicitly, if only to its default header. Building the plan
   MUST fail for an unmapped sensitive key, a mapping of an undeclared key, two
   keys in one header, and a declared header name that is not a lowercase RFC 9110
