@@ -877,6 +877,16 @@ impl CallContext for TenantId {
     }
 }
 
+struct KebabTenantId(#[allow(dead_code)] String);
+impl CallContext for KebabTenantId {
+    const KEY: &'static str = "tenant-id";
+    const SENSITIVE: bool = false;
+
+    fn parse(raw: &str) -> Result<Self, &'static str> {
+        Ok(Self(raw.to_owned()))
+    }
+}
+
 struct ConflictingTenant(#[allow(dead_code)] String);
 impl CallContext for ConflictingTenant {
     const KEY: &'static str = "tenantId";
@@ -915,8 +925,40 @@ fn ctx_03_04_05_and_middleware_error_sans_io() {
         HeaderLookupResult::InvalidBytes
     ));
 
-    // Default kebab-case naming for non-sensitive keys.
+    // Default kebab-case naming for non-sensitive keys, normalizing '_' and '.' to '-'.
     assert_eq!(default_header_name("tenantId"), "x-rspc-ctx-tenant-id");
+    assert_eq!(default_header_name("tenant-id"), "x-rspc-ctx-tenant-id");
+    assert_eq!(default_header_name("org_id"), "x-rspc-ctx-org-id");
+    assert_eq!(default_header_name("acme.tenant"), "x-rspc-ctx-acme-tenant");
+    assert_eq!(
+        default_header_name("acme.TenantId"),
+        "x-rspc-ctx-acme-tenant-id"
+    );
+    assert_eq!(default_header_name("a-B"), "x-rspc-ctx-a-b");
+
+    // Distinct keys whose default headers normalize to the same wire header collide cleanly.
+    let mut colliding_default_procs = HashMap::new();
+    colliding_default_procs.insert(
+        "collide".into(),
+        Procedure::new_with_context(
+            ProcedureKind::Query,
+            vec![
+                ContextEntry::of::<TenantId>(false),
+                ContextEntry::of::<KebabTenantId>(false),
+            ],
+            |_: (), _, _| noop_stream(),
+        ),
+    );
+    let colliding_default_procs =
+        Procedures::new(colliding_default_procs, Arc::new(State::default()));
+    assert!(matches!(
+        HttpContext::new().bind(colliding_default_procs),
+        Err(HttpContextError::HeaderCollision {
+            header,
+            first_key: "tenant-id",
+            second_key: "tenantId",
+        }) if header == "x-rspc-ctx-tenant-id"
+    ));
 
     // Sensitive key must be explicitly mapped.
     let mut sensitive_procs = HashMap::new();
@@ -1609,9 +1651,9 @@ fn resume_01_to_06_headers_validation_and_sse_framing() {
 
 #[test]
 fn mapping_rejects_invalid_keys_that_only_a_file_route_declares() {
-    struct Snake;
-    impl CallContext for Snake {
-        const KEY: &'static str = "snake_case";
+    struct Colon;
+    impl CallContext for Colon {
+        const KEY: &'static str = "bad:key";
         const SENSITIVE: bool = false;
         fn parse(_: &str) -> Result<Self, &'static str> {
             Ok(Self)
@@ -1619,14 +1661,11 @@ fn mapping_rejects_invalid_keys_that_only_a_file_route_declares() {
     }
 
     let err = HttpContext::new()
-        .include_context::<Snake>()
+        .include_context::<Colon>()
         .build_mapping()
         .unwrap_err();
     assert!(matches!(
         err,
-        HttpContextError::InvalidKey {
-            key: "snake_case",
-            ..
-        }
+        HttpContextError::InvalidKey { key: "bad:key", .. }
     ));
 }

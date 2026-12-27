@@ -73,7 +73,7 @@ impl fmt::Display for HttpContextError {
         match self {
             Self::InvalidKey { key, type_name } => write!(
                 f,
-                "invalid CallContext key '{key}' ({type_name}): expected lowerCamelCase (1..=64 ASCII alphanumeric characters) that is not a reserved JavaScript identifier"
+                "invalid CallContext key '{key}' ({type_name}): expected 1..=64 ASCII characters starting with a-z, ending with alphanumeric, using only alphanumerics or single interior '-', '_', '.' separators, and not a reserved JavaScript identifier"
             ),
             Self::SensitiveContextUnmapped { key, type_name } => write!(
                 f,

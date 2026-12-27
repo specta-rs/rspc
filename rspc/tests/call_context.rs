@@ -620,11 +620,18 @@ fn router_build_validates_call_context_invariants() {
 
     bad_ctx!(BadKeyEmpty, "");
     bad_ctx!(BadKeyUpper, "Auth");
-    bad_ctx!(BadKeyDash, "bad-key");
-    bad_ctx!(BadKeySnake, "bad_key");
+    bad_ctx!(BadKeyLeadingDash, "-bad");
+    bad_ctx!(BadKeyTrailingDot, "bad.");
+    bad_ctx!(BadKeyDoubleDash, "bad--key");
+    bad_ctx!(BadKeyMixedDoubleSep, "bad_.key");
+    bad_ctx!(BadKeyColon, "bad:key");
     bad_ctx!(BadKeyProto, "__proto__");
     bad_ctx!(BadKeyThen, "then");
     bad_ctx!(BadKeyClass, "class");
+
+    bad_ctx!(OkKeyDash, "tenant-id");
+    bad_ctx!(OkKeySnake, "org_id");
+    bad_ctx!(OkKeyDot, "acme.tenant");
 
     bad_ctx!(ConflictA, "shared");
     bad_ctx!(ConflictB, "shared");
@@ -657,11 +664,46 @@ fn router_build_validates_call_context_invariants() {
 
     assert_invalid_ctx(build_single::<BadKeyEmpty>());
     assert_invalid_ctx(build_single::<BadKeyUpper>());
-    assert_invalid_ctx(build_single::<BadKeyDash>());
-    assert_invalid_ctx(build_single::<BadKeySnake>());
+    assert_invalid_ctx(build_single::<BadKeyLeadingDash>());
+    assert_invalid_ctx(build_single::<BadKeyTrailingDot>());
+    assert_invalid_ctx(build_single::<BadKeyDoubleDash>());
+    assert_invalid_ctx(build_single::<BadKeyMixedDoubleSep>());
+    assert_invalid_ctx(build_single::<BadKeyColon>());
     assert_invalid_ctx(build_single::<BadKeyProto>());
     assert_invalid_ctx(build_single::<BadKeyThen>());
     assert_invalid_ctx(build_single::<BadKeyClass>());
+
+    assert!(build_single::<OkKeyDash>().is_ok());
+    assert!(build_single::<OkKeySnake>().is_ok());
+    assert!(build_single::<OkKeyDot>().is_ok());
+
+    #[cfg(feature = "typescript")]
+    {
+        let (_, types) = Router::new()
+            .procedure(
+                "sep",
+                Procedure::builder::<Infallible>()
+                    .with(ctx_layer::<OkKeyDash>())
+                    .with(ctx_layer::<OkKeySnake>())
+                    .with(ctx_layer::<OkKeyDot>())
+                    .query(|(), _: ()| async { Ok(()) }),
+            )
+            .build()
+            .unwrap();
+        let exported = rspc::Typescript::default().export(&types).unwrap();
+        assert!(
+            exported.contains(
+                r#"context: { "tenant-id": "secret"; org_id: "secret"; "acme.tenant": "secret" }"#
+            ),
+            "expected quoted dash/dot keys and unquoted snake key:\n{exported}"
+        );
+        assert!(
+            exported.contains(r#""acme.tenant": {"secret":true},"#)
+                && exported.contains(r#"org_id: {"secret":true},"#)
+                && exported.contains(r#""tenant-id": {"secret":true},"#),
+            "expected rpc.context.keys with separator keys:\n{exported}"
+        );
+    }
 
     // Duplicate key in the same procedure chain across two layers
     let dup_chain = Router::<()>::new()

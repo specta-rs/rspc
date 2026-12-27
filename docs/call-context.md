@@ -11,14 +11,14 @@ the active organization, an upload key. Middleware declares them with
 Check these first when a call fails with `BadContext`. They hold on every transport
 and are enforced before middleware, admission and your context function run.
 
-| What                 | Limit                                                                                        | Reason in `BadContext`   |
-| -------------------- | -------------------------------------------------------------------------------------------- | ------------------------ |
-| Key                  | `[a-z][A-Za-z0-9]{0,63}`, not a reserved JavaScript word                                     | Router or plan fails     |
-| One value            | 1 to 16,384 bytes                                                                            | `too_large` or `missing` |
-| Characters           | Printable ASCII without surrounding spaces. Encode anything else, for example with Base64    | `invalid`                |
-| All values of a call | 64 entries and 64 KiB of keys and values                                                     | `too_large`              |
-| Declarations         | One Rust type and one sensitivity per key in a router and its file routes                    | Router or plan fails     |
-| HTTP header names    | Lowercase tokens, one key each. Not `cookie`, `x-rspc-*`, `sec-*` and other reserved headers | Plan fails               |
+| What                 | Limit                                                                                                        | Reason in `BadContext`   |
+| -------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------ |
+| Key                  | 1-64 ASCII chars: starts `a-z`, ends alphanumeric, interior `-`, `_`, `.` (non-consecutive), not JS-reserved | Router or plan fails     |
+| One value            | 1 to 16,384 bytes                                                                                            | `too_large` or `missing` |
+| Characters           | Printable ASCII without surrounding spaces. Encode anything else, for example with Base64                    | `invalid`                |
+| All values of a call | 64 entries and 64 KiB of keys and values                                                                     | `too_large`              |
+| Declarations         | One Rust type and one sensitivity per key in a router and its file routes                                    | Router or plan fails     |
+| HTTP header names    | Lowercase tokens, one key each. Not `cookie`, `x-rspc-*`, `sec-*` and other reserved headers                 | Plan fails               |
 
 Your proxy may be stricter. Many cap all request headers at 8 KiB, so a 16 KiB token
 passes rspc and still fails in front of it with a bare 400 or 431, which clients report as

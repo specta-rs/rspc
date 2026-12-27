@@ -88,15 +88,22 @@ pub struct HttpContextBinding {
     pub sensitive: bool,
 }
 
-/// Derive the default lowercase HTTP header name (`x-rspc-ctx-<kebab>`) for a lowerCamelCase
+/// Derive the default lowercase HTTP header name (`x-rspc-ctx-<kebab>`) for a
 /// [`rspc_procedure::CallContext::KEY`].
+///
+/// Uppercase ASCII letters split into `-<lower>` (unless preceded by a separator), and `_` / `.`
+/// separators normalize to `-` so proxies such as nginx do not strip default headers.
 pub fn default_header_name(key: &str) -> String {
     let mut out = String::with_capacity("x-rspc-ctx-".len() + key.len() + 4);
     out.push_str("x-rspc-ctx-");
     for byte in key.bytes() {
         if byte.is_ascii_uppercase() {
-            out.push('-');
+            if !out.ends_with('-') {
+                out.push('-');
+            }
             out.push(byte.to_ascii_lowercase() as char);
+        } else if matches!(byte, b'_' | b'.') {
+            out.push('-');
         } else {
             out.push(byte as char);
         }
