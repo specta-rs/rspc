@@ -24,13 +24,8 @@ export const utils = createTanstackQueryUtils(client);
 function Example({ name }: { name: string }) {
   const [pingCount, setPingCount] = useState(10);
   const { data: version } = useQuery(utils.newstuff.queryOptions());
-  const { data: cached } = useQuery(utils.cached.queryOptions());
-  const { data: echo } = useQuery(utils.sendMsg.queryOptions({ input: "Hello From Frontend!" }));
-  const { error } = useQuery(
-    utils.validator.queryOptions({
-      input: { mail: "not-an-email" },
-      retry: false,
-    }),
+  const { data: echo, error } = useQuery(
+    utils.sendMsg.queryOptions({ input: "Hello From Frontend!" }),
   );
   const { mutate, isPending } = useMutation(utils.setMessage.mutationOptions());
 
@@ -44,7 +39,6 @@ function Example({ name }: { name: string }) {
       <p>Using rspc version: {version}</p>
       <p>Echo response: {echo}</p>
       <p>Error returned: {error?.message}</p>
-      <p>Cached query: {cached}</p>
       <ExampleSubscription count={pingCount} />
       <button onClick={() => setPingCount((c) => c + 1)}>Restart with {pingCount + 1} pings</button>
       <button onClick={() => mutate("Hello!")} disabled={isPending}>

@@ -5,14 +5,14 @@ edition = "2024"
 publish = false # TODO: Crate metadata & publish
 
 [dependencies]
-rspc = { path = "../../rspc" }
+rspc = { workspace = true }
 serde = { workspace = true }
 specta = { workspace = true }
 specta-typescript = { workspace = true }
 validator = "0.21"
 
 [dev-dependencies]
-rspc = { path = "../../rspc", features = ["typescript"] }
+rspc = { workspace = true, features = ["typescript"] }
 serde_json = { workspace = true, features = ["std"] }
 
 # /bin/sh RUSTDOCFLAGS="--cfg docsrs" cargo +nightly doc --all-features

@@ -1,14 +1,27 @@
 [package]
 name = "cargo-rspc"
-version = "0.0.0"
-edition = "2024"
-publish = false
+description = "Cargo commands to check rspc bindings, compare contracts and restart a development server"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation = "https://docs.rs/cargo-rspc"
+readme = "README.md"
+keywords = ["rspc", "rpc", "cargo", "typescript", "bindings"]
+categories = ["development-tools::cargo-plugins", "command-line-utilities"]
+# The workflow test needs a nested Cargo project that Cargo omits from the archive.
+exclude = ["/tests/workflow.rs"]
 
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
-rspc = { path = "../../rspc", features = ["contract-diff"] }
+rspc = { version = "0.5.0-alpha.0", path = "../../rspc", features = ["contract-diff"] }
 serde_json = { workspace = true, features = ["std"] }
 tempfile = "3"
 walkdir = "2"
+
+[lints]
+workspace = true

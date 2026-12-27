@@ -6,18 +6,14 @@ publish = false
 
 [dependencies]
 rspc = { path = "../../rspc", features = ["typescript", "rust"] }
-# rspc-devtools = { version = "0.0.0", path = "../../crates/devtools" }
-rspc-cache = { version = "0.0.0", path = "../../crates/cache" }
-rspc-validator = { version = "0.0.0", path = "../../crates/validator" }
-rspc-tracing = { version = "0.0.0", path = "../../crates/tracing" }
-# rspc-openapi = { version = "0.0.0", path = "../../crates/openapi" }
-rspc-zer = { version = "0.0.0", path = "../../crates/zer" }
+# rspc-devtools = { version = "0.5.0-alpha.0", path = "../../crates/devtools" }
+rspc-tracing = { version = "0.5.0-alpha.0", path = "../../crates/tracing" }
+# rspc-openapi = { version = "0.5.0-alpha.0", path = "../../crates/openapi" }
 serde = { workspace = true, features = ["derive"] }
 specta = { workspace = true, features = ["derive"] }
 tracing = { workspace = true }
 async-stream = "0.3.6"
 thiserror = "2.0.21"
-validator = { version = "0.21.0", features = ["derive"] }
 anyhow = "1.0.105"
 futures.workspace = true
 tokio = { version = "1.54.2", features = ["time"] }

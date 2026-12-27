@@ -1,10 +1,25 @@
 {
   "name": "@rspc/client",
   "version": "0.5.0-alpha.0",
-  "description": "A blazing fast and easy to use TRPC-like server for Rust.",
-  "keywords": [],
+  "description": "TypeScript client for typed rspc queries, mutations and subscriptions over HTTP and SSE",
+  "keywords": [
+    "rpc",
+    "rspc",
+    "rust",
+    "sse",
+    "typescript"
+  ],
+  "homepage": "https://github.com/specta-rs/rspc#readme",
+  "bugs": {
+    "url": "https://github.com/specta-rs/rspc/issues"
+  },
   "license": "MIT",
   "author": "Oscar Beaumont",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/specta-rs/rspc.git",
+    "directory": "packages/client"
+  },
   "files": [
     "dist"
   ],
@@ -36,5 +51,8 @@
     "tsdown": "^0.23.10",
     "typescript": "^7.1.1-rc",
     "vitest": "^5.1.2"
+  },
+  "engines": {
+    "node": ">=22.0.0"
   }
 }

@@ -5,7 +5,7 @@
     "noEmit": true,
     "emitDeclarationOnly": false,
     "jsx": "preserve",
-    "lib": ["ES2022", "DOM"]
+    "lib": ["ES2023", "DOM"]
   },
   "include": ["src", "test"]
 }

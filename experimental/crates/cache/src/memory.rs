@@ -15,7 +15,7 @@ impl Store for Memory {
         self.0.get(key).map(|v| v.clone())
     }
 
-    fn set(&self, key: &str, value: Value, ttl: usize) {
+    fn set(&self, key: &str, value: Value, _ttl: usize) {
         // TODO: Properly set ttl
         self.0.insert(key.to_string(), value);
     }

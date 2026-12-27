@@ -23,7 +23,7 @@ async fn main() {
     // rspc::Rust::default()
     //     // .header("// My custom header")
     //     .export_to(
-    //         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../client/src/bindings.rs"),
+    //         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../experimental/examples/client/src/bindings.rs"),
     //         &types,
     //     )
     //     .unwrap();

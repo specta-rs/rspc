@@ -191,6 +191,6 @@ let query = Procedure::<(), u32, String>::builder::<String>()
     .query(|_, id: u64| async move { Ok(id) });
 ```
 
-Layer failures, including `rspc-validator` errors, now appear in
+Layer failures, including errors from `Layer::validate`, now appear in
 `middlewareError`. Resolver failures remain in `error`. Regenerate the
 bindings and check client error handlers when upgrading.

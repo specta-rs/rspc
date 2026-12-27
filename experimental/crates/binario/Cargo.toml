@@ -8,8 +8,8 @@ publish = false                          # TODO: Crate metadata & publish
 [dependencies]
 binario = "0.0.3"
 futures-util.workspace = true
-rspc = { path = "../../rspc" }
-rspc-procedure = { version = "0.5.0-alpha.0", path = "../procedure" }
+rspc = { workspace = true }
+rspc-procedure = { workspace = true }
 specta = { workspace = true }
 
 [dev-dependencies]

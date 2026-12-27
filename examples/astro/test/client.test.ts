@@ -31,10 +31,10 @@ assert<A2>(undefined as unknown as string);
 type B2 = inferProcedureOutput<Procedures["sendMsg"]>;
 assert<B2>(undefined as unknown as string);
 
-type A3 = inferProcedureInput<Procedures["validator"]>;
-assert<A3>(undefined as unknown as { mail: string });
-type B3 = inferProcedureOutput<Procedures["validator"]>;
-assert<B3>(undefined as unknown as null);
+type A3 = inferProcedureInput<Procedures["sfmPost"]>;
+assert<A3>(undefined as unknown as [string, null]);
+type B3 = inferProcedureOutput<Procedures["sfmPost"]>;
+assert<B3>(undefined as unknown as string);
 
 // The client is typed from the same `Procedures` type
 type D1 = Awaited<ReturnType<typeof client.newstuff.query>>;

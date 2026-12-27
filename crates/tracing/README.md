@@ -26,7 +26,7 @@ include every stream poll and idle time. The closing event includes lifetime,
 number of successful items and outcome, including cancellation.
 
 Axum and Tauri already create transport spans. Add this middleware for a nested
-resolver span or for in-process calls. See the [OpenTelemetry example](../../examples/otel)
+resolver span or for in-process calls. See the [OpenTelemetry example](https://github.com/specta-rs/rspc/tree/main/examples/otel)
 for application-owned propagation and metrics.
 
 Use `tracing_verbose()` or `tracing_with_config(...)` on individual procedure

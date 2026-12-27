@@ -1,18 +1,12 @@
-use std::{
-    marker::PhantomData,
-    time::{Instant, SystemTime},
-};
+use std::{marker::PhantomData, time::Instant};
 
 use rspc::{
     Procedure, ProcedureBuilder, ResolverInput, ResolverOutput, Router,
     middleware::{Layer, Transform},
 };
-use rspc_cache::{CacheState, Memory, cache, cache_ttl};
-use rspc_zer::Zer;
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use thiserror::Error;
-use validator::Validate;
 
 #[derive(Clone, Serialize, Deserialize, Type)]
 pub struct MySession {
@@ -24,12 +18,6 @@ pub struct Ctx {}
 
 #[derive(Serialize, Type)]
 pub struct MyCustomType(String);
-
-#[derive(Debug, Deserialize, Type, Validate)]
-pub struct ValidatedType {
-    #[validate(email)]
-    mail: String,
-}
 
 #[derive(Type, Serialize)]
 #[serde(tag = "type")]
@@ -43,8 +31,6 @@ pub enum DeserializationError {
 pub enum Error {
     #[error("you made a mistake: {0}")]
     Mistake(String),
-    #[error("authorization: {0}")]
-    Authorization(#[from] rspc_zer::UnauthorizedError), // TODO: This ends up being cringe: `{"type":"Authorization","error":"Unauthorized"}`
     #[error("internal error: {0}")]
     #[serde(skip)]
     InternalError(#[from] anyhow::Error),
@@ -94,7 +80,7 @@ pub fn mount() -> Router<Ctx> {
             })
         })
         .procedure("withoutBaseProcedure", {
-            Procedure::builder::<Error>().query(|ctx: Ctx, id: String| async move { Ok(()) })
+            Procedure::builder::<Error>().query(|_: Ctx, _: String| async move { Ok(()) })
         })
         .procedure("newstuff", {
             <BaseProcedure>::builder().query(|_, _: ()| async { Ok(env!("CARGO_PKG_VERSION")) })
@@ -110,21 +96,10 @@ pub fn mount() -> Router<Ctx> {
                 .query(|_, _: ()| async { Ok(env!("CARGO_PKG_VERSION")) })
         })
         .procedure("newstuffpanic", {
-            <BaseProcedure>::builder().query(|_, _: ()| async move { Ok::<(), Error>(todo!()) })
+            <BaseProcedure>::builder::<(), ()>().query(|_, _: ()| async move { todo!() })
         })
         .procedure("newstuffser", {
             <BaseProcedure>::builder().query(|_, _: ()| async move { Ok(SerialisationError) })
-        })
-        .setup(CacheState::builder(Memory::new()).mount())
-        .procedure("cached", {
-            <BaseProcedure>::builder()
-                .with(cache())
-                .query(|_, _: ()| async {
-                    // if input.some_arg {}
-                    cache_ttl(10);
-
-                    Ok(42) // SystemTime::now())
-                })
         })
         .procedure("sfmPost", {
             <BaseProcedure>::builder()
@@ -165,14 +140,6 @@ pub fn mount() -> Router<Ctx> {
                     }
                 })
             })
-        })
-        .procedure("validator", {
-            <BaseProcedure>::builder()
-                .with(rspc_validator::validate())
-                .query(|_, input: ValidatedType| async move {
-                    println!("{input:?}");
-                    Ok(())
-                })
         })
         // .procedure("login", {
         //     <BaseProcedure>::builder().query(|ctx, name: String| async move {

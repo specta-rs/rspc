@@ -1,7 +1,9 @@
 # @rspc/tauri
 
-Use `tauriTransport()` with the matching Rust plugin for queries, mutations
-and subscriptions over Tauri IPC.
+Use `tauriTransport()` with [@rspc/client](https://www.npmjs.com/package/@rspc/client)
+to run typed queries, mutations and subscriptions over Tauri 2 IPC. Register
+the matching [tauri-plugin-rspc](https://docs.rs/tauri-plugin-rspc) version
+in the Rust application.
 
 ```ts
 import { createClient } from "@rspc/client";
