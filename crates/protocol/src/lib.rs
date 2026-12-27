@@ -62,6 +62,21 @@ pub enum Outcome {
     Done,
 }
 
+impl From<Outcome> for rspc_procedure::CallOutcome {
+    fn from(outcome: Outcome) -> Self {
+        match outcome {
+            Outcome::Ok | Outcome::Done => Self::Ok,
+            Outcome::Domain => Self::DomainError,
+            Outcome::Middleware(_) => Self::MiddlewareError,
+            Outcome::BadContext(_) => Self::BadContext,
+            Outcome::BadInput => Self::BadInput,
+            Outcome::Timeout => Self::Timeout,
+            Outcome::Unavailable => Self::Unavailable,
+            Outcome::Internal => Self::Internal,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Frame {
     pub outcome: Outcome,
@@ -940,17 +955,7 @@ impl Write for BoundedWriter {
     }
 }
 
-/// Extract a human-readable message from a caught panic payload for server-side logging only
-/// (`ENV-06`: MUST NOT be sent in any response).
-pub fn format_panic(payload: &(dyn std::any::Any + Send)) -> &str {
-    if let Some(s) = payload.downcast_ref::<&str>() {
-        s
-    } else if let Some(s) = payload.downcast_ref::<String>() {
-        s.as_str()
-    } else {
-        "<non-string panic payload>"
-    }
-}
+pub use rspc_procedure::format_panic;
 
 /// Format a [`ProcedureError`] for server-side logging (`ENV-06`: MUST NOT be sent in responses).
 pub fn format_procedure_error(err: &ProcedureError) -> String {

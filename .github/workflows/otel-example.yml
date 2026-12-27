@@ -1,0 +1,51 @@
+name: OpenTelemetry example
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "examples/otel/**"
+      - "crates/procedure/**"
+      - "crates/protocol/**"
+      - "crates/http/**"
+      - "crates/tracing/**"
+      - "integrations/axum/**"
+      - "rspc/**"
+      - "Cargo.toml"
+      - ".github/workflows/otel-example.yml"
+  pull_request:
+    paths:
+      - "examples/otel/**"
+      - "crates/procedure/**"
+      - "crates/protocol/**"
+      - "crates/http/**"
+      - "crates/tracing/**"
+      - "integrations/axum/**"
+      - "rspc/**"
+      - "Cargo.toml"
+      - ".github/workflows/otel-example.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  otel:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: examples/otel
+      - name: Check formatting
+        run: cargo fmt --manifest-path examples/otel/Cargo.toml -- --check
+      - name: Clippy
+        run: cargo clippy --manifest-path examples/otel/Cargo.toml --all-targets -- -D warnings
+      - name: Test traces and metrics
+        run: cargo test --manifest-path examples/otel/Cargo.toml
+      - name: Test without debug assertions
+        run: cargo test --manifest-path examples/otel/Cargo.toml --release

@@ -1,16 +1,7 @@
 use std::collections::BTreeMap;
 
-use rspc_procedure::ProcedureKind;
 use serde::{Deserialize, Serialize};
 use specta::Type;
-
-pub(crate) fn kind_str(kind: ProcedureKind) -> &'static str {
-    match kind {
-        ProcedureKind::Query => "query",
-        ProcedureKind::Mutation => "mutation",
-        ProcedureKind::Subscription => "subscription",
-    }
-}
 
 /// Rust source location where a procedure builder was constructed (`#[track_caller]`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -96,6 +87,9 @@ pub struct TraceEntry {
     pub http_status: Option<u16>,
     pub duration_ms: f64,
     pub items_emitted: u64,
+    pub unchanged: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub single_flight: Option<rspc_procedure::SingleFlightSummary>,
     pub outcome: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<serde_json::Value>,

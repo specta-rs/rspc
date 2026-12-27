@@ -13,8 +13,8 @@ use rspc::{
     CallEvent, CallObserver, CallOutcome, ProcedureKind, ProcedureMeta,
     middleware::{DownstreamErrorKind, Layer, LayerError, LayerOutput, StreamObserver, Transform},
 };
-use tracing::{error, info, warn};
-use tracing_futures::Instrument;
+use rspc_procedure::telemetry::CallSpan;
+use tracing::{Instrument, error, field::Empty, info, warn};
 
 mod traceable;
 
@@ -25,6 +25,7 @@ pub use traceable::{DebugMarker, StreamMarker, Traceable};
 pub struct TracingConfig {
     log_inputs: bool,
     log_results: bool,
+    trace_subscription_streams: bool,
 }
 
 impl TracingConfig {
@@ -34,7 +35,14 @@ impl TracingConfig {
         Self {
             log_inputs: false,
             log_results: false,
+            trace_subscription_streams: false,
         }
+    }
+
+    /// Extend the procedure span through stream completion or cancellation.
+    pub const fn trace_subscription_streams(mut self, enabled: bool) -> Self {
+        self.trace_subscription_streams = enabled;
+        self
     }
 
     /// Log `{input:?}` on every call. Enable only for procedures that do not receive secrets.
@@ -56,9 +64,19 @@ impl TracingConfig {
 ///
 /// Apply to an entire group with `router.with(rspc_tracing::tracing)`.
 pub fn tracing<C: Send + 'static>() -> Layer<C> {
-    Layer::around(|ctx, (), meta, next| {
+    tracing_layer(false)
+}
+
+/// Like [`tracing`], but also span subscription polls and idle time until termination.
+pub fn tracing_streams<C: Send + 'static>() -> Layer<C> {
+    tracing_layer(true)
+}
+
+fn tracing_layer<C: Send + 'static>(full_stream: bool) -> Layer<C> {
+    Layer::around(move |ctx, (), meta, next| {
         trace(
             meta,
+            full_stream,
             async move { next.exec(ctx).await.map_err(LayerError::Downstream) },
             None,
             |_| None,
@@ -78,7 +96,8 @@ where
 }
 
 struct StreamTrace {
-    span: tracing::Span,
+    span: CallSpan,
+    key: String,
     opened: Instant,
     items: u64,
 }
@@ -93,9 +112,10 @@ impl StreamObserver for StreamTrace {
     }
 
     fn on_finish(&mut self, outcome: CallOutcome) {
-        info!(parent: &self.span,
+        info!(parent: &self.span.0, procedure = %self.key,
             lifetime_ms = self.opened.elapsed().as_secs_f64() * 1000.0,
             items_emitted = self.items, outcome = outcome.as_str(), "subscription closed");
+        self.span.finish(outcome);
     }
 }
 
@@ -103,27 +123,38 @@ type Reply<T> = Result<LayerOutput<T>, LayerError<Infallible>>;
 
 async fn trace<T>(
     meta: ProcedureMeta,
+    full_stream: bool,
     future: impl Future<Output = Reply<T>>,
     input: Option<String>,
     format_result: impl FnOnce(&Reply<T>) -> Option<String>,
 ) -> Reply<T> {
     let streaming = meta.kind() == ProcedureKind::Subscription;
-    let span = tracing::info_span!("rspc.procedure", procedure = %meta.name(), kind = %meta.kind());
+    let key = meta.name();
+    let kind = meta.kind().as_str();
+    let span = tracing::info_span!("rspc.procedure", procedure = %key, kind,
+        otel.name = %key, "rpc.system.name" = "rspc", "rpc.method" = %key,
+        "rspc.procedure.kind" = %kind, "rpc.status_code" = Empty,
+        "error.type" = Empty, otel.status_code = Empty,
+    );
+    let mut call = CallSpan(span.clone());
     async {
         let start = Instant::now();
         let result = future.await;
         let duration_ms = start.elapsed().as_secs_f64() * 1000.0;
         let outcome = match &result {
-            Ok(_) => "ok",
-            Err(LayerError::Downstream(e)) if e.status() >= 500 => "internal",
-            Err(LayerError::Downstream(e)) if e.kind() == DownstreamErrorKind::BadInput => {
-                "bad_input"
-            }
-            Err(LayerError::Downstream(e)) if e.kind() == DownstreamErrorKind::Domain => {
-                "domain_error"
-            }
-            Err(_) => "middleware_error",
+            Ok(_) => CallOutcome::Ok,
+            Err(LayerError::Downstream(e)) if e.status() >= 500 => CallOutcome::Internal,
+            Err(LayerError::Downstream(e)) => match e.kind() {
+                DownstreamErrorKind::BadInput => CallOutcome::BadInput,
+                DownstreamErrorKind::Internal => CallOutcome::Internal,
+                DownstreamErrorKind::Domain => CallOutcome::DomainError,
+                DownstreamErrorKind::Middleware => CallOutcome::MiddlewareError,
+            },
+            Err(_) => CallOutcome::MiddlewareError,
         };
+        if !streaming || !full_stream || result.is_err() {
+            call.finish(outcome);
+        }
         let message = if streaming {
             "subscription setup finished"
         } else {
@@ -132,7 +163,7 @@ async fn trace<T>(
         let output = format_result(&result);
         info!(
             duration_ms,
-            outcome,
+            outcome = outcome.as_str(),
             input = input.as_deref(),
             result = output.as_deref(),
             "{message}"
@@ -140,7 +171,8 @@ async fn trace<T>(
         if streaming {
             result.map(|reply| {
                 reply.observe_stream(StreamTrace {
-                    span: span.clone(),
+                    span: call,
+                    key: key.to_owned(),
                     opened: Instant::now(),
                     items: 0,
                 })
@@ -149,12 +181,12 @@ async fn trace<T>(
             result
         }
     }
-    .instrument(span.clone())
+    .instrument(span)
     .await
 }
 
-/// Configurable tracing middleware. A subscription keeps the span open
-/// through the last item or cancellation, including idle time.
+/// Configurable tracing middleware. Opt in with [`TracingConfig::trace_subscription_streams`]
+/// to keep a subscription span open through the last item or cancellation, including idle time.
 pub fn tracing_with_config<TCtx, TInput, TResult, M>(
     config: TracingConfig,
 ) -> Transform<TCtx, TInput, TResult>
@@ -165,12 +197,18 @@ where
 {
     Layer::transform(move |ctx, input, next| {
         let logged = config.log_inputs.then(|| format!("{input:?}"));
-        trace(next.meta(), next.exec(ctx, input), logged, move |result| {
-            config.log_results.then(|| match result {
-                Ok(reply) => format!("{:?}", DebugWrapper(reply.value(), PhantomData::<M>)),
-                Err(err) => format!("{err:?}"),
-            })
-        })
+        trace(
+            next.meta(),
+            config.trace_subscription_streams,
+            next.exec(ctx, input),
+            logged,
+            move |result| {
+                config.log_results.then(|| match result {
+                    Ok(reply) => format!("{:?}", DebugWrapper(reply.value(), PhantomData::<M>)),
+                    Err(err) => format!("{err:?}"),
+                })
+            },
+        )
     })
 }
 
@@ -190,54 +228,29 @@ impl CallObserver for TracingObserver {
     fn on_call(&self, event: CallEvent) {
         let duration_ms = event.duration.as_secs_f64() * 1000.0;
         let outcome = event.outcome.as_str();
-        let kind = event.kind.to_string();
+        let kind = event.kind.as_str();
+        macro_rules! log {
+            ($level:ident, $message:literal) => {
+                $level!(
+                    trace_id = event.trace_id,
+                    parent_trace_id = event.parent_trace_id,
+                    procedure = %event.key,
+                    kind,
+                    http_status = event.http_status,
+                    duration_ms,
+                    items_emitted = event.items_emitted,
+                    unchanged = event.unchanged,
+                    single_flight = ?event.single_flight,
+                    outcome,
+                    internal_error = event.internal_error.as_deref(),
+                    $message
+                )
+            };
+        }
         match event.outcome {
-            CallOutcome::Ok | CallOutcome::RefreshSkipped => {
-                info!(
-                    trace_id = event.trace_id,
-                    parent_trace_id = event.parent_trace_id,
-                    procedure = %event.key,
-                    kind = %kind,
-                    http_status = event.http_status,
-                    duration_ms,
-                    items_emitted = event.items_emitted,
-                    outcome,
-                    "rspc call finished"
-                );
-            }
-            CallOutcome::DomainError
-            | CallOutcome::MiddlewareError
-            | CallOutcome::BadContext
-            | CallOutcome::BadInput
-            | CallOutcome::Timeout
-            | CallOutcome::Unavailable
-            | CallOutcome::Cancelled => {
-                warn!(
-                    trace_id = event.trace_id,
-                    parent_trace_id = event.parent_trace_id,
-                    procedure = %event.key,
-                    kind = %kind,
-                    http_status = event.http_status,
-                    duration_ms,
-                    items_emitted = event.items_emitted,
-                    outcome,
-                    "rspc call did not succeed"
-                );
-            }
-            CallOutcome::Internal => {
-                error!(
-                    trace_id = event.trace_id,
-                    parent_trace_id = event.parent_trace_id,
-                    procedure = %event.key,
-                    kind = %kind,
-                    http_status = event.http_status,
-                    duration_ms,
-                    items_emitted = event.items_emitted,
-                    outcome,
-                    internal_error = event.internal_error.as_deref().unwrap_or(""),
-                    "rspc call failed internally"
-                );
-            }
+            CallOutcome::Ok | CallOutcome::RefreshSkipped => log!(info, "rspc call finished"),
+            CallOutcome::Internal => log!(error, "rspc call failed internally"),
+            _ => log!(warn, "rspc call did not succeed"),
         }
     }
 }

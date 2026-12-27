@@ -12,15 +12,19 @@
 use std::{
     collections::HashMap,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 mod flow;
 
 use flow::{Credits, DEFAULT_WINDOW};
 use rspc_procedure::{
-    ConcurrencyLimiter, ContextErrorReason, DynInput, MAX_CONTEXT_ENTRIES, Procedure,
-    ProcedureKind, Procedures,
+    CallObserver, CallOutcome, ConcurrencyLimiter, ContextErrorReason, DynInput,
+    MAX_CONTEXT_ENTRIES, Procedure, ProcedureKind, Procedures, SingleFlightSummary,
+    telemetry::{CallObservers, CallRecorder, single_flight_span},
 };
 use rspc_protocol::{
     Call, DEFAULT_RESPONSE_LIMIT, Frame, Outcome,
@@ -38,6 +42,7 @@ use tauri::{
     ipc::Channel,
     plugin::{Builder, TauriPlugin},
 };
+use tracing::Instrument;
 #[cfg(test)]
 use {rspc_protocol::refresh::MAX_REFRESH_BYTES, std::time::Duration};
 
@@ -58,6 +63,8 @@ struct RpcHandler<TCtxFn, TCtx> {
     refresh_limit: Arc<ConcurrencyLimiter>,
     ctx_fn: TCtxFn,
     procedures: Procedures<TCtx>,
+    observers: CallObservers,
+    next_trace_id: AtomicU64,
 }
 
 impl<F, C> RpcHandler<F, C> {
@@ -68,7 +75,13 @@ impl<F, C> RpcHandler<F, C> {
             refresh_limit: Arc::new(ConcurrencyLimiter::new(DEFAULT_MAX_CONCURRENT_READS)),
             ctx_fn,
             procedures,
+            observers: CallObservers::default(),
+            next_trace_id: AtomicU64::new(1),
         }
+    }
+
+    fn trace_id(&self) -> Option<u64> {
+        (!self.observers.is_empty()).then(|| self.next_trace_id.fetch_add(1, Ordering::Relaxed))
     }
 
     fn subscriptions(&self) -> MutexGuard<'_, HashMap<CallId, Subscription>> {
@@ -88,32 +101,52 @@ impl<F, C: Send + 'static> RpcHandler<F, C> {
         context: &[(String, String)],
         offers: &Offers,
         frame: &mut Frame,
-    ) where
+        parent_trace_id: Option<u64>,
+    ) -> SingleFlightSummary
+    where
         F: Fn(Window<R>) -> C,
     {
         let (limits, timeout) = offers.clamp(RefreshLimits::default(), DEFAULT_REFRESH_TIMEOUT);
+        let exhausted = Arc::new(AtomicBool::new(false));
         let read = |read: Read<'_, C>| {
-            let pairs = context
-                .iter()
-                .filter(|(key, _)| read.procedure.context().iter().any(|e| e.spec.key == key))
-                .map(|(key, value)| (key.as_str(), value.as_str()));
-            let call = read.procedure.prepare(pairs, None).ok().and_then(|call| {
-                let ctx = catch_unwind(AssertUnwindSafe(|| (self.ctx_fn)(window.clone()))).ok()?;
-                Some(read.into_call(call, ctx, Some(DEFAULT_RESPONSE_LIMIT)))
+            let mut recorder =
+                self.observers
+                    .start(read.key, ProcedureKind::Query, self.trace_id());
+            let span = recorder.span.clone();
+            recorder.inline_read(parent_trace_id, &exhausted);
+            let optional_limit = read.uses_refresh_limit(Some(DEFAULT_RESPONSE_LIMIT));
+            let call: Result<_, Box<Frame>> = span.in_scope(|| {
+                let pairs = context
+                    .iter()
+                    .filter(|(key, _)| read.procedure.context().iter().any(|e| e.spec.key == key))
+                    .map(|(key, value)| (key.as_str(), value.as_str()));
+                let prepared = read
+                    .procedure
+                    .prepare(pairs, None)
+                    .map_err(|err| Frame::from_prepare_error(err, |_, _| 400))?;
+                let ctx = catch_unwind(AssertUnwindSafe(|| (self.ctx_fn)(window.clone())))
+                    .map_err(|_| Frame::internal("context construction panicked"))?;
+                Ok(read.into_call(prepared, ctx, Some(DEFAULT_RESPONSE_LIMIT)))
             });
             async move {
-                match call {
-                    Some((call, timeout)) => {
-                        call.unary(timeout.map(tokio::time::sleep)).await.into()
-                    }
-                    None => ReadReply::default(),
+                let frame = match call {
+                    Ok((call, timeout)) => call.unary(timeout.map(tokio::time::sleep)).await,
+                    Err(frame) => *frame,
+                };
+                if optional_limit && frame.limit_exceeded {
+                    recorder.finish(None, CallOutcome::RefreshSkipped);
+                } else {
+                    observe(&mut recorder, &frame);
                 }
+                ReadReply::from(frame)
             }
+            .instrument(span)
         };
         let limit = mutation
             .policy()
             .response_limit
             .unwrap_or(Some(DEFAULT_RESPONSE_LIMIT));
+        let span = single_flight_span(offers.candidates.len());
         let reads = Epilogue {
             procedures: &self.procedures,
             context: mutation.context(),
@@ -132,6 +165,9 @@ impl<F, C: Send + 'static> RpcHandler<F, C> {
                 "deadline"
             },
             |index, reason, detail| {
+                if index.is_none() && matches!(reason, "deadline" | "response-limit") {
+                    exhausted.store(true, Ordering::Relaxed);
+                }
                 if reason == "read-panicked" {
                     tracing::warn!(
                         target: "rspc::single_flight",
@@ -150,8 +186,23 @@ impl<F, C: Send + 'static> RpcHandler<F, C> {
                 }
             },
         )
+        .instrument(span.clone())
         .await;
+        let summary = reads.summary(offers.candidates.len());
+        summary.record(&span);
         frame.attach_refreshed(reads);
+        summary
+    }
+}
+
+fn observe(recorder: &mut CallRecorder, frame: &Frame) {
+    recorder.finish(None, frame.outcome.into());
+    if let Some(event) = recorder.event() {
+        if frame.outcome == Outcome::Ok {
+            event.items_emitted = 1;
+        }
+        event.unchanged = frame.unchanged;
+        event.internal_error.clone_from(&frame.log_error);
     }
 }
 
@@ -208,13 +259,16 @@ where
                     return CommandResult::reject("NotFound", "procedure not found");
                 };
                 let kind = procedure.kind();
-                let expected = match kind {
-                    ProcedureKind::Query => "query",
-                    ProcedureKind::Mutation => "mutation",
-                    ProcedureKind::Subscription => "subscription",
+                let trace_id = self.trace_id();
+                let mut recorder = self.observers.start(&path, kind, trace_id);
+                recorder.span.record("otel.kind", "server");
+                let _entered = recorder.span.clone().entered();
+                let mut reject = |frame: Frame| {
+                    observe(&mut recorder, &frame);
+                    CommandResult::failed(frame)
                 };
-                if requested != expected {
-                    return CommandResult::failed(Frame::bad_input("wrong procedure kind"));
+                if requested != kind.as_str() {
+                    return reject(Frame::bad_input("wrong procedure kind"));
                 }
                 let single_flight = procedure.policy().single_flight == Some(true);
                 let offers = match Offers::parse_parts(
@@ -228,18 +282,16 @@ where
                         .map(|(offers, _)| offers)
                         .filter(|o| single_flight && o.max_reads > 0 && o.timeout_ms != Some(0)),
                     Err(OffersError::TooLarge) => {
-                        return CommandResult::failed(Frame::bad_input(
-                            "refresh offers are too large",
-                        ));
+                        return reject(Frame::bad_input("refresh offers are too large"));
                     }
                     Err(OffersError::Invalid(message)) => {
-                        return CommandResult::failed(Frame::bad_input(message));
+                        return reject(Frame::bad_input(message));
                     }
                 };
                 let last_event_id = match last_event_id.as_ref() {
                     None => None,
                     Some(serde_json::Value::String(_)) if !procedure.is_resumable() => {
-                        return CommandResult::failed(Frame::bad_input(
+                        return reject(Frame::bad_input(
                             "Last-Event-ID is only supported on resumable subscriptions",
                         ));
                     }
@@ -249,13 +301,13 @@ where
                         Some(id.as_str())
                     }
                     Some(_) => {
-                        return CommandResult::failed(Frame::bad_input("invalid Last-Event-ID"));
+                        return reject(Frame::bad_input("invalid Last-Event-ID"));
                     }
                 };
                 let mut pairs: Vec<(&str, &str)> = Vec::new();
                 if let Some(ctx_val) = context.as_ref() {
                     let Some(map) = ctx_val.as_object() else {
-                        return CommandResult::failed(Frame::bad_context(
+                        return reject(Frame::bad_context(
                             400,
                             None,
                             ContextErrorReason::Invalid,
@@ -263,7 +315,7 @@ where
                         ));
                     };
                     if map.len() > MAX_CONTEXT_ENTRIES {
-                        return CommandResult::failed(Frame::bad_context(
+                        return reject(Frame::bad_context(
                             400,
                             None,
                             ContextErrorReason::TooLarge,
@@ -280,7 +332,7 @@ where
                                     .iter()
                                     .find(|e| e.spec.key == k.as_str())
                                     .map(|e| e.spec.key);
-                                return CommandResult::failed(match known {
+                                return reject(match known {
                                     Some(key) => Frame::bad_context(
                                         400,
                                         Some(key),
@@ -307,7 +359,7 @@ where
                 let prepared = match procedure.prepare(pairs, last_event_id) {
                     Ok(prepared) => prepared,
                     Err(err) => {
-                        return CommandResult::failed(Frame::from_prepare_error(err, |_, _| 400));
+                        return reject(Frame::from_prepare_error(err, |_, _| 400));
                     }
                 };
 
@@ -319,7 +371,7 @@ where
                     policy,
                     supervised.then_some(&self.supervised_limit),
                 ) else {
-                    return CommandResult::failed(Frame::unavailable());
+                    return reject(Frame::unavailable());
                 };
                 let limit = policy
                     .response_limit
@@ -327,13 +379,13 @@ where
                 let timeout = policy.timeout.flatten();
                 let Ok(ctx) = catch_unwind(AssertUnwindSafe(|| (self.ctx_fn)(window.clone())))
                 else {
-                    return CommandResult::failed(Frame::internal("context construction panicked"));
+                    return reject(Frame::internal("context construction panicked"));
                 };
                 let json =
                     input.map_or_else(|| "null".to_owned(), |raw| Box::<str>::from(raw).into());
                 let mut stream = prepared.exec(ctx, DynInput::new_json(json));
                 if let Some(err) = stream.take_immediate_error() {
-                    return CommandResult::failed(Frame::error(err, limit));
+                    return reject(Frame::error(err, limit));
                 }
                 let mut call = Call::new(stream, kind, limit).resumable(procedure.is_resumable());
 
@@ -350,40 +402,58 @@ where
                     .then(|| Arc::new(Credits::new(flow_size.unwrap_or(DEFAULT_WINDOW))));
                 let task_flow = flow.clone();
                 let mutation = offers.is_some().then(|| procedure.clone());
-                let handle = spawn(async move {
-                    if let Some(flow) = task_flow {
-                        while let Some(frame) = call.next_frame().await {
-                            if frame.outcome == Outcome::Ok {
-                                // A stream must be polled once to tell an item from completion, so
-                                // at most one `ok` item waits here for credit while terminal frames
-                                // always pass.
-                                flow.acquire().await;
-                                if !registration.send(&channel, frame) {
-                                    break;
+                let handle = spawn(
+                    async move {
+                        if let Some(flow) = task_flow {
+                            while let Some(frame) = call.next_frame().await {
+                                if frame.outcome == Outcome::Ok {
+                                    // A stream must be polled once to tell an item from completion, so
+                                    // at most one `ok` item waits here for credit while terminal frames
+                                    // always pass.
+                                    flow.acquire().await;
+                                    if !registration.send(&channel, frame) {
+                                        break;
+                                    }
+                                    if let Some(event) = recorder.event() {
+                                        event.items_emitted = event.items_emitted.saturating_add(1);
+                                    }
+                                } else {
+                                    observe(&mut recorder, &frame);
+                                    registration.finish(&channel, frame);
+                                    return;
                                 }
-                            } else {
-                                registration.finish(&channel, frame);
-                                return;
                             }
+                        } else {
+                            let mut frame = call.unary(timeout.map(tokio::time::sleep)).await;
+                            // The write is over. Optional reads must not hold up the next one.
+                            drop(permit);
+                            if let (Some(offers), Some(mutation)) = (offers, mutation)
+                                && frame.outcome == Outcome::Ok
+                            {
+                                let summary = registration
+                                    .owner
+                                    .refresh(
+                                        &window,
+                                        &mutation,
+                                        &raw_context,
+                                        &offers,
+                                        &mut frame,
+                                        trace_id,
+                                    )
+                                    .await;
+                                if let Some(event) = recorder.event() {
+                                    event.single_flight = Some(summary);
+                                }
+                            }
+                            observe(&mut recorder, &frame);
+                            registration.finish(&channel, frame);
+                            return;
                         }
-                    } else {
-                        let mut frame = call.unary(timeout.map(tokio::time::sleep)).await;
-                        // The write is over. Optional reads must not hold up the next one.
-                        drop(permit);
-                        if let (Some(offers), Some(mutation)) = (offers, mutation)
-                            && frame.outcome == Outcome::Ok
-                        {
-                            registration
-                                .owner
-                                .refresh(&window, &mutation, &raw_context, &offers, &mut frame)
-                                .await;
-                        }
-                        registration.finish(&channel, frame);
-                        return;
+                        // Release the registration before closing the channel.
+                        drop(registration);
                     }
-                    // Release the registration before closing the channel.
-                    drop(registration);
-                });
+                    .in_current_span(),
+                );
                 let old = subscriptions.insert(
                     id,
                     Subscription {
@@ -477,6 +547,7 @@ fn handle_rpc<R: tauri::Runtime>(
     state.0.clone().handle_rpc(window, channel, req)
 }
 
+/// Mount the IPC transport with default options.
 pub fn init<R, TCtxFn, TCtx>(
     procedures: impl Into<Procedures<TCtx>>,
     ctx_fn: TCtxFn,
@@ -486,34 +557,63 @@ where
     TCtxFn: Fn(Window<R>) -> TCtx + Send + Sync + 'static,
     TCtx: Send + Sync + 'static,
 {
-    let procedures = procedures.into();
+    Options::default().init(procedures, ctx_fn)
+}
 
-    Builder::new("rspc")
-        .invoke_handler(generate_handler![handle_rpc])
-        .on_event(|app, event| {
-            if let tauri::RunEvent::WindowEvent {
-                label,
-                event: tauri::WindowEvent::Destroyed,
-                ..
-            } = event
-                && let Some(state) = app.try_state::<State<R>>()
-            {
-                state.0.disconnect(label);
-            }
-        })
-        .setup(move |app_handle, _| {
-            let handler = RpcHandler::new(
-                procedures,
-                ctx_fn,
-                rspc_protocol::DEFAULT_MAX_CONCURRENT_MUTATIONS,
-            );
-            if !app_handle.manage(State(Arc::new(handler))) {
-                return Err("rspc plugin already mounted".into());
-            }
+/// IPC instrumentation options.
+#[derive(Clone, Default)]
+pub struct Options {
+    observers: CallObservers,
+}
 
-            Ok(())
-        })
-        .build()
+impl Options {
+    /// Add an observer for matched calls, including rejections and cancellations.
+    pub fn observer(mut self, observer: Arc<dyn CallObserver>) -> Self {
+        self.observers.push(observer);
+        self
+    }
+
+    /// Build the plugin with these options.
+    pub fn init<R, TCtxFn, TCtx>(
+        self,
+        procedures: impl Into<Procedures<TCtx>>,
+        ctx_fn: TCtxFn,
+    ) -> TauriPlugin<R>
+    where
+        R: tauri::Runtime,
+        TCtxFn: Fn(Window<R>) -> TCtx + Send + Sync + 'static,
+        TCtx: Send + Sync + 'static,
+    {
+        let procedures = procedures.into();
+
+        Builder::new("rspc")
+            .invoke_handler(generate_handler![handle_rpc])
+            .on_event(|app, event| {
+                if let tauri::RunEvent::WindowEvent {
+                    label,
+                    event: tauri::WindowEvent::Destroyed,
+                    ..
+                } = event
+                    && let Some(state) = app.try_state::<State<R>>()
+                {
+                    state.0.disconnect(label);
+                }
+            })
+            .setup(move |app_handle, _| {
+                let mut handler = RpcHandler::new(
+                    procedures,
+                    ctx_fn,
+                    rspc_protocol::DEFAULT_MAX_CONCURRENT_MUTATIONS,
+                );
+                handler.observers = self.observers;
+                if !app_handle.manage(State(Arc::new(handler))) {
+                    return Err("rspc plugin already mounted".into());
+                }
+
+                Ok(())
+            })
+            .build()
+    }
 }
 
 /// Keeps an explicit `null` distinguishable from an absent field.

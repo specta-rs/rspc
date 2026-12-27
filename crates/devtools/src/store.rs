@@ -6,9 +6,7 @@ use std::{
 use rspc_procedure::{CallEvent, CallObserver, CallOutcome};
 use serde_json::Value;
 
-use crate::types::{
-    DevtoolsSchema, ProcedureStats, SourceLocation, TraceEntry, TraceFilter, kind_str,
-};
+use crate::types::{DevtoolsSchema, ProcedureStats, SourceLocation, TraceEntry, TraceFilter};
 
 /// Default number of recent procedure calls retained in the devtools trace ring buffer.
 pub const DEFAULT_TRACE_CAPACITY: usize = 500;
@@ -302,10 +300,12 @@ impl CallObserver for DevtoolsStore {
             trace_id: event.trace_id,
             parent_trace_id: event.parent_trace_id,
             key: event.key.to_string(),
-            kind: kind_str(event.kind).to_string(),
+            kind: event.kind.as_str().to_string(),
             http_status: event.http_status,
             duration_ms,
             items_emitted: event.items_emitted,
+            unchanged: event.unchanged,
+            single_flight: event.single_flight,
             outcome: event.outcome.as_str().to_string(),
             input: self.parse_and_redact(event.input_json.as_deref()),
             output: self.parse_and_redact(event.output_json.as_deref()),
@@ -324,7 +324,7 @@ impl CallObserver for DevtoolsStore {
             return;
         }
         let bucket = guard.stats.entry(event.key.to_string()).or_insert_with(|| {
-            StatsBucket::new(kind_str(event.kind).to_string(), self.config.capacity)
+            StatsBucket::new(event.kind.as_str().to_string(), self.config.capacity)
         });
         bucket.record(&event, duration_ms, self.config.capacity);
     }

@@ -17,11 +17,13 @@ use futures_util::{
 };
 use rspc::{Failure, middleware::rejection};
 use rspc_http::{self as http, HeaderLookup, HeaderLookupResult, HttpMapping};
+use rspc_procedure::telemetry::CallSpan;
 use rspc_procedure::{
-    ConcurrencyLimiter, ContextArg, ProcedureError, ProcedureKind, ResolverError,
+    CallOutcome, ConcurrencyLimiter, ContextArg, ProcedureError, ProcedureKind, ResolverError,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::time::timeout;
+use tracing::Instrument;
 
 const JSON_LIMIT: usize = 64 * 1024;
 
@@ -100,6 +102,8 @@ where
         let authorize = authorize.clone();
         let open = open.clone();
         async move {
+            let mut call = crate::file_span(&req, "download");
+            let span = call.clone();
             let deadline = limits.timeout;
             let setup = async {
                 let (parts, body) = req.into_parts();
@@ -149,14 +153,22 @@ where
                 let download = open(ctx.clone(), input)
                     .await
                     .map_err(|e| failure(ResolverError::from_value(e).into()))?;
-                download.response(limits, (ctx, permit)).await
+                download.response(limits, (ctx, permit), &mut call).await
             };
-            let mut response = match timeout(deadline, AssertUnwindSafe(setup).catch_unwind()).await
-            {
-                Err(_) => http::timeout_response().map(Body::from),
-                Ok(Err(_)) => http::internal_error_response().map(Body::from),
-                Ok(Ok(Err(err))) => err.map(Body::from),
-                Ok(Ok(Ok(response))) => response,
+            let result = timeout(deadline, AssertUnwindSafe(setup).catch_unwind())
+                .instrument(span)
+                .await;
+            let response = match result {
+                Err(_) => Err(http::timeout_response()),
+                Ok(Err(_)) => Err(http::internal_error_response()),
+                Ok(Ok(response)) => response,
+            };
+            let mut response = match response {
+                Err(err) => {
+                    call.finish(crate::endpoint::classify_response(&err));
+                    err.map(Body::from)
+                }
+                Ok(response) => response,
             };
             response.headers_mut().insert(
                 header::CACHE_CONTROL,
@@ -197,6 +209,7 @@ impl Download {
         mut self,
         limits: Limits,
         guards: impl Send + 'static,
+        call: &mut CallSpan,
     ) -> Result<Response<Body>, Rejection> {
         self.content_type.make_ascii_lowercase();
         if !valid_filename(&self.filename)
@@ -213,30 +226,6 @@ impl Download {
         }
         let length = self.content_length;
         let remaining = length.unwrap_or(limits.max_bytes);
-        let state = (self.stream, remaining, guards);
-        let stream = stream::try_unfold(state, move |(mut source, remaining, guards)| async move {
-            if length.is_some() && remaining == 0 {
-                return Ok(None);
-            }
-            let Some(bytes) = read(&mut source, limits.timeout).await? else {
-                return if length.is_some() {
-                    Err(io::ErrorKind::UnexpectedEof.into())
-                } else {
-                    Ok(None)
-                };
-            };
-            let remaining = remaining
-                .checked_sub(bytes.len() as u64)
-                .ok_or(io::ErrorKind::InvalidData)?;
-            // Confirm EOF before yielding the last declared byte, including late I/O failures.
-            if length.is_some()
-                && remaining == 0
-                && read(&mut source, limits.timeout).await?.is_some()
-            {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            Ok::<_, io::Error>(Some((bytes, (source, remaining, guards))))
-        });
         let mut response = Response::builder()
             .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
             .header(header::CONTENT_TYPE, self.content_type)
@@ -247,10 +236,69 @@ impl Download {
         if let Some(len) = length {
             response = response.header(header::CONTENT_LENGTH, len);
         }
-        response
-            .body(Body::from_stream(stream))
-            .map_err(|_| http::internal_error_response())
+        let response = response
+            .body(())
+            .map_err(|_| http::internal_error_response())?;
+        if length == Some(0) {
+            call.finish(CallOutcome::Ok);
+        }
+        let state = (self.stream, remaining, guards, call.take());
+        let stream = stream::try_unfold(state, move |(mut source, remaining, guards, mut call)| {
+            let span = call.clone();
+            async move {
+                let chunk =
+                    next_chunk(&mut source, length.is_some(), remaining, limits.timeout).await;
+                match chunk {
+                    Ok(Some((bytes, left))) => {
+                        if length.is_some() && left == 0 {
+                            call.finish(CallOutcome::Ok);
+                        }
+                        Ok(Some((bytes, (source, left, guards, call))))
+                    }
+                    Ok(None) => {
+                        call.finish(CallOutcome::Ok);
+                        Ok(None)
+                    }
+                    Err(error) => {
+                        call.finish(if error.kind() == io::ErrorKind::TimedOut {
+                            CallOutcome::Timeout
+                        } else {
+                            CallOutcome::Internal
+                        });
+                        Err(error)
+                    }
+                }
+            }
+            .instrument(span)
+        });
+        Ok(response.map(|()| Body::from_stream(stream)))
     }
+}
+
+async fn next_chunk(
+    source: &mut BoxStream<'static, io::Result<Bytes>>,
+    declared: bool,
+    remaining: u64,
+    idle: Duration,
+) -> io::Result<Option<(Bytes, u64)>> {
+    if declared && remaining == 0 {
+        return Ok(None);
+    }
+    let Some(bytes) = read(source, idle).await? else {
+        return if declared {
+            Err(io::ErrorKind::UnexpectedEof.into())
+        } else {
+            Ok(None)
+        };
+    };
+    let remaining = remaining
+        .checked_sub(bytes.len() as u64)
+        .ok_or(io::ErrorKind::InvalidData)?;
+    // Confirm EOF before yielding the last declared byte, including late I/O failures.
+    if declared && remaining == 0 && read(source, idle).await?.is_some() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(Some((bytes, remaining)))
 }
 
 async fn read(

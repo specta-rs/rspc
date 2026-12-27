@@ -6,9 +6,9 @@ publish = false # TODO: Crate metadata & publish
 
 [dependencies]
 rspc = { path = "../../rspc" }
-tracing = { workspace = true }
+tracing = { workspace = true, features = ["std"] }
 futures = { workspace = true }
-tracing-futures = "0.2.5"
+rspc-procedure = { path = "../procedure", features = ["tracing"] }
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }

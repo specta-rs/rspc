@@ -1,0 +1,36 @@
+[package]
+name = "rspc-otel-example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+opentelemetry = { version = "0.33", default-features = false, features = ["trace", "metrics"] }
+opentelemetry-http = "0.33"
+opentelemetry-stdout = { version = "0.33", default-features = false, features = ["trace", "metrics"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "metrics"] }
+rspc = { path = "../../rspc" }
+rspc-axum = { path = "../../integrations/axum" }
+rspc-procedure = { path = "../../crates/procedure" }
+rspc-tracing = { path = "../../crates/tracing" }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal"] }
+tracing = "0.1"
+tracing-opentelemetry = { version = "0.34", default-features = false }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
+
+[dev-dependencies]
+rspc-axum = { path = "../../integrations/axum", features = ["download", "upload"] }
+futures-util = "0.3"
+opentelemetry_sdk = { version = "0.33", features = ["testing"] }
+serde_json = "1"
+tower = { version = "0.5", features = ["util"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+panic = "warn"
+todo = "warn"
+panic_in_result_fn = "warn"

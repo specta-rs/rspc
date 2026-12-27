@@ -6,7 +6,7 @@ use rspc_procedure::{ConcurrencyLimit, ProcedurePolicy, Procedures};
 use serde_json::{Value, json};
 
 use crate::types::{
-    CallContextMetadata, DevtoolsSchema, PolicyMetadata, ProcedureSchema, SourceLocation, kind_str,
+    CallContextMetadata, DevtoolsSchema, PolicyMetadata, ProcedureSchema, SourceLocation,
 };
 
 /// Build a machine-readable Draft 2020-12 JSON Schema catalog for every procedure in `types`.
@@ -105,7 +105,7 @@ fn convert_procedure(
 
     ProcedureSchema {
         key: info.key.to_string(),
-        kind: kind_str(info.kind).to_string(),
+        kind: info.kind.as_str().to_string(),
         source: SourceLocation {
             file: info.location.file().to_string(),
             line: info.location.line(),

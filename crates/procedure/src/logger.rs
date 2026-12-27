@@ -24,7 +24,7 @@ pub enum CallOutcome {
     /// Optional work stopped at the parent mutation's byte or time budget.
     RefreshSkipped,
     /// Framework or internal error (context failure, panic, serialization failure, oversized
-    /// response, or `RES-02` violation — `500 Internal` or terminal SSE `Internal` frame).
+    /// response, or `RES-02` violation - `500 Internal` or terminal SSE `Internal` frame).
     Internal,
 }
 
@@ -52,6 +52,18 @@ impl CallOutcome {
     }
 }
 
+/// Single-flight results counted by valid offer, including one slot per infinite query.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SingleFlightSummary {
+    pub offered: usize,
+    /// Offers included in the response, including unchanged hits.
+    pub refreshed: usize,
+    /// Included offers with an ETag hit on every returned page.
+    pub unchanged: usize,
+    /// Offers absent from the response, regardless of reason.
+    pub skipped: usize,
+}
+
 /// Structured telemetry for one completed procedure call.
 ///
 /// `internal_error` may contain panic payloads, serializer errors, or internal diagnostics
@@ -73,6 +85,10 @@ pub struct CallEvent {
     pub duration: Duration,
     /// Number of `ok` items emitted (0 or 1 for unary calls; 0..N for subscriptions).
     pub items_emitted: u64,
+    /// The query reused a validator instead of sending a payload.
+    pub unchanged: bool,
+    /// Results of a mutation's optional inline refresh offers.
+    pub single_flight: Option<SingleFlightSummary>,
     /// Terminal outcome of the call.
     pub outcome: CallOutcome,
     /// Optional raw JSON input text captured before deserialization.
@@ -89,4 +105,16 @@ pub struct CallEvent {
 /// pushing into an in-memory ring buffer).
 pub trait CallObserver: Send + Sync + 'static {
     fn on_call(&self, event: CallEvent);
+}
+
+/// Extract a human-readable message from a caught panic payload for server-side logging only
+/// (`ENV-06`: MUST NOT be sent in any response).
+pub fn format_panic(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.as_str()
+    } else {
+        "<non-string panic payload>"
+    }
 }

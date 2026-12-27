@@ -75,6 +75,8 @@ pub struct SseFrame {
     /// Single-line JSON envelope payload for the SSE `data:` field (no `data: ` prefix or
     /// trailing `\n\n`).
     pub data: String,
+    /// Outcome before projecting the frame to SSE.
+    pub outcome: rspc_protocol::Outcome,
     /// Optional validated event ID for a tracked `ok` frame (`id: <cursor>`).
     /// Always `None` on untracked items and terminal frames.
     pub event_id: Option<String>,
@@ -139,6 +141,7 @@ impl SseFramer {
     fn event(&self, frame: Frame) -> SseFrame {
         SseFrame {
             data: frame.json,
+            outcome: frame.outcome,
             event_id: frame.event_id,
             is_terminal: self.is_finished(),
             log_error: frame.log_error,

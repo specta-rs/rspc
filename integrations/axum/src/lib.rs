@@ -108,6 +108,16 @@ pub use rspc_http::{HttpContext, HttpContextError, HttpMapping, HttpRoutes};
 pub mod upload;
 
 #[cfg(any(feature = "upload", feature = "download"))]
+fn file_span(req: &axum::extract::Request, kind: &str) -> rspc_procedure::telemetry::CallSpan {
+    // Use the registered template, never a request path containing IDs or filenames.
+    let key = req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map_or("_OTHER", axum::extract::MatchedPath::as_str);
+    rspc_procedure::telemetry::CallSpan::rpc(key, kind)
+}
+
+#[cfg(any(feature = "upload", feature = "download"))]
 pub(crate) fn default_file_mapping<H: rspc_procedure::ContextArg>() -> HttpMapping {
     #[allow(clippy::panic)]
     match HttpContext::new().include_context::<H>().build_mapping() {

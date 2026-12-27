@@ -28,6 +28,8 @@ mod procedures;
 mod resume;
 mod state;
 mod stream;
+#[cfg(feature = "tracing")]
+pub mod telemetry;
 
 pub use context::{
     CallContext, ContextArg, ContextEntry, ContextErrorReason, ContextSpec, MAX_CONTEXT_BYTES,
@@ -38,7 +40,7 @@ pub use dyn_input::DynInput;
 pub use dyn_output::DynOutput;
 pub use error::{DeserializeError, DowncastError, ProcedureError, ResolverError};
 pub use kind::ProcedureKind;
-pub use logger::{CallEvent, CallObserver, CallOutcome};
+pub use logger::{CallEvent, CallObserver, CallOutcome, SingleFlightSummary, format_panic};
 pub use procedure::{
     ConcurrencyLimit, ConcurrencyLimiter, ConcurrencyPermit, PreparedCall, Procedure,
     ProcedureFreshness, ProcedurePolicy,

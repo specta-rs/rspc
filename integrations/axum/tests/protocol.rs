@@ -1927,13 +1927,16 @@ async fn observer_and_trace_id_header_cover_all_outcomes_and_panicking_observer(
     let (procs, _) = router.build().unwrap();
 
     // 1. Default Endpoint omits `X-Rspc-Trace-Id`, and a panicking observer never breaks HTTP!
+    let survivor = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
     let panic_app = Endpoint::new(&procs, |()| ())
         .observer(Arc::new(PanickingObserver))
+        .observer(survivor.clone())
         .mount("/rspc");
     let addr_p = serve(panic_app).await;
     let res = request(addr_p, "GET /rspc/ok?input=41").await;
     assert_eq!(res.status, 200);
     assert_eq!(res.json(), json!({ "type": "ok", "data": 42 }));
+    assert_eq!(survivor.0.lock().unwrap()[0].outcome, CallOutcome::Ok);
     assert!(
         res.header("x-rspc-trace-id").is_none(),
         "x-rspc-trace-id must be opt-in"
@@ -2536,9 +2539,14 @@ mod single_flight {
             assert_eq!(res.json()["change"], json!({"tags":["SfmTag/List"]}));
             let events = events.0.lock().unwrap();
             assert_eq!(events.len(), 2);
-            assert_eq!(events[1].parent_trace_id, Some(events[0].trace_id));
-            assert_eq!(events[1].outcome, outcome);
-            assert_eq!(events[1].http_status, status);
+            let (read, write) = (&events[0], &events[1]);
+            assert_eq!(read.parent_trace_id, Some(write.trace_id));
+            assert_eq!(read.outcome, outcome);
+            assert_eq!(read.http_status, status);
+            let summary = write.single_flight.unwrap();
+            assert_eq!(summary.offered, 1);
+            assert_eq!(summary.refreshed, usize::from(outcome == CallOutcome::Ok));
+            assert_eq!(summary.skipped, 1 - summary.refreshed);
         }
     }
 
