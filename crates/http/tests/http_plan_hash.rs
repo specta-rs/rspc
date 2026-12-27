@@ -115,3 +115,67 @@ fn bindings_carry_both_hashes_and_the_keys_only_file_routes_use() {
     assert!(manifest.contains(&format!(r#""httpPlanHash":"{hash}""#)));
     assert!(manifest.contains(r#""routeContext":["#));
 }
+
+#[test]
+fn diff_snapshots_include_http_and_independent_file_route_requirements() {
+    use rspc::diff::{
+        Severity::{Breaking, Safe, Warning},
+        diff_contracts,
+    };
+
+    let snapshot = |http: HttpContext| {
+        let plan = http.compile(router()).unwrap();
+        plan.contract().canonical_contract().unwrap()
+    };
+    let bearer = || HttpContext::new().bearer::<Session>();
+    let original = snapshot(bearer());
+    let neutral = router().contract().operation_manifest().unwrap();
+    let hash = neutral.contract_hash();
+    let check = |old: &str, new: &str, severity, code: &str| {
+        let diff = diff_contracts(old, new).unwrap();
+        assert_eq!(diff.base_hash, hash);
+        assert_eq!(diff.head_hash, diff.base_hash);
+        assert_eq!(diff.findings.len(), 1, "{diff:?}");
+        let f = &diff.findings[0];
+        assert_eq!((f.severity, f.code), (severity, code), "{diff:?}");
+    };
+    let plain = neutral.canonical_contract();
+    check(&plain, &original, Warning, "HttpMetadataChanged");
+    let header = snapshot(HttpContext::new().header::<Session>("authorization"));
+    let renamed = snapshot(HttpContext::new().header::<Session>("x-token"));
+    let api_key = snapshot(HttpContext::new().api_key::<Session>("x-token"));
+    check(&original, &header, Breaking, "HttpSchemeChanged");
+    check(&header, &renamed, Breaking, "HttpHeaderChanged");
+    check(&renamed, &api_key, Breaking, "HttpSchemeChanged");
+    let upload = || bearer().api_key::<UploadKey>("x-upload");
+    let optional = snapshot(upload().include_context::<Option<UploadKey>>());
+    let required = snapshot(upload().include_context::<UploadKey>());
+    let both = upload()
+        .include_context::<Option<UploadKey>>()
+        .include_context::<UploadKey>();
+    assert_eq!(required, snapshot(both));
+    let reversed = upload()
+        .include_context::<UploadKey>()
+        .include_context::<Option<UploadKey>>();
+    assert_eq!(required, snapshot(reversed));
+    check(&original, &optional, Safe, "HttpRouteContextAdded");
+    check(&original, &required, Breaking, "HttpRouteContextAdded");
+    check(&optional, &required, Breaking, "HttpRouteContextRequired");
+    check(&required, &optional, Safe, "HttpRouteContextOptional");
+    check(&required, &original, Breaking, "HttpRouteContextRemoved");
+    let changed = snapshot(
+        bearer()
+            .api_key::<UploadKey>("x-new")
+            .include_context::<UploadKey>(),
+    );
+    check(&required, &changed, Breaking, "HttpHeaderChanged");
+    let shared = snapshot(bearer().include_context::<Session>());
+    check(&original, &shared, Breaking, "HttpRouteContextAdded");
+    key!(PublicKey, "uploadKey", false);
+    let public = snapshot(
+        bearer()
+            .api_key::<PublicKey>("x-upload")
+            .include_context::<PublicKey>(),
+    );
+    check(&required, &public, Breaking, "HttpSensitivityChanged");
+}

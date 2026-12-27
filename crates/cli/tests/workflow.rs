@@ -87,6 +87,9 @@ fn check_and_restart() {
     wait(&|| response(dir).starts_with("one "));
     let first = response(dir);
     assert!(check().status.success());
+    let contract = out.join("contract.json");
+    let base = dir.join("base.json");
+    fs::copy(&contract, &base).unwrap();
     let stable = out.join("nested/stable.ts");
     let types = out.join("api_t.d.ts");
     let map = out.join("api_t.d.ts.map");
@@ -150,6 +153,24 @@ fn check_and_restart() {
     assert_eq!(snapshot()[0], good[0]);
     assert!(fs::read_to_string(&types).unwrap().contains("two:"));
     assert!(!stale.exists() && check().status.success());
+    let diff = Command::new(CLI)
+        .current_dir(dir)
+        .args(["rspc", "diff", "base.json", "--format", "json", "--"])
+        .arg(&binary)
+        .arg("generate")
+        .output()
+        .unwrap();
+    assert!(
+        diff.status.success(),
+        "{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&diff.stdout).unwrap();
+    assert_eq!(
+        report["summary"],
+        serde_json::json!({"breaking":1,"warning":0,"safe":1})
+    );
+    assert_ne!(fs::read(&base).unwrap(), fs::read(&contract).unwrap());
     drop(dev);
     assert!(response(dir).is_empty());
 
