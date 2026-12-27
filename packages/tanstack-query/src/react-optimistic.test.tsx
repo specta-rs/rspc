@@ -63,9 +63,10 @@ describe("optimistic writes in React", () => {
 
   // React defers all work to the end of an `act` scope, so each step is its own scope: what a
   // step leaves on screen is one frame, and server gates decide what has arrived by then.
-  const run = (fn?: () => unknown) =>
+  const run = (fn?: () => unknown, until?: Promise<unknown>) =>
     act(async () => {
       fn?.();
+      await until;
       await tick();
     });
   const render = async (node: ReactNode, client = qc) => {

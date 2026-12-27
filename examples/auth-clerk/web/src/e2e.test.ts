@@ -140,10 +140,13 @@ describe("E2E: Clerk RS256 JWKS + CallContext + TanStack Query", () => {
     requests.mockRestore();
     expect(tokenCalls - before).toBe(1);
     const trace = await calls();
+    // Single-flight refresh runs inside `me.updateBio`, so `me.profile` finishes first
+    // and `me.updateBio` emits once its single-flight summary is attached.
     expect(trace).toEqual([
+      ["me.profile", expect.any(Number), expect.any(Number)],
       ["me.updateBio", expect.any(Number), null],
-      ["me.profile", expect.any(Number), trace[0][1]],
     ]);
+    expect(trace[0][2]).toBe(trace[1][1]);
     stopAlice();
     stopBob();
     expect(updated.bio).toBe("Building with rspc + Clerk");
