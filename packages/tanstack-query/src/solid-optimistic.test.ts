@@ -143,8 +143,9 @@ describe("optimistic writes in Solid", () => {
     return seen;
   }
   /** Run `fn`, then let the round trips it releases land and Solid render them. */
-  const step = async (fn?: () => unknown) => {
+  const step = async (fn?: () => unknown, until?: Promise<unknown>) => {
     fn?.();
+    await until;
     await tick();
     flush();
   };

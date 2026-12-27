@@ -239,8 +239,8 @@ export interface ViewHarness {
   readonly qc: QueryClient;
   /** Show the list and the count of `api`, and record the frames of each. */
   mount(api: TodoApi): Promise<{ view: string[]; total: string[] }>;
-  /** Run `fn`, then wait for the frame it leaves on screen. */
-  step(fn?: () => unknown): Promise<void>;
+  /** Run `fn`, optionally wait for `until` to settle, then wait for the frame it leaves on screen. */
+  step(fn?: () => unknown, until?: Promise<unknown>): Promise<void>;
   /** Start a write the way the framework's own `useMutation` does. */
   write(options: AnyMutationOptions, variables?: unknown): Promise<unknown>;
 }
@@ -324,7 +324,10 @@ export function sharedScenarios(h: ViewHarness) {
     });
     expect(view.at(-1)).toBe("1:a 2:b tmp:x");
     server.requests.length = 0;
-    await h.step(write);
+    await h.step(
+      write,
+      result.catch(() => {}),
+    );
     await expect(result).rejects.toMatchObject({ kind: "domain" });
     expect(server.requests).toEqual([]);
     expect(view).toEqual(["loading", "1:a 2:b", "1:a 2:b tmp:x", "1:a 2:b"]);
@@ -341,7 +344,10 @@ export function sharedScenarios(h: ViewHarness) {
     expect(h.qc.isMutating()).toBe(1);
     expect(view.at(-1)).toBe("1:a 2:b 100:y");
     expect(total.at(-1)).toBe("3");
-    await h.step(read);
+    await h.step(
+      read,
+      result.catch(() => {}),
+    );
     await expect(result).rejects.toMatchObject({ kind: "transport" });
     expect(view.slice(3)).toEqual(["1:a 2:b", "1:a 2:b tmp:y", "1:a 2:b 100:y"]);
     expect(total.slice(3)).toEqual(["2", "3"]);
@@ -357,7 +363,7 @@ export function sharedScenarios(h: ViewHarness) {
     await h.step(write);
     expect(h.qc.isMutating()).toBe(1);
     expect(view.at(-1)).toBe("1:z 2:b 100:y");
-    await h.step(retry);
+    await h.step(retry, result);
     await result;
     expect(view.slice(5)).toEqual(["1:a 2:b 100:y", "1:z 2:b 100:y"]);
 
@@ -375,7 +381,7 @@ export function sharedScenarios(h: ViewHarness) {
     server.rows("").push({ id: 55, title: "peer", done: false });
     await h.step(() => void h.qc.invalidateQueries(api.todos.list.queryFilter()));
     expect(view.at(-1)).toBe("1:z 2:b 100:y 55:peer tmp:w");
-    await h.step(retryAttempt);
+    await h.step(retryAttempt, result);
     await result;
     expect(view.at(-1)).toBe("1:z 2:b 100:y 55:peer 101:w");
   });
@@ -428,7 +434,10 @@ export function sharedScenarios(h: ViewHarness) {
     // The create is confirmed. Its read may or may not have the rename, so it waits.
     await h.step(reply);
     expect(view.at(-1)).toBe("1:z 2:b tmp:c");
-    await h.step(refusal);
+    await h.step(
+      refusal,
+      rejected.catch(() => {}),
+    );
     await expect(rejected).rejects.toMatchObject({ kind: "domain" });
     expect(view.slice(1)).toEqual(["1:a 2:b", "1:z 2:b", "1:z 2:b tmp:c", "1:a 2:b 100:c"]);
     expect(total).toEqual(["undefined", "2", "3"]);
