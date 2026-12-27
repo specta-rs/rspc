@@ -115,6 +115,20 @@ async fn organization_and_permissions_come_from_the_token_and_partition_the_data
             .await;
         assert_eq!(denial(result), (401, error));
     }
+
+    // An unknown key ID refreshes the key set after rotation.
+    reqwest::Client::new()
+        .post(format!("http://{addr}/rotate"))
+        .send()
+        .await
+        .unwrap();
+    let session: Value = caller
+        .with_context::<WorkOsAccessToken>(rotated.sign(&claims(None, &[], None)))
+        .query_by_key::<_, Value, Value>(ctx.clone(), "me.session", &())
+        .await
+        .unwrap();
+    assert_eq!(session["user_id"], "user_1");
+
     let anonymous: CatalogResponse = caller
         .query_by_key::<_, _, Value>(ctx.clone(), "catalog.list", &())
         .await

@@ -352,12 +352,12 @@ enum EndpointMutationLimiter {
 /// enable a procedure or request a read on behalf of a client.
 #[derive(Clone, Copy, Debug)]
 pub struct SingleFlight {
-    max_reads: usize,
-    concurrency: usize,
-    max_concurrent_reads: usize,
-    timeout: Duration,
-    response_limit: usize,
-    max_infinite_pages: usize,
+    pub(crate) max_reads: usize,
+    pub(crate) concurrency: usize,
+    pub(crate) max_concurrent_reads: usize,
+    pub(crate) timeout: Duration,
+    pub(crate) response_limit: usize,
+    pub(crate) max_infinite_pages: usize,
 }
 
 impl Default for SingleFlight {
@@ -937,7 +937,7 @@ where
                     HeaderValue::from_static(rspc_http::JSON_PRIVATE_CACHE_CONTROL),
                 );
                 if wanted {
-                    refresh_diagnostic(trace_id, None, "set-cookie");
+                    refresh_diagnostic(trace_id, None, "set-cookie", None);
                 }
             } else if response.status().is_success() && wanted {
                 if let Some(source) = snapshot.as_ref().filter(|_| refresh) {
@@ -953,7 +953,7 @@ where
                     )
                     .await;
                 } else {
-                    refresh_diagnostic(trace_id, None, "disabled-budget");
+                    refresh_diagnostic(trace_id, None, "disabled-budget", None);
                 }
             }
 
@@ -980,8 +980,38 @@ where
 }
 
 // Keep the event schema independent of application data and request metadata.
-fn refresh_diagnostic(trace_id: Option<u64>, index: Option<usize>, reason: &'static str) {
-    tracing::debug!(target: "rspc::single_flight", trace_id, index, reason, "single-flight read");
+fn refresh_diagnostic(
+    trace_id: Option<u64>,
+    index: Option<usize>,
+    reason: &'static str,
+    detail: Option<&str>,
+) {
+    if reason == "read-panicked" {
+        tracing::warn!(
+            target: "rspc::single_flight",
+            trace_id,
+            index,
+            reason,
+            "single-flight read panicked"
+        );
+    } else if let Some(detail) = detail {
+        tracing::debug!(
+            target: "rspc::single_flight",
+            trace_id,
+            index,
+            reason,
+            detail,
+            "single-flight read"
+        );
+    } else {
+        tracing::debug!(
+            target: "rspc::single_flight",
+            trace_id,
+            index,
+            reason,
+            "single-flight read"
+        );
+    }
 }
 
 /// Reuse ordinary call admission and authorization after the write has completed.
@@ -1075,7 +1105,7 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
         || config.refresh_limiter.try_acquire(),
         read,
         stop,
-        |index, reason| {
+        |index, reason, detail| {
             // A read dropped by its budget is skipped. One dropped by a disconnected request or a
             // shutdown is a genuine cancellation.
             if index.is_none()
@@ -1084,7 +1114,7 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
             {
                 flag.store(true, Ordering::Relaxed);
             }
-            refresh_diagnostic(trace_id, index, reason);
+            refresh_diagnostic(trace_id, index, reason, detail);
         },
     );
     match AssertUnwindSafe(reads).catch_unwind().await {

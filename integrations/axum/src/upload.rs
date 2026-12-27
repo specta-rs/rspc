@@ -115,18 +115,44 @@ type RefresherOf<C> = Arc<dyn Fn(&C, &HeaderMap) -> Refresher + Send + Sync>;
 /// The optional `refresh` part: what a mutation puts next to its `input` (SFM-01).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct RawOffers<'a> {
+    #[serde(borrow)]
+    refresh: &'a RawValue,
+    #[serde(default, deserialize_with = "deserialize_present_u64")]
+    max_reads: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_present_u64")]
+    timeout_ms: Option<u64>,
+}
+
+fn deserialize_present_u64<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<u64>, D::Error> {
+    u64::deserialize(d).map(Some)
+}
+
 struct Offers {
-    refresh: Box<RawValue>,
+    candidates: Vec<Candidate>,
     max_reads: Option<u64>,
     timeout_ms: Option<u64>,
 }
 
+impl Offers {
+    fn parse(bytes: &[u8]) -> Result<Self, Reply> {
+        let raw: RawOffers<'_> = serde_json::from_slice(bytes).map_err(|_| malformed())?;
+        if !raw.refresh.get().starts_with('[') {
+            return Err(malformed());
+        }
+        let candidates = Candidate::parse_all(raw.refresh.get()).ok_or_else(malformed)?;
+        Ok(Self {
+            candidates,
+            max_reads: raw.max_reads,
+            timeout_ms: raw.timeout_ms,
+        })
+    }
+}
+
 /// SFM-01 allowance for the serialized offers.
 const MAX_REFRESH_BYTES: usize = 8192;
-/// Time one upload spends on inline reads, as on [`crate::SingleFlight`] by default.
-const REFRESH_TIMEOUT: Duration = Duration::from_millis(100);
-/// Inline reads in flight across all uploads of a route.
-const MAX_CONCURRENT_READS: usize = 64;
 
 type ScopeOf<C> = Arc<dyn Fn(&C) -> Option<FreshnessScope> + Send + Sync>;
 
@@ -429,7 +455,7 @@ async fn receive<M: DeserializeOwned, T: Stage, B: Future<Output = Result<T, Err
     let mut offers = None;
     if is_part(&file, "refresh", false) {
         let bytes = input.parse(file.bytes()).await?;
-        offers = Some(serde_json::from_slice(&bytes).map_err(|_| malformed())?);
+        offers = Some(Offers::parse(&bytes)?);
         file = input
             .parse(parts.next_field())
             .await?
@@ -517,6 +543,7 @@ pub struct Operation<I, O, E, H = (), X = Infallible> {
     pub(crate) config: Config,
     writes: Vec<String>,
     evicts: Vec<String>,
+    single_flight: crate::SingleFlight,
     #[allow(clippy::type_complexity)]
     types: std::marker::PhantomData<fn(I, H) -> (O, E, X)>,
 }
@@ -528,6 +555,7 @@ pub fn operation<I, O, E>(path: &'static str, config: Config) -> Operation<I, O,
         config,
         writes: Vec::new(),
         evicts: Vec::new(),
+        single_flight: crate::SingleFlight::default(),
         types: std::marker::PhantomData,
     }
 }
@@ -540,6 +568,7 @@ impl<I, O, E> Operation<I, O, E> {
             config: self.config,
             writes: self.writes,
             evicts: self.evicts,
+            single_flight: self.single_flight,
             types: std::marker::PhantomData,
         }
     }
@@ -557,6 +586,12 @@ impl<I, O, E, H, X> Operation<I, O, E, H, X> {
     pub fn evicts<T: Tag>(mut self, tags: impl IntoIterator<Item = T>) -> Self {
         self.evicts
             .extend(tags.into_iter().map(|tag| tag.canonical_key()));
+        self
+    }
+
+    /// Configure inline single-flight read limits for [`Self::mount_single_flight`].
+    pub fn single_flight(mut self, limits: crate::SingleFlight) -> Self {
+        self.single_flight = limits;
         self
     }
 
@@ -672,7 +707,10 @@ impl<I: DeserializeOwned + Send, O, E, H: ContextArg, X: Failure> Operation<I, O
         let reads = Arc::new(Reads {
             routes: routes.clone(),
             context,
-            limiter: Arc::new(ConcurrencyLimiter::new(MAX_CONCURRENT_READS)),
+            limits: self.single_flight,
+            limiter: Arc::new(ConcurrencyLimiter::new(
+                self.single_flight.max_concurrent_reads,
+            )),
         });
         let receipts = Receipts {
             refresher: Some(Arc::new(move |principal: &C, headers: &HeaderMap| {
@@ -710,6 +748,7 @@ struct Reads<TCtx> {
     routes: HttpRoutes<TCtx>,
     /// Keys the upload's request carries.
     context: Vec<ContextEntry>,
+    limits: crate::SingleFlight,
     limiter: Arc<ConcurrencyLimiter>,
 }
 
@@ -722,21 +761,18 @@ impl<TCtx: Clone> Reads<TCtx> {
         change: ChangeEvent,
         reply_len: usize,
     ) -> RefreshBudget {
-        let limits = RefreshLimits::default();
         let budget = RefreshBudget::new(
             reply_len,
             Some(DEFAULT_RESPONSE_LIMIT),
-            limits.response_limit,
+            self.limits.response_limit,
         );
-        let max_reads = offers.max_reads.map_or(limits.max_reads, |n| {
-            usize::try_from(n).map_or(limits.max_reads, |n| n.min(limits.max_reads))
+        let max_reads = offers.max_reads.map_or(self.limits.max_reads, |n| {
+            usize::try_from(n).map_or(self.limits.max_reads, |n| n.min(self.limits.max_reads))
         });
-        let timeout = offers.timeout_ms.map_or(REFRESH_TIMEOUT, |ms| {
-            Duration::from_millis(ms).min(REFRESH_TIMEOUT)
+        let timeout = offers.timeout_ms.map_or(self.limits.timeout, |ms| {
+            Duration::from_millis(ms).min(self.limits.timeout)
         });
-        // Optional offers never fail an upload that is already committed.
-        let candidates = Candidate::parse_all(offers.refresh.get()).unwrap_or_default();
-        if max_reads == 0 || timeout.is_zero() {
+        if max_reads == 0 || timeout.is_zero() || self.limits.response_limit == 0 {
             return budget;
         }
         let read = |read: Read<'_, TCtx>| {
@@ -767,11 +803,13 @@ impl<TCtx: Clone> Reads<TCtx> {
                 .freshness()
                 .is_some_and(|rt| rt.changelog.is_some()),
             change: Some(&change),
-            candidates: &candidates,
+            candidates: &offers.candidates,
             skip: false,
             limits: RefreshLimits {
                 max_reads,
-                ..limits
+                concurrency: self.limits.concurrency,
+                max_infinite_pages: self.limits.max_infinite_pages,
+                response_limit: self.limits.response_limit,
             },
         }
         .run(
@@ -782,8 +820,23 @@ impl<TCtx: Clone> Reads<TCtx> {
                 tokio::time::sleep(timeout).await;
                 "deadline"
             },
-            |index, reason| {
-                tracing::debug!(target: "rspc::single_flight", index, reason, "single-flight read");
+            |index, reason, detail| {
+                if reason == "read-panicked" {
+                    tracing::warn!(
+                        target: "rspc::single_flight",
+                        index,
+                        reason,
+                        "single-flight read panicked"
+                    );
+                } else {
+                    tracing::debug!(
+                        target: "rspc::single_flight",
+                        index,
+                        reason,
+                        detail,
+                        "single-flight read"
+                    );
+                }
             },
         )
         .await

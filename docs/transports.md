@@ -37,11 +37,11 @@ let host = HttpHost::new(routes, "/rspc");
 let ready = match host.route(&parts) {
     HostDecision::Respond(rejection) => return rejection.response,
     HostDecision::Ready(ready) => ready,
-    HostDecision::ReadBody { procedure, mut body } => {
+    HostDecision::ReadBody(mut body) => {
         while let Some(chunk) = next_chunk().await {
             body.push(&chunk)?;
         }
-        host.finish_post(procedure, &parts.headers, body)?
+        body.finish(&parts.headers)?
     }
 };
 ```

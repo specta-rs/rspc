@@ -441,15 +441,18 @@ export type IdleContext<P extends { context?: unknown }, B, C = inferProcedureCo
 }[keyof C & keyof B] &
   string;
 
+declare const missingContext: unique symbol;
+
 /**
  * Takes the place of a method whose context is missing. Calling it is an error that states the fix.
  * The compiler prints the type of `this` in full, whatever the arguments, where it would print only
- * the name of an alias or interface.
+ * the name of an alias or interface. Returning a branded object rather than `never` also rejects
+ * assigning an unbound method to an ordinary callback type.
  */
 export type ContextRequired<K extends string> = (
   this: `Bind this first: withContext(view, { ${K}: ... })`,
   ...args: any[]
-) => never;
+) => { readonly [missingContext]: K };
 
 /** Standalone HTTP route. The generated marker carries only type information. */
 export type FileRoute<P extends { kind: "upload" | "download" }> = {

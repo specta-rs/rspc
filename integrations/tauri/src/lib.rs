@@ -91,12 +91,12 @@ struct Offers {
 impl Offers {
     fn parse(
         refresh: Option<Box<RawValue>>,
-        max_reads: Option<u64>,
-        timeout_ms: Option<u64>,
+        max_reads: Option<Box<RawValue>>,
+        timeout_ms: Option<Box<RawValue>>,
         kind: ProcedureKind,
     ) -> Result<Option<Self>, &'static str> {
         let Some(refresh) = refresh else {
-            return if max_reads.or(timeout_ms).is_some() {
+            return if max_reads.is_some() || timeout_ms.is_some() {
                 Err("read budgets require refresh offers")
             } else {
                 Ok(None)
@@ -105,9 +105,33 @@ impl Offers {
         if kind != ProcedureKind::Mutation {
             return Err("only mutations accept refresh offers");
         }
-        if refresh.get().len() > MAX_REFRESH_BYTES {
+        let mut bytes = r#","refresh":"#.len() + refresh.get().len();
+        if let Some(raw) = &max_reads {
+            bytes += r#","maxReads":"#.len() + raw.get().len();
+        }
+        if let Some(raw) = &timeout_ms {
+            bytes += r#","timeoutMs":"#.len() + raw.get().len();
+        }
+        if bytes > MAX_REFRESH_BYTES {
             return Err("refresh offers are too large");
         }
+        if !refresh.get().starts_with('[') {
+            return Err("refresh must be an array");
+        }
+        let max_reads = match max_reads {
+            None => None,
+            Some(raw) => Some(
+                serde_json::from_str::<u64>(raw.get())
+                    .map_err(|_| "maxReads must be a non-negative integer")?,
+            ),
+        };
+        let timeout_ms = match timeout_ms {
+            None => None,
+            Some(raw) => Some(
+                serde_json::from_str::<u64>(raw.get())
+                    .map_err(|_| "timeoutMs must be a non-negative integer")?,
+            ),
+        };
         let limits = RefreshLimits::default();
         Ok(Some(Self {
             candidates: Candidate::parse_all(refresh.get()).ok_or("refresh must be an array")?,
@@ -191,8 +215,23 @@ impl<F, C: Send + 'static> RpcHandler<F, C> {
                 tokio::time::sleep(offers.timeout).await;
                 "deadline"
             },
-            |index, reason| {
-                tracing::debug!(target: "rspc::single_flight", index, reason, "single-flight read");
+            |index, reason, detail| {
+                if reason == "read-panicked" {
+                    tracing::warn!(
+                        target: "rspc::single_flight",
+                        index,
+                        reason,
+                        "single-flight read panicked"
+                    );
+                } else {
+                    tracing::debug!(
+                        target: "rspc::single_flight",
+                        index,
+                        reason,
+                        detail,
+                        "single-flight read"
+                    );
+                }
             },
         )
         .await;
@@ -383,13 +422,17 @@ where
                 let handle = spawn(async move {
                     if let Some(flow) = task_flow {
                         while let Some(frame) = call.next_frame().await {
-                            // Without credit the procedure is not polled again, so it feels the
-                            // backpressure itself and no frame waits in the webview's queue.
                             if frame.outcome == Outcome::Ok {
+                                // A stream must be polled once to tell an item from completion, so
+                                // at most one `ok` item waits here for credit while terminal frames
+                                // always pass.
                                 flow.acquire().await;
-                            }
-                            if !registration.send(&channel, frame) {
-                                break;
+                                if !registration.send(&channel, frame) {
+                                    break;
+                                }
+                            } else {
+                                registration.finish(&channel, frame);
+                                return;
                             }
                         }
                     } else {
@@ -404,7 +447,8 @@ where
                                 .refresh(&window, &mutation, &raw_context, &offers, &mut frame)
                                 .await;
                         }
-                        registration.send(&channel, frame);
+                        registration.finish(&channel, frame);
+                        return;
                     }
                     // Release the registration before closing the channel.
                     drop(registration);
@@ -462,6 +506,21 @@ impl<F, C> Registration<F, C> {
 
     fn send(&self, channel: &Channel<WireFrame>, frame: Frame) -> bool {
         let active = self.active(&self.owner.subscriptions());
+        active && channel.send(frame.into()).is_ok()
+    }
+
+    /// Remove this entry before sending the terminal frame so callers observing the
+    /// terminal frame do not race with cleanup.
+    fn finish(self, channel: &Channel<WireFrame>, frame: Frame) -> bool {
+        let active = {
+            let mut entries = self.owner.subscriptions();
+            if self.active(&entries) {
+                entries.remove(&self.id);
+                true
+            } else {
+                false
+            }
+        };
         active && channel.send(frame.into()).is_ok()
     }
 }
@@ -534,6 +593,14 @@ where
     serde_json::Value::deserialize(deserializer).map(Some)
 }
 
+/// Keeps an explicit `null` distinguishable from an absent raw JSON field.
+fn deserialize_present_raw<'de, D>(deserializer: D) -> Result<Option<Box<RawValue>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Box::<RawValue>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(tag = "method", content = "params", rename_all = "camelCase")]
 enum Request {
@@ -560,12 +627,26 @@ enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         window: Option<usize>,
         /// Refresh offers of a mutation, in the same shape as over HTTP (SFM-01).
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            deserialize_with = "deserialize_present_raw",
+            skip_serializing_if = "Option::is_none"
+        )]
         refresh: Option<Box<RawValue>>,
-        #[serde(default, rename = "maxReads", skip_serializing_if = "Option::is_none")]
-        max_reads: Option<u64>,
-        #[serde(default, rename = "timeoutMs", skip_serializing_if = "Option::is_none")]
-        timeout_ms: Option<u64>,
+        #[serde(
+            default,
+            rename = "maxReads",
+            deserialize_with = "deserialize_present_raw",
+            skip_serializing_if = "Option::is_none"
+        )]
+        max_reads: Option<Box<RawValue>>,
+        #[serde(
+            default,
+            rename = "timeoutMs",
+            deserialize_with = "deserialize_present_raw",
+            skip_serializing_if = "Option::is_none"
+        )]
+        timeout_ms: Option<Box<RawValue>>,
     },
     /// The client consumed `frames` more frames of a subscription (IPC-04).
     Ack { channel: u32, frames: usize },

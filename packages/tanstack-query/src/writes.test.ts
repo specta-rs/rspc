@@ -4,11 +4,13 @@ import {
   type FileRoute,
   httpTransport,
   type RouteContext,
+  u64,
   withContext,
 } from "@rspc/client";
 import {
   dehydrate,
   hydrate,
+  InfiniteQueryObserver,
   MutationObserver,
   onlineManager,
   QueryClient,
@@ -18,6 +20,7 @@ import { afterEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 
 import { freshness, reconcileChange } from "./freshness";
 import { createTanstackQueryUtils, uploadMutationOptions } from "./index";
+import { applyChangeFeedEvent } from "./invalidation";
 
 type Photo = {
   kind: "upload";
@@ -183,6 +186,231 @@ describe("uploads as mutations", () => {
     await new MutationObserver(qc, options("bob")).mutate(variables);
     expect(uploads.map((headers) => headers.get("x-upload-key"))).toEqual(["key-ada", "key-bob"]);
   });
+
+  it("rejects same-key paused upload replacements that change baseUrl or credentials and snapshots caller headers", async () => {
+    const requests: {
+      url: string;
+      credentials: RequestCredentials | undefined;
+      tag: string | null;
+    }[] = [];
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      requests.push({
+        url,
+        credentials: init.credentials,
+        tag: new Headers(init.headers).get("x-tag"),
+      });
+      return json({ type: "ok", data: "id" });
+    });
+    const client = createClient<Procedures>({
+      context: { keys: { uploadKey: { http: "x-upload-key", secret: true } }, procedures: [] },
+      transport: httpTransport({ url: "http://one/rpc" }),
+    });
+    const rawBound = withContext(client, { uploadKey: { id: "ada", value: () => "k" } });
+    // @ts-expect-error raw clients are rejected at compile time by uploadMutationOptions
+    const rejectRaw = () => uploadMutationOptions(rawBound, photos);
+    expect(rejectRaw).toBeTypeOf("function");
+
+    const api = withContext(createTanstackQueryUtils(client, { freshness: freshness() }), {
+      uploadKey: { id: "ada", value: () => "k" },
+    });
+    const qc = new QueryClient();
+
+    // Changing baseUrl or credentials on the same mutation key refuses to resume.
+    for (const replacement of [
+      { baseUrl: "http://two", credentials: "omit" as const },
+      { baseUrl: "http://one", credentials: "include" as const },
+    ]) {
+      onlineManager.setOnline(false);
+      const obs = new MutationObserver(
+        qc,
+        uploadMutationOptions(api, photos, { baseUrl: "http://one", credentials: "omit" }),
+      );
+      const settled = obs.mutate(variables);
+      await vi.waitFor(() => expect(obs.getCurrentResult().isPaused).toBe(true));
+      obs.setOptions(uploadMutationOptions(api, photos, replacement));
+      onlineManager.setOnline(true);
+      await qc.resumePausedMutations();
+      await expect(settled).rejects.toMatchObject({ write: "rejected" });
+    }
+    expect(requests).toEqual([]);
+
+    // Mutating the caller's headers object after issuing options does not alter the resumed upload.
+    onlineManager.setOnline(false);
+    const mutableHeaders = { "x-tag": "original" };
+    const obs = new MutationObserver(
+      qc,
+      uploadMutationOptions(api, photos, {
+        baseUrl: "http://one",
+        credentials: "omit",
+        headers: mutableHeaders,
+      }),
+    );
+    const settled = obs.mutate(variables);
+    await vi.waitFor(() => expect(obs.getCurrentResult().isPaused).toBe(true));
+    mutableHeaders["x-tag"] = "mutated";
+    onlineManager.setOnline(true);
+    await qc.resumePausedMutations();
+    expect(await settled).toBe("id");
+    expect(requests).toEqual([
+      { url: "http://one/files/photos", credentials: "omit", tag: "original" },
+    ]);
+    qc.clear();
+  });
+
+  it("decodes single-flight upload refresh slots (single + infinite pages) and drops malformed slots", async () => {
+    type CodecProcs = {
+      count: { kind: "query"; input: null; output: string; error: never };
+      feed: {
+        kind: "query";
+        input: { cursor: number | null };
+        output: { items: string[]; next: number | null };
+        error: never;
+        cursor: { field: "cursor"; next: readonly ["next"]; initial: "null"; nextOptional: false };
+      };
+    } & RouteContext<{ uploadKey: "secret" }>;
+
+    let uploadCall = 0;
+    let countFetches = 0;
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+      if (url === "http://test/files/photos") {
+        uploadCall++;
+        const offered = JSON.parse((init.body as FormData).get("refresh") as string) as {
+          refresh: { path: string[] }[];
+        };
+        const countIdx = offered.refresh.findIndex((r) => r.path[0] === "count");
+        const feedIdx = offered.refresh.findIndex((r) => r.path[0] === "feed");
+        const fresh = {
+          scope: "s1",
+          rev: `e1:${uploadCall}`,
+          tags: ["Album/1"],
+          etag: `v${uploadCall}`,
+        };
+        const refreshed =
+          uploadCall === 1
+            ? [
+                { index: countIdx, data: "11", fresh },
+                {
+                  index: feedIdx,
+                  pages: [{ data: { items: ["101", "102"], next: null }, etag: "p1" }],
+                  fresh,
+                },
+              ]
+            : [
+                // Malformed u64 string must drop this slot and trigger normal refetch without failing the upload.
+                { index: countIdx, data: "not-a-bigint", fresh },
+              ];
+        return json({
+          type: "ok",
+          data: `id-${uploadCall}`,
+          change: {
+            scope: "s1",
+            from: `e1:${uploadCall - 1}`,
+            rev: `e1:${uploadCall}`,
+            tags: ["Album/1"],
+            evict: [],
+          },
+          refreshed,
+        });
+      }
+      const name = new URL(url).pathname.split("/").at(-1)!;
+      if (name === "count") {
+        countFetches++;
+        return json({
+          type: "ok",
+          data: countFetches === 1 ? "10" : "12",
+          fresh: {
+            scope: "s1",
+            rev: `e1:${uploadCall}`,
+            tags: ["Album/1"],
+            etag: `c${countFetches}`,
+          },
+        });
+      }
+      return json({
+        type: "ok",
+        data: { items: ["100"], next: null },
+        fresh: { scope: "s1", rev: "e1:0", tags: ["Album/1"], etag: "p0" },
+      });
+    });
+
+    const client = createClient<
+      CodecProcs,
+      {
+        count: { output: typeof u64 };
+        feed: {
+          output: {
+            decode: (wire: { items: string[]; next: number | null }) => {
+              items: bigint[];
+              next: number | null;
+            };
+          };
+        };
+      }
+    >({
+      context: { keys: { uploadKey: { http: "x-upload-key", secret: true } }, procedures: [] },
+      features: { freshness: true },
+      cursors: [
+        [["feed"], { field: "cursor", next: ["next"], initial: "null", nextOptional: false }],
+      ],
+      singleFlight: { queries: [["count"], ["feed"]], mutations: [] },
+      freshness: {
+        queries: [
+          { path: ["count"], reads: ["Album/1"] },
+          { path: ["feed"], reads: ["Album/1"], paginated: true },
+        ],
+      },
+      codecs: {
+        count: { output: u64 },
+        feed: {
+          output: {
+            decode: (wire) => ({ items: wire.items.map(u64.decode), next: wire.next }),
+          },
+        },
+      },
+      transport: httpTransport({ url: "http://test/rpc" }),
+    });
+    const api = withContext(
+      createTanstackQueryUtils(client, { freshness: freshness({ singleFlight: true }) }),
+      { uploadKey: { id: "ada", value: () => "k" } },
+    );
+    const qc = new QueryClient({
+      defaultOptions: { queries: { staleTime: Infinity, retry: false } },
+    });
+    const countObs = new QueryObserver(qc, api.count.queryOptions());
+    const feedObs = new InfiniteQueryObserver(qc, api.feed.infiniteQueryOptions() as never);
+    const stopCount = countObs.subscribe(() => {});
+    const stopFeed = feedObs.subscribe(() => {});
+    await vi.waitFor(() => {
+      expect(countObs.getCurrentResult().data).toBe(10n);
+      expect(feedObs.getCurrentResult().data).toEqual({
+        pages: [{ items: [100n], next: null }],
+        pageParams: [null],
+      });
+    });
+
+    const options = uploadMutationOptions(api, photos, {
+      baseUrl: "http://test",
+      singleFlight: true,
+    });
+    await new MutationObserver(qc, options).mutate(variables);
+    expect(countObs.getCurrentResult().data).toBe(11n);
+    expect(feedObs.getCurrentResult().data).toEqual({
+      pages: [{ items: [101n, 102n], next: null }],
+      pageParams: [null],
+    });
+    expect(countFetches).toBe(1);
+
+    // Second upload returns a malformed count slot; error is reported, slot is dropped, and refetch recovers `12n`.
+    const reportErr = vi.fn();
+    vi.stubGlobal("reportError", reportErr);
+    expect(await new MutationObserver(qc, options).mutate(variables)).toBe("id-2");
+    expect(countObs.getCurrentResult().data).toBe(12n);
+    expect(countFetches).toBe(2);
+    expect(reportErr).toHaveBeenCalled();
+    stopCount();
+    stopFeed();
+    qc.clear();
+  });
 });
 
 describe("receipts of writes that TanStack Query did not run", () => {
@@ -203,6 +431,105 @@ describe("receipts of writes that TanStack Query did not run", () => {
       createClient({ transport: httpTransport({ url: "/" }) }),
     );
     await expect(reconcileChange(qc, plain, change!)).rejects.toThrow(/freshness: freshness\(\)/);
+  });
+
+  it("reconcileChange awaits its refetch even while an unrelated local write is in flight or when a live feed already started it", async () => {
+    let albumFetches = 0;
+    const mutationGate = Promise.withResolvers<Response>();
+    let refetchGate = Promise.withResolvers<Response>();
+    vi.stubGlobal("fetch", async (url: string) => {
+      const name = new URL(url).pathname.split("/").at(-1)!;
+      if (name === "touch") return mutationGate.promise;
+      albumFetches++;
+      if (albumFetches === 1) {
+        return json({
+          type: "ok",
+          data: 1,
+          fresh: { scope: "s1", rev: "e1:0", tags: ["Album/1"], etag: "v1" },
+        });
+      }
+      return refetchGate.promise;
+    });
+    const client = createClient<Procedures>({
+      context: { keys: { uploadKey: { http: "x-upload-key", secret: true } }, procedures: [] },
+      features: { freshness: true },
+      freshness: { queries: [{ path: ["album"], reads: ["Album/1"] }] },
+      transport: httpTransport({ url: "http://test/rpc" }),
+    });
+    const api = withContext(createTanstackQueryUtils(client, { freshness: freshness() }), {
+      uploadKey: { id: "ada", value: () => "k" },
+    });
+    const qc = new QueryClient({
+      defaultOptions: { queries: { staleTime: Infinity, retry: false } },
+    });
+    const obs = new QueryObserver(qc, api.album.queryOptions({ input: 1 }));
+    const stop = obs.subscribe(() => {});
+    await vi.waitFor(() => expect(obs.getCurrentResult().data).toBe(1));
+
+    // Case 1: unrelated local mutation is in flight when reconcileChange() is called.
+    const inFlightMut = new MutationObserver(qc, api.touch.mutationOptions()).mutate("unrelated");
+    await vi.waitFor(() => expect(qc.isMutating()).toBe(1));
+    let reconciled1 = false;
+    const p1 = reconcileChange(qc, api, {
+      scope: "s1",
+      from: "e1:0",
+      rev: "e1:1",
+      tags: ["Album/1"],
+      evict: [],
+    }).then(() => {
+      reconciled1 = true;
+      return undefined;
+    });
+    await vi.waitFor(() => expect(albumFetches).toBe(2));
+    expect(reconciled1).toBe(false);
+    refetchGate.resolve(
+      json({
+        type: "ok",
+        data: 2,
+        fresh: { scope: "s1", rev: "e1:1", tags: ["Album/1"], etag: "v2" },
+      }),
+    );
+    await p1;
+    expect(reconciled1).toBe(true);
+    expect(obs.getCurrentResult().data).toBe(2);
+    mutationGate.resolve(json({ type: "ok", data: null }));
+    await inFlightMut;
+
+    // Case 2: live change feed already received e1:2 and its refetch is still pending.
+    refetchGate = Promise.withResolvers<Response>();
+    const change2 = {
+      scope: "s1",
+      from: "e1:1",
+      rev: "e1:2",
+      tags: ["Album/1"],
+      evict: [] as string[],
+    };
+    const { clientRuntime } = await import("@rspc/client");
+    const feedPromise = applyChangeFeedEvent(qc, clientRuntime(client), ["rspc"], {
+      type: "change",
+      event: change2,
+    });
+    await vi.waitFor(() => expect(albumFetches).toBe(3));
+    let reconciled2 = false;
+    const p2 = reconcileChange(qc, api, change2).then(() => {
+      reconciled2 = true;
+      return undefined;
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(reconciled2).toBe(false);
+    refetchGate.resolve(
+      json({
+        type: "ok",
+        data: 3,
+        fresh: { scope: "s1", rev: "e1:2", tags: ["Album/1"], etag: "v3" },
+      }),
+    );
+    await Promise.all([p2, feedPromise]);
+    expect(reconciled2).toBe(true);
+    expect(obs.getCurrentResult().data).toBe(3);
+    stop();
+    qc.clear();
   });
 });
 

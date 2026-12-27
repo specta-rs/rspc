@@ -20,10 +20,10 @@ import {
 import {
   acquireSharedChangeFeed,
   executeFreshQuery,
-  applyChangeFeedEvent,
   executeMutation,
   getFreshnessStore,
   markQuery,
+  reconcileOutOfBandChange,
 } from "./invalidation";
 import { UTILS_CLIENT } from "./subscription";
 
@@ -107,5 +107,5 @@ export async function reconcileChange(
     );
   }
   const baseKey = raw[UTILS_BASE_KEY] as readonly unknown[];
-  await applyChangeFeedEvent(queryClient, runtime, baseKey, { type: "change", event: change });
+  await reconcileOutOfBandChange(queryClient, runtime, baseKey, change);
 }

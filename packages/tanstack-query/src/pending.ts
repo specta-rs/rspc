@@ -1,5 +1,21 @@
-import type { ClientRuntime } from "@rspc/client";
+import type { ClientRuntime, HeadersInput } from "@rspc/client";
 import { hashKey, type Mutation } from "@tanstack/query-core";
+
+/** Snapshot headers into an immutable plain copy (preserving duplicate tuple headers). */
+export function copyHeaders(
+  headers: HeadersInput | undefined,
+): Record<string, string> | [string, string][] | undefined {
+  if (!headers) return;
+  if (Array.isArray(headers)) return headers.map(([key, value]): [string, string] => [key, value]);
+  if (typeof (headers as Headers).forEach !== "function") {
+    return { ...(headers as Record<string, string>) };
+  }
+  const entries: [string, string][] = [];
+  (headers as Headers).forEach((value, key) => {
+    entries.push([key, value]);
+  });
+  return Object.fromEntries(entries);
+}
 
 /**
  * Canonical value hash for per-call `rspc.headers` so inline header objects passed across

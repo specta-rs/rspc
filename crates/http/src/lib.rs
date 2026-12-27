@@ -23,7 +23,7 @@ pub use context::{
     HeaderLookup, HeaderLookupResult, HeaderMapLookup, HttpContextBinding, HttpScheme,
     default_header_name, is_reserved_header_name, is_valid_header_name,
 };
-pub use host::{HostDecision, HttpHost, ReadyCall, Rejection};
+pub use host::{HostBody, HostDecision, HttpHost, ReadyCall, Rejection};
 pub use http;
 pub use plan::{
     HttpContext, HttpContextError, HttpMapping, HttpRoutes, PrepareRejection, RSPC_UPLOAD_HEADER,

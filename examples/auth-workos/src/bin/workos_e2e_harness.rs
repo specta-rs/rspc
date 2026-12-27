@@ -44,8 +44,14 @@ struct WorkOsJwtClaims<'a> {
 #[tokio::main]
 async fn main() {
     let jwks_path = format!("/sso/jwks/{CLIENT_ID}");
-    let (jwks_addr, key1, key2, rogue_key) =
-        jwks::start(&jwks_path, "workos-key-1", "workos-key-2").await;
+    let (jwks_addr, key1, mut rotated_keys, rogue_key) = jwks::start_with_rotations(
+        &jwks_path,
+        "workos-key-1",
+        &["workos-key-2", "workos-key-3"],
+    )
+    .await;
+    let key3 = rotated_keys.pop().expect("key3");
+    let key2 = rotated_keys.pop().expect("key2");
 
     let plan = http_plan();
     if std::env::var("RSPC_EXPORT_BINDINGS").as_deref() == Ok("1") {
@@ -94,6 +100,10 @@ async fn main() {
         sid: "session_01ALICE_ROT",
         ..alice
     };
+    let overlap_rotated = WorkOsJwtClaims {
+        sid: "session_01ALICE_OVERLAP_ROT",
+        ..alice
+    };
     let bob = WorkOsJwtClaims {
         sub: "user_01BOB",
         sid: "session_01BOB_A",
@@ -122,6 +132,7 @@ async fn main() {
                 "aliceAdminOrgARefreshed": key1.sign(&refreshed),
                 "aliceAdminOrgB": key1.sign(&beta),
                 "aliceRotated": key2.sign(&rotated),
+                "aliceOverlapRotated": key3.sign(&overlap_rotated),
                 "bobReadonlyOrgA": key1.sign(&bob),
                 "expired": key1.sign(&expired),
                 "wrongSig": rogue_key.sign(&rogue),

@@ -26,6 +26,8 @@ export interface Write {
   readonly path: readonly string[];
   readonly target: ContextTarget;
   readonly headers?: Record<string, string> | [string, string][] | undefined;
+  /** Additional operation-level destination identity (such as upload `baseUrl` and `credentials`). */
+  readonly endpoint?: readonly unknown[] | undefined;
   readonly optimistic?: OptimisticEngine | undefined;
 }
 
@@ -41,14 +43,14 @@ const triedBefore = (ctx: MutationFunctionContext) =>
     .getAll()
     .some((m) => m.options.mutationKey === ctx.mutationKey && m.state.failureCount > 0);
 
-export function writeKey({ runtime, baseKey, path, target, headers }: Write) {
+export function writeKey({ runtime, baseKey, path, target, headers, endpoint }: Write) {
   // Projected to the declared keys so unrelated context changes do not reset
   // an in-flight `useMutation` observer (Decision 3A).
   const key = buildMutationKey(baseKey, path, runtime.context.select(target));
   mutationOwners.set(mutationMarker(key), {
     root: runtime.root,
     runtime,
-    operation: hashKey([baseKey, path]),
+    operation: hashKey(endpoint ? [baseKey, path, endpoint] : [baseKey, path]),
     keyHash: hashKey(key),
     headersKey: normalizeHeadersKey(headers),
   });

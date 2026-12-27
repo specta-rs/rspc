@@ -460,14 +460,22 @@ async fn an_upload_outside_any_router_still_names_what_it_changed() {
 async fn an_upload_answers_refresh_offers_in_its_reply() {
     #[derive(Clone)]
     struct App {
-        user: u32,
+        user: String,
         photos: Arc<AtomicUsize>,
     }
-    async fn count(app: App) -> Result<String, String> {
-        Ok(format!("{} for user {}", app.photos.load(SeqCst), app.user))
+    struct AdminKey;
+    impl CallContext for AdminKey {
+        const KEY: &'static str = "adminKey";
+        const SENSITIVE: bool = false;
+        fn parse(_: &str) -> Result<Self, &'static str> {
+            Ok(Self)
+        }
     }
-    async fn admin(_: App) -> Result<(), String> {
-        Err("admins only".into())
+    async fn count(app: App) -> Result<String, String> {
+        Ok(format!("{} for {}", app.photos.load(SeqCst), app.user))
+    }
+    async fn admin(_: App) -> Result<&'static str, String> {
+        Ok("secret")
     }
     struct Add(Arc<AtomicUsize>);
     impl Stage for Add {
@@ -484,28 +492,70 @@ async fn an_upload_answers_refresh_offers_in_its_reply() {
         }
     }
 
+    let authed = rspc::Router::<App>::new()
+        .then(|app: App, token: BearerToken| async move {
+            if token.0 == "test" {
+                Ok::<_, String>(App {
+                    user: format!("bearer:{}", token.0),
+                    ..app
+                })
+            } else {
+                Err("unauthorized".into())
+            }
+        })
+        .procedure("count", rspc::query(count).reads([PhotoTag::Recent]))
+        .nest(
+            "restricted",
+            rspc::Router::<App>::new()
+                .then(|app: App| async move {
+                    if app.user == "bearer:admin" {
+                        Ok::<_, String>(app)
+                    } else {
+                        Err("admins only".into())
+                    }
+                })
+                .procedure("admin", rspc::query(admin).reads([PhotoTag::Recent])),
+        );
+    async fn extra_context(_: App) -> Result<&'static str, String> {
+        Ok("extra")
+    }
     let (procedures, _) = rspc::Router::<App>::new()
         .freshness(Freshness::in_memory())
         .freshness_scope(|app: &App| FreshnessScope::new(format!("user:{}", app.user)).ok())
         .single_flight(true)
-        .procedure("count", rspc::query(count).reads([PhotoTag::Recent]))
-        .procedure("admin", rspc::query(admin).reads([PhotoTag::Recent]))
+        .merge(authed)
+        .procedure(
+            "extraContext",
+            rspc::query(extra_context)
+                .with(rspc::middleware::Layer::map(
+                    |app: App, _: AdminKey| async move { Ok::<_, String>(app) },
+                ))
+                .reads([PhotoTag::Recent]),
+        )
         .build()
         .unwrap();
-    let routes = rspc_axum::HttpRoutes::from(procedures);
+    let routes = HttpContext::new()
+        .bearer::<BearerToken>()
+        .bind(procedures)
+        .unwrap();
     let photos = Arc::new(AtomicUsize::new(0));
     let (stage, root) = (photos.clone(), photos.clone());
     let app = upload::operation::<u32, &'static str, String>("/photos", Config::default())
+        .context::<BearerToken, std::convert::Infallible>()
         .writes([PhotoTag::Recent])
+        .single_flight(rspc_axum::SingleFlight::new().max_reads(4))
         .mount_single_flight(
             Router::new(),
             &routes,
-            |user: &u32| FreshnessScope::new(format!("user:{user}")).ok(),
+            |user: &String| FreshnessScope::new(format!("user:{user}")).ok(),
             move |user| App {
-                user: *user,
+                user: user.clone(),
                 photos: root.clone(),
             },
-            |(), _| async { Ok::<_, std::convert::Infallible>(7u32) },
+            |token: BearerToken, _| async move {
+                assert_eq!(token.0, "test");
+                Ok::<_, std::convert::Infallible>(format!("bearer:{}", token.0))
+            },
             move |_, _: u32| {
                 let photos = stage.clone();
                 async move { Ok(Add(photos)) }
@@ -524,17 +574,18 @@ async fn an_upload_answers_refresh_offers_in_its_reply() {
     };
     let offers = json!({"refresh": [
         {"path": ["count"], "input": null},
-        {"path": ["admin"], "input": null},
+        {"path": ["restricted", "admin"], "input": null},
+        {"path": ["extraContext"], "input": null},
     ]});
 
     let reply = send(&app, post(Some(offers.clone())), 200).await;
     assert_eq!(reply["data"], "stored");
     let [slot] = reply["refreshed"].as_array().unwrap().as_slice() else {
-        panic!("a denied read must be left out: {reply}");
+        panic!("middleware-denied and context-mismatched reads must be left out: {reply}");
     };
     assert_eq!(
         (&slot["index"], &slot["data"]),
-        (&json!(0), &json!("1 for user 7"))
+        (&json!(0), &json!("1 for bearer:test"))
     );
     assert_eq!(slot["fresh"]["rev"], reply["change"]["rev"]);
 
@@ -543,6 +594,14 @@ async fn an_upload_answers_refresh_offers_in_its_reply() {
     assert!(send(&app, post(None), 200).await.get("refreshed").is_none());
     let refused = send(&app, post(Some(offers)), 200).await;
     assert!(refused.get("refreshed").is_none() && refused.get("change").is_some());
-    send(&app, post(Some(json!({"nope": 1}))), 400).await;
+    for malformed in [
+        json!({"nope": 1}),
+        json!({"refresh": false}),
+        json!({"refresh": {}}),
+        json!({"refresh": [], "maxReads": null}),
+        json!({"refresh": [], "timeoutMs": null}),
+    ] {
+        send(&app, post(Some(malformed)), 400).await;
+    }
     assert_eq!(photos.load(SeqCst), 3);
 }

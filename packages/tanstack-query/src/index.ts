@@ -46,6 +46,7 @@ import {
   buildSubscriptionKey,
 } from "./keys";
 import { writeKey, writeOptions } from "./mutation";
+import { copyHeaders } from "./pending";
 import { isSkipToken, UTILS_CLIENT } from "./subscription";
 import type {
   CreateTanstackQueryUtilsOptions,
@@ -118,20 +119,6 @@ function snapshotInput(input: unknown): unknown {
   if (input === null || typeof input !== "object") return input;
   const json = JSON.stringify(input);
   return json === undefined ? undefined : JSON.parse(json);
-}
-
-// Keep duplicate tuple headers and support structural Headers implementations.
-function copyHeaders(
-  headers: RspcCallOptions["headers"],
-): Record<string, string> | [string, string][] | undefined {
-  if (!headers) return;
-  if (Array.isArray(headers)) return headers.map(([key, value]): [string, string] => [key, value]);
-  if (typeof headers.forEach !== "function") return { ...(headers as Record<string, string>) };
-  const entries: [string, string][] = [];
-  headers.forEach((value, key) => {
-    entries.push([key, value]);
-  });
-  return Object.fromEntries(entries);
 }
 
 function hasOverrides({ method, headers }: RspcCallOptions) {
@@ -450,6 +437,7 @@ export function createTanstackQueryUtils<
           if (key === viewRuntimeKey) {
             return {
               context: runtime.context,
+              decodeRefreshed: runtime.decodeRefreshed,
               bind(bindings: ContextBindings) {
                 const view = runtime.bind(bindings).client as Client<P, B, Sub>;
                 // Keep the position so a namespace can be bound on its own.
@@ -583,7 +571,18 @@ export function createTanstackQueryUtils<
             };
         if (optimistic && opts.optimistic !== false && typeof queryFn === "function") {
           const select = rest.select as ((data: unknown) => unknown) | undefined;
-          const read = { runtime, queryKey, queryFn, queryInput: queryInput ?? null, select };
+          const queryKeyHashFn =
+            typeof rest.queryKeyHashFn === "function"
+              ? (rest.queryKeyHashFn as (queryKey: readonly unknown[]) => string)
+              : undefined;
+          const read = {
+            runtime,
+            queryKey,
+            queryFn,
+            queryInput: queryInput ?? null,
+            select,
+            ...(queryKeyHashFn ? { queryKeyHashFn } : {}),
+          };
           rest.select = optimistic.select(read);
         }
         if (refresh && engine && typeof queryFn === "function")

@@ -22,6 +22,7 @@ interface HarnessInfo {
     aliceAdminOrgARefreshed: string;
     aliceAdminOrgB: string;
     aliceRotated: string;
+    aliceOverlapRotated: string;
     bobReadonlyOrgA: string;
     expired: string;
     wrongSig: string;
@@ -369,10 +370,18 @@ describe("E2E: WorkOS AuthKit RS256 JWKS + Multi-Key CallContext + RBAC + TanSta
     sent.length = 0;
     page = open(BETA);
 
-    // Meanwhile WorkOS rotates its signing key and Acme's data moves on.
+    // Meanwhile WorkOS rotates to an unpublished third key and Acme's data moves on.
+    const beforeRotate = await rejection(
+      colleague(ACME, tokens.aliceOverlapRotated).mutate({ name: "rejected before rotation" }),
+      RspcMiddlewareError<WorkOsAuthError>,
+      "unpublished rotation key must fail before /rotate",
+    );
+    expect(beforeRotate.status).toBe(401);
+    expect(beforeRotate.error.code).toBe("InvalidToken");
+
     await realFetch(harness.rotateUrl, { method: "POST" });
-    tokenOf[ACME] = tokens.aliceRotated;
-    await colleague(ACME, tokens.aliceRotated).mutate({ name: "acme missed" });
+    tokenOf[ACME] = tokens.aliceOverlapRotated;
+    await colleague(ACME, tokens.aliceOverlapRotated).mutate({ name: "acme missed" });
 
     // Back online in Beta. The write belongs to Acme's session and stays unsent.
     onlineManager.setOnline(true);
@@ -390,7 +399,7 @@ describe("E2E: WorkOS AuthKit RS256 JWKS + Multi-Key CallContext + RBAC + TanSta
     await page.shows("acme missed");
     await page.live();
     const [resumed] = requests("projects.changes");
-    expect(resumed).toMatchObject({ org: ACME, auth: tokens.aliceRotated });
+    expect(resumed).toMatchObject({ org: ACME, auth: tokens.aliceOverlapRotated });
     expect(resumed!.resume).toMatch(/^[\w-]+:\d+$/);
     expect(page.names()).not.toContain("never sent");
     expect(page.names()).not.toContain("beta live");
@@ -410,7 +419,7 @@ describe("E2E: WorkOS AuthKit RS256 JWKS + Multi-Key CallContext + RBAC + TanSta
       expect.objectContaining({
         url: "projects.create",
         method: "POST",
-        auth: tokens.aliceRotated,
+        auth: tokens.aliceOverlapRotated,
       }),
     ]);
 

@@ -25,7 +25,25 @@ const [blue, green] = [await value("blue"), await value("green")];
 const live = await request("/rspc/changes", "blue");
 assert.match(live.headers.get("content-type"), /^text\/event-stream/);
 const reader = live.body.pipeThrough(new TextDecoderStream()).getReader();
-const next = async () => JSON.parse((await reader.read()).value.replace("data:", "")).data;
+let sseBuffer = "";
+const next = async () => {
+  while (true) {
+    const boundary = sseBuffer.search(/\r?\n\r?\n/);
+    if (boundary !== -1) {
+      const frame = sseBuffer.slice(0, boundary);
+      sseBuffer = sseBuffer.slice(boundary + (sseBuffer.startsWith("\r\n\r\n", boundary) ? 4 : 2));
+      const dataLines = frame
+        .split(/\r?\n/)
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).replace(/^ /, ""));
+      if (!dataLines.length) continue;
+      return JSON.parse(dataLines.join("\n")).data;
+    }
+    const { value: chunk, done } = await reader.read();
+    if (done) throw new Error("SSE stream closed before next data event");
+    sseBuffer += chunk;
+  }
+};
 assert.equal(await next(), blue);
 const write = await request("/rspc/increment", "blue", {
   method: "POST",

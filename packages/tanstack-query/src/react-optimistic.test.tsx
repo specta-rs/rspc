@@ -349,13 +349,17 @@ describe("optimistic writes in React", () => {
     const reply = server.holdReply("create");
     await run(() => mutate(writes(api).create(), { title: "c" }));
     expect(view.at(-1)).toBe("1:a 2:b tmp:c");
-    // What a server's `evict` does. The data that comes back may or may not have the write.
+    // What a server's `evict` does while the replacement refetch is still blocked.
+    const blocked = server.hold("list");
     server.rows("").length = 0;
     await run(() => {
       const query = qc.getQueryCache().find({ queryKey: api.todos.list.queryKey() })!;
       query.setState({ ...query.state, data: undefined, status: "pending" });
       void query.fetch();
     });
+    // Evicted data must disappear immediately rather than staying on screen while blocked.
+    expect(view.at(-1)).toBe("loading");
+    await run(blocked);
     expect(view.at(-1)).toBe("");
     await run(reply);
     expect(view.at(-1)).toBe("");
@@ -633,27 +637,59 @@ describe("optimistic writes in React", () => {
   it("projects a primitive only into the QueryClient that has the write", async () => {
     const server = todoServer();
     const other = newQueryClient();
+    const hydrated = newQueryClient();
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    const watch = async (api: TodoApi, client: QueryClient) => {
-      const observer = new QueryObserver<number>(client, api.todos.count.queryOptions() as never);
+    const watch = async (
+      options: ReturnType<TodoApi["todos"]["count"]["queryOptions"]>,
+      client: QueryClient,
+    ) => {
+      const observer = new QueryObserver<number>(client, options as never);
       const stop = observer.subscribe(() => {});
       await tick();
       return { observer, stop };
     };
-    // Both clients cache 2, and `select` sees nothing but the value.
+    // Distinct options per observer identify their own QueryClient even without pinning, and an
+    // unregistered hydrated QueryClient never displays another client's pending write.
     const shared = server.utils();
-    const [mine, theirs] = [await watch(shared, qc), await watch(shared, other)];
+    const mine = await watch(shared.todos.count.queryOptions(), qc);
+    const theirs = await watch(shared.todos.count.queryOptions(), other);
+    hydrated.setQueryData(shared.todos.count.queryKey(), 2);
+    const guest = new QueryObserver<number>(
+      hydrated,
+      shared.todos.count.queryOptions({ staleTime: Infinity }) as never,
+    );
+    const stopGuest = guest.subscribe(() => {});
     const write = server.hold("create");
     void mutate(writes(shared).create(), { title: "c" });
     await tick();
-    expect(mine.observer.getCurrentResult().data).toBe(2);
+    expect(mine.observer.getCurrentResult().data).toBe(3);
     expect(theirs.observer.getCurrentResult().data).toBe(2);
-    expect(warn.mock.calls.join()).toMatch(/Two QueryClients hold the same value/);
+    expect(guest.getCurrentResult().data).toBe(2);
     write();
     await tick();
     expect(mine.observer.getCurrentResult().data).toBe(3);
+    expect(guest.getCurrentResult().data).toBe(2);
     mine.stop();
     theirs.stop();
+    stopGuest();
+    qc.clear();
+    other.clear();
+    hydrated.clear();
+
+    // Sharing one identical options instance across two live QueryClients is ambiguous and warns.
+    const sharedOpts = shared.todos.count.queryOptions();
+    const [ambA, ambB] = [await watch(sharedOpts, qc), await watch(sharedOpts, other)];
+    const ambWrite = server.hold("create");
+    void mutate(writes(shared).create(), { title: "c2" });
+    await tick();
+    expect(ambB.observer.getCurrentResult().data).toBe(3);
+    // Calling the unbound selector directly cannot distinguish qc from other and warns.
+    expect(sharedOpts.select?.(3)).toBe(3);
+    expect(warn.mock.calls.join()).toMatch(/Two QueryClients hold the same value/);
+    ambWrite();
+    await tick();
+    ambA.stop();
+    ambB.stop();
     qc.clear();
     other.clear();
 
@@ -661,17 +697,38 @@ describe("optimistic writes in React", () => {
     const [a, b] = [qc, other].map((queryClient) =>
       server.utils(null, optimistic({ queryClient })),
     );
-    const [first, second] = [await watch(a, qc), await watch(b, other)];
+    const [first, second] = [
+      await watch(a.todos.count.queryOptions(), qc),
+      await watch(b.todos.count.queryOptions(), other),
+    ];
     const held = server.hold("create");
     void mutate(writes(a).create(), { title: "d" });
     await tick();
-    expect(first.observer.getCurrentResult().data).toBe(4);
-    expect(second.observer.getCurrentResult().data).toBe(3);
+    expect(first.observer.getCurrentResult().data).toBe(5);
+    expect(second.observer.getCurrentResult().data).toBe(4);
     held();
     await tick();
     first.stop();
     second.stop();
     other.clear();
+  });
+
+  it("supports per-query custom queryKeyHashFn with optimistic projection", async () => {
+    const server = todoServer();
+    const api = server.utils(null, optimistic({ queryClient: qc }));
+    const customHash = (key: readonly unknown[]) => `custom:${JSON.stringify(key)}`;
+    const seen: string[] = [];
+    function CustomHashed() {
+      const count = useQuery(api.todos.count.queryOptions({ queryKeyHashFn: customHash }));
+      record(seen, String(count.data));
+      return null;
+    }
+    await render(<CustomHashed />);
+    const write = server.hold("create");
+    await run(() => mutate(writes(api).create(), { title: "hashed" }));
+    expect(seen.at(-1)).toBe("3");
+    await run(write);
+    expect(seen).toEqual(["undefined", "2", "3"]);
   });
 
   it("works through <RspcProvider>, which binds the nearest QueryClient", async () => {

@@ -1015,7 +1015,11 @@ export type CommittedMeta =
       readonly scope?: string | undefined;
       readonly tags: readonly string[];
     }
-  | { readonly kind: "optimistic"; readonly base: FreshCommitted }
+  | {
+      readonly kind: "optimistic";
+      readonly base: FreshCommitted;
+      readonly manualData: unknown;
+    }
   | FreshCommitted;
 
 export interface QueryEntry {
@@ -1060,9 +1064,13 @@ export function transitionManualWrite(committed: CommittedMeta, nextData: unknow
     case "evicted":
       return committed;
     case "fresh":
-      return { kind: "optimistic", base: committed };
+      return isSameCacheValue(nextData, committed.lastKnownData)
+        ? committed
+        : { kind: "optimistic", base: committed, manualData: nextData };
     case "optimistic":
-      return isSameCacheValue(nextData, committed.base.lastKnownData) ? committed.base : committed;
+      return isSameCacheValue(nextData, committed.base.lastKnownData)
+        ? committed.base
+        : { kind: "optimistic", base: committed.base, manualData: nextData };
     default:
       return assertNever(committed);
   }

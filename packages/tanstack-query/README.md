@@ -397,12 +397,19 @@ counts and `select`.
 - **Offline and lost replies.** A paused write stays on top of whatever data arrives, because it
   is certainly not in it. If a reply is lost, the write stays until a later read shows the truth.
   Mutations restored from storage are not shown.
-- **Your callbacks.** `onMutate` still runs, and its result reaches the other callbacks.
+- **Your callbacks.** `onMutate` still runs. In React Query its return value reaches `onSuccess`,
+  `onError`, and `onSettled` as usual; in `@tanstack/solid-query`, `onMutate` runs before building
+  the mutation and subsequent callbacks currently receive `undefined`.
 - **Server rendering.** The engine does nothing on a server.
 - **Several `QueryClient`s.** `select` sees data and not its client. If two clients on one page
-  share an rspc client and cache an equal primitive, such as a count, rspc does not guess: it shows
-  the server's value and warns during development. Use `<RspcProvider optimistic={optimistic()}>`,
-  which binds the nearest client, or one `optimistic({ queryClient })` per client.
+  share an rspc client (including hydrated clients populated with `hydrate()` or `setQueryData()`
+  that have not fetched yet) and cache equal primitives such as a count, use
+  `<RspcProvider optimistic={optimistic()}>`, which binds the nearest client, or one
+  `optimistic({ queryClient })` per client. When an unpinned shared options object cannot identify
+  its client unambiguously, rspc shows the server value and warns during development.
+- **Migration from pending views.** Unlike the earlier pending-view helpers, `optimistic()` projects
+  over cached query data rather than acting as a fallback before the first read, and captures rules
+  at mutation submission time rather than re-tracking reactive Solid signals inside reducers.
 
 ### Solid 2
 

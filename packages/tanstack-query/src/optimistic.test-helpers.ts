@@ -118,7 +118,7 @@ export function todoServer(seed: readonly string[] = ["a", "b"], receipts = true
   const orgs = new Map<string, Todo[]>();
   const held = new Map<string, PromiseWithResolvers<void>[]>();
   const heldReplies = new Map<string, PromiseWithResolvers<void>[]>();
-  const failing = new Map<string, "reject" | "drop">();
+  const failing = new Map<string, "reject" | "refuse" | "drop">();
   const requests: string[] = [];
   let nextId = 100;
 
@@ -170,6 +170,9 @@ export function todoServer(seed: readonly string[] = ["a", "b"], receipts = true
     const failure = failing.get(name);
     failing.delete(name);
     if (failure === "reject") return json({ type: "error", error: { code: "Rejected" } }, 422);
+    if (failure === "refuse") {
+      return json({ type: "failure", code: "Unavailable", message: "try again" }, 503);
+    }
 
     let data: unknown = null;
     if (name === "create") {
@@ -224,8 +227,8 @@ export function todoServer(seed: readonly string[] = ["a", "b"], receipts = true
       heldReplies.set(name, [...(heldReplies.get(name) ?? []), gate]);
       return () => gate.resolve();
     },
-    /** Make the next call of a mutation fail: rejected up front, or committed with a lost reply. */
-    fail(name: string, how: "reject" | "drop") {
+    /** Make the next call of a mutation fail: domain reject, definite admission refusal, or lost reply. */
+    fail(name: string, how: "reject" | "refuse" | "drop") {
       failing.set(name, how);
     },
   };
@@ -357,6 +360,24 @@ export function sharedScenarios(h: ViewHarness) {
     await h.step(retry);
     await result;
     expect(view.slice(5)).toEqual(["1:a 2:b 100:y", "1:z 2:b 100:y"]);
+
+    // Definite admission rejection (write: "rejected") resets sent-ness during retry backoff so a
+    // read arriving before the retry adopts the newer server state and keeps the pending write on top.
+    server.fail("create", "refuse");
+    write = server.hold("create");
+    const retryAttempt = server.hold("create");
+    await h.step(() => {
+      const options = { ...create(), retry: 1, retryDelay: 40 };
+      result = startMutation(h.qc, options, { title: "w" });
+    });
+    await h.step(write);
+    // Another client's change arrives during the retry backoff window.
+    server.rows("").push({ id: 55, title: "peer", done: false });
+    await h.step(() => void h.qc.invalidateQueries(api.todos.list.queryFilter()));
+    expect(view.at(-1)).toBe("1:z 2:b 100:y 55:peer tmp:w");
+    await h.step(retryAttempt);
+    await result;
+    expect(view.at(-1)).toBe("1:z 2:b 100:y 55:peer 101:w");
   });
 
   it("shows overlapping writes once each, whatever their reads already contain", async () => {

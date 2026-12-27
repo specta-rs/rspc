@@ -1,5 +1,12 @@
 import { type ContextErrorReason, RspcFrameworkError } from "./error";
-import type { BindingsOf, Procedures, Rebind, RouterContextBindings } from "./types";
+import type {
+  BindingsOf,
+  Procedures,
+  Rebind,
+  RefreshedEntry,
+  RefreshRequest,
+  RouterContextBindings,
+} from "./types";
 
 /** Arguments of [`ContextProvider.value`], which runs for every attempt of every call. */
 export interface ContextValueArgs {
@@ -108,6 +115,10 @@ export const viewRuntimeKey: unique symbol = Symbol.for("@rspc/client.view");
 export interface ViewRuntime {
   readonly context: ContextView;
   bind(bindings: ContextBindings): object;
+  readonly decodeRefreshed?: (
+    refresh: readonly RefreshRequest[] | undefined,
+    refreshed: readonly RefreshedEntry[],
+  ) => RefreshedEntry[];
 }
 
 export function viewRuntime(view: object): ViewRuntime {

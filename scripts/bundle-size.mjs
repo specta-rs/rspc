@@ -80,7 +80,7 @@ const SCENARIOS = [
     forbid: NO_FRESHNESS,
   },
   {
-    name: "tq/optimistic+react",
+    name: "tq/optimistic",
     code: `${C} import { createTanstackQueryUtils } from "@rspc/tanstack-query"; import { optimistic } from "@rspc/tanstack-query/optimistic"; export const api = createTanstackQueryUtils(createClient({ transport: httpTransport({ url: "/rpc" }) }), { optimistic: optimistic() });`,
     forbid: NO_FRESHNESS,
   },

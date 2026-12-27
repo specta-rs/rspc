@@ -19,6 +19,7 @@ import {
   OPTIMISTIC,
   type OptimisticHandle,
   readFeedUtils,
+  report,
 } from "./engine";
 import {
   IDLE_STATE,
@@ -279,11 +280,21 @@ function followOptimistic(options: () => ReadOptions, queryClient?: () => QueryC
       if (!current) return;
       let engaged = false;
       const sync = () => {
-        const read = current.read(client);
+        let read: { active: boolean; value: unknown } | undefined;
+        try {
+          read = current.read(client);
+        } catch (error) {
+          report(error);
+          setHeld(() => undefined);
+          setShown(() => undefined);
+          return;
+        }
         // Until the first write this stays out of the way. From then on the cache is the source,
-        // because Solid Query may still hold data that has the write in it.
+        // because Solid Query may still hold data that has the write in it. Once engaged, an absent
+        // cache entry (eviction or clearing) must display `undefined` instead of falling back to
+        // Solid Query's stale held value.
         engaged ||= !!read?.active;
-        const next = engaged && read ? { handle: current, value: read.value } : undefined;
+        const next = engaged ? { handle: current, value: read?.value } : undefined;
         setHeld(() => next);
         setShown(() => next);
       };

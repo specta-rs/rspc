@@ -10,7 +10,8 @@ use crate::{
     BodyReader, Candidate, DEFAULT_BODY_LIMIT, DEFAULT_RESPONSE_LIMIT, HeadDecision, HttpMapping,
     HttpRoutes, SSE_CONTENT_TYPE, SseFrame, apply_context_headers, apply_context_sse_headers,
     apply_resumable_headers, apply_resumable_sse_headers, apply_sse_headers, evaluate_head,
-    extract_validator_etag, frame_response, lookup_procedure, normalize_prefix,
+    extract_validator_etag, frame_response, internal_error_response, lookup_procedure,
+    normalize_prefix,
 };
 
 /// A complete response to send instead of running a procedure.
@@ -21,16 +22,62 @@ pub struct Rejection {
     pub log_error: Option<String>,
 }
 
+/// Request body collector bound to its matched procedure so streaming rejections inherit the
+/// protocol's `Cache-Control` and `Vary` headers (`CTX-05`, `RESUME-03`).
+pub struct HostBody<'a, TCtx> {
+    host: &'a HttpHost<TCtx>,
+    procedure: &'a Procedure<TCtx>,
+    reader: BodyReader,
+}
+
+impl<'a, TCtx> HostBody<'a, TCtx> {
+    pub fn procedure(&self) -> &'a Procedure<TCtx> {
+        self.procedure
+    }
+
+    pub fn limit(&self) -> usize {
+        self.reader.limit()
+    }
+
+    /// Append the next body chunk. Returns a header-decorated `413 PayloadTooLarge` rejection if
+    /// the chunk would exceed the limit (`IN-05`, `CTX-05`).
+    #[allow(clippy::result_large_err)]
+    pub fn push(&mut self, chunk: &[u8]) -> Result<(), Rejection> {
+        self.reader.push(chunk).map_err(|mut response| {
+            self.host
+                .json_headers(response.headers_mut(), &Method::POST, self.procedure);
+            Rejection {
+                response,
+                log_error: None,
+            }
+        })
+    }
+
+    /// Convert a body read I/O failure into a header-decorated `400 BadInput` rejection (`IN-06`).
+    pub fn fail_io(self) -> Rejection {
+        let mut response = self.reader.fail_io();
+        self.host
+            .json_headers(response.headers_mut(), &Method::POST, self.procedure);
+        Rejection {
+            response,
+            log_error: None,
+        }
+    }
+
+    /// Admit the `POST` once its complete body has been pushed.
+    #[allow(clippy::result_large_err)]
+    pub fn finish(self, headers: &HeaderMap) -> Result<ReadyCall<'a, TCtx>, Rejection> {
+        self.host.finish_post(self.procedure, headers, self.reader)
+    }
+}
+
 /// What to do with a request head.
 #[allow(clippy::large_enum_variant)] // Matched once, right where it is returned.
 pub enum HostDecision<'a, TCtx> {
     /// Send this and stop. No application code ran.
     Respond(Rejection),
-    /// Push the request body into `body`, then call [`HttpHost::finish_post`].
-    ReadBody {
-        procedure: &'a Procedure<TCtx>,
-        body: BodyReader,
-    },
+    /// Push the request body into `body`, then call [`HostBody::finish`].
+    ReadBody(HostBody<'a, TCtx>),
     /// Build the application context and pass both to [`HttpHost::open`].
     Ready(ReadyCall<'a, TCtx>),
 }
@@ -61,9 +108,9 @@ pub struct ReadyCall<'a, TCtx> {
 /// let ready = match host.route(&parts) {
 ///     HostDecision::Respond(rejection) => return rejection.response,
 ///     HostDecision::Ready(ready) => ready,
-///     HostDecision::ReadBody { procedure, mut body } => {
+///     HostDecision::ReadBody(mut body) => {
 ///         while let Some(chunk) = read_chunk().await { body.push(&chunk)?; }
-///         host.finish_post(procedure, &parts.headers, body)?
+///         body.finish(&parts.headers)?
 ///     }
 /// };
 /// let procedure = ready.procedure;
@@ -134,9 +181,11 @@ impl<TCtx> HttpHost<TCtx> {
                     log_error: None,
                 })
             }
-            HeadDecision::ReadBody { procedure, body } => {
-                HostDecision::ReadBody { procedure, body }
-            }
+            HeadDecision::ReadBody { procedure, body } => HostDecision::ReadBody(HostBody {
+                host: self,
+                procedure,
+                reader: body,
+            }),
             HeadDecision::Ready {
                 procedure,
                 raw_json,
@@ -190,7 +239,20 @@ impl<TCtx> HttpHost<TCtx> {
                 etag: extract_validator_etag(headers)
                     .filter(|_| procedure.kind() == ProcedureKind::Query),
             }),
-            Err((mut response, log_error)) => {
+            Err((mut response, mut log_error)) => {
+                let limit = procedure
+                    .policy()
+                    .response_limit
+                    .unwrap_or(self.response_limit);
+                if let Some(limit) = limit
+                    && response.body().len() > limit
+                {
+                    log_error = Some(format!(
+                        "context error response ({} bytes) exceeded response limit ({limit} bytes)",
+                        response.body().len()
+                    ));
+                    response = internal_error_response();
+                }
                 self.json_headers(response.headers_mut(), method, procedure);
                 Err(Rejection {
                     response,

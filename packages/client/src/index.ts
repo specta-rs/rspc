@@ -371,6 +371,11 @@ export interface ClientRuntime {
   readonly context: ContextView;
   /** Reads take encoded input so a cache adapter can reuse the value it hashed. */
   encodeInput(path: readonly string[], input: unknown): unknown;
+  /** Decode single-flight refreshed slots using each target query's output codec. */
+  readonly decodeRefreshed: (
+    refresh: readonly RefreshRequest[] | undefined,
+    refreshed: readonly RefreshedEntry[],
+  ) => RefreshedEntry[];
   query(path: readonly string[], input: unknown, opts?: CallOptions): Promise<unknown>;
   queryFresh(
     path: readonly string[],
@@ -414,6 +419,39 @@ export function clientRuntime(client: object): ClientRuntime {
     );
   }
   return state;
+}
+
+function decodeRefreshedSlots(
+  codecs: ProcedureCodecs<any> | undefined,
+  refresh: readonly RefreshRequest[] | undefined,
+  refreshed: readonly RefreshedEntry[],
+): RefreshedEntry[] {
+  if (!codecs) return [...refreshed];
+  const decoded: RefreshedEntry[] = [];
+  for (const entry of refreshed) {
+    const target = refresh?.[entry.index];
+    if (!target) continue;
+    try {
+      const outCodec = codecAt(codecs, target.path)?.output;
+      if (entry.pages) {
+        const pages: InfiniteRefreshPage[] = entry.pages.map((page) =>
+          page.unchanged ? page : { ...page, data: decode(outCodec, page.data) },
+        );
+        decoded.push({ ...entry, pages });
+      } else if (entry.unchanged) {
+        decoded.push(entry);
+      } else {
+        decoded.push({
+          ...entry,
+          data: decode(outCodec, entry.data),
+        });
+      }
+    } catch (error) {
+      // Drop just this slot. Its invalidation still drives a normal refetch.
+      reportCallbackError(error);
+    }
+  }
+  return decoded;
 }
 
 export function createClient<
@@ -509,6 +547,7 @@ export function createClient<
         const codec = codecAt(codecs, path)?.input;
         return codec && input !== undefined ? codec.encode(input) : input;
       },
+      decodeRefreshed: (refresh, refreshed) => decodeRefreshedSlots(codecs, refresh, refreshed),
       query(path, input, opts) {
         compiled?.operation(path, "query");
         const codec = codecAt(codecs, path);
@@ -586,34 +625,10 @@ export function createClient<
           }
           throw decodeError(codec, error);
         });
-        const refreshed: RefreshedEntry[] = [];
-        for (const entry of result.refreshed) {
-          const target = refresh?.[entry.index];
-          if (!target) continue;
-          try {
-            const outCodec = codecAt(codecs, target.path)?.output;
-            if (entry.pages) {
-              const pages: InfiniteRefreshPage[] = entry.pages.map((page) =>
-                page.unchanged ? page : { ...page, data: decode(outCodec, page.data) },
-              );
-              refreshed.push({ ...entry, pages });
-            } else if (entry.unchanged) {
-              refreshed.push(entry);
-            } else {
-              refreshed.push({
-                ...entry,
-                data: decode(outCodec, entry.data),
-              });
-            }
-          } catch (error) {
-            // Drop just this slot. Its invalidation still drives a normal refetch.
-            reportCallbackError(error);
-          }
-        }
         return {
           ...result,
           data: decode(codec?.output, result.data, result.change),
-          refreshed,
+          refreshed: state.decodeRefreshed(refresh, result.refreshed),
         };
       },
       hasSubscriptions: typeof transport.subscription === "function",
@@ -689,7 +704,11 @@ export function createClient<
       get(target, key) {
         if (key === runtime) return state;
         if (key === viewRuntimeKey)
-          return { context, bind: (next: ContextBindings) => state.bind(next).client };
+          return {
+            context,
+            bind: (next: ContextBindings) => state.bind(next).client,
+            decodeRefreshed: state.decodeRefreshed,
+          };
         return Reflect.get(target, key);
       },
     });

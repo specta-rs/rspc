@@ -808,6 +808,18 @@ fn a_mutation_returns_matched_offers_over_ipc() {
         ipc("query", "get", json!({"refresh": []}))["code"],
         "BadInput"
     );
+    // Explicit `null`, non-array offers, bad budgets, or exceeding the SFM-01 byte allowance all
+    // fail with structured BadInput before dispatch.
+    for bad in [
+        json!({"refresh": null}),
+        json!({"refresh": {}}),
+        json!({"refresh": [], "maxReads": null}),
+        json!({"refresh": [], "timeoutMs": null}),
+        json!({"maxReads": 1}),
+        json!({"refresh": [{"path": ["get"], "input": "x".repeat(MAX_REFRESH_BYTES - 30)}], "maxReads": 1}),
+    ] {
+        assert_eq!(ipc("mutation", "create", bad)["code"], "BadInput");
+    }
 }
 
 #[test]

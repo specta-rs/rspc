@@ -233,7 +233,7 @@ export const OPTIMISTIC: unique symbol = Symbol.for("@rspc/tanstack-query/optimi
 
 export interface OptimisticHandle {
   /** Data with the writes in flight applied, then the caller's own `select`. */
-  select(data: unknown): unknown;
+  select(data: unknown, client?: QueryClient, callerOptions?: unknown): unknown;
   /** Called with every query whose shown data may have changed. */
   subscribe(listener: (query: Query) => void): () => void;
   /** What the query shows now, from the cache, and whether a write changes it. */
@@ -248,6 +248,7 @@ export interface OptimisticRead {
   /** The procedure input as the application passed it. */
   readonly queryInput: unknown;
   readonly select: ((data: unknown) => unknown) | undefined;
+  readonly queryKeyHashFn?: ((queryKey: readonly unknown[]) => string) | undefined;
 }
 
 /** One `mutationOptions({ optimistic })` call. */

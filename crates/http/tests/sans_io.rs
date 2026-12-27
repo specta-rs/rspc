@@ -1323,10 +1323,14 @@ fn sfm_04_reserves_base_bytes_and_counts_only_complete_entries() {
 
     let base = br#"{"type":"ok","data":1,"change":{"tags":["T/Q"]}}"#;
     let entry = |index: u8| format!(r#"{{"index":{index},"data":null}}"#);
+    let first = base.len() + r#","refreshed":[{"index":31,"data":null}]"#.len();
     let mut budget = RefreshBudget::new(base.len(), None, DEFAULT_REFRESH_OUTPUT_LIMIT);
     assert_eq!(budget.remaining(), DEFAULT_REFRESH_OUTPUT_LIMIT);
     assert!(budget.push(entry(31)));
-    let first = base.len() + (DEFAULT_REFRESH_OUTPUT_LIMIT - budget.remaining());
+    assert_eq!(
+        budget.remaining(),
+        DEFAULT_REFRESH_OUTPUT_LIMIT - (first - base.len())
+    );
     assert!(budget.push(entry(0)));
     let remaining = budget.remaining();
     let mut response = Response::new(base.to_vec());
@@ -1344,14 +1348,12 @@ fn sfm_04_reserves_base_bytes_and_counts_only_complete_entries() {
         let mut response = Response::new(base.to_vec());
         let mut budget = RefreshBudget::new(base.len(), Some(limit), DEFAULT_REFRESH_OUTPUT_LIMIT);
         assert_eq!(budget.push(entry(31)), limit == first);
-        if limit == first {
-            assert_eq!(budget.remaining(), 0);
-        }
         apply_refreshed(&mut response, budget);
-        assert_eq!(
-            response.body().len(),
-            if limit == first { first } else { base.len() }
-        );
+        if limit < first {
+            assert_eq!(response.body(), base);
+        } else {
+            assert_eq!(response.body().len(), first);
+        }
     }
 }
 

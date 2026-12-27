@@ -70,6 +70,14 @@ interface DeferredFeedItem {
   event: ChangeFeedEvent;
 }
 
+interface ActiveReconcile {
+  readonly scope: string | undefined;
+  readonly epoch: string | undefined;
+  readonly seq: number | undefined;
+  readonly resync: boolean;
+  readonly promise: Promise<void>;
+}
+
 export type Owner = QueryOwner;
 
 const owners = new WeakMap<object, Owner>();
@@ -117,6 +125,7 @@ class FreshnessStore {
   epochGeneration = 0;
   feedGeneration = 0;
   inFlightLocalWrites = 0;
+  readonly activeReconciles = new Set<ActiveReconcile>();
   readonly deferred = new Map<
     string,
     DeferredFeedItem[] | { overflow: true; runtime: ClientRuntime; baseKey: readonly unknown[] }
@@ -171,8 +180,15 @@ class FreshnessStore {
           entry.staged = undefined;
           // `hydrate()` and `setState()` can replace the data of a live query. The ETag, tags and
           // revision of the old data say nothing about the new data: a conditional read would
-          // answer "unchanged" and certify it forever. Reverting a cancelled fetch keeps the data.
+          // answer "unchanged" and certify it forever. Reverting a cancelled fetch keeps either
+          // the certified server data or the active manual overlay.
           const { data } = query.state;
+          if (
+            entry.committed.kind === "optimistic" &&
+            isSameCacheValue(data, entry.committed.manualData)
+          ) {
+            return;
+          }
           const fresh = baseFresh(entry.committed);
           if (!fresh || data === undefined) return;
           if (isSameCacheValue(data, fresh.lastKnownData)) {
@@ -616,6 +632,33 @@ class FreshnessStore {
       cachedMinSeq,
       hasHydratedQueries: opts.hasHydratedQueries,
     }).effects;
+  }
+
+  trackReconcile(meta: Omit<ActiveReconcile, "promise">, run: () => Promise<void>): Promise<void> {
+    const promise = run();
+    const entry: ActiveReconcile = { ...meta, promise };
+    this.activeReconciles.add(entry);
+    void promise.finally(() => {
+      this.activeReconciles.delete(entry);
+    });
+    return promise;
+  }
+
+  async waitForReconcile(scope: string | undefined, revStr: string | undefined): Promise<void> {
+    const rev = parseRevision(revStr);
+    const pending: Promise<void>[] = [];
+    for (const entry of this.activeReconciles) {
+      if (entry.scope !== undefined && scope !== undefined && entry.scope !== scope) continue;
+      if (
+        entry.resync ||
+        !rev ||
+        entry.epoch === undefined ||
+        (entry.epoch === rev.epoch && (entry.seq === undefined || entry.seq >= rev.seq))
+      ) {
+        pending.push(entry.promise.catch(() => undefined));
+      }
+    }
+    if (pending.length) await Promise.all(pending);
   }
 
   reconnectAfterRev(scope: string): string | undefined {
@@ -1250,7 +1293,16 @@ export async function executeMutation({
             change,
             localOrigin,
           );
-          await runScopeEffects(client, store, runtime, baseKey, effects);
+          const parsed = parseRevision(change.rev);
+          await store.trackReconcile(
+            {
+              scope: change.scope,
+              epoch: parsed?.epoch,
+              seq: parsed?.seq,
+              resync: effects.some((e) => e.kind === "resync-all"),
+            },
+            () => runScopeEffects(client, store, runtime, baseKey, effects),
+          );
         } else if (tracked && unanswered) {
           await invalidateMatchedQueries(
             client,
@@ -1269,37 +1321,47 @@ export async function executeMutation({
     if (!tracked) writes.generation++;
     try {
       const effects = collectMutationChangeEffects(store, runtime, baseKey, change, localOrigin);
-      await runScopeEffects(client, store, runtime, baseKey, effects, {
-        beforeInvalidate: (matches, applied) => {
-          // A pass that must resync the scope lost events; no inline slot can be trusted fresh.
-          if (effects.some((e) => e.kind === "resync-all")) return;
-          for (const slot of refreshed) {
-            const entry = entries[slot.index];
-            if (!entry || writes.generation !== generation) continue;
-            try {
-              if (
-                applyRefreshedSlot(
-                  client,
-                  store,
-                  runtime,
-                  entry,
-                  slot,
-                  baseKey,
-                  ids,
-                  matches,
-                  change,
-                  dispatchEpochGen,
-                )
-              ) {
-                applied.add(entry.query);
-                onRefreshed?.(entry.query);
-              }
-            } catch (err) {
-              report(err);
-            }
-          }
+      const parsed = parseRevision(change.rev);
+      await store.trackReconcile(
+        {
+          scope: change.scope,
+          epoch: parsed?.epoch,
+          seq: parsed?.seq,
+          resync: effects.some((e) => e.kind === "resync-all"),
         },
-      });
+        () =>
+          runScopeEffects(client, store, runtime, baseKey, effects, {
+            beforeInvalidate: (matches, applied) => {
+              // A pass that must resync the scope lost events; no inline slot can be trusted fresh.
+              if (effects.some((e) => e.kind === "resync-all")) return;
+              for (const slot of refreshed) {
+                const entry = entries[slot.index];
+                if (!entry || writes.generation !== generation) continue;
+                try {
+                  if (
+                    applyRefreshedSlot(
+                      client,
+                      store,
+                      runtime,
+                      entry,
+                      slot,
+                      baseKey,
+                      ids,
+                      matches,
+                      change,
+                      dispatchEpochGen,
+                    )
+                  ) {
+                    applied.add(entry.query);
+                    onRefreshed?.(entry.query);
+                  }
+                } catch (err) {
+                  report(err);
+                }
+              }
+            },
+          }),
+      );
     } catch (err) {
       report(err);
     }
@@ -1871,6 +1933,47 @@ export async function applyChangeFeedEvent(
       return assertNever(feedEvent);
   }
   if (effects.length) {
-    await runScopeEffects(client, store, runtime, baseKey, effects);
+    const scope =
+      feedEvent.type === "change" ? feedEvent.event.scope : feedEvent.scope || undefined;
+    const revStr = feedEvent.type === "change" ? feedEvent.event.rev : feedEvent.rev;
+    const parsed = parseRevision(revStr);
+    const resync =
+      feedEvent.type === "resync" ||
+      effects.some((e) => e.kind === "resync-all" || e.kind === "resync-below");
+    await store.trackReconcile({ scope, epoch: parsed?.epoch, seq: parsed?.seq, resync }, () =>
+      runScopeEffects(client, store, runtime, baseKey, effects),
+    );
   }
+}
+
+/**
+ * Reconcile an out-of-band mutation/upload `ChangeEvent` immediately (never deferred behind
+ * unrelated in-flight local writes) and wait for any already-started reconciliation of the same
+ * revision to finish before resolving.
+ */
+export async function reconcileOutOfBandChange(
+  client: QueryClient,
+  runtime: ClientRuntime,
+  baseKey: readonly unknown[],
+  change: ChangeEvent,
+): Promise<void> {
+  const writes = runtime.writes.get(client);
+  if (writes) writes.generation++;
+  const store = getFreshnessStore(client, runtime);
+  const effects = collectMutationChangeEffects(store, runtime, baseKey, change, REMOTE);
+  const hasAction = effects.some((e) => e.kind !== "duplicate");
+  if (!hasAction) {
+    await store.waitForReconcile(change.scope, change.rev);
+    return;
+  }
+  const parsed = parseRevision(change.rev);
+  await store.trackReconcile(
+    {
+      scope: change.scope,
+      epoch: parsed?.epoch,
+      seq: parsed?.seq,
+      resync: effects.some((e) => e.kind === "resync-all"),
+    },
+    () => runScopeEffects(client, store, runtime, baseKey, effects),
+  );
 }

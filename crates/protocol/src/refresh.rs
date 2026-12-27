@@ -398,14 +398,15 @@ impl<'a, TCtx> Epilogue<'a, TCtx> {
     ///
     /// Never fails: a read that is denied, stale, too large or late leaves its query to ordinary
     /// invalidation. `acquire` returns `None` when shared capacity is exhausted. `diagnostic` gets
-    /// the offer index, if there is one, and a fixed reason that carries no application data.
+    /// the offer index, if there is one, a fixed reason, and optional local detail (such as a
+    /// cursor-stepper error).
     pub async fn run<P, Fut>(
         self,
         mut budget: RefreshBudget,
         acquire: impl Fn() -> Option<P>,
         read: impl Fn(Read<'a, TCtx>) -> Fut,
         stop: impl Future<Output = &'static str>,
-        diagnostic: impl Fn(Option<usize>, &'static str),
+        diagnostic: impl Fn(Option<usize>, &'static str, Option<&str>),
     ) -> RefreshBudget
     where
         Fut: Future<Output = ReadReply>,
@@ -414,24 +415,24 @@ impl<'a, TCtx> Epilogue<'a, TCtx> {
             return budget;
         }
         if self.skip {
-            diagnostic(None, "skip-single-flight");
+            diagnostic(None, "skip-single-flight", None);
             return budget;
         }
         if self.change.is_none() {
-            diagnostic(None, "no-hints");
+            diagnostic(None, "no-hints", None);
             return budget;
         }
         // A changelog-backed scope whose receipt has no certified revision has no watermark to hold
         // inline reads to. Skip them; the client reconciles through normal reads.
         let watermark = Watermark::of(self.change);
         if self.versioned && watermark.scope.is_some() && watermark.rev.is_none() {
-            diagnostic(None, "degraded-receipt");
+            diagnostic(None, "degraded-receipt", None);
             return budget;
         }
         let evict = self.change.map_or(&[][..], |c| c.evict.as_slice());
         let mut jobs = self.jobs(&diagnostic).into_iter().peekable();
         if jobs.peek().is_none() {
-            diagnostic(None, "no-match");
+            diagnostic(None, "no-match", None);
             return budget;
         }
 
@@ -448,7 +449,7 @@ impl<'a, TCtx> Epilogue<'a, TCtx> {
             {
                 let index = Some(job.index);
                 let Some(permit) = acquire() else {
-                    diagnostic(index, "capacity");
+                    diagnostic(index, "capacity", None);
                     continue;
                 };
                 job.read.budget = budget.remaining();
@@ -457,10 +458,19 @@ impl<'a, TCtx> Epilogue<'a, TCtx> {
                         let _permit = permit;
                         let entry = match job.pages {
                             Some((pages, etags)) => {
-                                refresh_pages(&job, pages.min(max_pages), etags, read, watermark)
-                                    .await
+                                refresh_pages(
+                                    &job,
+                                    pages.min(max_pages),
+                                    etags,
+                                    read,
+                                    watermark,
+                                    evict,
+                                )
+                                .await
                             }
-                            None => refresh_one(job.index, job.read, read, watermark, evict).await,
+                            None => refresh_one(job.index, job.read, read, watermark, evict)
+                                .await
+                                .map_err(|reason| (reason, None)),
                         };
                         (index, entry)
                     })
@@ -472,28 +482,31 @@ impl<'a, TCtx> Epilogue<'a, TCtx> {
                 Either::Left((reason, _)) => break reason,
                 Either::Right((None, _)) => return budget,
                 Either::Right((Some(Ok((index, entry))), _)) => {
-                    let reason = match entry {
-                        Err(reason) => reason,
+                    let (reason, detail) = match entry {
+                        Err((reason, detail)) => (reason, detail),
                         Ok(entry) => {
                             if budget.push(entry) {
-                                "included"
+                                ("included", None)
                             } else {
-                                "response-limit"
+                                ("response-limit", None)
                             }
                         }
                     };
-                    diagnostic(index, reason);
+                    diagnostic(index, reason, detail.as_deref());
                 }
-                Either::Right((Some(Err(_)), _)) => diagnostic(None, "read-panicked"),
+                Either::Right((Some(Err(_)), _)) => diagnostic(None, "read-panicked", None),
             }
         };
         // Report before the pending reads are dropped, so a driver can tell this from a disconnect.
-        diagnostic(None, reason);
+        diagnostic(None, reason, None);
         drop(reads);
         budget
     }
 
-    fn jobs(&self, diagnostic: &impl Fn(Option<usize>, &'static str)) -> Vec<Job<'a, TCtx>> {
+    fn jobs(
+        &self,
+        diagnostic: &impl Fn(Option<usize>, &'static str, Option<&str>),
+    ) -> Vec<Job<'a, TCtx>> {
         let mut remaining = self.limits.max_reads;
         let mut jobs = Vec::new();
         let procedures = self.procedures;
@@ -501,11 +514,11 @@ impl<'a, TCtx> Epilogue<'a, TCtx> {
             let index = Some(candidate.index);
             let Some((key, target)) = procedures.get_key_value(candidate.path.join(".").as_str())
             else {
-                diagnostic(index, "unknown-query");
+                diagnostic(index, "unknown-query", None);
                 continue;
             };
             if let Err(reason) = self.eligible(target) {
-                diagnostic(index, reason);
+                diagnostic(index, reason, None);
                 continue;
             }
             // An offer for more pages than allowed is refused rather than truncated.
@@ -515,17 +528,17 @@ impl<'a, TCtx> Epilogue<'a, TCtx> {
                     if self.limits.max_infinite_pages == 0
                         || target.freshness().cursor_stepper.is_none() =>
                 {
-                    diagnostic(index, "infinite-disabled");
+                    diagnostic(index, "infinite-disabled", None);
                     continue;
                 }
                 Some(pages) if pages > self.limits.max_infinite_pages => {
-                    diagnostic(index, "infinite-page-limit");
+                    diagnostic(index, "infinite-page-limit", None);
                     continue;
                 }
                 Some(pages) => pages,
             };
             if reads > remaining {
-                diagnostic(index, "read-limit");
+                diagnostic(index, "read-limit", None);
                 continue;
             }
             remaining -= reads;
@@ -649,13 +662,14 @@ async fn refresh_pages<'a, TCtx, Fut: Future<Output = ReadReply>>(
     etags: &[Option<String>],
     run: &impl Fn(Read<'a, TCtx>) -> Fut,
     watermark: &Watermark<'_>,
-) -> Result<String, &'static str> {
+    evict: &[String],
+) -> Result<String, (&'static str, Option<String>)> {
     let target = job.read.procedure;
     let stepper = target
         .freshness()
         .cursor_stepper
         .as_ref()
-        .ok_or("infinite-disabled")?;
+        .ok_or(("infinite-disabled", None))?;
     let mut input = job.read.input.to_string();
     let mut entries = Vec::with_capacity(pages);
     let mut tags = Vec::new();
@@ -674,15 +688,22 @@ async fn refresh_pages<'a, TCtx, Fut: Future<Output = ReadReply>>(
         })
         .await;
         if reply.limit_exceeded {
-            return Err("response-limit");
+            return Err(("response-limit", None));
         }
-        let data = reply.data_json.filter(|_| reply.ok).ok_or("read-failed")?;
+        let data = reply
+            .data_json
+            .filter(|_| reply.ok)
+            .ok_or(("read-failed", None))?;
         let etag = match reply.fresh {
             Some(fresh) => {
+                // Tags a page recorded just now can hit an eviction the offer did not know about.
+                if tags_hit(&fresh.tags, evict) {
+                    return Err(("evicted", None));
+                }
                 match fresh.rev.as_deref().and_then(Revision::parse) {
                     Some(rev) => {
                         if oldest.as_ref().is_some_and(|prev| prev.epoch != rev.epoch) {
-                            return Err("inconsistent-epoch");
+                            return Err(("inconsistent-epoch", None));
                         }
                         if oldest.as_ref().is_none_or(|prev| rev.seq < prev.seq) {
                             oldest = Some(rev);
@@ -693,7 +714,9 @@ async fn refresh_pages<'a, TCtx, Fut: Future<Output = ReadReply>>(
                 tags.extend(fresh.tags.iter().cloned());
                 let etag = fresh.etag.clone();
                 match &mut combined {
-                    Some(prev) if prev.scope != fresh.scope => return Err("inconsistent-scope"),
+                    Some(prev) if prev.scope != fresh.scope => {
+                        return Err(("inconsistent-scope", None));
+                    }
                     Some(prev) => {
                         prev.max_age_ms = prev.max_age_ms.into_iter().chain(fresh.max_age_ms).min();
                     }
@@ -718,7 +741,7 @@ async fn refresh_pages<'a, TCtx, Fut: Future<Output = ReadReply>>(
             match stepper(&input, &data) {
                 Ok(Some(next)) => input = next,
                 Ok(None) => break,
-                Err(_) => return Err("cursor-error"),
+                Err(err) => return Err(("cursor-error", Some(err))),
             }
         }
     }
@@ -730,15 +753,18 @@ async fn refresh_pages<'a, TCtx, Fut: Future<Output = ReadReply>>(
             .as_ref()
             .map_or(DEFAULT_MAX_TAGS, |rt| rt.max_tags);
         fresh.tags = normalize_and_collapse_tags(tags, max_tags);
+        if tags_hit(&fresh.tags, evict) {
+            return Err(("evicted", None));
+        }
         fresh.etag = compute_etag(etag_seed.as_bytes());
     }
     if !watermark.met_by(combined.as_ref()) {
-        return Err("stale-refresh");
+        return Err(("stale-refresh", None));
     }
     let fresh = combined
         .map(|fresh| serde_json::to_string(&fresh))
         .transpose()
-        .map_err(|_| "read-failed")?;
+        .map_err(|_| ("read-failed", None))?;
     Ok(encode_slot(
         job.index,
         &format!(r#""pages":[{}]"#, entries.join(",")),

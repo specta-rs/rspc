@@ -1,10 +1,12 @@
 // @vitest-environment happy-dom
 
 import {
+  type InfiniteData,
+  InfiniteQueryObserver,
+  type MutationFunctionContext,
   type QueryClient,
   QueryObserver,
   type QueryObserverOptions,
-  type MutationFunctionContext,
 } from "@tanstack/query-core";
 import {
   action,
@@ -15,7 +17,7 @@ import {
   flush,
   reconcile,
 } from "solid-js";
-import { afterEach, beforeEach, describe, expect, expectTypeOf, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 
 import { optimistic } from "./optimistic";
 import {
@@ -27,6 +29,7 @@ import {
   tick,
   type Todo,
   type TodoApi,
+  type TodoPage,
   todoServer,
   type ViewHarness,
   writes,
@@ -70,6 +73,27 @@ describe("optimistic writes in Solid", () => {
     };
   }
   const useQuery = optimisticReads(plainUseQuery);
+  function plainUseInfiniteQuery(options: () => AnyQuery, _queryClient?: () => QueryClient) {
+    const [store, setStore] = createStore<{ value: InfiniteData<TodoPage> | undefined }>({
+      value: undefined,
+    });
+    let observer!: InfiniteQueryObserver<any, any, any, any, any>;
+    createEffect(options, (query) => {
+      observer = new InfiniteQueryObserver<any, any, any, any, any>(qc, query as never);
+      return observer.subscribe(({ data }) =>
+        setStore((draft) => {
+          draft.value = data as InfiniteData<TodoPage> | undefined;
+        }),
+      );
+    });
+    return {
+      get data() {
+        return store.value;
+      },
+      fetchNextPage: () => observer.fetchNextPage(),
+    };
+  }
+  const useInfiniteQuery = optimisticReads(plainUseInfiniteQuery);
   const useQueries = optimisticReads(
     (options: () => { queries: AnyQuery[]; combine?: (results: any[]) => any }) => {
       const results = options().queries.map((_, i) => plainUseQuery(() => options().queries[i]));
@@ -276,6 +300,92 @@ describe("optimistic writes in Solid", () => {
     await step(() => startMutation(qc, writes(api).create(), { title: "late" }));
     expect(reads.length).toBe(before);
     await step(write);
+  });
+
+  it("clears evicted optimistic data immediately while a replacement refetch is blocked", async () => {
+    const server = todoServer();
+    const api = server.utils();
+    const { total } = await harness.mount(api);
+    const write = server.hold("create");
+    await step(() => inAction(writes(api).create(), { title: "c" }));
+    expect(total.at(-1)).toBe("3");
+
+    const blockedEvict = server.hold("count");
+    const blockedAfterWrite = server.hold("count");
+    server.rows("").length = 0;
+    await step(() => {
+      const query = qc.getQueryCache().find({ queryKey: api.todos.count.queryKey() })!;
+      query.setState({ ...query.state, data: undefined, status: "pending" });
+      void query.fetch();
+    });
+    // Evicted value must vanish immediately, not stay pinned at 3 while refetch is blocked.
+    expect(total.at(-1)).toBe("undefined");
+    await step(write);
+    expect(total.at(-1)).toBe("undefined");
+    await step(() => {
+      blockedEvict();
+      blockedAfterWrite();
+    });
+    expect(total.at(-1)).toBe("1");
+  });
+
+  it("isolates a throwing user select so mutations still execute and sibling queries still update", async () => {
+    const server = todoServer();
+    const api = server.utils();
+    const reportErr = vi.fn();
+    vi.stubGlobal("reportError", reportErr);
+    try {
+      const seen = mount(() => {
+        const broken = useQuery(() =>
+          api.todos.count.queryOptions({
+            select: (n) => {
+              if (n > 2) throw new Error("selector boom");
+              return n;
+            },
+          }),
+        );
+        const sibling = useQuery(() => api.todos.list.queryOptions());
+        return {
+          broken: () => String(broken.data),
+          sibling: () => show(sibling.data),
+        };
+      });
+      await step();
+      const write = server.hold("create");
+      let mutationResult!: Promise<unknown>;
+      await step(() => {
+        mutationResult = startMutation(qc, writes(api).create(), { title: "ok" });
+      });
+      // Sibling query still receives its optimistic update despite the throwing selector.
+      expect(seen.sibling.at(-1)).toBe("1:a 2:b tmp:ok");
+      await step(write);
+      await expect(mutationResult).resolves.toMatchObject({ title: "ok" });
+      expect(seen.sibling.at(-1)).toBe("1:a 2:b 100:ok");
+      expect(reportErr).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("projects optimistic updates onto Solid infinite queries", async () => {
+    const server = todoServer(["a", "b", "c"]);
+    const api = server.utils();
+    let fetchMore!: () => Promise<unknown>;
+    const seen = mount(() => {
+      const pages = useInfiniteQuery(() => api.todos.page.infiniteQueryOptions());
+      fetchMore = () => pages.fetchNextPage();
+      return {
+        pages: () => pages.data?.pages.map((p: TodoPage) => show(p.items)).join(" | ") ?? "loading",
+      };
+    });
+    await step();
+    await step(() => void fetchMore());
+    expect(seen.pages.at(-1)).toBe("1:a 2:b | 3:c");
+    const write = server.hold("rename");
+    await step(() => inAction(writes(api).rename(), { id: 3, title: "z" }));
+    expect(seen.pages.at(-1)).toBe("1:a 2:b | 3:z");
+    await step(write);
+    expect(seen.pages.at(-1)).toBe("1:a 2:b | 3:z");
   });
 });
 

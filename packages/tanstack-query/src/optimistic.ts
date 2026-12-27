@@ -150,15 +150,21 @@ class OptimisticState {
     });
     client.getQueryCache().subscribe((event) => {
       const { query, type } = event;
-      if (type === "removed") this.entries.delete(query);
-      else if (type === "observerAdded") this.#show(query);
+      if (type === "removed") {
+        this.entries.delete(query);
+        this.#show(query);
+        return;
+      }
+      if (type === "observerAdded") this.#show(query);
       if (type !== "updated") return;
       const { data, fetchMeta } = query.state;
       const entry = this.entries.get(query);
       const { action } = event;
       if (action.type === "fetch") this.#started.set(query, ++this.#now);
-      else if (data === undefined) this.entries.delete(query);
-      else if (action.type === "success") {
+      else if (data === undefined) {
+        this.entries.delete(query);
+        this.#show(query);
+      } else if (action.type === "success") {
         // Another page does not make the pages before it any newer.
         const more = !action.manual && (fetchMeta as { fetchMore?: unknown } | null)?.fetchMore;
         this.arrive(
@@ -228,7 +234,7 @@ class OptimisticState {
         const active = this.entries.has(query);
         if (active) shown.add(observer);
         if (active || shown.delete(observer)) {
-          observer.setOptions({ ...observer.options, select: selectorOf(handle) });
+          observer.setOptions({ ...observer.options, select: selectorOf(handle, this.client) });
         }
       } else if (process.env.NODE_ENV !== "production" && injected.has(queryFn as object)) {
         warnOnce(
@@ -237,7 +243,7 @@ class OptimisticState {
         );
       }
     }
-    for (const listener of listeners) listener(query);
+    notifyListeners(query);
   }
 
   submit(params: OptimisticSubmit, variables: unknown, ctx: MutationFunctionContext) {
@@ -350,22 +356,65 @@ const stateOf = (client: QueryClient) => {
 };
 /** The query clients seen with an rspc client. `select` receives data without its `QueryClient`. */
 const clients = new WeakMap<object, Set<WeakRef<QueryClient>>>();
-/** Told whenever what a query shows may have changed. */
-const listeners = new Set<(query: Query) => void>();
+/** Told whenever what a query shows may have changed, indexed by query hash / key hash. */
+const listeners = new Map<string, Set<(query: Query) => void>>();
 /** Observers that were given a projection, and so must be told when it ends. */
 const shown = new WeakSet<object>();
 /** `queryFn`s issued together with an injected `select`. */
 const injected = new WeakSet<object>();
-const selectorOf = (handle: OptimisticHandle) =>
-  Object.assign((data: unknown) => handle.select(data), { [OPTIMISTIC]: handle });
+const selectorOf = (handle: OptimisticHandle, client?: QueryClient) =>
+  Object.assign(
+    function (this: unknown, data: unknown) {
+      return handle.select(data, client, this);
+    },
+    { [OPTIMISTIC]: handle },
+  );
 const handleOf = (select: unknown) =>
   (select as { [OPTIMISTIC]?: OptimisticHandle } | undefined)?.[OPTIMISTIC];
+
+const safeHash = (key: readonly unknown[]) => {
+  try {
+    return hashKey(key);
+  } catch {
+    return "";
+  }
+};
+
+function notifyListeners(query: Query) {
+  const h = query.queryHash;
+  const k = safeHash(query.queryKey);
+  for (const key of k && k !== h ? [h, k] : [h]) {
+    const subs = listeners.get(key);
+    if (!subs) continue;
+    for (const fn of Array.from(subs)) {
+      try {
+        fn(query);
+      } catch (error) {
+        report(error);
+      }
+    }
+  }
+}
 
 const warned = new Set<string>();
 function warnOnce(key: string, message: string) {
   if (warned.has(key)) return;
   warned.add(key);
   console.warn(`[rspc] ${message}`);
+}
+
+function pickClient(hits: [QueryClient, Query][]) {
+  if (hits.length < 2) return hits[0];
+  if (
+    process.env.NODE_ENV !== "production" &&
+    hits.some(([c, q]) => states.get(c)?.entries.has(q))
+  ) {
+    warnOnce(
+      `clients:${hits[0][1].queryHash}`,
+      `Two QueryClients hold the same value for "${hits[0][1].queryHash}", so an optimistic write is not shown there. Create one engine per QueryClient with \`optimistic({ queryClient })\`, or use <RspcProvider>.`,
+    );
+  }
+  return undefined;
 }
 
 function register(client: QueryClient, { root }: ClientRuntime) {
@@ -380,30 +429,45 @@ function register(client: QueryClient, { root }: ClientRuntime) {
 }
 
 function createHandle(
-  { runtime, queryKey, queryInput, select: user }: OptimisticRead,
+  { runtime, queryKey, queryFn, queryInput, select: user, queryKeyHashFn }: OptimisticRead,
   pinned: QueryClient | undefined,
 ): OptimisticHandle {
-  const find = (matches: (query: Query) => boolean, only = pinned) => {
+  const keyId = queryKeyHashFn ? queryKeyHashFn(queryKey) : safeHash(queryKey);
+  const find = (matches: (query: Query) => boolean, only = pinned, caller?: unknown) => {
+    const opts =
+      caller && typeof caller === "object" ? (caller as Record<string, unknown>) : undefined;
+    const callerHash = typeof opts?.queryHash === "string" ? opts.queryHash : undefined;
     const hits: [QueryClient, Query][] = [];
-    const known = only ? [only] : [...(clients.get(runtime.root) ?? [])].map((ref) => ref.deref());
-    for (const client of known) {
-      const query = client?.getQueryCache().get(client.defaultQueryOptions({ queryKey }).queryHash);
+    for (const client of only
+      ? [only]
+      : [...(clients.get(runtime.root) ?? [])].map((r) => r.deref())) {
+      const hash =
+        callerHash ??
+        client?.defaultQueryOptions({
+          queryKey,
+          ...(queryKeyHashFn ? { queryKeyHashFn } : {}),
+        }).queryHash;
+      const query = hash ? client?.getQueryCache().get(hash) : undefined;
       if (query && matches(query)) hits.push([client!, query]);
     }
-    if (hits.length < 2) return hits[0];
-    if (
-      process.env.NODE_ENV !== "production" &&
-      hits.some(([client, query]) => states.get(client)?.entries.has(query))
-    ) {
-      warnOnce(
-        `clients:${hits[0][1].queryHash}`,
-        `Two QueryClients hold the same value for "${hits[0][1].queryHash}", so an optimistic write is not shown there. Create one engine per QueryClient with \`optimistic({ queryClient })\`, or use <RspcProvider>.`,
-      );
-    }
-    return undefined;
+    if (only || !hits.length) return hits[0];
+    const owned = hits.filter(
+      ([, q]) =>
+        q.options.queryFn === queryFn ||
+        q.observers.some(
+          (o) => o.options.queryFn === queryFn || handleOf(o.options.select) === handle,
+        ),
+    );
+    if (owned.length) return pickClient(owned);
+    if (!opts?.["_defaulted"]) return pickClient(hits);
+    if (!opts["_optimisticResults"]) return undefined;
+    return pickClient(
+      hits.filter(([, q]) => q.observers.some((o) => handleOf(o.options.select) !== undefined)),
+    );
   };
-  const project = (data: unknown) => {
-    const [client, query] = find(({ state }) => Object.is(state.data, data)) ?? [];
+  const project = (data: unknown, boundClient?: QueryClient, callerOptions?: unknown) => {
+    const [client, query] =
+      find(({ state }) => Object.is(state.data, data), boundClient ?? pinned, callerOptions) ?? [];
     const entry = query && states.get(client!)?.entries.get(query);
     if (!query || !entry?.base) return data;
     if (!entry.view) {
@@ -424,20 +488,30 @@ function createHandle(
     }
     return entry.view.value;
   };
-  const select = (data: unknown) => (user ? user(project(data)) : project(data));
-  return {
+  const select = (data: unknown, boundClient?: QueryClient, callerOptions?: unknown) => {
+    const projected = project(data, boundClient, callerOptions);
+    return user ? user(projected) : projected;
+  };
+  const handle: OptimisticHandle = {
     select,
     subscribe(listener) {
-      listeners.add(listener);
-      return () => void listeners.delete(listener);
+      if (!keyId) return () => {};
+      let set = listeners.get(keyId);
+      if (!set) listeners.set(keyId, (set = new Set()));
+      set.add(listener);
+      return () => {
+        set.delete(listener);
+        if (!set.size) listeners.delete(keyId);
+      };
     },
     read(client) {
       const [owner, query] = find(({ state }) => state.data !== undefined, client ?? pinned) ?? [];
       if (!query) return undefined;
       const active = !!states.get(owner!)?.entries.has(query);
-      return { active, value: select(query.state.data) };
+      return { active, value: select(query.state.data, owner) };
     },
   };
+  return handle;
 }
 
 const off = () => environmentManager.isServer();

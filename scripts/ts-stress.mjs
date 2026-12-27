@@ -16,12 +16,12 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const DIR = resolve(ROOT, "packages/tanstack-query/node_modules/.ts-stress");
+const DIR = mkdtempSync(resolve(ROOT, "packages/tanstack-query/node_modules/.ts-stress-"));
 const TSC = resolve(ROOT, "packages/tanstack-query/node_modules/.bin/tsc");
 
 /** Type instantiations `ok.ts` may add over the baseline program. Measured: about 94,000. */
@@ -176,6 +176,11 @@ const CASES = [
     expect: ["Row<0>"],
     why: "an optimistic reducer of the wrong type is reported on the row it should return",
   },
+  {
+    code: `const detached: (input: { id: number }) => Promise<unknown> = client.ns0.p1.query;`,
+    expect: ['ContextRequired<"session">'],
+    why: "an unbound method cannot be assigned to an ordinary callback type",
+  },
 ];
 
 function errorProgram() {
@@ -211,8 +216,6 @@ const stat = (output, name) => {
   return Number(match[1]);
 };
 
-rmSync(DIR, { recursive: true, force: true });
-mkdirSync(DIR, { recursive: true });
 writeFileSync(resolve(DIR, "bindings.ts"), bindings());
 writeFileSync(resolve(DIR, "baseline.ts"), `${HEADER}export { api, token, withContext };\n`);
 writeFileSync(resolve(DIR, "ok.ts"), okProgram());

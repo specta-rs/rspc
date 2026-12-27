@@ -88,10 +88,12 @@ in RFC 2119. Each rule has a stable identifier.
 - **IPC-04** Subscriptions are flow controlled, because a channel has no
   backpressure of its own. The start request MAY carry `window`, the number of
   items the client takes before it acknowledges any (1 to 1,024, clamped;
-  default 256). Each `ok` frame uses one credit. Without credit the plugin MUST
-  NOT poll the procedure again. A terminal frame uses none, so a client that has
-  stopped reading still learns that the stream is over. The client returns credit
-  for items its consumer has taken with
+  default 256). Each `ok` frame uses one credit. A terminal frame uses none, so
+  a client that has stopped reading still learns that the stream is over. At
+  zero credit the plugin may hold at most one buffered `ok` item (polled to
+  detect completion) before pausing further polling until credit arrives; it
+  MUST NOT deliver more than `window` unacknowledged `ok` frames. The client
+  returns credit for items its consumer has taken with
   `{"method":"ack","params":{"channel":<channel id>,"frames":<count>}}`, which is
   answered with `{"type":"acked"}`. Credit MUST NOT exceed the window. An
   acknowledgement for an unknown channel has no effect.

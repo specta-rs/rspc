@@ -1,3 +1,4 @@
+import { viewRuntime } from "./context";
 import { RspcTransportError } from "./error";
 import { applyFileContext, type FileContext, type FileView, isRoute } from "./file";
 import { prepareOffers } from "./http";
@@ -107,7 +108,8 @@ export function createUpload<P extends UploadOperation>(
     const json = JSON.stringify(meta);
     if (json === undefined) throw new TypeError("Expected JSON upload metadata");
     body.append("meta", json);
-    const prepared = prepareOffers("", options);
+    // `{${prepared.members}}` adds 2 braces while `prepareOffers` reserves 1 byte for a leading comma.
+    const prepared = prepareOffers("", options, 8191);
     if (prepared) body.append("refresh", `{${prepared.members}}`);
     // The filename overload requires an actual Blob and prevents string coercion.
     body.append("file", file, "upload");
@@ -155,7 +157,12 @@ export function createUpload<P extends UploadOperation>(
       attempt.phase = "protocol";
       throw new RspcTransportError("unexpected upload status", { status });
     }
-    return mutationResult(envelope, prepared?.offers);
+    const result = mutationResult(envelope, prepared?.offers);
+    const decodeRefreshed = view ? viewRuntime(view).decodeRefreshed : undefined;
+    if (decodeRefreshed && result.refreshed.length) {
+      return { ...result, refreshed: decodeRefreshed(prepared?.offers, result.refreshed) };
+    }
+    return result;
   }
 
   return Object.assign(async (...args: UploadArgs<P>) => (await send(track(), args)).data, {

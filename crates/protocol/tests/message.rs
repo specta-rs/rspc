@@ -71,6 +71,12 @@ async fn get(ctx: Ctx, id: u32, deps: Deps) -> Result<String, String> {
     db.get(id as usize).cloned().ok_or("not found".into())
 }
 
+async fn page(ctx: Ctx, cursor: u32, deps: Deps) -> Result<Option<u32>, String> {
+    deps.read(TodoTag::Id(cursor));
+    let len = ctx.db.lock().unwrap().len() as u32;
+    Ok((cursor + 1 < len).then_some(cursor + 1))
+}
+
 async fn create(ctx: Ctx, title: String, deps: Deps) -> Result<u32, String> {
     let mut db = ctx.db.lock().unwrap();
     db.push(title);
@@ -107,6 +113,12 @@ fn procedures() -> Procedures<Ctx> {
             })
         })
         .procedure("list", query(list).reads([TodoTag::List]))
+        .procedure(
+            "pages",
+            query(page)
+                .reads([TodoTag::List])
+                .next_page(|_: &u32, next: &Option<u32>| *next),
+        )
         .query("get", get)
         .mutation("create", create)
         .mutation("remove", remove)
@@ -187,7 +199,7 @@ fn mutate(
                 || Some(()),
                 read,
                 pending(),
-                |index, reason| log.borrow_mut().push((index, reason)),
+                |index, reason, _| log.borrow_mut().push((index, reason)),
             )
             .await;
             frame.attach_refreshed(reads);
@@ -225,6 +237,18 @@ fn an_evicted_read_is_never_returned_even_if_the_offer_did_not_know_its_tag() {
     let offers = json!([{"path": ["get"], "input": 0, "tags": ["TodoTag/List"]}]);
     let reply = mutate(&procedures, &app, "remove", json!(0), offers, &log);
     assert_eq!(reply["change"]["evict"], json!(["TodoTag/Id/0"]));
+    assert!(reply.get("refreshed").is_none(), "{reply}");
+    assert_eq!(*log.borrow(), [(Some(0), "evicted")]);
+}
+
+#[test]
+fn an_evicted_infinite_read_is_never_returned_when_a_page_records_an_evicted_tag() {
+    let (procedures, app, log) = (procedures(), Ctx::default(), Log::default());
+    app.db.lock().unwrap().extend(["a".into(), "b".into()]);
+    // Page 0 reads TodoTag/Id/0; page 1 dynamically reads TodoTag/Id/1, which `remove(1)` evicts.
+    let offers = json!([{"path": ["pages"], "input": 0, "pages": 2}]);
+    let reply = mutate(&procedures, &app, "remove", json!(1), offers, &log);
+    assert_eq!(reply["change"]["evict"], json!(["TodoTag/Id/1"]));
     assert!(reply.get("refreshed").is_none(), "{reply}");
     assert_eq!(*log.borrow(), [(Some(0), "evicted")]);
 }

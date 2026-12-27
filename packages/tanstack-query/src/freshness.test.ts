@@ -780,6 +780,57 @@ describe("@rspc/tanstack-query freshness engine", () => {
     expect(etags).toEqual([undefined, undefined, "v1"]);
   });
 
+  it("preserves ETag and dynamic eviction tags when a refetch is cancelled during a manual edit and later rolled back", async () => {
+    const etags: (string | undefined)[] = [];
+    let holdSecond!: () => void;
+    let calls = 0;
+    const { transport, emit } = mockTransport({
+      async queryFresh(_path, _input, opts) {
+        calls++;
+        etags.push(opts?.etag);
+        if (calls === 2) {
+          await new Promise<void>((resolve) => {
+            holdSecond = resolve;
+            opts?.signal?.addEventListener("abort", () => resolve(), { once: true });
+          });
+          throw opts?.signal?.reason ?? new Error("aborted");
+        }
+        return opts?.etag === "dyn-v1"
+          ? freshUnchanged("e1:0", ["Static", "Dynamic/42"], "dyn-v1")
+          : freshOk({ total: 1 }, "e1:0", ["Static", "Dynamic/42"], "dyn-v1");
+      },
+    });
+    const { utils, qc } = setupFreshness<TestProcedures>(transport, { queries: { staleTime: 0 } });
+    const opts = utils.todos.count.queryOptions();
+    await qc.fetchQuery(opts);
+
+    // Manual optimistic edit, start a refetch, then cancel + revert to the manual edit.
+    qc.setQueryData(opts.queryKey, { total: 99 });
+    const pendingRefetch = qc.fetchQuery(opts).catch(() => undefined);
+    await tick(5);
+    const query = qc.getQueryCache().find({ queryKey: opts.queryKey })!;
+    await query.cancel({ revert: true });
+    holdSecond?.();
+    await pendingRefetch;
+    expect(qc.getQueryData(opts.queryKey)).toEqual({ total: 99 });
+
+    // Roll back to the certified server base: conditional ETag must survive.
+    qc.setQueryData(opts.queryKey, { total: 1 });
+    await qc.fetchQuery(opts);
+    expect(etags).toEqual([undefined, undefined, "dyn-v1"]);
+
+    // Dynamic eviction tag must also survive cancellation + rollback.
+    const feed = attachChangeFeed(qc, utils.changes);
+    emit({ type: "ready", scope: "s1", rev: "e1:0" });
+    emit({
+      type: "change",
+      event: changeEv("e1:0", "e1:1", [], ["Dynamic/42"]),
+    });
+    await tick(15);
+    expect(qc.getQueryCache().find({ queryKey: opts.queryKey })).toBeUndefined();
+    feed.unsubscribe();
+  });
+
   it("conservatively evicts SSR-hydrated queries whose dynamic-only tags are not yet in WeakMap metadata", async () => {
     const { transport, emit } = mockTransport({
       async queryFresh() {

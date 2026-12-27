@@ -70,16 +70,13 @@ fn serve(host: &HttpHost<u32>, request: Request<&str>) -> (StatusCode, HeaderMap
     let ready = match host.route(&parts) {
         HostDecision::Respond(rejection) => return reply(rejection.response),
         HostDecision::Ready(ready) => ready,
-        HostDecision::ReadBody {
-            procedure,
-            mut body,
-        } => {
+        HostDecision::ReadBody(mut body) => {
             for chunk in bytes.as_bytes().chunks(7) {
-                if let Err(response) = body.push(chunk) {
-                    return reply(response);
+                if let Err(rejection) = body.push(chunk) {
+                    return reply(rejection.response);
                 }
             }
-            match host.finish_post(procedure, &parts.headers, body) {
+            match body.finish(&parts.headers) {
                 Ok(ready) => ready,
                 Err(rejection) => return reply(rejection.response),
             }
@@ -184,4 +181,41 @@ fn rejects_what_the_protocol_rejects_and_keeps_context_private() {
     let vary: Vec<_> = headers.get_all(header::VARY).iter().collect();
     let vary = format!("{vary:?}");
     assert!(vary.contains("authorization") && vary.contains("x-org"));
+
+    // Streaming body overflow and I/O failures on contextual routes still carry CTX-05 headers.
+    let (code, headers, _) = serve(&host, post("/rpc/whoami", long));
+    assert_eq!(code, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(headers[header::CACHE_CONTROL], "private, no-store");
+
+    let (parts, _) = post("/rpc/whoami", r#"{"input":null}"#).into_parts();
+    let HostDecision::ReadBody(body) = host.route(&parts) else {
+        panic!("expected ReadBody");
+    };
+    let io_rej = body.fail_io();
+    assert_eq!(io_rej.response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        io_rej.response.headers()[header::CACHE_CONTROL],
+        "private, no-store"
+    );
+
+    // Context-preparation errors respect the configured response limit, matching Axum.
+    let tight = host.response_limit(Some(8));
+    let (parts, _) = Request::get("/rpc/whoami")
+        .header("x-org", "acme")
+        .body("")
+        .unwrap()
+        .into_parts();
+    let HostDecision::Respond(rej) = tight.route(&parts) else {
+        panic!("expected preparation rejection");
+    };
+    assert_eq!(rej.response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        rej.response.headers()[header::CACHE_CONTROL],
+        "private, no-store"
+    );
+    assert!(
+        rej.log_error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("exceeded response limit"))
+    );
 }

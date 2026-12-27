@@ -10,7 +10,8 @@ import type { MutationObserverOptions, OmitKeyof } from "@tanstack/query-core";
 
 import { type FreshnessEngine, UTILS_BASE_KEY, UTILS_ENGINE, UTILS_RUNTIME } from "./engine";
 import { writeOptions } from "./mutation";
-import type { RspcMutationOptionsResult } from "./types";
+import { copyHeaders } from "./pending";
+import type { NamespaceUtils, RspcMutationOptionsResult } from "./types";
 
 /** What `mutate` takes for an upload. */
 export interface UploadVariables<P extends UploadOperation> {
@@ -49,7 +50,7 @@ export type UploadMutationOptions<P extends UploadOperation, TContext = unknown>
  * ```
  */
 export function uploadMutationOptions<P extends UploadOperation, B, TContext = unknown>(
-  view: FileView<P, B>,
+  view: FileView<P, B> & NamespaceUtils,
   route: FileRoute<P>,
   { baseUrl, headers, credentials, singleFlight, ...rest }: UploadMutationOptions<P, TContext> = {},
 ): RspcMutationOptionsResult<
@@ -67,6 +68,8 @@ export function uploadMutationOptions<P extends UploadOperation, B, TContext = u
   const engine = utils[UTILS_ENGINE] as FreshnessEngine | undefined;
   const budget = singleFlight && engine?.singleFlight;
   const mode = budget === true ? {} : budget || "invalidate";
+  const frozenHeaders = copyHeaders(headers);
+  const normalizedBaseUrl = (baseUrl ?? "").replace(/\/$/, "");
   const write = {
     runtime,
     baseKey: utils[UTILS_BASE_KEY] as readonly unknown[],
@@ -75,15 +78,22 @@ export function uploadMutationOptions<P extends UploadOperation, B, TContext = u
     target: Object.fromEntries(
       Object.entries(route.context ?? {}).map(([key, { required }]) => [key, required]),
     ),
-    headers,
+    headers: frozenHeaders,
+    endpoint: [normalizedBaseUrl, credentials ?? null],
   };
   return {
     ...rest,
     // A paused upload resumes through the view that issued it, like a paused mutation.
     ...writeOptions(write, mode, (issuer, input, offers) => {
       const { meta, file } = input as UploadVariables<P>;
-      const upload = createUpload<P, B>(issuer.client as FileView<P, B>, route, { baseUrl });
-      return upload.attempt(meta, file, { ...offers, headers, credentials });
+      const upload = createUpload<P, B>(issuer.client as FileView<P, B>, route, {
+        baseUrl: normalizedBaseUrl || undefined,
+      });
+      return upload.attempt(meta, file, {
+        ...offers,
+        headers: frozenHeaders as Record<string, string> | undefined,
+        credentials,
+      });
     }),
   };
 }
