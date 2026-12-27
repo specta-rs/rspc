@@ -748,7 +748,16 @@ fn a_mutation_returns_matched_offers_over_ipc() {
     let webview = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
         .build()
         .unwrap();
-    let handler = Arc::new(RpcHandler::new(procedures, |_| (), 1));
+    struct Capture(mpsc::Sender<rspc::CallEvent>);
+    impl CallObserver for Capture {
+        fn on_call(&self, event: rspc::CallEvent) {
+            self.0.send(event).unwrap();
+        }
+    }
+    let (tx, events) = mpsc::channel();
+    let mut handler = RpcHandler::new(procedures, |_| (), 1);
+    handler.observers = Options::default().observer(Arc::new(Capture(tx))).observers;
+    let handler = Arc::new(handler);
     let ipc = |kind: &str, path: &str, extra: Value| {
         let mut params = json!({"kind": kind, "path": path, "input": null});
         params
@@ -780,6 +789,16 @@ fn a_mutation_returns_matched_offers_over_ipc() {
     let expected = [json!([0, 7])];
     let reply = ipc("mutation", "create", json!({"refresh": offers}));
     assert_eq!(slots(&reply), expected);
+    let next = || events.recv_timeout(Duration::from_secs(5)).unwrap();
+    let read = next();
+    let write = next();
+    assert_eq!(read.key, "get");
+    assert_eq!(read.parent_trace_id, Some(write.trace_id));
+    assert_eq!(read.items_emitted, 1);
+    assert_eq!(write.key, "create");
+    assert_eq!(write.outcome, CallOutcome::Ok);
+    assert_eq!(write.http_status, None);
+    assert_eq!(write.single_flight.unwrap().refreshed, 1);
     let over_http = tauri::async_runtime::block_on(async {
         let req = HttpRequest::post("/rspc/create")
             .header("content-type", "application/json")
@@ -808,6 +827,9 @@ fn a_mutation_returns_matched_offers_over_ipc() {
         ipc("query", "get", json!({"refresh": []}))["code"],
         "BadInput"
     );
+    assert_eq!(next().single_flight.unwrap().skipped, 1);
+    assert_eq!(next().single_flight, None);
+    assert_eq!(next().outcome, CallOutcome::BadInput);
     // Explicit `null`, non-array offers, bad budgets, or exceeding the SFM-01 byte allowance all
     // fail with structured BadInput before dispatch.
     for bad in [

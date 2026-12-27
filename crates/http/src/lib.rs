@@ -33,8 +33,8 @@ pub use plan::{
 pub use plan::{HttpContract, HttpPlan};
 pub use request::{
     BodyReader, HeadDecision, Post, RSPC_ETAG_HEADER, allowed_methods, evaluate_head,
-    extract_last_event_id, extract_validator_etag, lookup_procedure, lookup_procedure_with_key,
-    normalize_prefix, parse_query_param, procedure_path,
+    evaluate_matched_head, extract_last_event_id, extract_validator_etag, lookup_procedure,
+    lookup_procedure_with_key, normalize_prefix, parse_query_param, procedure_path,
 };
 pub use response::{
     JSON_CACHE_CONTROL, JSON_CONTENT_TYPE, JSON_PRIVATE_CACHE_CONTROL, UnaryCollector, UnaryStep,

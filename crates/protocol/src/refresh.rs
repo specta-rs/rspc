@@ -14,7 +14,7 @@ use futures_util::{
     stream::FuturesUnordered,
 };
 use rspc_procedure::{
-    ContextEntry, Procedure, ProcedureKind, Procedures,
+    ContextEntry, Procedure, ProcedureKind, Procedures, SingleFlightSummary,
     freshness::{
         ChangeEvent, DEFAULT_MAX_TAGS, QueryFreshness, Revision, compute_etag,
         normalize_and_collapse_tags, tags_hit,
@@ -398,6 +398,17 @@ pub struct Read<'a, TCtx> {
 }
 
 impl<TCtx> Read<'_, TCtx> {
+    /// Whether this read is constrained by the optional budget rather than its own limit.
+    pub fn uses_refresh_limit(&self, default_limit: Option<usize>) -> bool {
+        self.budget
+            < self
+                .procedure
+                .policy()
+                .response_limit
+                .unwrap_or(default_limit)
+                .unwrap_or(usize::MAX)
+    }
+
     /// Build a unary single-flight [`crate::Call`] and its optional timeout under `self.budget` and `self.etag`.
     pub fn into_call(
         self,
@@ -452,6 +463,7 @@ impl From<Frame> for ReadReply {
 pub struct RefreshBudget {
     remaining: usize,
     entries: Vec<String>,
+    unchanged: usize,
 }
 
 impl RefreshBudget {
@@ -463,6 +475,18 @@ impl RefreshBudget {
                 .saturating_sub(base_len)
                 .min(refresh_limit),
             entries: Vec::new(),
+            unchanged: 0,
+        }
+    }
+
+    /// Count only entries that passed freshness checks and fit in the final response.
+    pub fn summary(&self, offered: usize) -> SingleFlightSummary {
+        let refreshed = self.entries.len();
+        SingleFlightSummary {
+            offered,
+            refreshed,
+            unchanged: self.unchanged,
+            skipped: offered.saturating_sub(refreshed),
         }
     }
 
@@ -626,8 +650,9 @@ impl<'a, TCtx> Epilogue<'a, TCtx> {
                 Either::Right((Some(Ok((index, entry))), _)) => {
                     let (reason, detail) = match entry {
                         Err((reason, detail)) => (reason, detail),
-                        Ok(entry) => {
+                        Ok((entry, unchanged)) => {
                             if budget.push(entry) {
+                                budget.unchanged += usize::from(unchanged);
                                 ("included", None)
                             } else {
                                 ("response-limit", None)
@@ -752,7 +777,7 @@ async fn refresh_one<'a, TCtx, Fut: Future<Output = ReadReply>>(
     run: &impl Fn(Read<'a, TCtx>) -> Fut,
     watermark: &Watermark<'_>,
     evict: &[String],
-) -> Result<String, &'static str> {
+) -> Result<(String, bool), &'static str> {
     #[derive(Deserialize)]
     struct Success<'a> {
         #[serde(default, borrow, deserialize_with = "present_raw")]
@@ -781,15 +806,12 @@ async fn refresh_one<'a, TCtx, Fut: Future<Output = ReadReply>>(
     }
     let envelope: Success = serde_json::from_str(&reply.json).map_err(|_| "read-failed")?;
     let fresh = envelope.fresh.map(RawValue::get);
-    match envelope.data {
-        _ if reply.unchanged => Ok(encode_slot(index, r#""unchanged":true"#, fresh)),
-        Some(data) => Ok(encode_slot(
-            index,
-            &format!(r#""data":{}"#, data.get()),
-            fresh,
-        )),
-        None => Err("read-failed"),
-    }
+    let slot = match envelope.data {
+        _ if reply.unchanged => encode_slot(index, r#""unchanged":true"#, fresh),
+        Some(data) => encode_slot(index, &format!(r#""data":{}"#, data.get()), fresh),
+        None => return Err("read-failed"),
+    };
+    Ok((slot, reply.unchanged))
 }
 
 /// Follow the cursor of an infinite query through the pages the client has loaded (FRESH-07).
@@ -801,7 +823,7 @@ async fn refresh_pages<'a, TCtx, Fut: Future<Output = ReadReply>>(
     run: &impl Fn(Read<'a, TCtx>) -> Fut,
     watermark: &Watermark<'_>,
     evict: &[String],
-) -> Result<String, (&'static str, Option<String>)> {
+) -> Result<(String, bool), (&'static str, Option<String>)> {
     let target = job.read.procedure;
     let stepper = target
         .freshness()
@@ -816,6 +838,7 @@ async fn refresh_pages<'a, TCtx, Fut: Future<Output = ReadReply>>(
     let mut combined: Option<QueryFreshness> = None;
     let mut oldest: Option<Revision> = None;
     let mut unversioned = false;
+    let mut unchanged = true;
     for page in 0..pages {
         let reply = run(Read {
             key: job.read.key,
@@ -870,6 +893,7 @@ async fn refresh_pages<'a, TCtx, Fut: Future<Output = ReadReply>>(
         etag_seed.push_str(&etag);
         etag_seed.push(':');
         let etag = serde_json::json!(etag);
+        unchanged &= reply.unchanged;
         entries.push(if reply.unchanged {
             format!(r#"{{"unchanged":true,"etag":{etag}}}"#)
         } else {
@@ -903,9 +927,12 @@ async fn refresh_pages<'a, TCtx, Fut: Future<Output = ReadReply>>(
         .map(|fresh| serde_json::to_string(&fresh))
         .transpose()
         .map_err(|_| ("read-failed", None))?;
-    Ok(encode_slot(
-        job.index,
-        &format!(r#""pages":[{}]"#, entries.join(",")),
-        fresh.as_deref(),
+    Ok((
+        encode_slot(
+            job.index,
+            &format!(r#""pages":[{}]"#, entries.join(",")),
+            fresh.as_deref(),
+        ),
+        unchanged,
     ))
 }

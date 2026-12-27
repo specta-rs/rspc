@@ -17,8 +17,8 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 file-typescript = ["dep:rspc", "rspc/typescript", "dep:specta", "dep:specta-typescript"]
-download = ["dep:rspc", "dep:serde"]
-upload = ["dep:rspc", "dep:async-stream", "dep:memchr", "dep:multer", "dep:serde"]
+download = ["axum/matched-path", "dep:rspc", "dep:serde"]
+upload = ["axum/matched-path", "dep:rspc", "dep:async-stream", "dep:memchr", "dep:multer", "dep:serde"]
 
 [dependencies]
 rspc = { version = "0.5.0-alpha.0", path = "../../rspc", optional = true }
@@ -29,7 +29,7 @@ memchr = { version = "2", optional = true }
 multer = { version = "3.1", optional = true }
 serde = { workspace = true, features = ["std"], optional = true }
 rspc-http = { version = "0.5.0-alpha.0", path = "../../crates/http" }
-rspc-procedure = { version = "0.5.0-alpha.0", path = "../../crates/procedure" }
+rspc-procedure = { version = "0.5.0-alpha.0", path = "../../crates/procedure", features = ["tracing"] }
 rspc-protocol = { version = "0.5.0-alpha.0", path = "../../crates/protocol" }
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 futures-core = { workspace = true }

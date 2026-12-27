@@ -312,6 +312,7 @@ impl<TCtx> HttpHost<TCtx> {
     /// One subscription frame as event stream bytes.
     pub fn sse_event(frame: Frame) -> Vec<u8> {
         SseFrame {
+            outcome: frame.outcome,
             data: frame.json,
             event_id: frame.event_id,
             is_terminal: false,

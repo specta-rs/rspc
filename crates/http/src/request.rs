@@ -294,6 +294,16 @@ pub fn evaluate_head<'a, TCtx>(
         return HeadDecision::Respond(not_found_response(is_head));
     };
 
+    evaluate_matched_head(parts, procedure, body_limit)
+}
+
+/// Evaluate steps 2 to 5 after a transport has resolved the registered key for telemetry.
+pub fn evaluate_matched_head<'a, TCtx>(
+    parts: &Parts,
+    procedure: &'a Procedure<TCtx>,
+    body_limit: usize,
+) -> HeadDecision<'a, TCtx> {
+    let is_head = parts.method == Method::HEAD;
     let kind = procedure.kind();
 
     // ORD-01 step 2 / HTTP-03 / HTTP-04 / HTTP-05: enforce permitted methods for the kind.

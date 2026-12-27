@@ -20,9 +20,14 @@ let router = Router::<()>::new()
 
 The default layer works on a router or an individual procedure. It records
 the procedure name, kind, duration and outcome without requiring `Debug` on
-the input or output. For subscriptions the span covers setup and each stream
-poll. The closing event includes the stream lifetime, number of successful
-items and outcome, including cancellation.
+the input or output. By default a subscription span ends when setup completes.
+Use `tracing_streams` or `TracingConfig::trace_subscription_streams(true)` to
+include every stream poll and idle time. The closing event includes lifetime,
+number of successful items and outcome, including cancellation.
+
+Axum and Tauri already create transport spans. Add this middleware for a nested
+resolver span or for in-process calls. See the [OpenTelemetry example](../../examples/otel)
+for application-owned propagation and metrics.
 
 Use `tracing_verbose()` or `tracing_with_config(...)` on individual procedure
 builders when you need payload logging. Avoid enabling payload logging for

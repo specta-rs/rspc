@@ -67,7 +67,8 @@ pub use types::{ProcedureInfo, Types};
 // We only re-export types that are useful for a general user.
 pub use rspc_procedure::{
     CallEvent, CallObserver, CallOutcome, DynInput, MAX_EVENT_ID_BYTES, ProcedureError,
-    ProcedureKind, ProcedureStream, Procedures, ResolverError, State, is_valid_event_id,
+    ProcedureKind, ProcedureStream, Procedures, ResolverError, SingleFlightSummary, State,
+    is_valid_event_id,
 };
 
 // TODO: Potentially remove these once Axum stuff is sorted.

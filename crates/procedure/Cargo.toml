@@ -28,6 +28,7 @@ serde = { workspace = true, features = ["derive", "std"] }
 uuid = { version = "1", default-features = false, optional = true }
 
 # Private
+tracing = { workspace = true, optional = true }
 serde_json = { workspace = true, features = ["std"] }
 erased-serde = { workspace = true, default-features = false, features = [
     "std",

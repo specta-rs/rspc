@@ -2,7 +2,14 @@
 //! The adapter owns the parser. Only [`Stage::commit`] may publish data.
 
 use std::{
-    convert::Infallible, future::Future, panic::AssertUnwindSafe, pin::Pin, sync::Arc,
+    convert::Infallible,
+    future::Future,
+    panic::AssertUnwindSafe,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -21,9 +28,10 @@ use rspc_http::{
     HeaderMapLookup, HttpMapping, HttpRoutes,
 };
 use rspc_procedure::{
-    ConcurrencyLimiter, ContextArg, ContextEntry, ProcedureError, ProcedureKind, ProcedureStream,
-    ResolverError, StreamFreshness,
+    CallOutcome, ConcurrencyLimiter, ContextArg, ContextEntry, ProcedureError, ProcedureKind,
+    ProcedureStream, ResolverError, StreamFreshness,
     freshness::{self, ChangeEvent, DEFAULT_MAX_TAGS, FreshnessRuntime},
+    telemetry::{CallObservers, single_flight_span},
 };
 use rspc_protocol::{
     Call, Frame, Outcome,
@@ -31,6 +39,7 @@ use rspc_protocol::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::time::{Instant, timeout, timeout_at};
+use tracing::Instrument;
 
 /// Per-route limits, shared across clones of the router.
 #[derive(Clone, Debug)]
@@ -240,6 +249,7 @@ where
         let authenticate = authenticate.clone();
         let begin = begin.clone();
         async move {
+            let mut call = crate::file_span(&req, "upload");
             let deadline = Instant::now() + config.timeout;
             let run = async {
                 let (parts, body) = req.into_parts();
@@ -314,7 +324,12 @@ where
                             && let Some((refresher, offers)) = refresh
                             && let Some(change) = frame.change.clone()
                         {
-                            let reads = refresher(offers, change, frame.json.len()).await;
+                            let offered = offers.candidates.len();
+                            let span = single_flight_span(offered);
+                            let reads = refresher(offers, change, frame.json.len())
+                                .instrument(span.clone())
+                                .await;
+                            reads.summary(offered).record(&span);
                             frame.attach_refreshed(reads);
                         }
                         respond(frame)
@@ -322,8 +337,10 @@ where
                 }
             })
             .catch_unwind()
+            .instrument(call.clone())
             .await
             .unwrap_or_else(|_| http::internal_error_response());
+            call.finish(crate::endpoint::classify_response(&reply));
             reply.headers_mut().insert(
                 header::CACHE_CONTROL,
                 HeaderValue::from_static(http::JSON_PRIVATE_CACHE_CONTROL),
@@ -747,21 +764,40 @@ impl<TCtx: Clone> Reads<TCtx> {
         if !limits.enabled(timeout) {
             return budget;
         }
+        let exhausted = Arc::new(AtomicBool::new(false));
+        let observers = CallObservers::default();
         let read = |read: Read<'_, TCtx>| {
-            let call = self
-                .routes
-                .mapping()
-                .prepare(read.procedure, &headers)
-                .ok()
-                .map(|call| read.into_call(call, root.clone(), Some(DEFAULT_RESPONSE_LIMIT)));
+            let mut recorder = observers.start(read.key, ProcedureKind::Query, None);
+            recorder.inline_read(None, &exhausted);
+            let span = recorder.span.clone();
+            let optional_limit = read.uses_refresh_limit(Some(DEFAULT_RESPONSE_LIMIT));
+            let call = span.in_scope(|| {
+                self.routes
+                    .mapping()
+                    .prepare(read.procedure, &headers)
+                    .map(|prepared| {
+                        read.into_call(prepared, root.clone(), Some(DEFAULT_RESPONSE_LIMIT))
+                    })
+            });
             async move {
                 match call {
-                    Some((call, timeout)) => {
-                        call.unary(timeout.map(tokio::time::sleep)).await.into()
+                    Ok((call, timeout)) => {
+                        let reply = call.unary(timeout.map(tokio::time::sleep)).await;
+                        let outcome = if optional_limit && reply.limit_exceeded {
+                            CallOutcome::RefreshSkipped
+                        } else {
+                            reply.outcome.into()
+                        };
+                        recorder.finish(None, outcome);
+                        reply.into()
                     }
-                    None => ReadReply::default(),
+                    Err((reply, _)) => {
+                        recorder.finish(None, crate::endpoint::classify_response(&reply));
+                        ReadReply::default()
+                    }
                 }
             }
+            .instrument(span)
         };
         let procedures = self.routes.procedures();
         Epilogue {
@@ -784,6 +820,9 @@ impl<TCtx: Clone> Reads<TCtx> {
                 "deadline"
             },
             |index, reason, detail| {
+                if index.is_none() && matches!(reason, "deadline" | "response-limit") {
+                    exhausted.store(true, Ordering::Relaxed);
+                }
                 crate::endpoint::refresh_diagnostic(None, index, reason, detail)
             },
         )
