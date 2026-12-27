@@ -248,7 +248,7 @@ configure `Endpoint::single_flight` with `rspc_axum::SingleFlight`. Remaining
 matches that do not fit the inline budget still refetch automatically. See
 [single-flight mutations](docs/single-flight-mutations.md) and
 [advanced cache patterns](docs/advanced-cache-patterns.md) (including
-create → navigate and optimistic UI with `usePendingView`).
+create → navigate and optimistic UI).
 
 A plain client can opt in per call through `.execute()` with `refresh`. The
 usual `.mutate()` returns the declared output alone.
@@ -290,7 +290,8 @@ retains the current chunk and bounds incomplete frame data with
 `maxSseBufferSize`. Push transports such as Tauri buffer up to `capacity`
 undelivered items (a positive integer, default 1,024). Overflow discards
 the queue, cancels the subscription and raises `RspcTransportError`.
-Tauri separately limits [frames awaiting startup](PROTOCOL.md#tauri-ipc).
+Tauri subscriptions are [flow controlled](docs/transports.md#flow-control): a
+consumer that stops reading stops the procedure.
 
 ## Application errors
 
@@ -321,6 +322,19 @@ The TypeScript client uses a nonblank string payload or a top-level string
 the generic message. This includes errors delivered over a subscription.
 Treat messages as server-authored text when displaying or logging them.
 Use `err.kind` and the original typed `err.error` for application logic.
+
+## Call context
+
+Session tokens, the active organization and similar values travel with a call as
+[call context](docs/call-context.md). Know its limits before you design around it:
+
+| What                      | Limit                                                           |
+| ------------------------- | --------------------------------------------------------------- |
+| One value                 | 16 KiB of printable ASCII, without surrounding spaces           |
+| All values of a call      | 64 entries and 64 KiB                                           |
+| All request headers, HTTP | Whatever your proxy allows, often 8 KiB. rspc cannot raise that |
+| An empty or missing value | Fails the call. It never becomes an anonymous call              |
+| What a cache key contains | The public ID you bind, never the value                         |
 
 ## Deploying
 
@@ -378,11 +392,14 @@ Check these two before you ship. Both come from defaults outside rspc.
 | Tune single-flight, create → navigate, and optimistic UI | [Single-flight](docs/single-flight-mutations.md) and [Advanced cache patterns](docs/advanced-cache-patterns.md) |
 | Stream updates over Server-Sent Events                   | [Subscriptions](packages/tanstack-query/README.md#streamed-subscriptions-streamedqueryoptions)                  |
 | Resume an SSE subscription from the last applied event   | [Cursor recovery example](examples/cursor-recovery)                                                             |
-| Render on the server                                     | [Next.js App Router](examples/nextjs)                                                                           |
+| Render on the server                                     | [Next.js App Router](examples/nextjs) or [TanStack Start](examples/tanstack-start)                              |
 | Deploy behind Next.js, Tower layers or a proxy           | [Deploying](#deploying)                                                                                         |
 | Fetch posts and authors in one request                   | [Dependent reads](examples/dependent-reads)                                                                     |
 | Show writes before the server answers                    | [Optimistic todos](examples/optimistic-todos) in React and Solid                                                |
 | Authenticate requests                                    | [Clerk](examples/auth-clerk) or [WorkOS](examples/auth-workos)                                                  |
+| Send tokens and tenant IDs with calls                    | [Call context](docs/call-context.md)                                                                            |
+| Upload files and refresh what they changed               | [Uploads](docs/http-upload.md)                                                                                  |
+| Serve or call rspc over something else                   | [Transports and hosts](docs/transports.md)                                                                      |
 | Protect a subrouter or validate inputs                   | [Middleware and migration](rspc/middleware.md)                                                                  |
 | Test procedures without a server                         | [TestCaller examples](rspc/tests/references.rs)                                                                 |
 | Understand HTTP, SSE and Tauri IPC                       | [Protocol](PROTOCOL.md)                                                                                         |

@@ -10,6 +10,7 @@
     "**/.next/**",
     "**/.astro/**",
     "**/next-env.d.ts",
+    "**/routeTree.gen.ts",
     "target/**",
     "**/bindings.ts",
     "examples/bindings*.ts",

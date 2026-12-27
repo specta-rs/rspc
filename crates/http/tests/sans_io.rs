@@ -1319,36 +1319,40 @@ fn mutation_change_survives_data_envelope_limit() {
 
 #[test]
 fn sfm_04_reserves_base_bytes_and_counts_only_complete_entries() {
-    use rspc_http::{DEFAULT_REFRESH_OUTPUT_LIMIT, RefreshBudget};
+    use rspc_http::{DEFAULT_REFRESH_OUTPUT_LIMIT, RefreshBudget, apply_refreshed};
 
     let base = br#"{"type":"ok","data":1,"change":{"tags":["T/Q"]}}"#;
-    let read = Response::new(br#"{"type":"ok","data":null}"#.to_vec());
-    let mut response = Response::new(base.to_vec());
+    let entry = |index: u8| format!(r#"{{"index":{index},"data":null}}"#);
+    let first = base.len() + r#","refreshed":[{"index":31,"data":null}]"#.len();
     let mut budget = RefreshBudget::new(base.len(), None, DEFAULT_REFRESH_OUTPUT_LIMIT);
     assert_eq!(budget.remaining(), DEFAULT_REFRESH_OUTPUT_LIMIT);
-    assert!(budget.append(&mut response, &read, 31));
-    let first = response.body().len();
+    assert!(budget.push(entry(31)));
     assert_eq!(
         budget.remaining(),
         DEFAULT_REFRESH_OUTPUT_LIMIT - (first - base.len())
     );
-    assert!(budget.append(&mut response, &read, 0));
+    assert!(budget.push(entry(0)));
+    let remaining = budget.remaining();
+    let mut response = Response::new(base.to_vec());
+    apply_refreshed(&mut response, budget);
     assert_eq!(
-        budget.remaining(),
+        remaining,
         DEFAULT_REFRESH_OUTPUT_LIMIT - (response.body().len() - base.len())
     );
     assert_eq!(
         parse_json(&response)["refreshed"],
         json!([{"index":31,"data":null},{"index":0,"data":null}])
     );
+    assert_eq!(response.headers()["cache-control"], "private, no-store");
     for limit in [first - 1, first] {
         let mut response = Response::new(base.to_vec());
         let mut budget = RefreshBudget::new(base.len(), Some(limit), DEFAULT_REFRESH_OUTPUT_LIMIT);
-        assert_eq!(budget.append(&mut response, &read, 31), limit == first);
+        assert_eq!(budget.push(entry(31)), limit == first);
+        apply_refreshed(&mut response, budget);
         if limit < first {
             assert_eq!(response.body(), base);
         } else {
-            assert_eq!(budget.remaining(), 0);
+            assert_eq!(response.body().len(), first);
         }
     }
 }

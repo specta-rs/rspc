@@ -1,6 +1,6 @@
 //! Loopback fixture for the TypeScript upload consumer.
 use axum::{Router, body::Bytes};
-use rspc::CallContext;
+use rspc::{CallContext, Deps, Tag};
 use rspc_axum::{
     HttpContext, HttpMapping,
     upload::{self, Config, Error, Stage},
@@ -38,6 +38,11 @@ impl CallContext for SessionToken {
     }
 }
 
+#[derive(Tag)]
+enum PhotoTag {
+    List,
+}
+
 #[derive(Deserialize, Type)]
 struct Metadata {
     #[serde(rename(deserialize = "album", serialize = "album_id"))]
@@ -57,7 +62,7 @@ impl Stage for Echo {
         Ok(())
     }
 
-    async fn commit(self) -> Result<Vec<u8>, Error<PhotoError>> {
+    async fn commit(self, _: Deps) -> Result<Vec<u8>, Error<PhotoError>> {
         Ok(self.0)
     }
 }
@@ -71,6 +76,7 @@ fn photos() -> upload::Operation<Metadata, Vec<u8>, PhotoError, SessionToken, Ac
         },
     )
     .context::<SessionToken, AccessError>()
+    .writes([PhotoTag::List])
 }
 
 fn http_mapping() -> HttpMapping {

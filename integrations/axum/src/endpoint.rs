@@ -25,25 +25,27 @@ use axum::{
     routing::any,
 };
 use futures_core::Stream;
-use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
+use futures_util::FutureExt;
 use http_body_util::BodyExt;
 use rspc_http::{
-    HeadDecision, HttpMapping, HttpRoutes, InfinitePageRefresh, JSON_PRIVATE_CACHE_CONTROL,
-    PrepareRejection, SseFramer, apply_context_headers, apply_context_sse_headers,
-    apply_resumable_headers, apply_resumable_sse_headers, apply_sse_headers, evaluate_head,
+    HeadDecision, HttpMapping, HttpRoutes, JSON_PRIVATE_CACHE_CONTROL, PrepareRejection, SseFramer,
+    apply_context_headers, apply_context_sse_headers, apply_refreshed, apply_resumable_headers,
+    apply_resumable_sse_headers, apply_sse_headers, clamp_prepare_rejection, evaluate_head,
     extract_validator_etag, format_panic, frame_response, internal_error_response,
-    lookup_procedure, lookup_procedure_with_key, matching_candidates, normalize_prefix,
-    unavailable_response,
+    lookup_procedure, lookup_procedure_with_key, normalize_prefix, unavailable_response,
 };
 use rspc_procedure::{
     CallEvent, CallObserver, CallOutcome, ConcurrencyLimiter, PreparedCall, Procedure,
     ProcedureKind, ProcedureStream, Procedures,
-    freshness::{
-        ChangeEvent, DEFAULT_MAX_TAGS, QueryFreshness, Revision, compute_etag,
-        normalize_and_collapse_tags,
+    freshness::{ChangeEvent, QueryFreshness},
+};
+use rspc_protocol::{
+    Frame,
+    refresh::{
+        Candidate, DEFAULT_MAX_CONCURRENT_READS, DEFAULT_REFRESH_TIMEOUT, Epilogue, Read,
+        ReadReply, RefreshBudget, RefreshLimits, is_versioned,
     },
 };
-use rspc_protocol::Frame;
 use tokio::sync::{Notify, oneshot, watch};
 
 use crate::{ResponseMeta, extractors::TCtxFunc, response_meta::PendingResponse};
@@ -54,7 +56,8 @@ pub use rspc_http::{
 };
 
 /// Default maximum number of cursor-chained pages refreshed inline for a paginated infinite query.
-pub const DEFAULT_MAX_INFINITE_SFM_PAGES: usize = 5;
+pub const DEFAULT_MAX_INFINITE_SFM_PAGES: usize =
+    rspc_protocol::refresh::DEFAULT_MAX_INFINITE_PAGES;
 
 const TRACE_ID_HEADER: HeaderName = HeaderName::from_static("x-rspc-trace-id");
 const MAX_OBSERVED_PAYLOAD_BYTES: usize = 4096;
@@ -352,33 +355,24 @@ enum EndpointMutationLimiter {
 /// enable a procedure or request a read on behalf of a client.
 #[derive(Clone, Copy, Debug)]
 pub struct SingleFlight {
-    max_reads: usize,
-    concurrency: usize,
-    max_concurrent_reads: usize,
-    timeout: Duration,
-    response_limit: usize,
-    max_infinite_pages: usize,
+    pub(crate) limits: RefreshLimits,
+    pub(crate) max_concurrent_reads: usize,
+    pub(crate) timeout: Duration,
 }
 
 impl Default for SingleFlight {
     fn default() -> Self {
         Self {
-            max_reads: rspc_http::MAX_REFRESH_CANDIDATES,
-            concurrency: 2,
-            max_concurrent_reads: 64,
-            timeout: Duration::from_millis(100),
-            response_limit: rspc_http::DEFAULT_REFRESH_OUTPUT_LIMIT,
-            max_infinite_pages: DEFAULT_MAX_INFINITE_SFM_PAGES,
+            limits: RefreshLimits::default(),
+            max_concurrent_reads: DEFAULT_MAX_CONCURRENT_READS,
+            timeout: DEFAULT_REFRESH_TIMEOUT,
         }
     }
 }
 
 impl SingleFlight {
     fn for_request(mut self, max_reads: usize, timeout_ms: Option<u64>) -> Self {
-        self.max_reads = self.max_reads.min(max_reads);
-        if let Some(ms) = timeout_ms {
-            self.timeout = self.timeout.min(Duration::from_millis(ms));
-        }
+        (self.limits, self.timeout) = self.limits.for_request(max_reads, self.timeout, timeout_ms);
         self
     }
 
@@ -389,14 +383,14 @@ impl SingleFlight {
 
     /// Maximum matches per write (default 32). Zero disables inline reads.
     pub fn max_reads(mut self, count: usize) -> Self {
-        self.max_reads = count;
+        self.limits.max_reads = count;
         self
     }
 
     /// Parallel reads per write (default 2). Panics if zero.
     pub fn concurrency(mut self, count: usize) -> Self {
         assert!(count > 0, "single-flight concurrency must be positive");
-        self.concurrency = count;
+        self.limits.concurrency = count;
         self
     }
 
@@ -420,14 +414,14 @@ impl SingleFlight {
     /// Maximum additional bytes including framing (default 256 KiB).
     /// The mutation response limit still applies. Zero disables inline reads.
     pub fn response_limit(mut self, bytes: usize) -> Self {
-        self.response_limit = bytes;
+        self.limits.response_limit = bytes;
         self
     }
 
     /// Maximum cursor-chained pages refreshed inline for a paginated infinite query (default 5).
     /// Zero disables inline infinite-query refresh.
     pub fn max_infinite_pages(mut self, pages: usize) -> Self {
-        self.max_infinite_pages = pages;
+        self.limits.max_infinite_pages = pages;
         self
     }
 }
@@ -757,6 +751,25 @@ where
     }
 }
 
+impl<TCtx, TCtxFn, TCtxFnMarker> Endpoint<TCtx, TCtxFn, TCtxFnMarker, ()>
+where
+    TCtx: Clone + Send + Sync + 'static,
+    TCtxFnMarker: Send + Sync + 'static,
+    TCtxFn: TCtxFunc<TCtx, (), TCtxFnMarker>,
+{
+    /// Mount at `prefix` as a plain Tower service for hosts that are not Axum, such as
+    /// `hyper`, a Lambda runtime or another framework's fallback. `B` is the host's request body.
+    /// The context function gets no Axum state.
+    ///
+    /// ```ignore
+    /// let service = Endpoint::new(routes, |()| ctx.clone()).into_service::<hyper::body::Incoming>("/rspc");
+    /// http1::Builder::new().serve_connection(io, TowerToHyperService::new(service)).await?;
+    /// ```
+    pub fn into_service<B>(self, prefix: &str) -> axum::routing::RouterIntoService<B> {
+        self.mount(prefix).into_service()
+    }
+}
+
 fn unavailable_for_method(method: &Method) -> Response<Body> {
     let mut resp = unavailable_response();
     if method == Method::HEAD {
@@ -880,10 +893,7 @@ where
     });
 
     let mut snapshot = None;
-    let refresh = !candidates.is_empty()
-        && limits.max_reads > 0
-        && !limits.timeout.is_zero()
-        && limits.response_limit > 0;
+    let refresh = !candidates.is_empty() && limits.limits.enabled(limits.timeout);
     let prepared = config.mapping.prepare(procedure, &parts.headers);
     let response = run_call(
         &config,
@@ -910,53 +920,31 @@ where
     .await;
     let response = match response {
         CallResponse::Json(mut response, meta) => {
-            let has_refresh_trigger = response.status().is_success() && meta.change.is_some();
-            // A changelog-backed scope whose receipt has no certified revision has no watermark
-            // to hold inline reads to. Skip them; the client reconciles through normal reads.
-            let degraded_receipt = procedure
-                .freshness()
-                .runtime
-                .as_ref()
-                .is_some_and(|rt| rt.changelog.is_some())
-                && meta.change.as_ref().is_some_and(|c| {
-                    c.scope.is_some() && c.rev.as_deref().and_then(Revision::parse).is_none()
-                });
+            let wanted = !candidates.is_empty();
             if response.headers().contains_key(header::SET_COOKIE) {
                 // Reads would run with the previous session or workspace.
                 response.headers_mut().insert(
                     header::CACHE_CONTROL,
                     HeaderValue::from_static(rspc_http::JSON_PRIVATE_CACHE_CONTROL),
                 );
-                if !candidates.is_empty() {
-                    refresh_diagnostic(trace_id, None, "set-cookie");
+                if wanted {
+                    refresh_diagnostic(trace_id, None, "set-cookie", None);
                 }
-            } else if degraded_receipt {
-                if !candidates.is_empty() {
-                    refresh_diagnostic(trace_id, None, "degraded-receipt");
-                }
-            } else if let Some(source) =
-                snapshot.as_ref().filter(|_| refresh && has_refresh_trigger)
-            {
-                let matches =
-                    matching_candidates(&candidates, meta.change.as_ref(), &config.procedures);
-                let reads = refresh_queries(
-                    &config,
-                    procedure,
-                    matches,
-                    limits,
-                    source,
-                    trace_id,
-                    meta.change.as_ref(),
-                    &mut response,
-                );
-                if AssertUnwindSafe(reads).catch_unwind().await.is_err() {
-                    tracing::error!("single-flight processing panicked");
-                }
-            } else if response.status().is_success() && !candidates.is_empty() {
-                if !refresh {
-                    refresh_diagnostic(trace_id, None, "disabled-budget");
-                } else if !has_refresh_trigger {
-                    refresh_diagnostic(trace_id, None, "no-hints");
+            } else if response.status().is_success() && wanted {
+                if let Some(source) = snapshot.as_ref().filter(|_| refresh) {
+                    refresh_queries(
+                        &config,
+                        procedure,
+                        &candidates,
+                        limits,
+                        source,
+                        trace_id,
+                        &meta,
+                        &mut response,
+                    )
+                    .await;
+                } else {
+                    refresh_diagnostic(trace_id, None, "disabled-budget", None);
                 }
             }
 
@@ -983,383 +971,134 @@ where
 }
 
 // Keep the event schema independent of application data and request metadata.
-fn refresh_diagnostic(trace_id: Option<u64>, index: Option<usize>, reason: &'static str) {
-    tracing::debug!(target: "rspc::single_flight", trace_id, index, reason, "single-flight read");
-}
-
-enum RefreshOutcome {
-    Single(CallResponse),
-    Infinite {
-        pages: Vec<InfinitePageRefresh>,
-        fresh: Option<QueryFreshness>,
-    },
-    InfiniteFailed(&'static str),
-}
-
-/// Ensure an inline single-flight read matches the committed mutation's freshness scope and
-/// meets or exceeds its revision watermark. Self-healing: if a read is from another scope/epoch,
-/// unversioned when the mutation was versioned, or behind the mutation revision, skip embedding
-/// it so the client falls back to normal invalidation/refetch.
-fn refresh_meets_watermark(
-    fresh: Option<&QueryFreshness>,
-    mutation_scope: Option<&str>,
-    mutation_rev: Option<&Revision>,
-) -> bool {
-    if let Some(mut_scope) = mutation_scope
-        && fresh.and_then(|f| f.scope.as_deref()) != Some(mut_scope)
-    {
-        return false;
+pub(crate) fn refresh_diagnostic(
+    trace_id: Option<u64>,
+    index: Option<usize>,
+    reason: &'static str,
+    detail: Option<&str>,
+) {
+    if reason == "read-panicked" {
+        tracing::warn!(
+            target: "rspc::single_flight",
+            trace_id,
+            index,
+            reason,
+            "single-flight read panicked"
+        );
+    } else {
+        tracing::debug!(
+            target: "rspc::single_flight",
+            trace_id,
+            index,
+            reason,
+            detail,
+            "single-flight read"
+        );
     }
-    let Some(mut_rev) = mutation_rev else {
-        return true;
-    };
-    let Some(q_rev) = fresh
-        .and_then(|f| f.rev.as_deref())
-        .and_then(Revision::parse)
-    else {
-        return false;
-    };
-    q_rev.epoch == mut_rev.epoch && q_rev.seq >= mut_rev.seq
 }
 
 /// Reuse ordinary call admission and authorization after the write has completed.
 #[allow(clippy::too_many_arguments)]
 async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
-    config: &EndpointConfig<TCtx, TCtxFn>,
-    procedure: &Procedure<TCtx>,
-    candidates: impl Iterator<Item = &'a rspc_http::Candidate>,
+    config: &'a EndpointConfig<TCtx, TCtxFn>,
+    mutation: &'a Procedure<TCtx>,
+    candidates: &'a [Candidate],
     limits: SingleFlight,
-    (root, headers): &(TCtx, axum::http::HeaderMap),
+    (root, headers): &'a (TCtx, axum::http::HeaderMap),
     trace_id: Option<u64>,
-    mutation_change: Option<&ChangeEvent>,
+    meta: &'a UnaryMeta,
     response: &mut Response<Vec<u8>>,
 ) {
-    let mutation_scope = mutation_change.and_then(|c| c.scope.as_deref());
-    let mutation_rev = mutation_change
-        .filter(|c| c.scope.is_some())
-        .and_then(|c| c.rev.as_deref())
-        .and_then(Revision::parse);
-    let mut budget = rspc_http::RefreshBudget::new(
-        response.body().len(),
-        procedure
-            .policy()
-            .response_limit
-            .unwrap_or(config.response_limit),
-        limits.response_limit,
-    );
-    let mut shutdown = config.shutdown.subscribe();
-    let deadline = tokio::time::Instant::now() + limits.timeout;
     let exhausted = config
         .observer
         .as_ref()
         .map(|_| Arc::new(AtomicBool::new(false)));
-    let mut reads = FuturesUnordered::new();
-    let mut candidates = candidates.peekable();
-    if candidates.peek().is_none() {
-        refresh_diagnostic(trace_id, None, "no-match");
-        return;
-    }
-    let mut remaining_reads = limits.max_reads;
-    let mut matches = candidates.filter_map(|candidate| {
-        let Some((key, target)) = config
-            .procedures
-            .get_key_value(candidate.path.join(".").as_str())
-        else {
-            refresh_diagnostic(trace_id, Some(candidate.index), "unknown-query");
-            return None;
-        };
-        if target.kind() != ProcedureKind::Query || target.policy().single_flight != Some(true) {
-            refresh_diagnostic(trace_id, Some(candidate.index), "query-disabled");
-            return None;
-        }
-        if !target
-            .context()
-            .iter()
-            .all(|q| procedure.context().iter().any(|m| m.spec.key == q.spec.key))
-        {
-            refresh_diagnostic(trace_id, Some(candidate.index), "context-mismatch");
-            return None;
-        }
-        let needed_reads = if let Some(requested_pages) = candidate.pages {
-            if limits.max_infinite_pages == 0 || target.freshness().cursor_stepper.is_none() {
-                refresh_diagnostic(trace_id, Some(candidate.index), "infinite-disabled");
-                return None;
+    let read = |read: Read<'a, TCtx>| {
+        let recorder = config.observer.as_ref().map(|observer| CallRecorder {
+            observer: Arc::clone(observer),
+            trace_id: config.alloc_trace_id().unwrap_or(0),
+            parent_trace_id: trace_id,
+            key: Cow::Owned(read.key.to_owned()),
+            kind: ProcedureKind::Query,
+            started_at: Instant::now(),
+            input_json: Some(truncate_utf8_preview(&read.input)),
+            items_emitted: 0,
+            finished: false,
+            refresh_exhausted: exhausted.clone(),
+        });
+        let prepared = config.mapping.prepare(read.procedure, headers);
+        let call = run_call(
+            config,
+            read.procedure,
+            read.input,
+            prepared,
+            || std::future::ready(Ok(root.clone())),
+            recorder,
+            Some(read.budget),
+            read.etag,
+        );
+        async move {
+            let CallResponse::Json(reply, meta) = call.await else {
+                return ReadReply {
+                    limit_exceeded: true,
+                    ..ReadReply::default()
+                };
+            };
+            ReadReply {
+                ok: reply.status().is_success(),
+                json: String::from_utf8(reply.into_body()).unwrap_or_default(),
+                limit_exceeded: false,
+                fresh: meta.fresh,
+                unchanged: meta.unchanged,
+                data_json: meta.data_json,
             }
-            if requested_pages > limits.max_infinite_pages {
-                refresh_diagnostic(trace_id, Some(candidate.index), "infinite-page-limit");
-                return None;
-            }
-            requested_pages
-        } else {
-            1
-        };
-        if needed_reads > remaining_reads {
-            refresh_diagnostic(trace_id, Some(candidate.index), "read-limit");
-            return None;
         }
-        remaining_reads -= needed_reads;
-        Some((candidate, key, target))
-    });
-    // The supervised write has finished and released both guards. Dropping
-    // the HTTP handler now only cancels the optional query futures.
-    while budget.remaining() > 0
-        && !config.shutdown.is_shutting_down()
-        && tokio::time::Instant::now() < deadline
-    {
-        while reads.len() < limits.concurrency {
-            let Some((candidate, key, target)) = matches.next() else {
-                break;
-            };
-            let Some(permit) = config.refresh_limiter.try_acquire() else {
-                refresh_diagnostic(trace_id, Some(candidate.index), "capacity");
-                continue;
-            };
-
-            let remaining = budget.remaining();
-            let refresh_exhausted = exhausted.clone();
-            let max_infinite_pages = limits.max_infinite_pages;
-            let mut_rev = mutation_rev.as_ref();
-            let make_recorder = |input: &str, ex: Option<Arc<AtomicBool>>| {
-                config.observer.as_ref().map(|observer| CallRecorder {
-                    observer: Arc::clone(observer),
-                    trace_id: config.alloc_trace_id().unwrap_or(0),
-                    parent_trace_id: trace_id,
-                    key: key.clone(),
-                    kind: ProcedureKind::Query,
-                    started_at: Instant::now(),
-                    input_json: Some(truncate_utf8_preview(input)),
-                    items_emitted: 0,
-                    finished: false,
-                    refresh_exhausted: ex,
-                })
-            };
-            reads.push(
-                AssertUnwindSafe(async move {
-                    let _permit = permit;
-                    if let Some(requested_pages) = candidate.pages {
-                        let Some(stepper) = target.freshness().cursor_stepper.as_ref() else {
-                            return (
-                                candidate.index,
-                                RefreshOutcome::InfiniteFailed("infinite-disabled"),
-                            );
-                        };
-                        let page_cap = requested_pages.min(max_infinite_pages);
-                        let mut current_input = candidate.input.clone();
-                        let mut page_results = Vec::with_capacity(page_cap);
-                        let mut merged_tags: Vec<String> = Vec::new();
-                        let mut composite_fresh: Option<QueryFreshness> = None;
-                        let mut composite_epoch: Option<String> = None;
-                        let mut min_page_rev: Option<Revision> = None;
-                        let mut any_unversioned = false;
-                        let mut etag_seed = String::new();
-
-                        for page_idx in 0..page_cap {
-                            let expected_etag =
-                                candidate.etags.get(page_idx).and_then(|e| e.clone());
-                            let outcome = run_call(
-                                config,
-                                target,
-                                Cow::Borrowed(&current_input),
-                                config.mapping.prepare(target, headers),
-                                || std::future::ready(Ok(root.clone())),
-                                make_recorder(&current_input, refresh_exhausted.clone()),
-                                Some(remaining),
-                                expected_etag,
-                            )
-                            .await;
-                            let CallResponse::Json(read, meta) = outcome else {
-                                return (
-                                    candidate.index,
-                                    RefreshOutcome::InfiniteFailed("response-limit"),
-                                );
-                            };
-                            let Some(data_json) =
-                                meta.data_json.filter(|_| read.status().is_success())
-                            else {
-                                return (
-                                    candidate.index,
-                                    RefreshOutcome::InfiniteFailed("read-failed"),
-                                );
-                            };
-                            let etag = if let Some(fresh) = meta.fresh {
-                                merged_tags.extend(fresh.tags.iter().cloned());
-                                let page_rev = fresh.rev.as_deref().and_then(Revision::parse);
-                                let page_epoch = page_rev.as_ref().map(|r| r.epoch.clone());
-                                if let Some(ref parsed) = page_rev {
-                                    min_page_rev = Some(match min_page_rev.take() {
-                                        Some(prev) if prev.seq <= parsed.seq => prev,
-                                        _ => parsed.clone(),
-                                    });
-                                } else {
-                                    any_unversioned = true;
-                                }
-                                if let Some(ref mut combined) = composite_fresh {
-                                    if combined.scope != fresh.scope {
-                                        return (
-                                            candidate.index,
-                                            RefreshOutcome::InfiniteFailed("inconsistent-scope"),
-                                        );
-                                    }
-                                    if let (Some(exp_ep), Some(cur_ep)) =
-                                        (&composite_epoch, &page_epoch)
-                                        && exp_ep != cur_ep
-                                    {
-                                        return (
-                                            candidate.index,
-                                            RefreshOutcome::InfiniteFailed("inconsistent-epoch"),
-                                        );
-                                    }
-                                    combined.max_age_ms = combined
-                                        .max_age_ms
-                                        .into_iter()
-                                        .chain(fresh.max_age_ms)
-                                        .min();
-                                } else {
-                                    composite_epoch = page_epoch;
-                                    composite_fresh = Some(fresh.clone());
-                                }
-                                fresh.etag
-                            } else {
-                                any_unversioned = true;
-                                compute_etag(data_json.as_bytes())
-                            };
-                            etag_seed.push_str(&etag);
-                            etag_seed.push(':');
-
-                            page_results.push(if meta.unchanged {
-                                InfinitePageRefresh::Unchanged { etag }
-                            } else {
-                                InfinitePageRefresh::Changed {
-                                    data_json: data_json.clone(),
-                                    etag,
-                                }
-                            });
-
-                            if page_idx + 1 < page_cap {
-                                match stepper(&current_input, &data_json) {
-                                    Ok(Some(next_input)) => current_input = next_input,
-                                    Ok(None) => break,
-                                    Err(err) => {
-                                        tracing::warn!(
-                                            target: "rspc::single_flight",
-                                            trace_id,
-                                            index = candidate.index,
-                                            error = %err,
-                                            "infinite SFM cursor stepper failed"
-                                        );
-                                        return (
-                                            candidate.index,
-                                            RefreshOutcome::InfiniteFailed("cursor-error"),
-                                        );
-                                    }
-                                }
-                            }
-                        }
-
-                        if let Some(ref mut fresh) = composite_fresh {
-                            fresh.rev = if any_unversioned {
-                                None
-                            } else {
-                                min_page_rev.map(|r| Revision::format(&r.epoch, r.seq))
-                            };
-                            let max_tags = target
-                                .freshness()
-                                .runtime
-                                .as_ref()
-                                .map_or(DEFAULT_MAX_TAGS, |r| r.max_tags);
-                            fresh.tags = normalize_and_collapse_tags(merged_tags, max_tags);
-                            fresh.etag = compute_etag(etag_seed.as_bytes());
-                        }
-                        if !refresh_meets_watermark(
-                            composite_fresh.as_ref(),
-                            mutation_scope,
-                            mut_rev,
-                        ) {
-                            return (
-                                candidate.index,
-                                RefreshOutcome::InfiniteFailed("stale-refresh"),
-                            );
-                        }
-                        return (
-                            candidate.index,
-                            RefreshOutcome::Infinite {
-                                pages: page_results,
-                                fresh: composite_fresh,
-                            },
-                        );
-                    }
-
-                    let outcome = run_call(
-                        config,
-                        target,
-                        Cow::Borrowed(&candidate.input),
-                        config.mapping.prepare(target, headers),
-                        || std::future::ready(Ok(root.clone())),
-                        make_recorder(&candidate.input, refresh_exhausted),
-                        Some(remaining),
-                        candidate.etag.clone(),
-                    )
-                    .await;
-                    (candidate.index, RefreshOutcome::Single(outcome))
-                })
-                .catch_unwind(),
-            );
-        }
+    };
+    let mut shutdown = config.shutdown.subscribe();
+    let deadline = tokio::time::Instant::now() + limits.timeout;
+    let stop = async move {
         tokio::select! {
             biased;
-            _ = shutdown.changed() => break,
-            _ = tokio::time::sleep_until(deadline) => break,
-            next = reads.next() => match next {
-                None => return,
-                Some(Ok((index, RefreshOutcome::Single(CallResponse::RefreshSkipped)))) => {
-                    refresh_diagnostic(trace_id, Some(index), "response-limit")
-                }
-                Some(Ok((index, RefreshOutcome::Single(CallResponse::Json(read, meta))))) => {
-                    let reason = if !read.status().is_success() {
-                        "read-failed"
-                    } else if !refresh_meets_watermark(
-                        meta.fresh.as_ref(),
-                        mutation_scope,
-                        mutation_rev.as_ref(),
-                    ) {
-                        "stale-refresh"
-                    } else if budget.append(response, &read, index) {
-                        "included"
-                    } else {
-                        "response-limit"
-                    };
-                    refresh_diagnostic(trace_id, Some(index), reason);
-                }
-                Some(Ok((index, RefreshOutcome::Infinite { pages, fresh }))) => {
-                    let reason = if budget.append_infinite(response, index, &pages, fresh.as_ref()) {
-                        "included"
-                    } else {
-                        "response-limit"
-                    };
-                    refresh_diagnostic(trace_id, Some(index), reason);
-                }
-                Some(Ok((index, RefreshOutcome::InfiniteFailed(reason)))) => {
-                    refresh_diagnostic(trace_id, Some(index), reason);
-                }
-                Some(_) => tracing::warn!(target: "rspc::single_flight", trace_id, reason = "read-failed", "single-flight query failed"),
-            }
+            _ = shutdown.wait_for(|&stopping| stopping) => "shutdown",
+            _ = tokio::time::sleep_until(deadline) => "deadline",
         }
-    }
-    let reason = if budget.remaining() == 0 {
-        "response-limit"
-    } else if config.shutdown.is_shutting_down() {
-        "shutdown"
-    } else {
-        "deadline"
     };
-    // Mark pending observers before dropping their futures. A disconnected
-    // request drops this scope earlier and remains a genuine cancellation.
-    if !config.shutdown.is_shutting_down()
-        && let Some(flag) = exhausted
-    {
-        flag.store(true, Ordering::Relaxed);
+    let limit = mutation
+        .policy()
+        .response_limit
+        .unwrap_or(config.response_limit);
+    // The supervised write has finished and released both guards. Dropping
+    // the HTTP handler now only cancels the optional query futures.
+    let reads = Epilogue {
+        procedures: &config.procedures,
+        context: mutation.context(),
+        versioned: is_versioned(mutation),
+        change: meta.change.as_ref(),
+        candidates,
+        skip: meta.skip_single_flight,
+        limits: limits.limits,
     }
-    refresh_diagnostic(trace_id, None, reason);
+    .run(
+        RefreshBudget::new(response.body().len(), limit, limits.limits.response_limit),
+        || config.refresh_limiter.try_acquire(),
+        read,
+        stop,
+        |index, reason, detail| {
+            // A read dropped by its budget is skipped. One dropped by a disconnected request or a
+            // shutdown is a genuine cancellation.
+            if index.is_none()
+                && matches!(reason, "deadline" | "response-limit")
+                && let Some(flag) = &exhausted
+            {
+                flag.store(true, Ordering::Relaxed);
+            }
+            refresh_diagnostic(trace_id, index, reason, detail);
+        },
+    );
+    match AssertUnwindSafe(reads).catch_unwind().await {
+        Ok(reads) => apply_refreshed(response, reads),
+        Err(_) => tracing::error!("single-flight processing panicked"),
+    }
 }
 
 #[derive(Default)]
@@ -1368,6 +1107,7 @@ struct UnaryMeta {
     change: Option<ChangeEvent>,
     unchanged: bool,
     data_json: Option<String>,
+    skip_single_flight: bool,
 }
 
 /// Keep unary bytes available until the request driver commits the HTTP response.
@@ -1426,16 +1166,8 @@ where
     // polling the context.
     let prepared_call = match prepared {
         Ok(call) => call,
-        Err((mut resp, mut log_err)) => {
-            if let Some(limit) = effective_response_limit
-                && resp.body().len() > limit
-            {
-                log_err = Some(format!(
-                    "context error response ({} bytes) exceeded response limit ({limit} bytes)",
-                    resp.body().len()
-                ));
-                resp = internal_error_response();
-            }
+        Err(rejection) => {
+            let (resp, log_err) = clamp_prepare_rejection(rejection, effective_response_limit);
             record_json_response(recorder, &resp, log_err);
             return CallResponse::Json(resp, Box::default());
         }
@@ -1629,6 +1361,7 @@ fn finish_json(
         change: frame.change.take(),
         unchanged: frame.unchanged,
         data_json: frame.data_json.take(),
+        skip_single_flight: frame.skip_single_flight,
     };
     let log = frame.log_error.take();
     let mut response = frame_response(frame);

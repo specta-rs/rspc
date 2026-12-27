@@ -1,5 +1,21 @@
-import type { ClientRuntime } from "@rspc/client";
-import { hashKey, type Mutation, type MutationFunctionContext } from "@tanstack/query-core";
+import type { ClientRuntime, HeadersInput } from "@rspc/client";
+import { hashKey, type Mutation } from "@tanstack/query-core";
+
+/** Snapshot headers into an immutable plain copy (preserving duplicate tuple headers). */
+export function copyHeaders(
+  headers: HeadersInput | undefined,
+): Record<string, string> | [string, string][] | undefined {
+  if (!headers) return;
+  if (Array.isArray(headers)) return headers.map(([key, value]): [string, string] => [key, value]);
+  if (typeof (headers as Headers).forEach !== "function") {
+    return { ...(headers as Record<string, string>) };
+  }
+  const entries: [string, string][] = [];
+  (headers as Headers).forEach((value, key) => {
+    entries.push([key, value]);
+  });
+  return Object.fromEntries(entries);
+}
 
 /**
  * Canonical value hash for per-call `rspc.headers` so inline header objects passed across
@@ -36,49 +52,7 @@ export const sameOwner = (a?: MutationOwner, b?: MutationOwner) =>
   a.keyHash === b.keyHash &&
   a.headersKey === b.headersKey;
 
-// Track mutations whose earlier attempt already became uncertain (`write: "unknown"`),
-// so a TanStack retry that fails locally before dispatch never downgrades certainty to `"rejected"`.
-const uncertainMutations = new WeakSet<Mutation>();
-export const markMutationUncertain = (mutation: Mutation) => {
-  uncertainMutations.add(mutation);
-};
-export const isMutationUncertain = (mutation: Mutation) => uncertainMutations.has(mutation);
-
-const claimed = new WeakMap<Mutation, number>();
-const claims = new WeakMap<MutationFunctionContext, Mutation>();
-/**
- * Find the `Mutation` behind a call of its `mutationFn`.
- *
- * Temporary zero-setup workaround until TanStack passes `ctx.mutationId` to `mutationFn`
- * (see TanStack/query#12870). Call this synchronously before the first `await`.
- *
- * Because inputs are flat, concurrent calls with equal primitive inputs (for example
- * `toggle.mutate("id1")` twice) look identical. Each attempt therefore claims the first
- * unclaimed pending mutation for the current `failureCount`. TanStack passes one context object to
- * every attempt of a mutation, so a retry keeps its first claim: equal calls that retry out of
- * order must not swap, or one would inherit the other's write certainty.
- */
-export function claimMutation(ctx: MutationFunctionContext, keyHash: string, variables: unknown) {
-  const own = claims.get(ctx);
-  if (own) return own;
-  const self = ctx.client
-    .getMutationCache()
-    .findAll({ status: "pending" })
-    .find(
-      (m) =>
-        !m.state.isPaused &&
-        Object.is(m.state.variables, variables) &&
-        claimed.get(m) !== m.state.failureCount &&
-        mutationOwners.get(m.options.mutationFn as object)?.keyHash === keyHash,
-    );
-  if (self) {
-    claimed.set(self, self.state.failureCount);
-    claims.set(ctx, self);
-  }
-  return self;
-}
-
-/** A mutation procedure's utils, as `pending()` and pending views accept them. */
+/** A mutation procedure's utils, as `pending()` accepts them. */
 export type PendingProcedure = {
   mutationKey(): readonly unknown[];
   readonly "~types": { input: unknown };
@@ -92,11 +66,11 @@ type PendingInput<P extends PendingProcedure> =
       ? void
       : P["~types"]["input"];
 
-/** One pending call of a mutation procedure, as an optimistic reducer sees it. */
+/** One pending call of a mutation procedure. */
 export interface PendingIntent<P extends PendingProcedure = PendingProcedure> {
   /** The input passed to `mutate(input)`. */
   readonly input: PendingInput<P>;
-  /** Submission order within the `QueryClient`. Unique, so `-seq` makes a temporary key. */
+  /** Submission order within the `QueryClient`, the same `seq` that `optimistic` receives. */
   readonly seq: number;
   /** Not sent yet: offline, or queued behind an earlier write in the same `scope`. */
   readonly paused: boolean;
@@ -109,56 +83,42 @@ export type Pending<T extends MutationFamily> = {
   [K in keyof T & string]: { readonly kind: K } & PendingIntent<T[K]>;
 }[keyof T & string];
 
-const intentOf = (m: Mutation): PendingIntent => ({
-  input: m.state.variables,
-  seq: m.mutationId,
-  paused: m.state.isPaused,
-  submittedAt: m.state.submittedAt,
-});
-
 /**
- * Mutation-cache filters for the pending calls of `procedures`, and a selector that is told which
- * of them issued each call. Matching is as `pending()` documents.
+ * Typed options for TanStack Query's `useMutationState` selecting pending inputs of the given
+ * rspc mutation procedures. Intents match by value of `(baseKey, path, projectedContextIds)` across
+ * recreated client views while validating rspc-issued option ownership.
+ *
+ * Use it for the process itself, such as "Saving..." or a list of queued writes. To show what the
+ * writes change, use `mutationOptions({ optimistic })`.
  */
-export function selectPending<R>(
-  procedures: readonly PendingProcedure[],
-  select: (mutation: Mutation, intent: PendingIntent, index: number) => R,
-) {
-  const ops = new Map(procedures.map((p, index) => [hashKey(p.mutationKey()), index]));
-  if (ops.size !== procedures.length) {
+export function pending<const T extends MutationFamily>(family: T) {
+  const kinds = new Map(
+    Object.entries(family).map(([kind, p]) => [hashKey(p.mutationKey()), kind]),
+  );
+  if (kinds.size !== Object.keys(family).length) {
     throw new TypeError("Expected each mutation procedure once");
   }
-  const indexOf = (m: Mutation) => {
+  const kindOf = (m: Mutation) => {
     const { mutationKey, mutationFn } = m.options;
     if (!mutationKey || !mutationFn) return;
     const owner = mutationOwners.get(mutationMarker(mutationKey));
     if (!sameOwner(owner, mutationOwners.get(mutationFn))) return;
     try {
       const keyHash = hashKey(mutationKey);
-      if (keyHash === owner!.keyHash) return ops.get(keyHash);
+      if (keyHash === owner!.keyHash) return kinds.get(keyHash);
     } catch {
       return;
     }
   };
   return {
-    filters: { status: "pending" as const, predicate: (m: Mutation) => indexOf(m) !== undefined },
-    select: (m: Mutation) => select(m, intentOf(m), indexOf(m)!),
-  };
-}
-
-/**
- * Typed options for TanStack Query's `useMutationState` selecting pending inputs of the given
- * rspc mutation procedures. Intents match by value of `(baseKey, path, projectedContextIds)` across
- * recreated client views while validating rspc-issued option ownership.
- */
-export function pending<const T extends MutationFamily>(family: T) {
-  const kinds = Object.keys(family);
-  return selectPending<Pending<T>>(
-    Object.values(family),
-    (_, intent, index) =>
+    filters: { status: "pending" as const, predicate: (m: Mutation) => kindOf(m) !== undefined },
+    select: (m: Mutation) =>
       ({
-        kind: kinds[index],
-        ...intent,
+        kind: kindOf(m),
+        input: m.state.variables,
+        seq: m.mutationId,
+        paused: m.state.isPaused,
+        submittedAt: m.state.submittedAt,
       }) as Pending<T>,
-  );
+  };
 }

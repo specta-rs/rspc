@@ -536,7 +536,13 @@ impl HttpMapping {
     /// Convert resolved bindings into the map expected by `rspc::Typescript::with_http_context`.
     #[cfg(feature = "typescript")]
     #[cfg_attr(docsrs, doc(cfg(feature = "typescript")))]
-    pub fn typescript_bindings(&self) -> BTreeMap<String, rspc::HttpContextBinding> {
+    pub fn typescript_bindings(&self) -> rspc::HttpContextBindings {
+        self.context_bindings()
+    }
+
+    /// The mapping as contract tooling sees it.
+    #[cfg(feature = "router")]
+    fn context_bindings(&self) -> rspc::HttpContextBindings {
         self.0
             .bindings
             .iter()
@@ -545,7 +551,8 @@ impl HttpMapping {
                     b.key.to_owned(),
                     rspc::HttpContextBinding {
                         header: b.header.clone(),
-                        bearer: b.scheme == HttpScheme::Bearer,
+                        scheme: b.scheme.as_str(),
+                        sensitive: b.sensitive,
                     },
                 )
             })
@@ -607,6 +614,23 @@ impl HttpMapping {
         let log_error = frame.log_error.take();
         (frame_response(frame), log_error)
     }
+}
+
+/// Replace an oversized context rejection with `500 Internal` (`PROTOCOL.md` LIM-02).
+pub fn clamp_prepare_rejection(
+    (mut response, mut log_error): PrepareRejection,
+    limit: Option<usize>,
+) -> PrepareRejection {
+    if let Some(limit) = limit
+        && response.body().len() > limit
+    {
+        log_error = Some(format!(
+            "context error response ({} bytes) exceeded response limit ({limit} bytes)",
+            response.body().len()
+        ));
+        response = crate::internal_error_response();
+    }
+    (response, log_error)
 }
 
 /// Bound [`Procedures`] paired with its validated [`HttpMapping`], ready to mount on an HTTP
@@ -820,6 +844,15 @@ impl<'a> HttpContract<'a> {
     /// Borrow the validated [`HttpMapping`].
     pub fn mapping(&self) -> &'a HttpMapping {
         self.mapping
+    }
+
+    /// Digest (`"http-v1-<24 lowercase hex>"`) of how this plan serves the router over HTTP: the
+    /// methods and context keys of every procedure, the header, scheme and sensitivity of every
+    /// key, and the keys that only file routes use. Generated bindings carry it as `httpPlanHash`,
+    /// next to the transport-neutral `contractHash`.
+    pub fn http_plan_hash(&self) -> Result<String, rspc::FormatError> {
+        let manifest = self.types.operation_manifest()?;
+        Ok(manifest.http_plan_hash(&self.mapping.context_bindings()))
     }
 
     /// Return the CORS `Access-Control-Allow-Headers` allow-list for this contract.

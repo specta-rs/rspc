@@ -15,9 +15,15 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
+futures-util = { workspace = true, features = ["std"] }
 rspc-procedure = { version = "0.5.0-alpha.0", path = "../procedure" }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std", "raw_value"] }
+
+[dev-dependencies]
+futures-executor = "0.3"
+rspc = { path = "../../rspc" }
+specta = { workspace = true, features = ["derive"] }
 
 [lints]
 workspace = true

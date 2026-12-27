@@ -239,6 +239,26 @@ TanStack mutation context skips this integration.
   writes (such as timeouts, dropped sockets, or domain/500 errors) after SFM,
   invalidation, eviction, and lost-ack recovery have run.
 
+### Change feeds and replay
+
+Feeds attached through different procedure paths or public context IDs can
+share a server scope. They share its replay history. Closing one feed leaves
+the other feeds active.
+
+On first attachment, an infinite query contributes the oldest certified
+revision among its retained pages. As `maxPages` shifts the window, dropped
+pages no longer affect that minimum (inline single-flight refreshes apply one
+conservative window certificate until a subsequent per-page read). A window
+with missing or incompatible page metadata has no shared revision or reusable
+validators.
+
+If changes arrive out of order, reconnect requests replay from before the
+oldest gap. The client tracks up to 32 ranges and merges ranges on overflow,
+so replay can repeat an eviction. When a `resync` or server epoch rotation
+abandons history that might contain an eviction, healthy active queries stay
+stale-while-revalidate during refetch and clear if the refetch fails or pauses,
+while disabled, static, or already-errored mounted queries clear immediately.
+
 ### Single-flight mutations
 
 Both sides opt in. Enable `.single_flight(true)` on the Rust router and
@@ -308,6 +328,12 @@ Events give a reason and, when available, a trace ID and an index into
 `change` tags. `included` means Axum returned a result in `refreshed`. The client
 can still discard it if the cache changed during the write.
 
+The adapter only reuses an ETag for the value it certifies. A data change via
+`setQueryData` or `Query.setState` suspends conditional reads until a fresh
+result arrives or you roll back to the exact previous value. If an inline
+result lacks freshness metadata or a synchronous subscriber replaces it,
+the next read runs without the old ETag.
+
 Eligible inputs such as search terms can appear in an unrelated mutation's
 POST body and in any logs that record that body. Use `singleFlight: false`
 on `queryOptions` to exclude sensitive inputs or slow queries. If a read times out,
@@ -333,121 +359,121 @@ Axum [clones the extracted root context](../../docs/execution-0.5.md#authenticat
 runs its own middleware on the mutation request's headers. Disable the
 optimization for credential changes and reads from lagging replicas.
 See the [todo example](../../examples/invalidation) and [protocol](../../PROTOCOL.md#single-flight-mutations).
+Tauri IPC refreshes inline too, with `tauriTransport({ singleFlight })`. To upload a file and
+refresh what it changed, see [uploads](../../docs/http-upload.md#receipts).
 
 ## Optimistic UI
 
-rspc's `mutationFn` resolves only after the reads its write made stale have
-caught up, so a mutation stays `pending` in TanStack's mutation cache until
-authoritative data has landed. A pending view shows your query data with the
-pending writes already applied. Nothing is written to the query cache, so
-there is nothing to roll back by hand.
+Say on a mutation what it changes, and every query shows it at once. The engine is an opt-in
+import:
+
+```ts
+import { createTanstackQueryUtils } from "@rspc/tanstack-query";
+import { optimistic } from "@rspc/tanstack-query/optimistic";
+
+const api = createTanstackQueryUtils(client, { optimistic: optimistic() });
+```
 
 ```tsx
-import { usePendingView } from "@rspc/tanstack-query/react";
-import { useMutation, useQuery } from "@tanstack/react-query";
+export const createTodo = (api: Api) =>
+  api.todos.create.mutationOptions({
+    optimistic: ({ input, seq }, update) => {
+      update(api.todos.list, (todos) => [...todos, { id: -seq, done: false, ...input }]);
+      update(api.todos.count, (n) => n + 1);
+    },
+  });
 
 function TodoList() {
-  const list = useQuery(api.todos.list.queryOptions());
-  const create = useMutation(api.todos.create.mutationOptions());
-  const toggle = useMutation(api.todos.toggle.mutationOptions());
-  const remove = useMutation(api.todos.remove.mutationOptions());
-
-  const todos = usePendingView(list.data, [
-    [
-      api.todos.create,
-      (todos, { input, seq }) => [...todos, { id: -seq, title: input.title, done: false }],
-    ],
-    [
-      api.todos.toggle,
-      (todos, { input }) => todos.map((t) => (t.id === input.id ? { ...t, done: input.done } : t)),
-    ],
-    [api.todos.remove, (todos, { input }) => todos.filter((t) => t.id !== input.id)],
-  ]);
-
-  return todos?.map((todo) => <Todo key={todo.id} todo={todo} />);
+  const { data: todos } = useQuery(api.todos.list.queryOptions());
+  const create = useMutation(createTodo(api));
+  // ...
 }
 ```
 
-In Solid 2, `createPendingView` takes accessors and returns one. Pass the
-`QueryClient` as the other Solid helpers do.
+There is nothing else to write. A rejected write disappears, an accepted one is replaced by the
+server's data, and neither shows twice or flashes on the way. `useQuery`, `useSuspenseQuery`,
+`useInfiniteQuery`, `useSuspenseInfiniteQuery` and `useQueries` all work, with details, lists,
+counts and `select`.
 
-```tsx
-import { createPendingView } from "@rspc/tanstack-query/solid";
-import { useQuery, useQueryClient } from "@tanstack/solid-query";
+- **Rules.** `update(query, reducer)` changes the data of one query procedure, and
+  `update.infinite(query, reducer)` its `InfiniteData`. The reducer runs for every cached input of
+  the query and receives that input second: `update(api.todos.byId, (todo, id) => ...)`. `seq` is
+  unique per call, so `-seq` makes a temporary numeric ID. `update` only writes. A reducer runs
+  again whenever the data below it changes, so take what you need from its arguments. If a query
+  returns a tuple, annotate what the reducer returns.
+- **The cache stays true.** Optimistic data is never written to the query cache.
+  `getQueryData()` and persisted caches contain what the server said. The projection is part of
+  `queryOptions().select`, so pass your own `select` to `queryOptions({ select })`. It then
+  receives the projected data. Spreading the options and replacing `select` turns the projection
+  off, and a warning says so during development.
+- **Opting out.** `queryOptions({ optimistic: false })` shows server data only.
+- **Overlapping writes** need no TanStack `scope` and no idempotent reducers. A read that lands
+  while a write is unanswered may already contain it, and nobody can tell. Such data waits: the
+  query keeps its last unambiguous data with every write on top, and takes the new data in one step
+  once it is known to contain them. With `freshness()` revisions, that is often
+  earlier. While writes overlap without a pause, other people's changes to that query wait too.
+  Each query settles on its own, so a fast list does not wait for a slow count.
+- **Identity.** A write shows only in queries of the `withContext` identity it was issued under,
+  whichever view the rule names. A rule that refers to the root `api` by mistake cannot reach
+  another tenant's data. Rules and identity are taken when the write is submitted, and a component
+  that renders again for another tenant does not change them.
+- **What the server must do.** The data has to catch up. It does when the write returns a `change`
+  receipt, with or without `freshness()`, or when `onSuccess` invalidates the queries. If nothing
+  asks for new data, the page returns to the last server data when the mutation settles.
+- **Offline and lost replies.** A paused write stays on top of whatever data arrives, because it
+  is certainly not in it. If a reply is lost, the write stays until a later read shows the truth.
+  Mutations restored from storage are not shown.
+- **Your callbacks.** `onMutate` still runs. In React Query its return value reaches `onSuccess`,
+  `onError`, and `onSettled` as usual; in `@tanstack/solid-query`, `onMutate` runs before building
+  the mutation and subsequent callbacks currently receive `undefined`.
+- **Server rendering.** The engine does nothing on a server.
+- **Several `QueryClient`s.** `select` sees data and not its client. If two clients on one page
+  share an rspc client (including hydrated clients populated with `hydrate()` or `setQueryData()`
+  that have not fetched yet) and cache equal primitives such as a count, use
+  `<RspcProvider optimistic={optimistic()}>`, which binds the nearest client, or one
+  `optimistic({ queryClient })` per client. When an unpinned shared options object cannot identify
+  its client unambiguously, rspc shows the server value and warns during development.
+- **Migration from pending views.** Unlike the earlier pending-view helpers, `optimistic()` projects
+  over cached query data rather than acting as a fallback before the first read, and captures rules
+  at mutation submission time rather than re-tracking reactive Solid signals inside reducers.
 
-const queryClient = useQueryClient();
-const list = useQuery(() => api.todos.list.queryOptions());
-const todos = createPendingView(
-  () => list.data,
-  () => [
-    [
-      api.todos.create,
-      (todos, { input, seq }) => [...todos, { id: -seq, title: input.title, done: false }],
-    ],
-    [api.todos.remove, (todos, { input }) => todos.filter((t) => t.id !== input.id)],
-  ],
-  () => ({ queryClient }),
-);
+### Solid 2
+
+`@tanstack/solid-query` runs `mutate` inside an `action`, and Solid holds updates until it is done.
+It also holds a query's data while a refetch runs. Wrap the hooks once, and writes show at once in
+both cases:
+
+```ts
+import { optimisticReads } from "@rspc/tanstack-query/solid";
+import * as tanstack from "@tanstack/solid-query";
+
+export const useQuery = optimisticReads(tanstack.useQuery);
+export const useInfiniteQuery = optimisticReads(tanstack.useInfiniteQuery);
+export const useQueries = optimisticReads(tanstack.useQueries);
 ```
 
-- **Rules.** Each rule pairs a mutation procedure with a reducer for one of
-  its pending calls. List every procedure that shows up in the same data. Calls
-  apply in the order they were submitted, across all rules. The reducer's data
-  and the call's `input` are inferred. It also receives `seq`, the submission
-  order, which is unique and makes a temporary key, `paused` for a call that is
-  offline or waiting in a `scope`, and `submittedAt`.
-- **Data.** Pass whatever you render: a detail, a list, an `InfiniteData`, or
-  the result of `select`. While the data is `undefined` the view is too. Pass
-  `list.data ?? []` to show writes before the first load. For an infinite list
-  either reduce over `pages` or flatten them with `select` and reuse the rules
-  of a plain list.
-- **Handoff.** A mutation waits for its slowest read and then for your
-  `onSuccess`, so one query often has the new data long before its mutation
-  settles. Each view stops applying a call when its own data reflects it: the
-  first different data after the write is over. A reducer can therefore append
-  a row or add one to a count without ever showing it twice. A rejected call is
-  rolled back when its mutation fails. If the reply is lost after the server
-  committed, the recovery read brings the result before the mutation rejects.
-- **What the server must do.** The data has to catch up before the mutation
-  settles. That holds when the write returns a `change` receipt, with or
-  without `freshness()`, or when `onSuccess` returns
-  `queryClient.invalidateQueries(...)`. Otherwise the call disappears when the
-  mutation settles and comes back with the next refetch.
-- **Identity.** A view shows only the calls issued through its own
-  `withContext` identity, matched by value across recreated views and token
-  rotations. Calls with a wrapped `mutationFn` or a custom `mutationKey` are not
-  shown.
-- **Overlapping writes.** Put writes to the same entity in one TanStack
-  `scope: { id }`: each lands before the next one is sent, and the view moves
-  from one to the next without a gap. A read that overlaps an unscoped write
-  still in flight may or may not contain it, so that write can show twice until
-  its own read lands, unless its reducer is idempotent.
-- **Stable output.** The view is the data itself while nothing applies. Rows a
-  reducer leaves alone, or rebuilds unchanged, keep their identity.
-- **Solid.** All three arguments are tracked, so `rules` can read an accessor
-  for a changing client view. The view shows a call at once when `mutate` runs
-  inside an `action`, and works with data that is a store.
+The hooks keep their types. Rows with an `id` that did not change keep their identity, so
+`<For each={todos.data}>` keeps their elements.
 
-The [optimistic todos example](../../examples/optimistic-todos) runs one app
-in React and in Solid and checks every state the page goes through.
+The [optimistic todos example](../../examples/optimistic-todos) runs one app in React and in Solid
+and checks every state the page goes through.
 
 ### `pending()`
 
-For Vue, Svelte, or a presentation that is not a fold over query data, pass
-`pending()` to TanStack's `useMutationState`. It selects the same pending calls
-as a discriminated union.
+For the process itself, such as "Saving..." or a list of queued writes, pass `pending()` to
+TanStack's `useMutationState`. It selects the pending calls as a discriminated union.
 
 ```tsx
 import { pending } from "@rspc/tanstack-query";
 import { useMutationState } from "@tanstack/react-query";
 
-const intents = useMutationState(pending({ toggle: api.todos.toggle, rename: api.todos.rename }));
-const saving = intents.some((intent) => intent.kind === "rename" && !intent.paused);
+const intents = useMutationState(pending({ create: api.todos.create, rename: api.todos.rename }));
+const queued = intents.filter((intent) => intent.paused);
+const isSaving = (todo: Todo) => intents.some(({ seq }) => seq === -todo.id);
 ```
 
-A fold over these intents has no handoff: a call keeps applying until its
-mutation settles, on top of data that may already contain it. Use idempotent
-reducers there, such as `{ id, done }` instead of a blind toggle.
+`seq` is the number the `optimistic` rules received. Do not fold these intents into query data: a
+call stays pending until its mutation settles, on top of data that may already contain it.
 
 ### Settlement
 
@@ -614,6 +640,15 @@ export function UserProfile({ id }: { id: number }) {
   return <p>{data?.name}</p>;
 }
 ```
+
+## TanStack Start
+
+Create the `QueryClient` and the rspc client in `getRouter()`, which Start calls once per request
+on the server. `createIsomorphicFn` picks the transport: the backend's address with the visitor's
+cookie on the server, a same-origin route in the browser. Loaders call
+`queryClient.ensureQueryData(rspc.x.queryOptions())`, and `setupRouterSsrQueryIntegration` carries
+the results over. The [example](../../examples/tanstack-start) has all of it, with the proxy route
+for subscriptions and a server entry that clears each visitor's cache once the page is sent.
 
 ## Next.js App Router / RSC prefetch
 

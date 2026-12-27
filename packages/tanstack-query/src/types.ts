@@ -34,7 +34,7 @@ import type {
   SkipToken,
 } from "@tanstack/query-core";
 
-import type { FreshnessEngine } from "./engine";
+import type { FreshnessEngine, OptimisticEngine } from "./engine";
 import type {
   RspcInfiniteQueryKey,
   RspcMutationKey,
@@ -63,6 +63,12 @@ export interface RspcOptionExtension {
   singleFlight?: false | undefined;
   /** Optional rspc transport overrides (`headers`, `method`) for this call. */
   rspc?: RspcCallOptions | undefined;
+}
+
+/** Options of queries, on top of TanStack's and {@link RspcOptionExtension}. */
+export interface RspcReadExtension extends RspcOptionExtension {
+  /** Set `false` to show server data only, without the optimistic writes of mutations. */
+  optimistic?: boolean | undefined;
 }
 
 type InputOptionField<I> =
@@ -143,7 +149,7 @@ export type RspcQueryObserverOptions<Out, Err, Data, Key extends QueryKey, M = n
   Key,
   M
 > &
-  RspcOptionExtension;
+  RspcReadExtension;
 
 export type RspcDefinedInitialDataQueryOptions<
   Out,
@@ -205,7 +211,7 @@ export type RspcInfiniteQueryInputOptions<
   Page,
   Key extends QueryKey,
   M = never,
-> = InfiniteBase<Out, Err, Data, Page, Key, M> & RspcOptionExtension & Pager<Input, Page>;
+> = InfiniteBase<Out, Err, Data, Page, Key, M> & RspcReadExtension & Pager<Input, Page>;
 
 export type RspcDefinedInfiniteQueryInputOptions<
   Input,
@@ -311,7 +317,7 @@ type AutoInfiniteBase<P extends Procedure, Page, Data> = Omit<
   >,
   "initialPageParam" | "getNextPageParam" | "getPreviousPageParam"
 > &
-  RspcOptionExtension &
+  RspcReadExtension &
   CursorFilterInput<P> &
   CursorInitialParamField<P, Page> & {
     getNextPageParam?: GetNextPageParamFunction<AutoPageParam<P, Page>, P["output"]> | undefined;
@@ -364,6 +370,58 @@ type AutoJsonKeyArgs<P extends Procedure> =
 
 // ---- End declarative pagination helpers ----
 
+type QueryTarget<In, Out> = {
+  readonly "~types": { input: In; output: Out };
+  // Only queries have one.
+  queryFilter(...args: any[]): unknown;
+};
+
+// The last signature of `infiniteQueryKey` returns the exact key of a declarative cursor.
+type PageParamOf<T> = T extends { infiniteQueryKey(...args: any[]): infer Key }
+  ? [Key] extends [never]
+    ? unknown
+    : Key extends TaggedInfiniteQueryKey<any, infer Page, any>
+      ? Page
+      : unknown
+  : unknown;
+
+/**
+ * Describes how a write changes the data of queries. Each reducer gets the data of every cached
+ * input of the query, and that input, and returns the changed data. It must not modify `data`.
+ *
+ * The query only names a procedure: whichever view it is taken from, a write shows up in queries of
+ * the identity it was issued under and in no others. There is no way to read other queries here,
+ * because a reducer runs again whenever the data below it changes.
+ */
+export interface OptimisticUpdate {
+  <In, Out>(query: QueryTarget<In, Out>, apply: (data: Out, queryInput: In) => Out): void;
+  /** The same for `infiniteQueryOptions()`, whose data is the list of loaded pages. */
+  infinite<In, Out, Q>(
+    query: Q & QueryTarget<In, Out>,
+    apply: (
+      data: InfiniteData<Out, PageParamOf<Q>>,
+      queryInput: In,
+    ) => InfiniteData<Out, PageParamOf<Q>>,
+  ): void;
+}
+
+/** One submitted call. */
+export interface OptimisticWrite<Input> {
+  readonly input: Input;
+  /** Submission order within the `QueryClient`. Unique, so `-seq` makes a temporary numeric ID. */
+  readonly seq: number;
+}
+
+export interface RspcMutationExtension<Vars> extends RspcOptionExtension {
+  /**
+   * Show the write before the server confirms it. Requires `optimistic: optimistic()` from
+   * `@rspc/tanstack-query/optimistic` in `createTanstackQueryUtils()`.
+   *
+   * Called once, when the write is submitted.
+   */
+  optimistic?: ((write: OptimisticWrite<Vars>, update: OptimisticUpdate) => void) | undefined;
+}
+
 type MutationBase<Out, Err, Vars, Ctx, M> = OmitKeyof<
   MutationObserverOptions<Out, RspcMutationError<Err, M>, Vars, Ctx>,
   "mutationKey" | "mutationFn"
@@ -376,7 +434,7 @@ export type RspcMutationInputOptions<Out, Err, Vars, Ctx, M = never> = MutationB
   Ctx,
   M
 > &
-  RspcOptionExtension;
+  RspcMutationExtension<Vars>;
 
 export type RspcMutationOptionsResult<Out, Err, Vars, Ctx, M = never> = MutationBase<
   Out,
@@ -850,6 +908,11 @@ export interface CreateTanstackQueryUtilsOptions {
    * pass `false` to explicitly opt into conservative plain-tier invalidation instead.
    */
   freshness?: FreshnessEngine | false | undefined;
+  /**
+   * Enable `mutationOptions({ optimistic })` with the engine created by `optimistic()` from
+   * `@rspc/tanstack-query/optimistic`.
+   */
+  optimistic?: OptimisticEngine | undefined;
   /**
    * Leading key segments prepended to every generated key.
    * Defaults to `["rspc"]` so root `pathFilter()` only matches rspc queries

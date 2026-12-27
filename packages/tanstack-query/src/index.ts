@@ -9,7 +9,6 @@ import {
   type RspcMutationError,
   RspcTransportError,
   singleFlightEnabled,
-  stampMutationError,
   traverseClient,
   type ViewRuntime,
   viewRuntimeKey,
@@ -30,11 +29,10 @@ import {
   assertConsistentRootMode,
   DEFAULT_BASE_KEY,
   type ExecuteMutationParams,
-  executePlainMutation,
   type FreshnessEngine,
   isFreshnessEngine,
-  type MutationAttempt,
-  reconcileWatchers,
+  type OptimisticSubmit,
+  samePath,
   sharesIdentity,
   UTILS_BASE_KEY,
   UTILS_ENGINE,
@@ -43,21 +41,13 @@ import {
 } from "./engine";
 import {
   buildInfiniteQueryKey,
-  buildMutationKey,
   buildPathKey,
   buildQueryKey,
   buildStreamedQueryKey,
   buildSubscriptionKey,
 } from "./keys";
-import {
-  claimMutation,
-  isMutationUncertain,
-  markMutationUncertain,
-  mutationMarker,
-  mutationOwners,
-  normalizeHeadersKey,
-  sameOwner,
-} from "./pending";
+import { writeKey, writeOptions } from "./mutation";
+import { copyHeaders } from "./pending";
 import { isSkipToken, UTILS_CLIENT } from "./subscription";
 import type {
   CreateTanstackQueryUtilsOptions,
@@ -75,12 +65,13 @@ export type {
   ChangeFeedState,
   ChangeFeedStatus,
   FreshnessEngine,
+  OptimisticEngine,
 } from "./engine";
 export type { RspcMutationError };
 export * from "./keys";
 export { type Pending, type PendingIntent, type PendingProcedure, pending } from "./pending";
-export type { PendingRule, PendingRules } from "./pending-view";
 export * from "./types";
+export { type UploadMutationOptions, uploadMutationOptions, type UploadVariables } from "./upload";
 
 const METHOD_NAMES = [
   "pathFilter",
@@ -131,26 +122,8 @@ function snapshotInput(input: unknown): unknown {
   return json === undefined ? undefined : JSON.parse(json);
 }
 
-// Keep duplicate tuple headers and support structural Headers implementations.
-function copyHeaders(
-  headers: RspcCallOptions["headers"],
-): Record<string, string> | [string, string][] | undefined {
-  if (!headers) return;
-  if (Array.isArray(headers)) return headers.map(([key, value]): [string, string] => [key, value]);
-  if (typeof headers.forEach !== "function") return { ...(headers as Record<string, string>) };
-  const entries: [string, string][] = [];
-  headers.forEach((value, key) => {
-    entries.push([key, value]);
-  });
-  return Object.fromEntries(entries);
-}
-
 function hasOverrides({ method, headers }: RspcCallOptions) {
   return method !== undefined || (headers && Object.keys(headers).length > 0);
-}
-
-function samePath(a: readonly string[], b: readonly string[]) {
-  return a.length === b.length && a.every((part, i) => part === b[i]);
 }
 
 function includesPath(paths: readonly (readonly string[])[] | undefined, path: readonly string[]) {
@@ -277,6 +250,7 @@ export function createTanstackQueryUtils<
 ): TanstackQueryUtils<P, B, Sub> {
   const runtime = clientRuntime(client);
   const freshnessOpt = options?.freshness;
+  const optimistic = options?.optimistic;
   const engine: FreshnessEngine | undefined = isFreshnessEngine(freshnessOpt)
     ? freshnessOpt
     : undefined;
@@ -321,7 +295,16 @@ export function createTanstackQueryUtils<
     opts: BuilderOptions,
     { requirePager = false, partial = false } = {},
   ) {
-    const { input, rspc, singleFlight, pagerKey, reducerKey, cursor: _cursorCodec, ...rest } = opts;
+    const {
+      input,
+      rspc,
+      singleFlight,
+      pagerKey,
+      reducerKey,
+      cursor: _cursorCodec,
+      optimistic: _show,
+      ...rest
+    } = opts;
     if (
       kind === "streamed" &&
       rest.reducer !== undefined &&
@@ -363,10 +346,8 @@ export function createTanstackQueryUtils<
         rest.getPreviousPageParam = normalized.getPreviousPageParam;
     }
     const build = normalized?.build;
-    const request = {
-      path,
-      input: snapshotInput(runtime.encodeInput(path, build ? build(initial) : input)),
-    };
+    const queryInput = build ? build(initial) : input;
+    const request = { path, input: snapshotInput(runtime.encodeInput(path, queryInput)) };
     const queryKey =
       kind === "infinite"
         ? buildInfiniteQueryKey(baseKey, path, request.input, keyContext, page)
@@ -405,6 +386,7 @@ export function createTanstackQueryUtils<
       !hasOverrides(call);
     return {
       queryKey,
+      queryInput,
       request,
       call,
       ids,
@@ -437,20 +419,6 @@ export function createTanstackQueryUtils<
     };
   }
 
-  function mutationKey(path: readonly string[], headers?: ReturnType<typeof copyHeaders>) {
-    // Projected to the mutation's declared keys so unrelated context changes do not reset
-    // an in-flight `useMutation` observer (Decision 3A).
-    const key = buildMutationKey(baseKey, path, runtime.context.select(path));
-    mutationOwners.set(mutationMarker(key), {
-      root: runtime.root,
-      runtime,
-      operation: hashKey([baseKey, path]),
-      keyHash: hashKey(key),
-      headersKey: normalizeHeadersKey(headers),
-    });
-    return key;
-  }
-
   function createProxy(path: readonly string[]): unknown {
     const target = createProxyTarget();
 
@@ -466,6 +434,7 @@ export function createTanstackQueryUtils<
           if (key === viewRuntimeKey) {
             return {
               context: runtime.context,
+              decodeRefreshed: runtime.decodeRefreshed,
               bind(bindings: ContextBindings) {
                 const view = runtime.bind(bindings).client as Client<P, B, Sub>;
                 // Keep the position so a namespace can be bound on its own.
@@ -558,6 +527,7 @@ export function createTanstackQueryUtils<
         }
         const {
           queryKey,
+          queryInput,
           request,
           call,
           ids,
@@ -570,43 +540,48 @@ export function createTanstackQueryUtils<
         } = prepareRead(path, infinite ? "infinite" : "query", opts, { requirePager: infinite });
         const queryFn = idle
           ? skipToken
-          : engine
-            ? async ({
-                client: qClient,
-                signal,
-                pageParam,
-                queryKey: own,
-              }: QueryFunctionContext) => {
-                try {
-                  return await engine.executeQuery({
-                    client: qClient,
-                    runtime,
-                    baseKey,
-                    path: request.path,
-                    // The executing query's own key object identifies it under any hash function.
-                    queryKey: own ?? queryKey,
-                    input: inputFor(pageParam),
-                    call,
-                    signal,
-                    infinite,
-                    pageParam,
-                    initialPageParam: initial,
-                    inputFor: infinite ? inputFor : undefined,
-                  });
-                } catch (cause) {
-                  adapterError(cause, signal);
-                }
+          : async ({ client: qClient, signal, pageParam, queryKey: own }: QueryFunctionContext) => {
+              try {
+                const read = engine
+                  ? engine.executeQuery({
+                      client: qClient,
+                      runtime,
+                      baseKey,
+                      path: request.path,
+                      // The executing query's own key object identifies it under any hash function.
+                      queryKey: own ?? queryKey,
+                      input: inputFor(pageParam),
+                      call,
+                      signal,
+                      infinite,
+                      pageParam,
+                      initialPageParam: initial,
+                      inputFor: infinite ? inputFor : undefined,
+                    })
+                  : runtime.query(request.path, inputFor(pageParam), { ...call, signal });
+                // After the engine, which must see the result of this read first.
+                optimistic?.attach(qClient, runtime);
+                return await read;
+              } catch (cause) {
+                adapterError(cause, signal);
               }
-            : async ({ signal, pageParam }: QueryFunctionContext) => {
-                try {
-                  return await runtime.query(request.path, inputFor(pageParam), {
-                    ...call,
-                    signal,
-                  });
-                } catch (cause) {
-                  adapterError(cause, signal);
-                }
-              };
+            };
+        if (optimistic && opts.optimistic !== false && typeof queryFn === "function") {
+          const select = rest.select as ((data: unknown) => unknown) | undefined;
+          const queryKeyHashFn =
+            typeof rest.queryKeyHashFn === "function"
+              ? (rest.queryKeyHashFn as (queryKey: readonly unknown[]) => string)
+              : undefined;
+          const read = {
+            runtime,
+            queryKey,
+            queryFn,
+            queryInput: queryInput ?? null,
+            select,
+            ...(queryKeyHashFn ? { queryKeyHashFn } : {}),
+          };
+          rest.select = optimistic.select(read);
+        }
         if (refresh && engine && typeof queryFn === "function")
           engine.markQuery(queryFn, {
             runtime,
@@ -634,10 +609,10 @@ export function createTanstackQueryUtils<
       }
 
       case "mutationKey":
-        return mutationKey(path);
+        return writeKey({ runtime, baseKey, engine, path, target: path });
 
       case "mutationOptions": {
-        const { rspc, singleFlight, ...rest } = opts;
+        const { rspc, singleFlight, optimistic: author, ...rest } = opts;
         const headers = copyHeaders(rspc?.headers);
         const rspcOpts = { method: rspc?.method, headers };
         const mode: ExecuteMutationParams["mode"] =
@@ -648,58 +623,31 @@ export function createTanstackQueryUtils<
             : includesPath(runtime.singleFlight?.nonInvalidatingMutations, path)
               ? "nonInvalidating"
               : "invalidate";
-        const key = mutationKey(path, headers);
-        const issued = mutationOwners.get(mutationMarker(key));
-        const mutationFn = async (input?: unknown, mutation?: MutationFunctionContext) => {
-          const self = mutation && issued && claimMutation(mutation, issued.keyHash, input);
-          const owner =
-            mutation?.mutationKey && mutationOwners.get(mutationMarker(mutation.mutationKey));
-          if (mutation && !sameOwner(owner, issued)) {
-            const err = new RspcTransportError(
-              "Cannot resume a mutation without its original rspc client, operation and headers",
-            );
-            throw stampMutationError(
-              err,
-              self && (isMutationUncertain(self) || (!owner && self.state.failureCount > 0))
-                ? "unknown"
-                : "rejected",
+        if (author) {
+          if (!optimistic) {
+            throw new TypeError(
+              'mutationOptions({ optimistic }) requires `optimistic: optimistic()` from "@rspc/tanstack-query/optimistic" in createTanstackQueryUtils().',
             );
           }
-          // Decision 4A: resume paused writes via the original issuing runtime/provider captured
-          // on the live `MutationMarker` rather than the latest recreated view.
-          const execRuntime = owner ? owner.runtime : runtime;
-          let attempt: MutationAttempt;
-          if (!mutation) {
-            attempt = await execRuntime.tryMutation(path, input, rspcOpts);
-          } else {
-            // Pending views on this client stop projecting a write once their data reflects it.
-            const params = {
-              runtime: execRuntime,
-              client: mutation.client,
-              baseKey,
-              mode,
-              path,
-              input,
-              call: rspcOpts,
-              onAttempt: () =>
-                self && reconcileWatchers.get(mutation.client)?.(mutation.client, self),
-            };
-            attempt = await (engine
-              ? engine.executeMutation(params)
-              : executePlainMutation(params));
-          }
-          if (!attempt.ok) {
-            if (self && attempt.error.write === "unknown") {
-              markMutationUncertain(self);
-            } else if (self && isMutationUncertain(self) && attempt.error.write === "rejected") {
-              throw stampMutationError(attempt.error, "unknown");
-            }
-            throw attempt.error;
-          }
-          return attempt.value.data;
+          const { onMutate } = rest;
+          // Rules and identity are taken now. A re-render replaces the options of a pending mutation.
+          rest.onMutate = (variables: unknown, ctx: MutationFunctionContext) => {
+            const revisionOf = engine?.revisionOf(ctx.client, runtime);
+            optimistic.submit(
+              { runtime, baseKey, author: author as OptimisticSubmit["author"], revisionOf },
+              variables,
+              ctx,
+            );
+            return (onMutate as Function | undefined)?.(variables, ctx);
+          };
+        }
+        const write = { runtime, baseKey, engine, path, target: path, headers, optimistic };
+        return {
+          ...rest,
+          ...writeOptions(write, mode, (view, input, offers) =>
+            view.tryMutation(path, input, { ...rspcOpts, ...offers }),
+          ),
         };
-        if (issued) mutationOwners.set(mutationFn, issued);
-        return { ...rest, mutationKey: key, mutationFn };
       }
 
       case "streamedQueryOptions": {

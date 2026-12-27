@@ -14,6 +14,7 @@
       "@rspc/client/sse": ["./client/src/sse.ts"],
       "@rspc/tanstack-query": ["./tanstack-query/src"],
       "@rspc/tanstack-query/freshness": ["./tanstack-query/src/freshness.ts"],
+      "@rspc/tanstack-query/optimistic": ["./tanstack-query/src/optimistic.ts"],
       "@rspc/tanstack-query/react": ["./tanstack-query/src/react.ts"],
       "@rspc/tanstack-query/solid": ["./tanstack-query/src/solid.ts"],
       "@rspc/tauri": ["./tauri/src"]

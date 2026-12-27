@@ -21,6 +21,10 @@ in RFC 2119. Each rule has a stable identifier.
   completes with `ok` (or after a transactional commit; see FRESH-03). A failed
   or skipped optional refresh MUST preserve the original write outcome and its
   metadata.
+  For a single successful unary value, the server serializes the value while
+  it is available and finalizes freshness after the producer reaches EOF.
+  This includes dependencies recorded synchronously by finish observers and
+  held guards during that final poll, even if the data exceeds LIM-02.
 - **CORE-03** Once started, a subscription emits zero or more `ok` items and at
   most one terminal outcome. Normal exhaustion emits `done`. The first error or
   failure terminates the stream; the server MUST NOT emit `done` after it.
@@ -64,9 +68,10 @@ in RFC 2119. Each rule has a stable identifier.
   non-string, invalid (RESUME-02), or disallowed `lastEventId` (on a query,
   mutation, or non-resumable subscription) MUST fail with `BadInput`.
   Clients MUST reject per-call HTTP headers and method overrides locally, and
-  MUST reject invalid `lastEventId` locally with `BadInput`. IPC does not
-  execute inline single-flight refreshes; clients refetch from `change`
-  metadata.
+  MUST reject invalid `lastEventId` locally with `BadInput`. A mutation MAY
+  carry `refresh`, `maxReads` and `timeoutMs` inside `params`, with the shapes,
+  limits and effects of SFM-01 to SFM-05. Its inline reads authorize against
+  the same `params.context`. Malformed or misplaced offers fail with `BadInput`.
 - **IPC-02** The command returns `{"type":"started"}` or
   `{"type":"failed","frame":...}`. A failed start sends no channel messages.
   Each channel frame has the shape
@@ -84,6 +89,18 @@ in RFC 2119. Each rule has a stable identifier.
   `{"type":"aborted"}`. Channel IDs are scoped to the window; destroying a
   window cancels its remaining calls. Supervised mutations MAY finish without
   delivering results.
+- **IPC-04** Subscriptions are flow controlled, because a channel has no
+  backpressure of its own. The start request MAY carry `window`, the number of
+  items the client takes before it acknowledges any (1 to 1,024, clamped;
+  default 256). Each `ok` frame uses one credit. A terminal frame uses none, so
+  a client that has stopped reading still learns that the stream is over. At
+  zero credit the plugin may hold at most one buffered `ok` item (polled to
+  detect completion) before pausing further polling until credit arrives; it
+  MUST NOT deliver more than `window` unacknowledged `ok` frames. The client
+  returns credit for items its consumer has taken with
+  `{"method":"ack","params":{"channel":<channel id>,"frames":<count>}}`, which is
+  answered with `{"type":"acked"}`. Credit MUST NOT exceed the window. An
+  acknowledgement for an unknown channel has no effect.
 
 ### In-process calls
 
@@ -550,7 +567,11 @@ authentication schemes. How values travel is configured per transport.
   token or is reserved (Fetch forbidden headers, `cookie`, `content-type`,
   `accept`, `last-event-id`, conditional and cache headers, `proxy-*`, `sec-*`,
   `x-rspc-*`). The plan also yields the header names for CORS and generated
-  bindings.
+  bindings. A plan MAY cover keys that only file routes declare. Bindings
+  exported from a plan carry `httpPlanHash` (`"http-v1-"` and 24 lowercase hex
+  digits), a digest of the methods and context keys of every procedure, of the
+  header, scheme and sensitivity of every key, and of which keys only file routes
+  use. `contractHash` stays independent of the transport.
 
 - **CTX-03** At ORD-01 step 6, the server prepares every declared key:
   - An absent required value is missing. An absent optional value supplies
@@ -795,6 +816,11 @@ envelope shape of plain RPC calls (procedures without freshness emit no
   server MUST omit `scope`, `from` and `rev`, widen `tags` to `["*"]` and
   preserve evictions. An event cannot establish a scope for the call.
 
+  The server budgets 4,096 UTF-8 bytes for the compact JSON pair
+  `[tags, evict]`, counting escaping and delimiters and treating an omitted
+  list as `[]`. It widens tags to ancestor paths or `"*"` until the pair fits.
+  This budget excludes the scope, revisions and envelope fields.
+
   When a versioned mutation (carrying `change.scope` and `change.rev`) runs
   single-flight refresh reads (SFM), both server and client MUST skip inline
   slots whose `fresh` metadata is unversioned, from a different scope or epoch,
@@ -863,7 +889,9 @@ envelope shape of plain RPC calls (procedures without freshness emit no
   reading head or replaying missed events, deduplicating overlapping sequence
   numbers so no committed event is dropped. Clients resume from a previously
   received revision using the standard subscription `Last-Event-ID` resume
-  cursor (Section 6.1).
+  cursor (Section 6.1). If an in-memory change listener unwinds, the server
+  unregisters that listener and continues delivering the current event and
+  queued events to the remaining listeners in order.
 - **FRESH-10** A change-feed subscription yields standard `ok` data frames
   carrying a tagged `ChangeFeedEvent` payload, accompanied by an event ID
   (`id: <rev>` on SSE; `eventId` on IPC) whenever `<rev>` is non-empty:
@@ -908,7 +936,9 @@ envelope shape of plain RPC calls (procedures without freshness emit no
 
 The protocol excludes the following features:
 
-- **NG-01** WebSockets.
+- **NG-01** WebSockets. No WebSocket mapping is specified today. One may be added
+  later, and a custom transport can already carry this protocol over one
+  ([transports](docs/transports.md#custom-transports)).
 - **NG-02** Independent batch or multiplexed requests (SFM reads depend on one
   mutation).
 - **NG-03** Server-managed replay storage, event buffering, automatic
@@ -918,7 +948,9 @@ The protocol excludes the following features:
   subscription backed by the router's change log).
 - **NG-04** Multipart requests and binary responses on the RPC endpoint.
   Standalone [uploads](docs/http-upload.md) and
-  [downloads](docs/downloads.md) use separate HTTP routes and bindings.
+  [downloads](docs/downloads.md) use separate HTTP routes and bindings. An upload
+  answers with the envelopes of a mutation, including `change` (FRESH-03) and, for
+  offers sent in its `refresh` part, `refreshed` (SFM-04).
 - **NG-05** Stream results from queries or mutations (RES-02).
 - **NG-06** Application-controlled HTTP status codes, early response flushes,
   or header mutation after commitment (RES-04 covers staged headers and

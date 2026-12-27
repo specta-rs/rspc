@@ -31,7 +31,7 @@ client can prove about execution.
   preparation, missing call context, a failed provider, cancellation before dispatch and an
   HTTP admission failure with its matching code and status. This covers
   `NotFound`, `MethodNotAllowed`, `UnsupportedMediaType`, `PayloadTooLarge`,
-  `BadInput`, `BadContext` and `Unavailable`.
+  `BadInput`, `BadContext` and `Unavailable`, and `Forbidden` on file routes.
 - **Acknowledged** means the procedure reported success. The application owns
   database commit semantics. Optional reads may fail independently. Protocol
   v3 buffers the reply, so the client needs the complete primary envelope.
@@ -85,6 +85,10 @@ Mutations take exactly their input. A unit input takes no argument, and
 
 The [TanStack Query adapter](../tanstack-query/README.md#bind-context-once-per-identity)
 explains loading and signed-out states.
+
+Values are printable ASCII up to 16 KiB, and a call carries at most 64 KiB of them. The
+[call context guide](../../docs/call-context.md#limits) lists every limit and what to do
+about proxies that allow less.
 
 ## Converting wire values
 

@@ -17,6 +17,10 @@ export interface OperationManifest<P extends Procedures> {
   readonly [procedures]?: P;
   readonly schemaVersion: 3;
   readonly contractHash: string;
+  /** Digest of how an HTTP plan serves the contract, when exported from one. */
+  readonly httpPlanHash?: string | undefined;
+  /** Context keys that only file routes declare. */
+  readonly routeContext?: readonly (ContextKey & { readonly key: string })[] | undefined;
   readonly features?: RuntimeFeatures | undefined;
   readonly operations: readonly OperationDescriptor[];
 }
@@ -61,6 +65,7 @@ export function compileManifest(manifest: OperationManifest<Procedures>) {
   const nonInvalidatingMutations: (readonly string[])[] = [];
   const freshnessQueries: QueryFreshnessDescriptor[] = [];
   const cursors: CursorEntry[] = [];
+  for (const { key, ...meta } of manifest.routeContext ?? []) contextKeys[key] = meta;
   for (const op of manifest.operations) {
     const key = JSON.stringify(op.path);
     if (operations.has(key)) throw new TypeError(`Duplicate rspc operation ${key}`);
@@ -123,6 +128,7 @@ export function compileManifest(manifest: OperationManifest<Procedures>) {
   return {
     operation,
     contractHash: manifest.contractHash,
+    httpPlanHash: manifest.httpPlanHash,
     features: manifest.features,
     context,
     singleFlight: {

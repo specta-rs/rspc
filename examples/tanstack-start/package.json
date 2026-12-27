@@ -1,0 +1,30 @@
+{
+  "name": "@rspc/examples-tanstack-start",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite dev",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "verify": "node verify.mjs"
+  },
+  "dependencies": {
+    "@rspc/client": "workspace:*",
+    "@rspc/tanstack-query": "workspace:*",
+    "@tanstack/react-query": "^5.108.7",
+    "@tanstack/react-router": "^1.172.1",
+    "@tanstack/react-router-ssr-query": "^1.167.4",
+    "@tanstack/react-start": "^1.170.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "typescript": "^7.1.1-rc",
+    "vite": "^8.4.6"
+  }
+}

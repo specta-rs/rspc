@@ -121,19 +121,50 @@ write, for example by routing them to the primary. Keep lagging reads on
 the ordinary path until the application provides an adequate consistency
 policy. A later refetch alone offers no guarantee either.
 
-## Should direct updates ship first?
+## Why a mutation cannot supply the result
 
-A proposed `changes.set(get.at(id), updated_todo)` is attractive for a
-mutation that already owns the full detail. It avoids both a second
-network trip and a second database read. Rust can check the output type.
-That check says nothing about whether the caller is allowed to see every
-field, or whether the value reflects the query's middleware and projection.
-Sharing the same root context type doesn't establish either property.
+A `changes.set(get.at(id), updated_todo)` looks attractive for a mutation that already owns
+the full detail. It is a permanent [non-goal](../NON-GOALS.md): every mutation would have to
+know every query that shows its data, and the value would skip the query's authorization and
+the tags it records.
 
-The current todo mutation returns `()`. A detail alone still leaves the
-filtered lists unresolved. Prioritize executing requested reads through
-their normal authorization path. Revisit direct updates independently for
-cases where the write already returns exactly what the caller may cache.
+What it would save is usually one database read, and a mutation can share that without
+naming a query. Axum clones the root context for each inline read, so a cell inside it is
+shared by one request and by nothing else:
+
+```rust
+#[derive(Clone)]
+struct Ctx {
+    db: Db,
+    /// Loaded at most once per request.
+    me: Arc<OnceLock<User>>,
+}
+
+async fn rename(ctx: Ctx, name: String) -> Result<(), AppError> {
+    let user = ctx.db.rename(name).await?;
+    let _ = ctx.me.set(user); // after the write, with what it stored
+    Ok(())
+}
+```
+
+The query reads through `ctx.me` and keeps its middleware, its projection and its tags. It never
+learns that a mutation ran before it. Only the function that builds the root context may create the
+cell. A [test](../integrations/axum/tests/credentials.rs) pins this.
+
+## Writes that change credentials
+
+Login, logout and organization switches must not get inline reads. The request that carried
+the mutation has the old identity, so its reads would answer for the wrong user.
+
+| When you know it                           | What to do                                             |
+| ------------------------------------------ | ------------------------------------------------------ |
+| Always, for this mutation                  | `.single_flight(false)` when you register it           |
+| Only at run time, such as a token exchange | `deps.skip_single_flight()` in the handler             |
+| The reply sets a cookie                    | Nothing. rspc sees `Set-Cookie` and skips inline reads |
+
+In each case the reply keeps its `change`, so the client refetches with its new credentials.
+Afterwards bind the new identity with `withContext`: its public ID starts a separate cache. Call
+`queryClient.clear()` if identity travels only in a cookie, because then the keys are the same.
 
 ## When to refresh
 

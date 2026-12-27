@@ -7,10 +7,11 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
-use rsa::{RsaPrivateKey, pkcs8::EncodePrivateKey, traits::PublicKeyParts};
+use rsa::{PrivateKey, pkcs8::EncodePrivateKey, traits::PublicKeyParts};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
+    collections::VecDeque,
     net::SocketAddr,
     sync::{Arc, RwLock},
 };
@@ -24,7 +25,7 @@ pub struct KeyPair {
 
 fn generate_rsa_key(kid: &str) -> KeyPair {
     let mut rng = rand::rng();
-    let private = RsaPrivateKey::new(&mut rng, 2048).expect("generate RSA-2048 key");
+    let private = PrivateKey::new(&mut rng, 2048).expect("generate RSA-2048 key");
     let pem = private
         .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
         .expect("encode PKCS8 PEM");
@@ -56,30 +57,38 @@ impl KeyPair {
 #[derive(Clone)]
 struct JwksState {
     keys: Arc<RwLock<Vec<Value>>>,
-    rotated_jwk: Value,
+    pending_rotations: Arc<RwLock<VecDeque<Value>>>,
 }
 
 /// Only the first key is published initially. The rogue key shares its ID but
-/// is never published. POST /rotate publishes the second key.
-pub async fn start(
+/// is never published. Each `POST /rotate` publishes the next queued rotation key.
+#[allow(dead_code)]
+pub async fn start_with_rotations(
     path: &str,
     first_id: &str,
-    second_id: &str,
-) -> (SocketAddr, KeyPair, KeyPair, KeyPair) {
-    let (key1, key2, rogue_key) = std::thread::scope(|s| {
+    rotation_ids: &[&str],
+) -> (SocketAddr, KeyPair, Vec<KeyPair>, KeyPair) {
+    let (key1, rotated_keys, rogue_key) = std::thread::scope(|s| {
         let h1 = s.spawn(|| generate_rsa_key(first_id));
-        let h2 = s.spawn(|| generate_rsa_key(second_id));
-        let h3 = s.spawn(|| generate_rsa_key(first_id));
+        let rot: Vec<_> = rotation_ids
+            .iter()
+            .map(|id| s.spawn(move || generate_rsa_key(id)))
+            .collect();
+        let h_rogue = s.spawn(|| generate_rsa_key(first_id));
         (
             h1.join().expect("key1"),
-            h2.join().expect("key2"),
-            h3.join().expect("rogue_key"),
+            rot.into_iter()
+                .map(|h| h.join().expect("rotated_key"))
+                .collect::<Vec<_>>(),
+            h_rogue.join().expect("rogue_key"),
         )
     });
 
     let jwks_state = JwksState {
         keys: Arc::new(RwLock::new(vec![key1.jwk.clone()])),
-        rotated_jwk: key2.jwk.clone(),
+        pending_rotations: Arc::new(RwLock::new(
+            rotated_keys.iter().map(|k| k.jwk.clone()).collect(),
+        )),
     };
 
     let jwks_app = axum::Router::new()
@@ -93,9 +102,17 @@ pub async fn start(
         .route(
             "/rotate",
             post(|State(state): State<JwksState>| async move {
-                let mut keys = state.keys.write().expect("write jwks");
-                keys.push(state.rotated_jwk.clone());
-                Json(json!({ "rotated": true }))
+                let next = state
+                    .pending_rotations
+                    .write()
+                    .expect("write pending rotations")
+                    .pop_front();
+                if let Some(jwk) = next {
+                    state.keys.write().expect("write jwks").push(jwk);
+                    Json(json!({ "rotated": true }))
+                } else {
+                    Json(json!({ "rotated": false }))
+                }
             }),
         )
         .with_state(jwks_state);
@@ -108,5 +125,17 @@ pub async fn start(
             .expect("serve jwks");
     });
 
-    (jwks_addr, key1, key2, rogue_key)
+    (jwks_addr, key1, rotated_keys, rogue_key)
+}
+
+/// Only the first key is published initially. The rogue key shares its ID but
+/// is never published. POST /rotate publishes the second key.
+#[allow(dead_code)]
+pub async fn start(
+    path: &str,
+    first_id: &str,
+    second_id: &str,
+) -> (SocketAddr, KeyPair, KeyPair, KeyPair) {
+    let (addr, key1, mut rotated, rogue) = start_with_rotations(path, first_id, &[second_id]).await;
+    (addr, key1, rotated.remove(0), rogue)
 }

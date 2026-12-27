@@ -5,7 +5,8 @@ import {
   RspcMiddlewareError,
   withContext,
 } from "@rspc/client";
-import { MutationObserver, onlineManager, QueryClient } from "@tanstack/react-query";
+import { attachChangeFeed } from "@rspc/tanstack-query/freshness";
+import { MutationObserver, onlineManager, QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { setupRustServer } from "../../../../packages/client/test/rust-server";
@@ -21,6 +22,7 @@ interface HarnessInfo {
     aliceAdminOrgARefreshed: string;
     aliceAdminOrgB: string;
     aliceRotated: string;
+    aliceOverlapRotated: string;
     bobReadonlyOrgA: string;
     expired: string;
     wrongSig: string;
@@ -272,5 +274,162 @@ describe("E2E: WorkOS AuthKit RS256 JWKS + Multi-Key CallContext + RBAC + TanSta
     expect(queryClient.isMutating()).toBe(0);
     await reconnect();
     expect(requests).not.toHaveBeenCalled();
+  });
+
+  it("keeps organizations apart while a paused write, an org switch, a key rotation and a resumed feed overlap", async () => {
+    const { client, rspc } = createWorkOsRspc(harness.url);
+    const { tokens } = harness;
+    const [ACME, BETA] = ["org_01ACME", "org_01BETA"];
+    // The tab: whoever `useAuth()` reports now, with the token AuthKit would hand out now.
+    const tokenOf = { [ACME]: tokens.aliceAdminOrgA, [BETA]: tokens.aliceAdminOrgB };
+    const session = (organizationId: string): WorkOsAuthLike => ({
+      isLoading: false,
+      user: { id: "user_01ALICE" },
+      organizationId,
+      getAccessToken: async () => tokenOf[organizationId]!,
+    });
+    let current = session(ACME);
+    const view = (organization: string) =>
+      withContext(rspc, {
+        workosAuth: workosContext(session(organization), () => current),
+        organization,
+      });
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { staleTime: Infinity, retry: false } },
+    });
+    // As `QueryClientProvider` does: reconnecting resumes paused writes, then paused reads.
+    queryClient.mount();
+
+    const sent: {
+      url: string;
+      method: string;
+      org: string | null;
+      auth: string;
+      resume: string | null;
+    }[] = [];
+    const realFetch = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
+      const headers = new Headers(init?.headers);
+      sent.push({
+        url: new Request(input).url.split("/rspc/")[1]!,
+        method: init?.method ?? "GET",
+        org: headers.get("x-organization-id"),
+        auth: (headers.get("authorization") ?? "").replace("Bearer ", ""),
+        resume: headers.get("last-event-id"),
+      });
+      return realFetch(input, init);
+    });
+    const requests = (prefix: string) => sent.filter(({ url }) => url.startsWith(prefix));
+
+    /** What the workspace page of an organization keeps open. */
+    const open = (organization: string) => {
+      current = session(organization);
+      const api = view(organization);
+      const list = new QueryObserver(queryClient, api.projects.list.queryOptions());
+      const leaveList = list.subscribe(() => {});
+      const feed = attachChangeFeed(queryClient, api.projects.changes);
+      const names = () => list.getCurrentResult().data?.map(({ name }) => name) ?? [];
+      return {
+        names,
+        live: () => vi.waitFor(() => expect(feed.getSnapshot().status).toBe("live")),
+        shows: (name: string) => vi.waitFor(() => expect(names()).toContain(name)),
+        close() {
+          leaveList();
+          feed.unsubscribe();
+        },
+      };
+    };
+    const create = (organization: string, name: string) => {
+      const observer = new MutationObserver(
+        queryClient,
+        view(organization).projects.create.mutationOptions(),
+      );
+      const settled = observer.mutate({ name }).then(
+        (project) => project,
+        (error) => error,
+      );
+      return { observer, settled };
+    };
+    /** Another member's browser. It shares nothing with this tab. */
+    const colleague = (organization: string, token: string) =>
+      withContext(client, {
+        workosAuth: { id: "colleague", value: () => token },
+        organization,
+      }).projects.create;
+
+    let page = open(ACME);
+    await page.live();
+    await colleague(ACME, tokens.aliceAdminOrgA).mutate({ name: "acme live" });
+    await page.shows("acme live");
+
+    // The network drops with a write under way, and the user switches organizations.
+    onlineManager.setOnline(false);
+    const paused = create(ACME, "never sent");
+    await vi.waitFor(() => expect(paused.observer.getCurrentResult().isPaused).toBe(true));
+    page.close();
+    sent.length = 0;
+    page = open(BETA);
+
+    // Meanwhile WorkOS rotates to an unpublished third key and Acme's data moves on.
+    const beforeRotate = await rejection(
+      colleague(ACME, tokens.aliceOverlapRotated).mutate({ name: "rejected before rotation" }),
+      RspcMiddlewareError<WorkOsAuthError>,
+      "unpublished rotation key must fail before /rotate",
+    );
+    expect(beforeRotate.status).toBe(401);
+    expect(beforeRotate.error.code).toBe("InvalidToken");
+
+    await realFetch(harness.rotateUrl, { method: "POST" });
+    tokenOf[ACME] = tokens.aliceOverlapRotated;
+    await colleague(ACME, tokens.aliceOverlapRotated).mutate({ name: "acme missed" });
+
+    // Back online in Beta. The write belongs to Acme's session and stays unsent.
+    onlineManager.setOnline(true);
+    await queryClient.resumePausedMutations();
+    expect(await paused.settled).toMatchObject({ write: "rejected", code: "BadContext" });
+    await page.live();
+    await colleague(BETA, tokens.aliceAdminOrgB).mutate({ name: "beta live" });
+    await page.shows("beta live");
+    expect(page.names().filter((name) => name.startsWith("acme"))).toEqual([]);
+
+    // Return to Acme. The feed resumes behind the change it missed, with a token of the new key.
+    page.close();
+    sent.length = 0;
+    page = open(ACME);
+    await page.shows("acme missed");
+    await page.live();
+    const [resumed] = requests("projects.changes");
+    expect(resumed).toMatchObject({ org: ACME, auth: tokens.aliceOverlapRotated });
+    expect(resumed!.resume).toMatch(/^[\w-]+:\d+$/);
+    expect(page.names()).not.toContain("never sent");
+    expect(page.names()).not.toContain("beta live");
+
+    // A write that pauses and resumes inside its own session goes out once, and its one reply
+    // brings the refreshed list.
+    onlineManager.setOnline(false);
+    const kept = create(ACME, "sent once");
+    await vi.waitFor(() => expect(kept.observer.getCurrentResult().isPaused).toBe(true));
+    onlineManager.setOnline(true);
+    sent.length = 0;
+    await queryClient.resumePausedMutations();
+    const project = await kept.settled;
+    expect(page.names()).toContain("sent once");
+    expect(project).toMatchObject({ name: "sent once", org_id: ACME });
+    expect(sent).toEqual([
+      expect.objectContaining({
+        url: "projects.create",
+        method: "POST",
+        auth: tokens.aliceOverlapRotated,
+      }),
+    ]);
+
+    // Every cached row is its owner's.
+    for (const organization of [ACME, BETA]) {
+      const rows = queryClient.getQueryData(view(organization).projects.list.queryKey());
+      expect(new Set(rows?.map((row) => row.org_id))).toEqual(new Set([organization]));
+    }
+    page.close();
+    queryClient.unmount();
+    queryClient.clear();
   });
 });

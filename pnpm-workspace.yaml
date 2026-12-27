@@ -7,6 +7,7 @@ packages:
   - examples/invalidation
   - examples/nextjs
   - examples/optimistic-todos
+  - examples/tanstack-start
   - examples/tauri
   - examples/sfm
   - examples/auth-clerk/web

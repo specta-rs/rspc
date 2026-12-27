@@ -29,6 +29,10 @@
       "types": "./dist/freshness.d.ts",
       "default": "./dist/freshness.js"
     },
+    "./optimistic": {
+      "types": "./dist/optimistic.d.ts",
+      "default": "./dist/optimistic.js"
+    },
     "./react": {
       "types": "./dist/react.d.ts",
       "default": "./dist/react.js"
@@ -41,7 +45,7 @@
   "scripts": {
     "dev": "tsdown --watch",
     "build": "tsdown",
-    "test": "vitest run src/index.test.ts src/call-context.test.tsx src/dx.test.ts src/architecture.test.ts src/freshness.test.ts src/freshness.model.test.ts src/freshness.sim.test.ts src/react.test.tsx src/react-change-feed.test.tsx src/react-pending-view.test.tsx src/subscription.test.ts && vitest run --config vitest.solid.config.ts",
+    "test": "vitest run src/index.test.ts src/call-context.test.tsx src/dx.test.ts src/architecture.test.ts src/freshness.test.ts src/writes.test.ts src/freshness.model.test.ts src/freshness.sim.test.ts src/react.test.tsx src/react-change-feed.test.tsx src/react-optimistic.test.tsx src/subscription.test.ts && vitest run --config vitest.solid.config.ts",
     "test:e2e": "vitest run src/e2e.test.ts",
     "typecheck": "tsc --noEmit",
     "prepare": "tsdown"

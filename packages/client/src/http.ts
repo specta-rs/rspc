@@ -46,11 +46,15 @@ export function singleFlightEnabled(options: SingleFlightOptions): boolean {
   return enabled;
 }
 
-function prepareOffers(
+/**
+ * Fit the refresh offers of a mutation into the protocol's allowance (SFM-01). Returns what was
+ * offered, and the members to add to the request as JSON text without braces.
+ */
+export function prepareOffers(
   body: string,
   options: MutationCallOptions | undefined,
-  maxBytes: number | undefined,
-) {
+  maxBytes?: number,
+): { offers: Offer[]; members: string } | undefined {
   if (!options?.refresh?.length || !singleFlightEnabled(options)) return;
   const { refresh, maxReads, maxCandidates = 32, timeoutMs } = options;
   const encoder = new TextEncoder();
@@ -100,10 +104,7 @@ function prepareOffers(
     }
   });
   if (!items.length) return;
-  return {
-    offers,
-    body: `${body.slice(0, -1)},"refresh":[${items.join(",")}]${limit}}`,
-  };
+  return { offers, members: `"refresh":[${items.join(",")}]${limit}` };
 }
 
 export type HttpTransportResult<
@@ -250,7 +251,7 @@ export function httpTransport<
       input,
       "POST",
       opts,
-      prepared?.body ?? baseBody,
+      prepared ? `${baseBody.slice(0, -1)},${prepared.members}}` : baseBody,
       attempt,
     );
     return mutationResult(envelope, prepared?.offers);

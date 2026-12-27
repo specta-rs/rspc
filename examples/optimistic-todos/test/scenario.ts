@@ -90,6 +90,13 @@ async function useTheApp(
       .querySelector("form")!
       .dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
   };
+  /** Delete a row, once it has the id that the server gave it. */
+  const remove = async (title: string) => {
+    const button = () => row(title)?.querySelector("button");
+    await until(() => button()?.disabled === false, `${title} is saved`);
+    button()!.click();
+    await until(() => !shows(title), `${title} is gone`);
+  };
   const idle = () => queryClient.isMutating() === 0 && queryClient.isFetching() === 0;
 
   await until(() => read().rows.length === 2 && read().total === "2 todos", "the app has loaded");
@@ -106,10 +113,32 @@ async function useTheApp(
   await until(() => shows("Write tests"), "the new row is shown");
   row("Buy milk")!.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click();
   await until(() => row("Buy milk")!.classList.contains("done"), "the row is checked");
-  row("Walk dog")!.querySelector("button")!.click();
-  await until(() => !shows("Walk dog"), "the row is gone");
+  await remove("Walk dog");
   expect(queryClient.isMutating()).toBeGreaterThan(0);
   await until(idle, "every write has settled");
+
+  // A refetch is under way when the user acts, as with polling or a focused window.
+  void queryClient.invalidateQueries(backend.api.todos.pathFilter());
+  expect(queryClient.isFetching()).toBeGreaterThan(0);
+  const kept = row("Buy milk");
+  add("Mid-refetch");
+  await until(() => shows("Mid-refetch"), "the row added during a refetch is shown");
+  expect(queryClient.isFetching()).toBeGreaterThan(0);
+  // Rows that did not change keep their elements, and with them focus and scroll position.
+  expect(row("Buy milk")).toBe(kept);
+  await until(idle, "the refetch and the write have settled");
+  await remove("Mid-refetch");
+  await until(idle, "the removal has settled");
+
+  // Two writes overlap. Neither waits for the other, and neither shows twice.
+  add("One");
+  add("Two");
+  await until(() => shows("One") && shows("Two"), "both rows are shown");
+  expect(queryClient.isMutating()).toBe(2);
+  await until(idle, "both writes have settled");
+  await remove("One");
+  await remove("Two");
+  await until(idle, "both removals have settled");
 
   // The server rejects this one: the row is shown, then taken back.
   add("Shout!");
@@ -134,11 +163,19 @@ async function useTheApp(
   expect(frames.slice(checked).every((frame) => frame.rows.includes("[x] Buy milk"))).toBe(true);
   expect(titles.slice(removed).some((shown) => shown.includes("Walk dog"))).toBe(false);
 
-  // The count is never applied twice (4, or 1), though its reducers only add and subtract one.
+  // The count is never applied twice (5, or 1), though its reducers only add and subtract one.
   expect([...new Set(frames.map((frame) => frame.total))].toSorted()).toEqual([
     "2 todos",
     "3 todos",
+    "4 todos",
   ]);
+  // Neither does a write leave and come back.
+  for (const title of ["Mid-refetch", "One", "Two", "Shout!"]) {
+    const changes = titles.filter(
+      (t, i) => i > 0 && t.includes(title) !== titles[i - 1].includes(title),
+    );
+    expect(changes, title).toHaveLength(2);
+  }
 
   // The page ends on what the server has.
   expect(frames.at(-1)).toEqual({ rows: ["[x] Buy milk", "[ ] Write tests"], total: "2 todos" });

@@ -6,6 +6,7 @@ import {
   type MutationResult,
   mutationAttempt,
   mutationResult,
+  prepareOffers,
   type ProcedureKind,
   type QueryResult,
   queryResult,
@@ -35,18 +36,24 @@ type IpcCall =
   | {
       kind: "mutation";
       attempt: WriteAttempt | undefined;
+      prepared: ReturnType<typeof prepareOffers>;
       resolve: (value: MutationResult) => void;
       reject: (reason: unknown) => void;
     }
   | { kind: "subscription"; opts: TransportSubscriptionOptions | undefined };
+
+// Subscription frames the plugin may send before the client has consumed any (IPC-04). It stops
+// polling the procedure at zero credit. Returning credit in halves keeps the stream moving without
+// one command per frame.
+const WINDOW = 256;
 
 async function invokeCommand(
   path: string,
   input: unknown,
   kind: ProcedureKind,
   channel: Channel<WireResponse>,
-  context?: Record<string, string>,
-  lastEventId?: string,
+  context: Record<string, string> | undefined,
+  extra: Record<string, unknown> | undefined,
 ) {
   const req = {
     method: "requestV3",
@@ -55,10 +62,19 @@ async function invokeCommand(
       input: input ?? null,
       kind,
       ...(context !== undefined ? { context } : {}),
-      ...(lastEventId !== undefined ? { lastEventId } : {}),
+      ...extra,
     },
   };
   return invoke(COMMAND, { req, channel });
+}
+
+function extraParams(call: IpcCall): Record<string, unknown> | undefined {
+  if (call.kind === "subscription") {
+    const lastEventId = call.opts?.lastEventId;
+    return { window: WINDOW, ...(lastEventId !== undefined ? { lastEventId } : {}) };
+  }
+  if (call.kind === "mutation" && call.prepared) return JSON.parse(`{${call.prepared.members}}`);
+  return undefined;
 }
 
 function sendAbort(channel: Channel<WireResponse>): void {
@@ -157,8 +173,7 @@ function startError(raw: unknown): RspcError<unknown, unknown> | undefined {
   return new RspcTransportError("invalid rspc IPC command result");
 }
 
-// Limit frames racing the start acknowledgement. The producer is cancelled
-// once registration resolves, just like an early caller abort.
+// A plugin that respects the window cannot exceed this while the client is not reading.
 const MAX_PENDING_FRAMES = 1024;
 
 function dispatch(
@@ -172,8 +187,10 @@ function dispatch(
   let stopped = false;
   let invoked = false;
   let abortRequested = false;
-  // Unary frames settle immediately. Streams buffer until onStarted.
+  // Unary frames settle immediately. Streams buffer until onStarted, and while a pull consumer
+  // has no use for another item.
   let queue: unknown[] | undefined = call.kind === "subscription" ? [] : undefined;
+  let consumed = 0;
 
   const stop = (cancel = false) => {
     if (stopped) return;
@@ -239,7 +256,7 @@ function dispatch(
       call.resolve(result);
     } else if (call.kind === "mutation") {
       if (response.type === "done") return fail(new RspcTransportError("unexpected done"));
-      const result = mutationResult(response);
+      const result = mutationResult(response, call.prepared?.offers);
       stop();
       call.resolve(result);
     } else if (response.type === "done") {
@@ -253,23 +270,47 @@ function dispatch(
     }
   };
 
+  /** Deliver buffered frames in order, at the pace of the consumer, and return their credit. */
+  const drain = async (pending: unknown[]) => {
+    const opts = call.kind === "subscription" ? call.opts : undefined;
+    // Frames may be added while this waits, so what is left is what nobody has consumed.
+    while (pending.length) {
+      handle(pending.shift());
+      if (stopped) return;
+      if (opts?.waitForDemand) {
+        try {
+          await opts.waitForDemand();
+        } catch (cause) {
+          return fail(new RspcTransportError("rspc subscription demand failed", { cause }), true);
+        }
+        if (stopped) return;
+      }
+      if (++consumed * 2 >= WINDOW) {
+        const frames = consumed;
+        consumed = 0;
+        // Losing an acknowledgement would stall the stream, so treat it as a lost connection.
+        invoke(COMMAND, {
+          req: { method: "ack", params: { channel: channel.id, frames } },
+          channel,
+        }).catch((cause) => {
+          if (!stopped) fail(new RspcTransportError("rspc tauri invoke failed", { cause }), true);
+        });
+      }
+    }
+    if (queue === pending) queue = undefined;
+  };
+
   // oxlint-disable-next-line unicorn/prefer-add-event-listener -- Tauri Channel is not a DOM EventTarget
   channel.onmessage = (raw) => {
-    if (!queue) return handle(raw);
+    if (call.kind !== "subscription") return handle(raw);
+    if (!queue) return void drain((queue = [raw]));
     if (queue.length >= MAX_PENDING_FRAMES)
-      return fail(new RspcTransportError("rspc IPC startup buffer overflow"), true);
+      return fail(new RspcTransportError("rspc IPC buffer overflow"), true);
     queue.push(raw);
   };
   signal?.addEventListener("abort", onAbort, { once: true });
   if (call.kind === "mutation" && call.attempt) call.attempt.phase = "transport";
-  invokeCommand(
-    path,
-    input,
-    call.kind,
-    channel,
-    context,
-    call.kind === "subscription" ? call.opts?.lastEventId : undefined,
-  ).then(
+  invokeCommand(path, input, call.kind, channel, context, extraParams(call)).then(
     (raw) => {
       invoked = true;
       // Wait for registration so an early abort finds its task.
@@ -278,13 +319,8 @@ function dispatch(
       const error = startError(raw);
       if (error) return fail(error);
       if (call.kind !== "subscription" || !queue) return undefined;
-      const pending = queue;
-      queue = undefined;
       notify(call.opts?.onStarted);
-      for (const frame of pending) {
-        if (stopped) break;
-        handle(frame);
-      }
+      if (queue) void drain(queue);
       return undefined;
     },
     (cause) => {
@@ -317,6 +353,7 @@ async function executeMutation(
   input: unknown,
   opts: (MutationCallOptions & TransportCall) | undefined,
   attempt: WriteAttempt | undefined,
+  offer: typeof singleFlight | undefined,
 ): Promise<MutationResult> {
   const signal = opts?.signal;
   if (attempt) attempt.phase = "local";
@@ -344,8 +381,15 @@ async function executeMutation(
     if (attempt) attempt.phase = "cancelled";
     throw abortReason(signal);
   }
+  const prepared = offer?.(opts);
   return new Promise((resolve, reject) => {
-    dispatch(path, input, context, signal, { kind: "mutation", attempt, resolve, reject });
+    dispatch(path, input, context, signal, {
+      kind: "mutation",
+      attempt,
+      prepared,
+      resolve,
+      reject,
+    });
   });
 }
 
@@ -411,14 +455,28 @@ function executeSubscription(
   };
 }
 
-/** Protocol v3 over Tauri channels. Requires the matching Rust plugin.
- * HTTP headers, HTTP method overrides, and inline refreshes are unavailable.
- * Transport-neutral CallContext values and mutation hints are preserved.
+/**
+ * Lets mutations carry refresh offers. Pass it to `tauriTransport({ singleFlight })`. It is a
+ * separate export so that applications without single-flight mutations do not ship the encoder.
  */
-export function tauriTransport(): SubscriptionCapableTransport {
+export const singleFlight = (
+  options: MutationCallOptions | undefined,
+): ReturnType<typeof prepareOffers> => prepareOffers("", options);
+
+export interface TauriTransportOptions {
+  /** Pass the `singleFlight` export of this package to enable inline refreshes. */
+  singleFlight?: typeof singleFlight | undefined;
+}
+
+/** Protocol v3 over Tauri channels. Requires the matching Rust plugin.
+ * HTTP headers and HTTP method overrides are unavailable. Call context and change receipts work as
+ * they do over HTTP, and so do inline refreshes with `tauriTransport({ singleFlight })`.
+ * Subscriptions are flow controlled: a consumer that stops reading stops the procedure.
+ */
+export function tauriTransport(options?: TauriTransportOptions): SubscriptionCapableTransport {
   const mutation: Transport["mutation"] = (path, input, opts) => {
     const attempt = mutationAttempt(opts, mutation);
-    return executeMutation(path.join("."), input, opts, attempt);
+    return executeMutation(path.join("."), input, opts, attempt, options?.singleFlight);
   };
   return {
     async query(path, input, opts) {

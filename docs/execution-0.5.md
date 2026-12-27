@@ -206,9 +206,9 @@ local to the original reply. Losing that reply leaves the write outcome
 unknown. Never replay a write or deliver its reads to a new session.
 
 The [transport result](../packages/client/src/types.ts) carries data, hints
-and indexed successes. The Tauri plugin includes hints with the confirmed
-write. It returns no inline query results, so TanStack Query follows its
-ordinary invalidation and refetch path.
+and indexed successes. The choice, order, budget and freshness checks of the
+inline reads live in `rspc_protocol::refresh`, which the Axum endpoint, upload
+routes and the Tauri plugin share.
 
 ## Local HTTP measurement
 

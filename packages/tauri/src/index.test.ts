@@ -26,7 +26,7 @@ vi.mock("@tauri-apps/api/core", () => ({
   Channel: MockChannel,
 }));
 
-const { tauriTransport } = await import("./index");
+const { singleFlight, tauriTransport } = await import("./index");
 
 beforeEach(() => {
   invokeMock.mockReset();
@@ -90,26 +90,26 @@ function subscribe() {
 }
 
 describe("tauriTransport subscriptions", () => {
-  it("cancels an overflowing iterator once after startup", async () => {
+  it("holds frames back until an iterator asks for them and cancels a plugin that ignores the window", async () => {
     const client = createClient<{
       live: { kind: "subscription"; input: null; output: number; error: never };
     }>({ transport: tauriTransport() });
     const stream = client.live.iterate(null, { capacity: 1 });
     const first = stream.next();
-    const send = (data: number) =>
-      channels[0].onmessage({
-        envelope: { type: "ok", data },
-      });
+    const send = (data: number) => channels[0].onmessage({ envelope: { type: "ok", data } });
     send(1);
     expect((await first).value).toBe(1);
-    send(2);
+    for (const n of [2, 3, 4]) send(n);
+    for (const value of [2, 3, 4]) expect(await stream.next()).toEqual({ done: false, value });
     expect(invokeMock).toHaveBeenCalledOnce();
-    send(3);
-    send(4);
-    await expect(stream.next()).rejects.toThrow("subscription buffer overflow");
-    expect((await stream.next()).done).toBe(true);
-    expect(invokeMock).toHaveBeenCalledTimes(2);
-    expect(invokeMock.mock.calls[1]?.[1].req.method).toBe("abort");
+
+    for (let n = 0; n < 1030; n++) send(n);
+    const read = async () => {
+      for await (const _ of stream);
+    };
+    await expect(read()).rejects.toThrow("buffer overflow");
+    const methods = invokeMock.mock.calls.map(([, { req }]) => req.method);
+    expect(methods.filter((method) => method === "abort")).toHaveLength(1);
   });
 
   it("delivers an unknown-path failure via onError without onStarted and with undefined status", async () => {
@@ -297,6 +297,7 @@ describe("tauriTransport CallContext", () => {
         path: "live",
         input: null,
         kind: "subscription",
+        window: 256,
         context: { session: "sub-tok" },
       },
     });
@@ -460,7 +461,13 @@ describe("tauriTransport resumable subscriptions", () => {
 
     expect(invokeMock.mock.calls[0]?.[1].req).toEqual({
       method: "requestV3",
-      params: { path: "feed", input: "room-1", kind: "subscription", lastEventId: "seq-10" },
+      params: {
+        path: "feed",
+        input: "room-1",
+        kind: "subscription",
+        lastEventId: "seq-10",
+        window: 256,
+      },
     });
 
     const ch = channels[0];
@@ -544,4 +551,118 @@ describe("tauriTransport resumable subscriptions", () => {
     expect(onEventId).not.toHaveBeenCalled();
     expect(invokeMock.mock.calls[1]?.[1].req.method).toBe("abort");
   });
+});
+
+it("offers refreshes over IPC once opted in and returns the matched slots", async () => {
+  const client = createClient<{
+    list: { kind: "query"; input: null; output: string[]; error: never };
+    create: { kind: "mutation"; input: string; output: number; error: never };
+  }>({ transport: tauriTransport({ singleFlight }) });
+  const offer = { path: ["list"], input: null, tags: ["Todos"] };
+  const write = client.create.execute("a", { refresh: [client.list.at(null)], maxReads: 2 });
+  await vi.waitFor(() => expect(channels).toHaveLength(1));
+  expect(invokeMock.mock.calls[0]?.[1].req.params).toEqual({
+    path: "create",
+    input: "a",
+    kind: "mutation",
+    refresh: [{ path: offer.path, input: null }],
+    maxReads: 2,
+  });
+  const fresh = { tags: ["Todos"], etag: "e" };
+  channels[0].onmessage({
+    envelope: {
+      type: "ok",
+      data: 7,
+      change: { tags: ["Todos"] },
+      refreshed: [{ index: 0, data: ["a"], fresh }],
+    },
+  });
+  expect(await write).toEqual({
+    data: 7,
+    change: { tags: ["Todos"], evict: [] },
+    refreshed: [["a"]],
+  });
+
+  // Without the opt-in the write is sent alone.
+  const plain = tauriTransport().mutation(["create"], "a", { refresh: [offer] });
+  await vi.waitFor(() => expect(channels).toHaveLength(2));
+  expect(invokeMock.mock.calls[1]?.[1].req.params).not.toHaveProperty("refresh");
+  channels[1].onmessage({ envelope: { type: "ok", data: 7 } });
+  expect(await plain).toEqual({ data: 7, refreshed: [] });
+});
+
+it("returns credit only for frames its consumer took, so a stalled reader stops the plugin", async () => {
+  const client = createClient<{
+    numbers: { kind: "subscription"; input: null; output: number; error: never };
+  }>({ transport: tauriTransport() });
+  const acks = () =>
+    invokeMock.mock.calls.map(([, { req }]) => req).filter((req) => req.method === "ack");
+  const settle = () => new Promise((resolve) => setTimeout(resolve));
+
+  const stream = client.numbers.iterate(null);
+  const first = stream.next();
+  await settle();
+  // The plugin's behavior: at most a window of frames without an acknowledgement.
+  for (let n = 0; n < 256; n++) channels[0].onmessage({ envelope: { type: "ok", data: n } });
+  await settle();
+  expect(acks()).toEqual([]);
+  expect(await first).toEqual({ done: false, value: 0 });
+  for (let n = 1; n < 129; n++) expect(await stream.next()).toEqual({ done: false, value: n });
+  await settle();
+  expect(acks()).toEqual([{ method: "ack", params: { channel: channels[0].id, frames: 128 } }]);
+  // Order is kept across the frames that arrive while earlier ones wait.
+  for (let n = 256; n < 384; n++) channels[0].onmessage({ envelope: { type: "ok", data: n } });
+  channels[0].onmessage({ envelope: { type: "done" } });
+  const rest: number[] = [];
+  for await (const n of stream) rest.push(n);
+  expect(rest).toEqual(Array.from({ length: 255 }, (_, i) => i + 129));
+
+  // A push subscription consumes on arrival.
+  invokeMock.mockClear();
+  const seen: number[] = [];
+  client.numbers.subscribe(null, { onData: (n) => seen.push(n) });
+  await settle();
+  for (let n = 0; n < 128; n++) channels[1].onmessage({ envelope: { type: "ok", data: n } });
+  await settle();
+  expect(seen).toHaveLength(128);
+  expect(acks()).toHaveLength(1);
+
+  // A stream may end with its window used up. The terminal frame needs no credit.
+  for (let n = 0; n < 127; n++) channels[1].onmessage({ envelope: { type: "ok", data: n } });
+  channels[1].onmessage({ envelope: { type: "error", error: "gone" } });
+  await settle();
+  expect(acks()).toHaveLength(1);
+});
+
+it("streams without end to a reader that is always behind", async () => {
+  const client = createClient<{
+    numbers: { kind: "subscription"; input: null; output: number; error: never };
+  }>({ transport: tauriTransport() });
+  const total = 5_000;
+  let sent = 0;
+  let credit = 256;
+  // A plugin that keeps the window full, so the buffer never runs empty.
+  const push = () => {
+    for (; credit > 0 && sent < total; credit--)
+      channels[0].onmessage({ envelope: { type: "ok", data: sent++ } });
+  };
+  invokeMock.mockImplementation(async (_command, { req }) => {
+    if (req.method === "ack") {
+      credit += req.params.frames;
+      push();
+      return { type: "acked" };
+    }
+    return { type: "started" };
+  });
+  const stream = client.numbers.iterate(null);
+  const first = stream.next();
+  await vi.waitFor(() => expect(channels).toHaveLength(1));
+  push();
+  expect(await first).toEqual({ done: false, value: 0 });
+  for (let n = 1; n < total; n++) {
+    const { value } = await stream.next();
+    if (value !== n) expect(value).toBe(n);
+  }
+  expect(sent).toBe(total);
+  await stream.return();
 });

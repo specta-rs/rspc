@@ -4,7 +4,10 @@ import {
   type ChangeFeedWireEvent,
   type ClientRuntime,
   type ContextIds,
+  type ContextTarget,
   type HeadersInput,
+  type MutationAttempt,
+  type MutationCallOptions,
   type RefreshRequest,
   type RspcError,
   type SingleFlightOptions,
@@ -12,11 +15,13 @@ import {
 } from "@rspc/client";
 import {
   hashKey,
-  type Mutation,
+  type MutationFunctionContext,
   type Query,
   type QueryClient,
   type QueryFilters,
 } from "@tanstack/query-core";
+
+import type { OptimisticUpdate, OptimisticWrite } from "./types";
 
 export const DEFAULT_BASE_KEY: readonly unknown[] = ["rspc"];
 
@@ -184,24 +189,15 @@ export interface ExecuteMutationParams {
   client: QueryClient;
   baseKey: readonly unknown[];
   mode: SingleFlightOptions | "invalidate" | "nonInvalidating";
-  path: readonly string[];
-  input: unknown;
-  call?: CallOptions | undefined;
+  /** Whose context keys the write declares. */
+  target: ContextTarget;
+  /** Send the write once, with the refresh offers of the engine if it has any. */
+  send: (offers?: MutationCallOptions) => Promise<MutationAttempt>;
   /** Called once the write attempt is over, before any read is reconciled with it. */
-  onAttempt?: (() => void) | undefined;
+  onAttempt?: ((attempt: MutationAttempt) => void) | undefined;
+  /** Called for each query that the reply itself brought up to date. */
+  onRefreshed?: ((query: Query) => void) | undefined;
 }
-
-/** Settled `ClientRuntime.tryMutation` result, returned after cache reconciliation. */
-export type MutationAttempt = Awaited<ReturnType<ClientRuntime["tryMutation"]>>;
-
-/**
- * Installed per `QueryClient` by its first pending view, which is then told when a mutation's
- * write attempt is over. Until then mutations skip the bookkeeping entirely.
- */
-export const reconcileWatchers = new WeakMap<
-  QueryClient,
-  (client: QueryClient, mutation: Mutation) => void
->();
 
 /**
  * Injected causal freshness & single-flight engine created by `freshness()` from
@@ -215,6 +211,11 @@ export interface FreshnessEngine {
   executeQuery(params: ExecuteQueryParams): Promise<unknown>;
   markQuery(fn: object, owner: QueryOwner): void;
   executeMutation(params: ExecuteMutationParams): Promise<MutationAttempt>;
+  /** Certified scope and revision of the query's current data. */
+  revisionOf(
+    client: QueryClient,
+    runtime: ClientRuntime,
+  ): (query: Query) => { scope?: string | undefined; rev?: string | undefined } | undefined;
   acquireChangeFeed(
     queryClient: QueryClient,
     runtime: ClientRuntime,
@@ -225,6 +226,58 @@ export interface FreshnessEngine {
     getRuntime?: () => ClientRuntime,
     getReconnect?: () => AttachChangeFeedOptions["reconnect"],
   ): ChangeFeedHandle;
+}
+
+/** Found on a `select` that shows optimistic writes, so that adapters can follow it. */
+export const OPTIMISTIC: unique symbol = Symbol.for("@rspc/tanstack-query/optimistic");
+
+export interface OptimisticHandle {
+  /** Data with the writes in flight applied, then the caller's own `select`. */
+  select(data: unknown, client?: QueryClient, callerOptions?: unknown): unknown;
+  /** Called with every query whose shown data may have changed. */
+  subscribe(listener: (query: Query) => void): () => void;
+  /** What the query shows now, from the cache, and whether a write changes it. */
+  read(client?: QueryClient): { active: boolean; value: unknown } | undefined;
+}
+
+/** One `queryOptions()` call. */
+export interface OptimisticRead {
+  readonly runtime: ClientRuntime;
+  readonly queryKey: readonly unknown[];
+  readonly queryFn: object;
+  /** The procedure input as the application passed it. */
+  readonly queryInput: unknown;
+  readonly select: ((data: unknown) => unknown) | undefined;
+  readonly queryKeyHashFn?: ((queryKey: readonly unknown[]) => string) | undefined;
+}
+
+/** One `mutationOptions({ optimistic })` call. */
+export interface OptimisticSubmit {
+  readonly runtime: ClientRuntime;
+  readonly baseKey: readonly unknown[];
+  readonly author: (write: OptimisticWrite<any>, update: OptimisticUpdate) => void;
+  /** Certified revision of a query's current data, if there is a freshness engine. */
+  readonly revisionOf:
+    | ((query: Query) => { scope?: string | undefined; rev?: string | undefined } | undefined)
+    | undefined;
+}
+
+/** Created by `optimistic()` from `@rspc/tanstack-query/optimistic`. */
+export interface OptimisticEngine {
+  /** The only `QueryClient` this engine shows writes in, if it is limited to one. */
+  readonly queryClient: QueryClient | undefined;
+  /** The same engine for one `QueryClient`, unless it is limited to one already. */
+  pin(client: QueryClient | undefined): OptimisticEngine;
+  /** Learn that a client fetches with this runtime. */
+  attach(client: QueryClient, runtime: ClientRuntime): void;
+  select(read: OptimisticRead): ((data: unknown) => unknown) | undefined;
+  submit(params: OptimisticSubmit, variables: unknown, ctx: MutationFunctionContext): void;
+  /** Start one attempt of a submitted write. Call the result when the attempt is over. */
+  track(
+    ctx: MutationFunctionContext,
+    variables: unknown,
+  ): ((attempt: MutationAttempt) => void) | undefined;
+  refreshed(client: QueryClient, query: Query): void;
 }
 
 export function isFreshnessEngine(value: unknown): value is FreshnessEngine {
@@ -255,6 +308,36 @@ export function report(error: unknown) {
     if (typeof host.reportError === "function") host.reportError(error);
     else console.error("rspc cache reconciliation failed", error);
   } catch {}
+}
+
+/** Whether two procedure path tuples are segment-for-segment equal. */
+export const samePath = (a: readonly string[], b: readonly string[]) =>
+  a.length === b.length && a.every((seg, i) => seg === b[i]);
+
+/** Cancel, clear, and either remove (unobserved) or refetch (active) each evicted query. */
+export function evictQueries(
+  client: QueryClient,
+  queries: readonly Query[],
+  onEvict?: (query: Query, observed: boolean) => void,
+): void {
+  if (!queries.length) return;
+  const toRemove = new Set<Query>();
+  for (const query of queries) {
+    const observed = query.getObserversCount() > 0;
+    void query.cancel({ silent: true });
+    onEvict?.(query, observed);
+    query.setState({
+      data: undefined,
+      dataUpdatedAt: 0,
+      status: "pending",
+      fetchStatus: "idle",
+      error: null,
+      isInvalidated: true,
+    });
+    if (!observed) toRemove.add(query);
+    else if (query.isActive() && !query.isStatic()) void query.fetch().catch(() => undefined);
+  }
+  if (toRemove.size) client.removeQueries({ predicate: (q) => toRemove.has(q) });
 }
 
 /** Whether `entry`'s context IDs agree with `scope` on every key present in both. */
@@ -471,23 +554,7 @@ async function conservativeNamespaceReconcile(
 ): Promise<void> {
   const predicate = namespaceQueryPredicate(baseKey);
   if (hasEvict) {
-    const matched = client.getQueryCache().findAll({ predicate });
-    const toRemove: Query[] = [];
-    for (const query of matched) {
-      const observed = query.getObserversCount() > 0;
-      void query.cancel({ silent: true });
-      query.setState({
-        data: undefined,
-        dataUpdatedAt: 0,
-        status: "pending",
-        fetchStatus: "idle",
-        error: null,
-        isInvalidated: true,
-      });
-      if (!observed) toRemove.push(query);
-      else if (query.isActive() && !query.isStatic()) void query.fetch().catch(() => undefined);
-    }
-    if (toRemove.length) client.removeQueries({ predicate: (q) => toRemove.includes(q) });
+    evictQueries(client, client.getQueryCache().findAll({ predicate }));
     return;
   }
   await invalidateMatchedQueries(client, predicate, new Set());
@@ -505,14 +572,13 @@ export async function executePlainMutation({
   client,
   baseKey,
   mode,
-  path,
-  input,
-  call,
+  target,
+  send,
   onAttempt,
 }: ExecuteMutationParams): Promise<MutationAttempt> {
-  const ids = runtime.context.select(path).ids;
-  const attempt = await runtime.tryMutation(path, input, call);
-  if (attempt.ok || attempt.change || attempt.unanswered) onAttempt?.();
+  const ids = runtime.context.select(target).ids;
+  const attempt = await send();
+  onAttempt?.(attempt);
   const { change } = attempt.ok ? attempt.value : attempt;
   try {
     if (change) {

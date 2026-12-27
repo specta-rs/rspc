@@ -41,14 +41,8 @@ export function WorkOsWorkspace({ auth }: { auth: WorkOsAuthLike }) {
   // Cached under `{ workosAuth: [user.id, orgId], organization: orgId }`, so workspaces never share entries.
   const projects = useQuery(api.projects.list.queryOptions());
 
-  // Surfaces RBAC `MissingPermission` cleanly. The filter only covers this workspace.
-  const createProject = useMutation(
-    api.projects.create.mutationOptions({
-      onSuccess: () => {
-        void queryClient.invalidateQueries(api.projects.list.pathFilter());
-      },
-    }),
-  );
+  // Surfaces RBAC `MissingPermission` cleanly. The reply refreshes the list of this workspace.
+  const createProject = useMutation(api.projects.create.mutationOptions());
 
   return (
     <main>

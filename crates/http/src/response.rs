@@ -1,6 +1,6 @@
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
 use rspc_procedure::{ContextEntry, DynOutput, ProcedureError, ProcedureKind};
-use rspc_protocol::{Encoder, Frame, Outcome};
+use rspc_protocol::{Encoder, Frame, Outcome, refresh::RefreshBudget};
 pub use rspc_protocol::{format_panic, format_procedure_error};
 
 use crate::HttpMapping;
@@ -310,168 +310,16 @@ impl UnaryCollector {
     }
 }
 
-/// One page outcome inside a cursor-chained infinite SFM refresh entry.
-#[derive(Debug, Clone)]
-pub enum InfinitePageRefresh {
-    Changed { data_json: String, etag: String },
-    Unchanged { etag: String },
-}
-
-/// Default aggregate optional output cap, including framing, independent of LIM-02.
-pub const DEFAULT_REFRESH_OUTPUT_LIMIT: usize = 256 * 1024;
-
-pub struct RefreshBudget {
-    remaining: usize,
-    first: bool,
-}
-
-impl RefreshBudget {
-    pub fn new(base_bytes: usize, limit: Option<usize>, refresh_limit: usize) -> Self {
-        Self {
-            remaining: limit
-                .unwrap_or(usize::MAX)
-                .saturating_sub(base_bytes)
-                .min(refresh_limit),
-            first: true,
-        }
+/// Add inline reads to a confirmed mutation response (SFM-04).
+pub fn apply_refreshed(base: &mut Response<Vec<u8>>, reads: RefreshBudget) {
+    if base.status() != StatusCode::OK || !reads.splice(base.body_mut()) {
+        return;
     }
-
-    pub fn remaining(&self) -> usize {
-        self.remaining
-    }
-
-    fn commit_entry(&mut self, base: &mut Response<Vec<u8>>, payload: &[u8]) -> bool {
-        if base.status() != StatusCode::OK {
-            return false;
-        }
-        let first = self.first;
-        if !base.body().ends_with(if first { b"}" } else { b"]}" }) {
-            return false;
-        }
-        let prefix = if first {
-            br#","refreshed":["#.as_slice()
-        } else {
-            b",".as_slice()
-        };
-        let extra = prefix.len() + payload.len() + usize::from(first);
-        if extra > self.remaining {
-            return false;
-        }
-        self.first = false;
-        self.remaining -= extra;
-        let bytes = base.body_mut();
-        bytes.truncate(bytes.len() - if first { 1 } else { 2 });
-        bytes.extend_from_slice(prefix);
-        bytes.extend_from_slice(payload);
-        bytes.extend_from_slice(b"]}");
-        let len = bytes.len();
-        base.headers_mut()
-            .insert(header::CONTENT_LENGTH, HeaderValue::from(len));
-        base.headers_mut().insert(
-            header::CACHE_CONTROL,
-            HeaderValue::from_static(JSON_PRIVATE_CACHE_CONTROL),
-        );
-        true
-    }
-
-    /// Append a complete successful query (changed or `unchanged: true`, with optional `fresh`)
-    /// to a confirmed mutation. Never reserializes the base or partially extends it when full.
-    pub fn append(
-        &mut self,
-        base: &mut Response<Vec<u8>>,
-        read: &Response<Vec<u8>>,
-        index: usize,
-    ) -> bool {
-        fn raw_present<'de, D>(
-            deserializer: D,
-        ) -> Result<Option<&'de serde_json::value::RawValue>, D::Error>
-        where
-            D: serde::Deserializer<'de>,
-        {
-            serde::Deserialize::deserialize(deserializer).map(Some)
-        }
-        #[derive(serde::Deserialize)]
-        struct Success<'a> {
-            #[serde(rename = "type")]
-            kind: &'a str,
-            #[serde(default, borrow, deserialize_with = "raw_present")]
-            data: Option<&'a serde_json::value::RawValue>,
-            #[serde(default)]
-            unchanged: bool,
-            #[serde(default, borrow)]
-            fresh: Option<&'a serde_json::value::RawValue>,
-        }
-        if read.status() != StatusCode::OK || base.status() != StatusCode::OK {
-            return false;
-        }
-        let Ok(result) = serde_json::from_slice::<Success>(read.body()) else {
-            return false;
-        };
-        if result.kind != "ok" {
-            return false;
-        }
-        let mut entry = Vec::with_capacity(64 + result.data.map_or(0, |d| d.get().len()));
-        entry.extend_from_slice(format!(r#"{{"index":{index}"#).as_bytes());
-        if result.unchanged {
-            entry.extend_from_slice(br#","unchanged":true"#);
-        } else if let Some(data) = result.data {
-            entry.extend_from_slice(br#","data":"#);
-            entry.extend_from_slice(data.get().as_bytes());
-        } else {
-            return false;
-        }
-        if let Some(fresh) = result.fresh {
-            entry.extend_from_slice(br#","fresh":"#);
-            entry.extend_from_slice(fresh.get().as_bytes());
-        }
-        entry.push(b'}');
-        self.commit_entry(base, &entry)
-    }
-
-    /// Append a cursor-chained infinite-query SFM refresh slot with per-page data/unchanged entries.
-    pub fn append_infinite(
-        &mut self,
-        base: &mut Response<Vec<u8>>,
-        index: usize,
-        pages: &[InfinitePageRefresh],
-        fresh: Option<&rspc_procedure::freshness::QueryFreshness>,
-    ) -> bool {
-        let mut entry = Vec::with_capacity(128);
-        entry.extend_from_slice(format!(r#"{{"index":{index},"pages":["#).as_bytes());
-        for (i, page) in pages.iter().enumerate() {
-            if i > 0 {
-                entry.push(b',');
-            }
-            match page {
-                InfinitePageRefresh::Unchanged { etag } => {
-                    let Ok(etag_json) = serde_json::to_string(etag) else {
-                        return false;
-                    };
-                    entry.extend_from_slice(br#"{"unchanged":true,"etag":"#);
-                    entry.extend_from_slice(etag_json.as_bytes());
-                    entry.push(b'}');
-                }
-                InfinitePageRefresh::Changed { data_json, etag } => {
-                    let Ok(etag_json) = serde_json::to_string(etag) else {
-                        return false;
-                    };
-                    entry.extend_from_slice(br#"{"data":"#);
-                    entry.extend_from_slice(data_json.as_bytes());
-                    entry.extend_from_slice(br#","etag":"#);
-                    entry.extend_from_slice(etag_json.as_bytes());
-                    entry.push(b'}');
-                }
-            }
-        }
-        entry.push(b']');
-        if let Some(fresh) = fresh {
-            let Ok(fresh_json) = serde_json::to_string(fresh) else {
-                return false;
-            };
-            entry.extend_from_slice(br#","fresh":"#);
-            entry.extend_from_slice(fresh_json.as_bytes());
-        }
-        entry.push(b'}');
-        self.commit_entry(base, &entry)
-    }
+    let len = base.body().len();
+    let headers = base.headers_mut();
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static(JSON_PRIVATE_CACHE_CONTROL),
+    );
 }

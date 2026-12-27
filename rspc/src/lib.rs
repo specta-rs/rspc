@@ -40,7 +40,7 @@ pub use freshness::{
 pub use handler::{ProcedureTarget, Route, mutation, query, subscription};
 #[allow(unused)]
 pub use languages::*;
-pub use manifest::OperationManifest;
+pub use manifest::{HttpContextBinding, HttpContextBindings, OperationManifest};
 pub use procedure::{
     ErasedProcedure, Many, Procedure, ProcedureBuilder, ProcedureMeta, ResolverInput,
     ResolverOutput, Single, StreamItem, TrackedItem,
@@ -56,6 +56,7 @@ pub use rspc_procedure::{
     MAX_CONTEXT_ENTRIES, MAX_CONTEXT_VALUE_BYTES, ParsedContext, PrepareError, PreparedCall,
     is_valid_context_key, is_valid_context_value,
 };
+pub use specta::FormatError;
 pub use stream::Stream;
 pub use testing::{TestCaller, TestError, TestItem, TestSubscription};
 pub use types::{ProcedureInfo, Types};
