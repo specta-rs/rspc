@@ -258,12 +258,11 @@ async fn server_and_expected_outcomes() {
 async fn refresh_waterfall_and_conditional_hits() {
     let app = TestApp::new(Ingress::Public, false);
     let response = app.get("items").await;
-    let etag = response.headers()["etag"]
-        .to_str()
-        .unwrap()
-        .trim_matches('"');
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let etag = payload["fresh"]["etag"].as_str().unwrap().to_owned();
     let conditional = Request::get("/rpc/items")
-        .header("x-rspc-etag", etag)
+        .header("x-rspc-etag", &etag)
         .body(Body::empty())
         .unwrap();
     app.request(conditional).await;

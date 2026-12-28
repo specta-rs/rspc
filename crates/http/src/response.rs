@@ -115,7 +115,6 @@ pub fn unavailable_response() -> Response<Vec<u8>> {
 
 /// Project a v3 outcome onto HTTP without reserializing the envelope.
 pub fn frame_response(frame: Frame) -> Response<Vec<u8>> {
-    let etag = frame.fresh.as_ref().map(|f| f.etag.clone());
     let has_scope = frame
         .fresh
         .as_ref()
@@ -139,11 +138,6 @@ pub fn frame_response(frame: Frame) -> Response<Vec<u8>> {
             header::CACHE_CONTROL,
             HeaderValue::from_static(JSON_PRIVATE_CACHE_CONTROL),
         );
-    }
-    if let Some(tag) = etag
-        && let Ok(val) = HeaderValue::from_str(&format!("\"{tag}\""))
-    {
-        resp.headers_mut().insert(header::ETAG, val);
     }
     resp
 }

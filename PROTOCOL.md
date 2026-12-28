@@ -749,8 +749,10 @@ envelope shape of plain RPC calls (procedures without freshness emit no
   ```
 
   - `etag` is a deterministic 96-bit SHA-256 hex content hash of the serialized
-    `data` JSON. HTTP drivers also emit an informational `ETag: "<etag>"`
-    response header matching `fresh.etag`.
+    `data` JSON, used for RPC conditional requests via `X-Rspc-Etag` (FRESH-02).
+    Default `no-store` HTTP responses MUST NOT emit `fresh.etag` as a standard
+    HTTP `ETag` response header (it hashes only `data`, not the full HTTP
+    envelope).
   - Include `scope` whenever the call has a scope. Include `rev`
     (`<epoch>:<seq>`) when the call has a scope, a change log is configured
     and the query is not marked unversioned.

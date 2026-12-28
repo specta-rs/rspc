@@ -453,12 +453,6 @@ fn responses(info: &ProcedureInfo, schemas: &mut SchemaConverter<'_>, conditiona
         "4XX": response("Request or middleware error", json!({"oneOf": client})),
         "5XX": response("Server failure", with_change(failure(&["Internal", "Timeout", "Unavailable"])))
     });
-    if conditional {
-        result["200"]["headers"]["ETag"] = json!({
-            "description": "Quoted fresh.etag when freshness is enabled on this query.",
-            "schema": {"type": "string"}
-        });
-    }
     // An explicit 422 overrides 4XX, so repeat all the errors that can land there.
     if has_domain_error {
         result["422"] = response("Domain or middleware error", json!({"oneOf": typed_errors}));

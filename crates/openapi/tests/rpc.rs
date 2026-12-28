@@ -229,8 +229,8 @@ impl Api {
         let reply: Value = serde_json::from_slice(&bytes).unwrap();
         let validator = self.validator(json_schema(schema));
         validator.validate(&reply).unwrap();
-        if let Some(etag) = reply["fresh"]["etag"].as_str() {
-            assert_eq!(header("ETag"), format!("\"{etag}\""));
+        if reply["fresh"]["etag"].is_string() {
+            assert!(parts.headers.get("etag").is_none());
         }
         reply
     }
