@@ -127,3 +127,9 @@ A slow reader must slow the procedure down, not fill a queue.
 | In process | Polling                                                                                                         |
 
 `subscribe({ onData })` consumes on arrival. Use `iterate()` when work per item takes time.
+
+## HTTP and CDN caching
+
+Responses default to `no-store`. Successful `GET` queries can opt into HTTP or
+CDN caching via `ResponseMeta` with automatic weak full-body `ETag` and `304`
+support. See [HTTP and CDN caching](http-caching.md).

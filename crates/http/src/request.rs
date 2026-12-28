@@ -194,6 +194,25 @@ pub fn extract_validator_etag(headers: &HeaderMap) -> Option<String> {
     parse_etag_token(raw)
 }
 
+/// Extract the combined `If-None-Match` precondition value per RFC 9110 §5.3.
+///
+/// Multiple `If-None-Match` header fields are joined with `", "`. Returns `None` when absent,
+/// empty, or containing non-ASCII/invalid header bytes.
+pub fn extract_if_none_match(headers: &HeaderMap) -> Option<String> {
+    let mut combined = String::new();
+    for val in headers.get_all(header::IF_NONE_MATCH) {
+        let s = val.to_str().ok()?.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if !combined.is_empty() {
+            combined.push_str(", ");
+        }
+        combined.push_str(s);
+    }
+    (!combined.is_empty()).then_some(combined)
+}
+
 /// Parse a non-empty percent-decoded query string parameter by exact key (`+` decoded as space).
 pub fn parse_query_param(query: Option<&str>, name: &str) -> Option<String> {
     query?.split('&').find_map(|pair| {

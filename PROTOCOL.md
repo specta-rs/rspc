@@ -279,12 +279,14 @@ These terms have fixed meanings throughout this document:
 ## 5. Query and mutation responses
 
 - **RES-01** For a query or mutation, the server sends one JSON response with
-  `Content-Type: application/json`, `Cache-Control: no-store` (or
-  `Cache-Control: private, no-store` per RES-04, CTX-05, RESUME-03, SFM-04, or
-  scoped FRESH-01), and one envelope in the body. The HTTP status is `200` for
-  `ok`, `422` for `error`, `400`–`499` (default `422`) for `middleware_error`,
-  and the ENV-04 status for `failure`. The server MUST finish serializing the
-  full body before sending the status.
+  `Content-Type: application/json`, default `Cache-Control: no-store` (or
+  `Cache-Control: private, no-store` per RES-04, CTX-05, RESUME-03, SFM-04,
+  FRESH-02, or scoped FRESH-01, unless an eligible `GET` query opts into HTTP
+  caching per RES-04), and one envelope in the body. The HTTP status is `200`
+  for `ok` (or `304 Not Modified` with an empty body on a cacheable `GET` query
+  matching `If-None-Match` per RES-04), `422` for `error`, `400`–`499` (default
+  `422`) for `middleware_error`, and the ENV-04 status for `failure`. The server
+  MUST finish serializing the full body before sending the status.
 - **RES-02** A query or mutation produces a single result, not a stream:
   - If the first item is a domain error or middleware error, the server sends
     the error response immediately and drops the procedure.
@@ -298,18 +300,35 @@ These terms have fixed meanings throughout this document:
   subscription setup to stage application response headers. Header names and
   values MUST be validated at assignment, supporting both replacement and
   explicit append, with each cookie emitted as a separate `Set-Cookie` field.
-  The transport owns status, framing, content type and encoding, cache
-  controls, `Vary`, trace, and SSE fields.
+  The transport owns status, framing, content type and encoding, `ETag`, `Age`,
+  `Last-Event-ID`, `Pragma`, trace, and SSE fields.
   - For unary calls, ordinary staged fields are published only on `ok` after
     serialization, LIM-02, and RES-02 succeed. For subscriptions, they are
     published when setup succeeds and sealed before polling items.
   - A field scoped to a middleware rejection applies only to a
     `middleware_error` with that exact 4xx status; all other staged writes are
-    discarded.
+    discarded. Cache-directive headers (`Cache-Control`, `CDN-Cache-Control`,
+    targeted `*-CDN-Cache-Control`, `Surrogate-Control`, `Expires`,
+    `X-Accel-Expires`, `Edge-Control`) MUST be rejected when staged on a
+    middleware rejection scope.
   - Staged fields MUST be sealed before optional inline reads, which MUST NOT
-    receive a writable handle. Any `Set-Cookie` requires
-    `Cache-Control: private, no-store`, skips inline single-flight reads, and
-    preserves all invalidation metadata (SFM-04).
+    receive a writable handle. Any `Set-Cookie` strips cache-directive headers,
+    requires `Cache-Control: private, no-store`, skips inline single-flight
+    reads, and preserves all invalidation metadata (SFM-04).
+  - Staged cache-directive headers are honored ONLY on `GET` queries returning a
+    full `ok` envelope without `Set-Cookie`, and MUST be stripped on `POST`,
+    subscriptions, `unchanged: true` responses (FRESH-02), `Set-Cookie`, and
+    errors. Staged `Vary` values MUST merge with transport-managed `Vary`
+    entries (deduplicated case-insensitively, canonicalizing any list containing
+    `*` to `*`).
+  - When an eligible `GET` query is HTTP-cacheable (via `Cache-Control` without
+    `no-store`, or via a CDN cache-directive header such as `CDN-Cache-Control`
+    or `*-CDN-Cache-Control` without `no-store`), the server emits a weak
+    full-body `ETag` (`W/"<hash>"` over the complete serialized JSON envelope),
+    answers a matching RFC 9110 §13.1.2 `If-None-Match` precondition with a
+    bodyless `304 Not Modified` (omitting `Content-Type` and `Content-Length`
+    while preserving `ETag`, cache directives, `Vary`, and staged headers), and
+    omits `X-Rspc-Trace-Id`.
 
 ### Single-flight mutations
 
@@ -608,9 +627,11 @@ authentication schemes. How values travel is configured per transport.
   belongs in middleware.
 
 - **CTX-05** Every non-SSE HTTP response for a procedure declaring call context
-  MUST set `Cache-Control: private, no-store`, and every open SSE response
-  `Cache-Control: private, no-store, no-transform`. On `GET`, both MUST include
-  the header of every key the procedure declares in `Vary`.
+  MUST default to `Cache-Control: private, no-store` (honoring an explicitly
+  staged `Cache-Control` only on a cache-eligible `GET` query per RES-04), and
+  every open SSE response MUST set `Cache-Control: private, no-store, no-transform`.
+  On `GET`, both (including `304 Not Modified`) MUST merge the header of every
+  key the procedure declares into `Vary`.
 - **CTX-06** A client MUST resolve transport headers and the providers of all
   declared keys concurrently once per attempt, passing the call's `AbortSignal`
   to each `value({ signal })` callback. Providers return raw values. The client
@@ -752,12 +773,13 @@ envelope shape of plain RPC calls (procedures without freshness emit no
     `data` JSON, used for RPC conditional requests via `X-Rspc-Etag` (FRESH-02).
     Default `no-store` HTTP responses MUST NOT emit `fresh.etag` as a standard
     HTTP `ETag` response header (it hashes only `data`, not the full HTTP
-    envelope).
+    envelope; opt-in cacheable `GET` queries emit a weak full-body `ETag` per
+    RES-04).
   - Include `scope` whenever the call has a scope. Include `rev`
     (`<epoch>:<seq>`) when the call has a scope, a change log is configured
     and the query is not marked unversioned.
-    Scoped query responses MUST set `Cache-Control: private, no-store`
-    (RES-01).
+    Scoped query responses default to `Cache-Control: private, no-store`
+    (RES-01, RES-04).
   - A server with a change log MUST explicitly select a partition or leave
     the call unscoped. There is no implicit shared partition. An unscoped
     call is unversioned. The same scope MUST be used for dependency
@@ -785,7 +807,11 @@ envelope shape of plain RPC calls (procedures without freshness emit no
   Using the dedicated `X-Rspc-Etag` header keeps `200 OK { unchanged: true }`
   strictly separate from RFC 9110 §13.1.2 `If-None-Match` (`304`/`412`) HTTP
   precondition semantics. Servers MUST NOT treat `If-None-Match` as a
-  `200 { unchanged: true }` trigger. Clients preserve the exact cached value
+  `200 { unchanged: true }` trigger. Because `unchanged: true` omits `data`, the
+  HTTP server MUST strip any staged cache-directive headers, force
+  `Cache-Control: private, no-store`, and omit HTTP `ETag` on `unchanged: true`
+  responses so partial envelopes cannot enter shared caches. Clients preserve
+  the exact cached value
   reference on `unchanged: true`. After a manual optimistic cache write, the
   client MUST suppress `X-Rspc-Etag` until fresh server data is committed (or
   rolled back to a deeply identical prior value).
