@@ -2871,13 +2871,31 @@ mod response_metadata {
                     "Transfer-Encoding",
                     "Content-Type",
                     "Content-Encoding",
-                    "Cache-Control",
-                    "Vary",
+                    "ETag",
+                    "Age",
+                    "Last-Event-ID",
                     "X-Rspc-Trace-Id",
                     "X-Accel-Buffering",
                     "Set-Cookie",
                 ] {
-                    assert_eq!(reply.append(name, "bad"), Err(Reserved));
+                    assert_eq!(reply.append(name, "bad"), Err(Reserved), "{name}");
+                }
+                for name in [
+                    "Cache-Control",
+                    "CDN-Cache-Control",
+                    "Cloudflare-CDN-Cache-Control",
+                    "Surrogate-Control",
+                    "Expires",
+                    "X-Accel-Expires",
+                    "Edge-Control",
+                ] {
+                    assert_eq!(
+                        reply
+                            .on_middleware_error(401)
+                            .set(name, "public, s-maxage=60"),
+                        Err(Reserved),
+                        "rejection {name}"
+                    );
                 }
                 assert_eq!(reply.set("bad name", "x"), Err(InvalidName));
                 assert_eq!(reply.set("x-example", "bad\r\nx: y"), Err(InvalidValue));
@@ -3110,6 +3128,499 @@ mod response_metadata {
                 assert_eq!(reads.load(Ordering::SeqCst), 2);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn res_04_http_cacheable_get_emits_weak_etag_and_304_and_omits_trace_id() {
+        #[derive(rspc::Tag)]
+        enum CatalogTag {
+            A,
+            B,
+        }
+
+        let tag_toggle = Arc::new(AtomicBool::new(false));
+        let tag_toggle_q = Arc::clone(&tag_toggle);
+
+        let (procedures, _) = Router::new()
+            .query("plain", |_: ResponseMeta| async move {
+                Ok::<_, String>("plain")
+            })
+            .query("cached", |reply: ResponseMeta| async move {
+                reply
+                    .set("Cache-Control", "public, max-age=0, s-maxage=60")
+                    .unwrap();
+                reply.append("Vary", "Accept-Language").unwrap();
+                reply.set("Surrogate-Key", "products").unwrap();
+                Ok::<_, String>(vec![1u32, 2, 3])
+            })
+            .procedure(
+                "fresh_cached",
+                rspc::query(move |reply: ResponseMeta, deps: rspc::Deps| {
+                    let toggle = Arc::clone(&tag_toggle_q);
+                    async move {
+                        reply
+                            .set("Cache-Control", "public, max-age=0, s-maxage=60")
+                            .unwrap();
+                        if toggle.load(Ordering::SeqCst) {
+                            deps.read(CatalogTag::B);
+                        } else {
+                            deps.read(CatalogTag::A);
+                        }
+                        Ok::<_, String>("same-data")
+                    }
+                })
+                .unversioned(),
+            )
+            .build()
+            .unwrap();
+
+        let addr = serve(
+            Endpoint::new(procedures, |()| ResponseMeta::default())
+                .response_meta(|ctx, reply| *ctx = reply)
+                .expose_trace_id_header(true)
+                .mount("/rpc"),
+        )
+        .await;
+
+        // Default no-store query has no ETag and keeps X-Rspc-Trace-Id.
+        let plain = request(addr, "GET /rpc/plain").await;
+        assert_eq!(plain.status, 200);
+        assert_eq!(plain.header("cache-control"), Some("no-store"));
+        assert_eq!(plain.header("etag"), None);
+        assert!(plain.header("x-rspc-trace-id").is_some());
+
+        // Cacheable GET emits weak full-body ETag, preserves headers, and omits X-Rspc-Trace-Id.
+        let res = request(addr, "GET /rpc/cached").await;
+        assert_eq!(res.status, 200);
+        assert_eq!(
+            res.header("cache-control"),
+            Some("public, max-age=0, s-maxage=60")
+        );
+        assert_eq!(res.header("vary"), Some("Accept-Language"));
+        assert_eq!(res.header("surrogate-key"), Some("products"));
+        assert_eq!(res.header("x-rspc-trace-id"), None);
+        let etag = res.header("etag").expect("weak ETag expected").to_owned();
+        assert!(etag.starts_with("W/\"") && etag.ends_with('"'));
+        let strong = etag.strip_prefix("W/").unwrap();
+
+        // Matching If-None-Match (weak, strong, list, wildcard) returns bodyless 304.
+        for inm in [
+            etag.clone(),
+            strong.to_owned(),
+            format!(r#""other", {etag}"#),
+            "*".to_owned(),
+        ] {
+            let r304 = send_raw(
+                addr,
+                &format!(
+                    "GET /rpc/cached HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {inm}\r\nConnection: close\r\n\r\n"
+                ),
+            )
+            .await;
+            assert_eq!(r304.status, 304, "If-None-Match: {inm}");
+            assert!(r304.body.is_empty());
+            assert_eq!(r304.header("content-type"), None);
+            assert_eq!(r304.header("content-length"), None);
+            assert_eq!(r304.header("etag"), Some(etag.as_str()));
+            assert_eq!(
+                r304.header("cache-control"),
+                Some("public, max-age=0, s-maxage=60")
+            );
+            assert_eq!(r304.header("vary"), Some("Accept-Language"));
+            assert_eq!(r304.header("surrogate-key"), Some("products"));
+            assert_eq!(r304.header("x-rspc-trace-id"), None);
+        }
+
+        // Mismatched If-None-Match returns 200 OK with full body.
+        let miss = send_raw(
+            addr,
+            "GET /rpc/cached HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: \"nope\"\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(miss.status, 200);
+        assert_eq!(miss.header("etag"), Some(etag.as_str()));
+        assert_eq!(miss.json()["data"], json!([1, 2, 3]));
+
+        // Full-body ETag covers `fresh` metadata even when `data` is unchanged.
+        let f1 = request(addr, "GET /rpc/fresh_cached").await;
+        assert_eq!(f1.status, 200);
+        let f1_etag = f1.header("etag").unwrap().to_owned();
+        tag_toggle.store(true, Ordering::SeqCst);
+        let f2 = send_raw(
+            addr,
+            &format!(
+                "GET /rpc/fresh_cached HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {f1_etag}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(f2.status, 200);
+        assert_ne!(f2.header("etag").unwrap(), f1_etag);
+        assert_eq!(f2.json()["fresh"]["tags"], json!(["CatalogTag/B"]));
+    }
+
+    #[tokio::test]
+    async fn res_04_http_cache_invariants_strip_ineligible_calls_and_preserve_vary() {
+        #[derive(Clone)]
+        struct Locale(#[allow(dead_code)] String);
+        impl CallContext for Locale {
+            const KEY: &'static str = "locale";
+            const SENSITIVE: bool = false;
+            fn parse(value: &str) -> Result<Self, &'static str> {
+                Ok(Self(value.to_owned()))
+            }
+        }
+        #[derive(rspc::Tag)]
+        enum ItemTag {
+            All,
+        }
+
+        let (procedures, _) = Router::new()
+            .query("all_directives", |reply: ResponseMeta| async move {
+                reply
+                    .set("Cache-Control", "public, max-age=0, s-maxage=60")
+                    .unwrap();
+                reply.set("CDN-Cache-Control", "max-age=60").unwrap();
+                reply
+                    .set("Cloudflare-CDN-Cache-Control", "max-age=60")
+                    .unwrap();
+                reply.set("Surrogate-Control", "max-age=60").unwrap();
+                reply
+                    .set("Expires", "Wed, 21 Oct 2026 07:28:00 GMT")
+                    .unwrap();
+                reply.set("X-Accel-Expires", "60").unwrap();
+                reply.set("Edge-Control", "max-age=60").unwrap();
+                reply.append("Vary", "Accept-Language").unwrap();
+                Ok::<_, String>("ok")
+            })
+            .mutation("write_directives", |reply: ResponseMeta| async move {
+                reply.set("Cache-Control", "public, s-maxage=60").unwrap();
+                reply
+                    .set("Cloudflare-CDN-Cache-Control", "max-age=60")
+                    .unwrap();
+                Ok::<_, String>("written")
+            })
+            .procedure(
+                "etag_query",
+                rspc::query(|reply: ResponseMeta, deps: rspc::Deps| async move {
+                    reply.set("Cache-Control", "public, s-maxage=60").unwrap();
+                    reply
+                        .set("Cloudflare-CDN-Cache-Control", "max-age=60")
+                        .unwrap();
+                    deps.read(ItemTag::All);
+                    Ok::<_, String>("v1")
+                })
+                .unversioned(),
+            )
+            .query("with_cookie", |reply: ResponseMeta| async move {
+                reply.set("Cache-Control", "public, s-maxage=60").unwrap();
+                reply.set("CDN-Cache-Control", "max-age=60").unwrap();
+                reply.append_cookie("sid=abc; HttpOnly").unwrap();
+                Ok::<_, String>("authed")
+            })
+            .query("cdn_only", |reply: ResponseMeta| async move {
+                reply
+                    .set("Cloudflare-CDN-Cache-Control", "max-age=60")
+                    .unwrap();
+                reply.set("Cache-Tag", "catalog").unwrap();
+                Ok::<_, String>("edge")
+            })
+            .procedure(
+                "ctx_default",
+                rspc::query(|reply: ResponseMeta| async move {
+                    reply.append("Vary", "Accept-Language").unwrap();
+                    Ok::<_, String>("ctx-default")
+                })
+                .with(Layer::map(|ctx: ResponseMeta, _l: Locale| {
+                    std::future::ready(Ok::<_, String>(ctx))
+                })),
+            )
+            .procedure(
+                "ctx_cached",
+                rspc::query(|reply: ResponseMeta, star: bool| async move {
+                    reply
+                        .set("Cache-Control", "public, max-age=0, s-maxage=60")
+                        .unwrap();
+                    if star {
+                        reply.set("Vary", "*").unwrap();
+                    } else {
+                        reply.set("Vary", "Accept-Language").unwrap();
+                    }
+                    Ok::<_, String>("ctx-cached")
+                })
+                .with(Layer::map(|ctx: ResponseMeta, _l: Locale| {
+                    std::future::ready(Ok::<_, String>(ctx))
+                })),
+            )
+            .query("domain_err", |reply: ResponseMeta| async move {
+                reply.set("Cache-Control", "public, s-maxage=60").unwrap();
+                reply.set("CDN-Cache-Control", "max-age=60").unwrap();
+                Err::<String, _>("nope".to_owned())
+            })
+            .subscription("stream", |reply: ResponseMeta| async move {
+                reply.set("Cache-Control", "public, s-maxage=60").unwrap();
+                reply.set("CDN-Cache-Control", "max-age=60").unwrap();
+                reply.append("Vary", "Accept-Language").unwrap();
+                Ok::<_, String>(stream::iter([Ok("hi".to_owned())]))
+            })
+            .build()
+            .unwrap();
+
+        let routes = HttpContext::new().bind(procedures).unwrap();
+        let addr = serve(
+            Endpoint::new(routes, |()| ResponseMeta::default())
+                .response_meta(|ctx, reply| *ctx = reply)
+                .expose_trace_id_header(true)
+                .mount("/rpc"),
+        )
+        .await;
+
+        // 1. POST query strips all cache directives, keeps no-store, merges Vary, keeps trace ID.
+        let post_q = post_json(addr, "/rpc/all_directives", "null").await;
+        assert_eq!(post_q.status, 200);
+        assert_eq!(post_q.header("cache-control"), Some("no-store"));
+        for stripped in [
+            "cdn-cache-control",
+            "cloudflare-cdn-cache-control",
+            "surrogate-control",
+            "expires",
+            "x-accel-expires",
+            "edge-control",
+            "etag",
+        ] {
+            assert_eq!(post_q.header(stripped), None, "POST query {stripped}");
+        }
+        assert_eq!(post_q.header("vary"), Some("Accept-Language"));
+        assert!(post_q.header("x-rspc-trace-id").is_some());
+
+        // 2. POST mutation strips all cache directives.
+        let post_m = post_json(addr, "/rpc/write_directives", "null").await;
+        assert_eq!(post_m.status, 200);
+        assert_eq!(post_m.header("cache-control"), Some("no-store"));
+        assert_eq!(post_m.header("cloudflare-cdn-cache-control"), None);
+        assert_eq!(post_m.header("etag"), None);
+
+        // 3. X-Rspc-Etag unchanged forces private, no-store, strips CDN directives, omits ETag,
+        //    and does not turn into 304 even when If-None-Match: * is also present.
+        let first = request(addr, "GET /rpc/etag_query").await;
+        assert_eq!(first.status, 200);
+        assert_eq!(first.header("cache-control"), Some("public, s-maxage=60"));
+        assert_eq!(
+            first.header("cloudflare-cdn-cache-control"),
+            Some("max-age=60")
+        );
+        assert!(first.header("etag").is_some());
+        let rpc_etag = first.json()["fresh"]["etag"].as_str().unwrap().to_owned();
+        let unchanged = send_raw(
+            addr,
+            &format!(
+                "GET /rpc/etag_query HTTP/1.1\r\nHost: localhost\r\nX-Rspc-Etag: {rpc_etag}\r\nIf-None-Match: *\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(unchanged.status, 200);
+        assert_eq!(unchanged.json()["unchanged"], json!(true));
+        assert_eq!(unchanged.header("cache-control"), Some("private, no-store"));
+        assert_eq!(unchanged.header("cloudflare-cdn-cache-control"), None);
+        assert_eq!(unchanged.header("etag"), None);
+        assert!(unchanged.header("x-rspc-trace-id").is_some());
+
+        // 4. Set-Cookie strips cache directives, forces private, no-store, omits ETag, keeps trace ID.
+        let cookie_res = request(addr, "GET /rpc/with_cookie").await;
+        assert_eq!(cookie_res.status, 200);
+        assert_eq!(values(&cookie_res, "set-cookie"), ["sid=abc; HttpOnly"]);
+        assert_eq!(
+            cookie_res.header("cache-control"),
+            Some("private, no-store")
+        );
+        assert_eq!(cookie_res.header("cdn-cache-control"), None);
+        assert_eq!(cookie_res.header("etag"), None);
+        assert!(cookie_res.header("x-rspc-trace-id").is_some());
+
+        // 5. RFC 9213 CDN-only header keeps Cache-Control: no-store while enabling ETag/304
+        //    and omitting X-Rspc-Trace-Id.
+        let cdn_res = request(addr, "GET /rpc/cdn_only").await;
+        assert_eq!(cdn_res.status, 200);
+        assert_eq!(cdn_res.header("cache-control"), Some("no-store"));
+        assert_eq!(
+            cdn_res.header("cloudflare-cdn-cache-control"),
+            Some("max-age=60")
+        );
+        assert_eq!(cdn_res.header("cache-tag"), Some("catalog"));
+        assert_eq!(cdn_res.header("x-rspc-trace-id"), None);
+        let cdn_etag = cdn_res.header("etag").unwrap().to_owned();
+        let cdn_304 = send_raw(
+            addr,
+            &format!(
+                "GET /rpc/cdn_only HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {cdn_etag}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(cdn_304.status, 304);
+        assert_eq!(cdn_304.header("cache-control"), Some("no-store"));
+        assert_eq!(
+            cdn_304.header("cloudflare-cdn-cache-control"),
+            Some("max-age=60")
+        );
+        assert_eq!(cdn_304.header("x-rspc-trace-id"), None);
+
+        // 6. CallContext defaults to private, no-store and merges Vary; explicit Cache-Control
+        //    survives with merged Vary (including on 304) and canonicalizes `*`.
+        let ctx_def = send_raw(
+            addr,
+            "GET /rpc/ctx_default HTTP/1.1\r\nHost: localhost\r\nx-rspc-ctx-locale: en\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(ctx_def.status, 200);
+        assert_eq!(ctx_def.header("cache-control"), Some("private, no-store"));
+        assert_eq!(
+            ctx_def.header("vary"),
+            Some("Accept-Language, x-rspc-ctx-locale")
+        );
+        assert_eq!(ctx_def.header("etag"), None);
+
+        let ctx_ok = send_raw(
+            addr,
+            "GET /rpc/ctx_cached?input=false HTTP/1.1\r\nHost: localhost\r\nx-rspc-ctx-locale: en\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(ctx_ok.status, 200);
+        assert_eq!(
+            ctx_ok.header("cache-control"),
+            Some("public, max-age=0, s-maxage=60")
+        );
+        assert_eq!(
+            ctx_ok.header("vary"),
+            Some("Accept-Language, x-rspc-ctx-locale")
+        );
+        assert_eq!(ctx_ok.header("x-rspc-trace-id"), None);
+        let ctx_etag = ctx_ok.header("etag").unwrap().to_owned();
+        let ctx_304 = send_raw(
+            addr,
+            &format!(
+                "GET /rpc/ctx_cached?input=false HTTP/1.1\r\nHost: localhost\r\nx-rspc-ctx-locale: en\r\nIf-None-Match: {ctx_etag}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(ctx_304.status, 304);
+        assert_eq!(
+            ctx_304.header("vary"),
+            Some("Accept-Language, x-rspc-ctx-locale")
+        );
+
+        let ctx_star = send_raw(
+            addr,
+            "GET /rpc/ctx_cached?input=true HTTP/1.1\r\nHost: localhost\r\nx-rspc-ctx-locale: en\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(ctx_star.status, 200);
+        assert_eq!(ctx_star.header("vary"), Some("*"));
+
+        // 7. Domain error discards staged cache directives.
+        let err_res = request(addr, "GET /rpc/domain_err").await;
+        assert_eq!(err_res.status, 422);
+        assert_eq!(err_res.header("cache-control"), Some("no-store"));
+        assert_eq!(err_res.header("cdn-cache-control"), None);
+        assert_eq!(err_res.header("etag"), None);
+
+        // 8. SSE subscription strips cache directives, keeps no-cache, no-transform and trace ID.
+        let sse_res = request(addr, "GET /rpc/stream").await;
+        assert_eq!(sse_res.status, 200);
+        assert_eq!(sse_res.header("content-type"), Some("text/event-stream"));
+        assert_eq!(
+            sse_res.header("cache-control"),
+            Some("no-cache, no-transform")
+        );
+        assert_eq!(sse_res.header("cdn-cache-control"), None);
+        assert_eq!(sse_res.header("vary"), Some("Accept-Language"));
+        assert!(sse_res.header("x-rspc-trace-id").is_some());
+    }
+
+    #[tokio::test]
+    async fn res_04_scoped_freshness_override_and_observer_304_status() {
+        use rspc_procedure::{CallEvent, CallObserver, CallOutcome};
+        use std::sync::Mutex;
+
+        struct RecordingObserver(Mutex<Vec<(Option<u16>, CallOutcome)>>);
+        impl CallObserver for RecordingObserver {
+            fn on_call(&self, event: CallEvent) {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push((event.http_status, event.outcome));
+            }
+        }
+
+        #[derive(rspc::Tag)]
+        enum ScopedTag {
+            Feed,
+        }
+
+        let (procedures, _) = Router::new()
+            .freshness(rspc::freshness::Freshness::stateless())
+            .freshness_scope(|_: &ResponseMeta| {
+                rspc::freshness::FreshnessScope::new("tenant:public").ok()
+            })
+            .procedure(
+                "scoped_default",
+                rspc::query(|_: ResponseMeta, deps: rspc::Deps| async move {
+                    deps.read(ScopedTag::Feed);
+                    Ok::<_, String>("a")
+                }),
+            )
+            .procedure(
+                "scoped_cached",
+                rspc::query(|reply: ResponseMeta, deps: rspc::Deps| async move {
+                    deps.read(ScopedTag::Feed);
+                    reply
+                        .set("Cache-Control", "public, max-age=0, s-maxage=60")
+                        .unwrap();
+                    Ok::<_, String>("b")
+                }),
+            )
+            .build()
+            .unwrap();
+
+        let observer = Arc::new(RecordingObserver(Mutex::new(Vec::new())));
+        let addr = serve(
+            Endpoint::new(procedures, |()| ResponseMeta::default())
+                .response_meta(|ctx, reply| *ctx = reply)
+                .observer(observer.clone())
+                .mount("/rpc"),
+        )
+        .await;
+
+        // Scoped query defaults to private, no-store without ETag.
+        let def = request(addr, "GET /rpc/scoped_default").await;
+        assert_eq!(def.status, 200);
+        assert_eq!(def.header("cache-control"), Some("private, no-store"));
+        assert_eq!(def.header("etag"), None);
+
+        // Explicit Cache-Control overrides scoped default and records 304 on observer.
+        let ok = request(addr, "GET /rpc/scoped_cached").await;
+        assert_eq!(ok.status, 200);
+        assert_eq!(
+            ok.header("cache-control"),
+            Some("public, max-age=0, s-maxage=60")
+        );
+        let etag = ok.header("etag").expect("weak ETag").to_owned();
+        let r304 = send_raw(
+            addr,
+            &format!(
+                "GET /rpc/scoped_cached HTTP/1.1\r\nHost: localhost\r\nIf-None-Match: {etag}\r\nConnection: close\r\n\r\n"
+            ),
+        )
+        .await;
+        assert_eq!(r304.status, 304);
+
+        let recorded = observer.0.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                (Some(200), CallOutcome::Ok),
+                (Some(200), CallOutcome::Ok),
+                (Some(304), CallOutcome::Ok),
+            ]
+        );
     }
 }
 

@@ -142,8 +142,245 @@ pub fn frame_response(frame: Frame) -> Response<Vec<u8>> {
     resp
 }
 
-/// Merge `names` into `Vary`, keeping existing entries and skipping case-insensitive duplicates.
-pub(crate) fn append_vary<'a>(headers: &mut HeaderMap, names: impl IntoIterator<Item = &'a str>) {
+/// Returns `true` for HTTP and CDN cache-control directive headers:
+/// `Cache-Control`, `CDN-Cache-Control`, RFC 9213 targeted `*-CDN-Cache-Control`
+/// (such as `Cloudflare-CDN-Cache-Control` or `Vercel-CDN-Cache-Control`),
+/// `Surrogate-Control`, `Expires`, `X-Accel-Expires`, and `Edge-Control`.
+pub fn is_cache_directive_header(name: &str) -> bool {
+    is_cdn_cache_directive_header(name)
+        || name.eq_ignore_ascii_case("cache-control")
+        || name.eq_ignore_ascii_case("expires")
+}
+
+fn is_cdn_cache_directive_header(name: &str) -> bool {
+    const TARGETED_SUFFIX: &str = "-cdn-cache-control";
+    name.eq_ignore_ascii_case("cdn-cache-control")
+        || name.eq_ignore_ascii_case("surrogate-control")
+        || name.eq_ignore_ascii_case("x-accel-expires")
+        || name.eq_ignore_ascii_case("edge-control")
+        || (name.len() > TARGETED_SUFFIX.len()
+            && name.as_bytes()[name.len() - TARGETED_SUFFIX.len()..]
+                .eq_ignore_ascii_case(TARGETED_SUFFIX.as_bytes()))
+}
+
+/// Remove all HTTP and CDN cache-directive headers from `headers`.
+pub fn strip_cache_directive_headers(headers: &mut HeaderMap) {
+    let to_remove: Vec<http::HeaderName> = headers
+        .keys()
+        .filter(|name| is_cache_directive_header(name.as_str()))
+        .cloned()
+        .collect();
+    for name in to_remove {
+        headers.remove(name);
+    }
+}
+
+fn inspect_cache_directive(
+    segment: &str,
+    check_bypass_cache: bool,
+    saw_any: &mut bool,
+    has_disallow: &mut bool,
+) {
+    let trimmed = segment.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    *saw_any = true;
+    let name = trimmed.split('=').next().unwrap_or("").trim();
+    if name.eq_ignore_ascii_case("no-store")
+        || (check_bypass_cache && name.eq_ignore_ascii_case("bypass-cache"))
+    {
+        *has_disallow = true;
+    }
+}
+
+fn parse_cache_directives<'a>(
+    values: impl Iterator<Item = &'a HeaderValue>,
+    check_bypass_cache: bool,
+) -> (bool, bool) {
+    let mut saw_any = false;
+    let mut has_disallow = false;
+    for value in values {
+        let Ok(raw) = value.to_str() else {
+            return (false, true);
+        };
+        let bytes = raw.as_bytes();
+        let mut start = 0;
+        let mut in_quotes = false;
+        let mut escaped = false;
+        for (idx, &b) in bytes.iter().enumerate() {
+            if in_quotes {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_quotes = false;
+                }
+            } else if b == b'"' {
+                in_quotes = true;
+            } else if b == b',' {
+                inspect_cache_directive(
+                    &raw[start..idx],
+                    check_bypass_cache,
+                    &mut saw_any,
+                    &mut has_disallow,
+                );
+                start = idx + 1;
+            }
+        }
+        inspect_cache_directive(
+            &raw[start..],
+            check_bypass_cache,
+            &mut saw_any,
+            &mut has_disallow,
+        );
+    }
+    (saw_any, has_disallow)
+}
+
+/// Returns `true` when HTTP or CDN cache-directive headers permit caching or conditional
+/// revalidation and `Set-Cookie` is absent.
+///
+/// Recognizes both standard `Cache-Control` (RFC 9111) and CDN-targeted directives
+/// (`CDN-Cache-Control`, `*-CDN-Cache-Control`, `Surrogate-Control`, `X-Accel-Expires`,
+/// `Edge-Control`) per RFC 9213, so `Cache-Control: no-store` paired with
+/// `CDN-Cache-Control: max-age=60` is treated as cacheable.
+pub fn response_is_http_cacheable(headers: &HeaderMap) -> bool {
+    if headers.contains_key(header::SET_COOKIE) {
+        return false;
+    }
+
+    for name in headers.keys() {
+        let key = name.as_str();
+        if !is_cdn_cache_directive_header(key) {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("x-accel-expires") {
+            let mut saw_any = false;
+            let mut disabled = false;
+            for val in headers.get_all(name) {
+                match val.to_str().map(str::trim) {
+                    Ok("") => {}
+                    Ok(v) if v == "0" || v.eq_ignore_ascii_case("off") => {
+                        saw_any = true;
+                        disabled = true;
+                    }
+                    Ok(_) => saw_any = true,
+                    Err(_) => disabled = true,
+                }
+            }
+            if saw_any && !disabled {
+                return true;
+            }
+        } else {
+            let check_bypass = key.eq_ignore_ascii_case("edge-control");
+            let (saw_any, has_disallow) =
+                parse_cache_directives(headers.get_all(name).iter(), check_bypass);
+            if saw_any && !has_disallow {
+                return true;
+            }
+        }
+    }
+
+    let (saw_any, has_no_store) =
+        parse_cache_directives(headers.get_all(header::CACHE_CONTROL).iter(), false);
+    saw_any && !has_no_store
+}
+
+/// Evaluate an HTTP `If-None-Match` field value against `current_opaque_tag` (the unquoted
+/// entity-tag value) using RFC 9110 §13.1.2 weak comparison.
+///
+/// Supports `*`, comma-separated lists of strong (`"tag"`) and weak (`W/"tag"`) entity-tags,
+/// and commas occurring inside quoted opaque-tags.
+pub fn if_none_match_matches(if_none_match: &str, current_opaque_tag: &str) -> bool {
+    let trimmed = if_none_match.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed == "*" {
+        return true;
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+
+        // Optional case-sensitive `W/` weak indicator (RFC 9110 §8.8.3).
+        if bytes[i..].starts_with(b"W/") {
+            i += 2;
+        }
+
+        if bytes.get(i) != Some(&b'"') {
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+        let tag_start = i;
+        while i < bytes.len() && bytes[i] != b'"' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return false;
+        }
+        let tag = &trimmed[tag_start..i];
+        i += 1;
+
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let valid_delim = i == bytes.len() || bytes[i] == b',';
+        if !valid_delim {
+            while i < bytes.len() && bytes[i] != b',' {
+                i += 1;
+            }
+            continue;
+        }
+        if tag == current_opaque_tag {
+            return true;
+        }
+        if i < bytes.len() && bytes[i] == b',' {
+            i += 1;
+        }
+    }
+    false
+}
+
+/// Attach a weak full-body `ETag` (`W/"<hash>"`) to a cacheable JSON `GET` response and evaluate
+/// an optional `If-None-Match` precondition per RFC 9110 §13.1.2 / §15.4.5.
+///
+/// Returns `true` when the response was converted to `304 Not Modified` (body cleared and
+/// `Content-Type`/`Content-Length` removed while preserving `ETag`, cache directives, `Vary`,
+/// and other staged headers).
+pub fn apply_http_cache_validator(
+    response: &mut Response<Vec<u8>>,
+    if_none_match: Option<&str>,
+) -> bool {
+    let opaque = rspc_procedure::freshness::compute_etag(response.body());
+    if let Ok(etag_val) = HeaderValue::from_str(&format!("W/\"{opaque}\"")) {
+        response.headers_mut().insert(header::ETAG, etag_val);
+    }
+    if if_none_match.is_some_and(|raw| if_none_match_matches(raw, &opaque)) {
+        *response.status_mut() = StatusCode::NOT_MODIFIED;
+        response.body_mut().clear();
+        response.headers_mut().remove(header::CONTENT_TYPE);
+        response.headers_mut().remove(header::CONTENT_LENGTH);
+        return true;
+    }
+    false
+}
+
+/// Merge `names` into `Vary`, splitting comma-separated values, keeping existing entries,
+/// skipping case-insensitive duplicates, and canonicalizing any list containing `*` to `*`.
+pub fn append_vary<'a>(headers: &mut HeaderMap, names: impl IntoIterator<Item = &'a str>) {
     let existing = headers
         .get_all(header::VARY)
         .iter()
@@ -152,8 +389,18 @@ pub(crate) fn append_vary<'a>(headers: &mut HeaderMap, names: impl IntoIterator<
         .map(str::trim)
         .filter(|name| !name.is_empty())
         .map(str::to_owned);
+    let incoming = names
+        .into_iter()
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned);
     let mut vary_names: Vec<String> = Vec::new();
-    for name in existing.chain(names.into_iter().map(str::to_owned)) {
+    for name in existing.chain(incoming) {
+        if name == "*" {
+            headers.insert(header::VARY, HeaderValue::from_static("*"));
+            return;
+        }
         if !vary_names.iter().any(|v| v.eq_ignore_ascii_case(&name)) {
             vary_names.push(name);
         }
@@ -162,6 +409,19 @@ pub(crate) fn append_vary<'a>(headers: &mut HeaderMap, names: impl IntoIterator<
         && let Ok(val) = HeaderValue::from_str(&vary_names.join(", "))
     {
         headers.insert(header::VARY, val);
+    }
+}
+
+/// Apply `Vary` on `GET` for procedures declaring [`rspc_procedure::CallContext`] without
+/// altering `Cache-Control` (`PROTOCOL.md` CTX-05).
+pub fn apply_context_vary(
+    headers: &mut HeaderMap,
+    method: &Method,
+    mapping: &HttpMapping,
+    contexts: &[ContextEntry],
+) {
+    if !contexts.is_empty() && method == Method::GET {
+        append_vary(headers, mapping.header_names_for(contexts));
     }
 }
 
@@ -180,8 +440,14 @@ pub fn apply_context_headers(
         header::CACHE_CONTROL,
         HeaderValue::from_static(JSON_PRIVATE_CACHE_CONTROL),
     );
+    apply_context_vary(headers, method, mapping, contexts);
+}
+
+/// Apply `Vary: Last-Event-ID` on `GET` for resumable subscriptions without altering
+/// `Cache-Control` (`PROTOCOL.md` RESUME-03).
+pub fn apply_resumable_vary(headers: &mut HeaderMap, method: &Method) {
     if method == Method::GET {
-        append_vary(headers, mapping.header_names_for(contexts));
+        append_vary(headers, ["Last-Event-ID"]);
     }
 }
 
@@ -192,9 +458,7 @@ pub fn apply_resumable_headers(headers: &mut HeaderMap, method: &Method) {
         header::CACHE_CONTROL,
         HeaderValue::from_static(JSON_PRIVATE_CACHE_CONTROL),
     );
-    if method == Method::GET {
-        append_vary(headers, ["Last-Event-ID"]);
-    }
+    apply_resumable_vary(headers, method);
 }
 
 /// Outcome of feeding one item from a unary (query or mutation) `ProcedureStream` into

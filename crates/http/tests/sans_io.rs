@@ -1670,3 +1670,283 @@ fn mapping_rejects_invalid_keys_that_only_a_file_route_declares() {
         HttpContextError::InvalidKey { key: "bad:key", .. }
     ));
 }
+
+#[test]
+fn http_cache_directive_helpers_and_vary_merging() {
+    use rspc_http::{
+        append_vary, extract_if_none_match, is_cache_directive_header, response_is_http_cacheable,
+        strip_cache_directive_headers,
+    };
+
+    for directive in [
+        "Cache-Control",
+        "cache-control",
+        "CDN-Cache-Control",
+        "Cloudflare-CDN-Cache-Control",
+        "Vercel-CDN-Cache-Control",
+        "Surrogate-Control",
+        "Expires",
+        "X-Accel-Expires",
+        "Edge-Control",
+    ] {
+        assert!(is_cache_directive_header(directive), "{directive}");
+    }
+    for non_directive in [
+        "-cdn-cache-control",
+        "Surrogate-Key",
+        "Cache-Tag",
+        "Vary",
+        "ETag",
+        "Content-Type",
+        "X-Custom",
+    ] {
+        assert!(!is_cache_directive_header(non_directive), "{non_directive}");
+    }
+
+    // strip_cache_directive_headers removes every directive family and preserves tags/Vary.
+    let mut headers = HeaderMap::new();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("public"));
+    headers.insert("cdn-cache-control", HeaderValue::from_static("max-age=60"));
+    headers.insert(
+        "cloudflare-cdn-cache-control",
+        HeaderValue::from_static("max-age=60"),
+    );
+    headers.insert("surrogate-control", HeaderValue::from_static("max-age=60"));
+    headers.insert(
+        header::EXPIRES,
+        HeaderValue::from_static("Wed, 21 Oct 2026 07:28:00 GMT"),
+    );
+    headers.insert("x-accel-expires", HeaderValue::from_static("60"));
+    headers.insert("edge-control", HeaderValue::from_static("max-age=60"));
+    headers.insert("surrogate-key", HeaderValue::from_static("products"));
+    headers.insert(header::VARY, HeaderValue::from_static("Accept-Language"));
+    strip_cache_directive_headers(&mut headers);
+    assert!(!headers.contains_key(header::CACHE_CONTROL));
+    assert!(!headers.contains_key("cdn-cache-control"));
+    assert!(!headers.contains_key("cloudflare-cdn-cache-control"));
+    assert!(!headers.contains_key("surrogate-control"));
+    assert!(!headers.contains_key(header::EXPIRES));
+    assert!(!headers.contains_key("x-accel-expires"));
+    assert!(!headers.contains_key("edge-control"));
+    assert_eq!(headers["surrogate-key"], "products");
+    assert_eq!(headers[header::VARY], "Accept-Language");
+
+    // response_is_http_cacheable matrix: default no-store, Cache-Control, RFC 9213, Set-Cookie.
+    let make = |pairs: &[(&str, &str)]| {
+        let mut map = HeaderMap::new();
+        for &(k, v) in pairs {
+            map.append(
+                HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        map
+    };
+    for (pairs, expected) in [
+        (&[("cache-control", "no-store")][..], false),
+        (&[("cache-control", "private, no-store")], false),
+        (&[("cache-control", "")], false),
+        (&[("cache-control", "public, max-age=0, s-maxage=60")], true),
+        (&[("cache-control", "no-cache")], true),
+        (&[("cache-control", "private, no-cache")], true),
+        (
+            &[
+                ("cache-control", "public, s-maxage=60"),
+                ("cache-control", "no-store"),
+            ],
+            false,
+        ),
+        (
+            &[
+                ("cache-control", "no-store"),
+                ("cdn-cache-control", "max-age=60"),
+            ],
+            true,
+        ),
+        (
+            &[
+                ("cache-control", "private, no-store"),
+                ("cloudflare-cdn-cache-control", "max-age=60"),
+            ],
+            true,
+        ),
+        (
+            &[
+                ("cache-control", "no-store"),
+                ("cdn-cache-control", "no-store"),
+            ],
+            false,
+        ),
+        (
+            &[
+                ("cache-control", "no-store"),
+                ("surrogate-control", "max-age=60"),
+            ],
+            true,
+        ),
+        (
+            &[
+                ("cache-control", "no-store"),
+                ("surrogate-control", "no-store"),
+            ],
+            false,
+        ),
+        (
+            &[("cache-control", "no-store"), ("x-accel-expires", "60")],
+            true,
+        ),
+        (
+            &[("cache-control", "no-store"), ("x-accel-expires", "0")],
+            false,
+        ),
+        (
+            &[("cache-control", "no-store"), ("x-accel-expires", "off")],
+            false,
+        ),
+        (
+            &[
+                ("cache-control", "no-store"),
+                ("edge-control", "max-age=60"),
+            ],
+            true,
+        ),
+        (
+            &[
+                ("cache-control", "no-store"),
+                ("edge-control", "bypass-cache"),
+            ],
+            false,
+        ),
+        (
+            &[
+                ("cache-control", "no-store"),
+                ("expires", "Wed, 21 Oct 2026 07:28:00 GMT"),
+            ],
+            false,
+        ),
+        (
+            &[("cache-control", "no-store"), ("surrogate-key", "products")],
+            false,
+        ),
+        (
+            &[
+                ("cache-control", "public, s-maxage=60"),
+                ("set-cookie", "sid=1"),
+            ],
+            false,
+        ),
+    ] {
+        assert_eq!(
+            response_is_http_cacheable(&make(pairs)),
+            expected,
+            "headers: {pairs:?}"
+        );
+    }
+
+    // append_vary splits comma lists, deduplicates case-insensitively, and canonicalizes `*`.
+    let mut vary = HeaderMap::new();
+    append_vary(&mut vary, ["Accept-Language, Accept-Encoding"]);
+    append_vary(&mut vary, ["accept-language", "Origin"]);
+    assert_eq!(
+        vary[header::VARY],
+        "Accept-Language, Accept-Encoding, Origin"
+    );
+    append_vary(&mut vary, ["X-Foo, *"]);
+    assert_eq!(vary[header::VARY], "*");
+    append_vary(&mut vary, ["Authorization"]);
+    assert_eq!(vary[header::VARY], "*");
+
+    // extract_if_none_match combines multiple headers and rejects invalid bytes.
+    let mut inm = HeaderMap::new();
+    assert_eq!(extract_if_none_match(&inm), None);
+    inm.append(header::IF_NONE_MATCH, HeaderValue::from_static("   "));
+    assert_eq!(extract_if_none_match(&inm), None);
+    inm.append(header::IF_NONE_MATCH, HeaderValue::from_static(r#""a""#));
+    inm.append(header::IF_NONE_MATCH, HeaderValue::from_static(r#"W/"b""#));
+    assert_eq!(
+        extract_if_none_match(&inm).as_deref(),
+        Some(r#""a", W/"b""#)
+    );
+    inm.append(
+        header::IF_NONE_MATCH,
+        HeaderValue::from_bytes(&[0xff]).unwrap(),
+    );
+    assert_eq!(extract_if_none_match(&inm), None);
+}
+
+#[test]
+fn if_none_match_weak_comparison_and_304_validator() {
+    use rspc_http::{apply_http_cache_validator, if_none_match_matches};
+
+    assert!(if_none_match_matches("*", "abc"));
+    assert!(if_none_match_matches("  *  ", "abc"));
+    assert!(if_none_match_matches(r#""abc""#, "abc"));
+    assert!(if_none_match_matches(r#"W/"abc""#, "abc"));
+    assert!(if_none_match_matches(r#""a,b", W/"abc", "c""#, "abc"));
+    assert!(if_none_match_matches(r#""a,b", "c""#, "a,b"));
+    assert!(if_none_match_matches(r#",, , "abc" , ,"#, "abc"));
+
+    assert!(!if_none_match_matches("", "abc"));
+    assert!(!if_none_match_matches("   ", "abc"));
+    assert!(!if_none_match_matches("abc", "abc"));
+    assert!(!if_none_match_matches(r#"w/"abc""#, "abc"));
+    assert!(!if_none_match_matches(r#"W/ "abc""#, "abc"));
+    assert!(!if_none_match_matches(r#""abc"#, "abc"));
+    assert!(!if_none_match_matches(r#""abc" junk"#, "abc"));
+    assert!(!if_none_match_matches(r#""a,b""#, "a"));
+    assert!(!if_none_match_matches(r#""a,b""#, "b"));
+    assert!(if_none_match_matches(r#""abc" junk, "def""#, "def"));
+
+    let build_ok = |body: &[u8]| {
+        let mut resp = Response::new(body.to_vec());
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(JSON_CONTENT_TYPE),
+        );
+        resp.headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("public, max-age=0, s-maxage=60"),
+        );
+        resp.headers_mut()
+            .insert(header::VARY, HeaderValue::from_static("Accept-Language"));
+        resp.headers_mut()
+            .insert("surrogate-key", HeaderValue::from_static("products"));
+        resp
+    };
+
+    let body = br#"{"type":"ok","data":{"id":1},"fresh":{"tags":["A"],"etag":"deadbeef"}}"#;
+    let mut r200 = build_ok(body);
+    assert!(!apply_http_cache_validator(&mut r200, None));
+    assert_eq!(r200.status(), StatusCode::OK);
+    let etag = r200.headers()[header::ETAG].to_str().unwrap().to_owned();
+    assert!(etag.starts_with("W/\"") && etag.ends_with('"'));
+    assert_eq!(r200.body(), body);
+
+    // Changing only `fresh` metadata produces a different full-body ETag.
+    let body_changed_fresh =
+        br#"{"type":"ok","data":{"id":1},"fresh":{"tags":["B"],"etag":"deadbeef"}}"#;
+    let mut r_changed = build_ok(body_changed_fresh);
+    assert!(!apply_http_cache_validator(&mut r_changed, Some(&etag)));
+    assert_eq!(r_changed.status(), StatusCode::OK);
+    assert_ne!(r_changed.headers()[header::ETAG].to_str().unwrap(), etag);
+
+    // Matching If-None-Match converts to bodyless 304 keeping cache metadata and dropping content headers.
+    let strong = etag.strip_prefix("W/").unwrap();
+    for inm in [etag.as_str(), strong, "*"] {
+        let mut r304 = build_ok(body);
+        assert!(apply_http_cache_validator(&mut r304, Some(inm)), "{inm}");
+        assert_eq!(r304.status(), StatusCode::NOT_MODIFIED);
+        assert!(r304.body().is_empty());
+        assert!(!r304.headers().contains_key(header::CONTENT_TYPE));
+        assert!(!r304.headers().contains_key(header::CONTENT_LENGTH));
+        assert_eq!(r304.headers()[header::ETAG], etag);
+        assert_eq!(
+            r304.headers()[header::CACHE_CONTROL],
+            "public, max-age=0, s-maxage=60"
+        );
+        assert_eq!(r304.headers()[header::VARY], "Accept-Language");
+        assert_eq!(r304.headers()["surrogate-key"], "products");
+    }
+}

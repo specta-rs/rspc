@@ -33,16 +33,19 @@ pub use plan::{
 pub use plan::{HttpContract, HttpPlan};
 pub use request::{
     BodyReader, HeadDecision, Post, RSPC_ETAG_HEADER, allowed_methods, evaluate_head,
-    evaluate_matched_head, extract_last_event_id, extract_validator_etag, lookup_procedure,
-    lookup_procedure_with_key, normalize_prefix, parse_query_param, procedure_path,
+    evaluate_matched_head, extract_if_none_match, extract_last_event_id, extract_validator_etag,
+    lookup_procedure, lookup_procedure_with_key, normalize_prefix, parse_query_param,
+    procedure_path,
 };
 pub use response::{
     JSON_CACHE_CONTROL, JSON_CONTENT_TYPE, JSON_PRIVATE_CACHE_CONTROL, UnaryCollector, UnaryStep,
-    apply_context_headers, apply_refreshed, apply_resumable_headers, bad_input_response,
+    append_vary, apply_context_headers, apply_context_vary, apply_http_cache_validator,
+    apply_refreshed, apply_resumable_headers, apply_resumable_vary, bad_input_response,
     forbidden_response, format_panic, format_procedure_error, frame_response,
-    internal_error_response, method_not_allowed_response, not_found_response,
-    payload_too_large_response, timeout_response, unavailable_response,
-    unsupported_media_type_response,
+    if_none_match_matches, internal_error_response, is_cache_directive_header,
+    method_not_allowed_response, not_found_response, payload_too_large_response,
+    response_is_http_cacheable, strip_cache_directive_headers, timeout_response,
+    unavailable_response, unsupported_media_type_response,
 };
 pub use sse::{
     SSE_CACHE_CONTROL, SSE_CONTENT_TYPE, SSE_KEEPALIVE_COMMENT, SSE_PRIVATE_CACHE_CONTROL,

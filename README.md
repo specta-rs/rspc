@@ -393,7 +393,7 @@ Check these two before you ship. Both come from defaults outside rspc.
 | Stream updates over Server-Sent Events                   | [Subscriptions](packages/tanstack-query/README.md#streamed-subscriptions-streamedqueryoptions)                  |
 | Resume an SSE subscription from the last applied event   | [Cursor recovery example](examples/cursor-recovery)                                                             |
 | Render on the server                                     | [Next.js App Router](examples/nextjs) or [TanStack Start](examples/tanstack-start)                              |
-| Deploy behind Next.js, Tower layers or a proxy           | [Deploying](#deploying)                                                                                         |
+| Deploy behind Next.js, Tower layers or a proxy           | [Deploying](#deploying) and [HTTP and CDN caching](docs/http-caching.md)                                        |
 | Fetch posts and authors in one request                   | [Dependent reads](examples/dependent-reads)                                                                     |
 | Show writes before the server answers                    | [Optimistic todos](examples/optimistic-todos) in React and Solid                                                |
 | Authenticate requests                                    | [Clerk](examples/auth-clerk) or [WorkOS](examples/auth-workos)                                                  |

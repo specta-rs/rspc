@@ -29,10 +29,12 @@ use futures_util::FutureExt;
 use http_body_util::BodyExt;
 use rspc_http::{
     HeadDecision, HttpMapping, HttpRoutes, JSON_PRIVATE_CACHE_CONTROL, PrepareRejection, SseFramer,
-    apply_context_headers, apply_context_sse_headers, apply_refreshed, apply_resumable_headers,
+    append_vary, apply_context_headers, apply_context_sse_headers, apply_context_vary,
+    apply_http_cache_validator, apply_refreshed, apply_resumable_headers,
     apply_resumable_sse_headers, apply_sse_headers, clamp_prepare_rejection, evaluate_matched_head,
-    extract_validator_etag, format_panic, frame_response, internal_error_response,
-    lookup_procedure_with_key, normalize_prefix, not_found_response, unavailable_response,
+    extract_if_none_match, extract_validator_etag, format_panic, frame_response,
+    internal_error_response, lookup_procedure_with_key, normalize_prefix, not_found_response,
+    response_is_http_cacheable, strip_cache_directive_headers, unavailable_response,
 };
 use rspc_procedure::{
     CallObserver, CallOutcome, ConcurrencyLimiter, PreparedCall, Procedure, ProcedureKind,
@@ -721,17 +723,45 @@ fn unavailable_for_method(method: &Method) -> Response<Body> {
     resp.map(Body::from)
 }
 
-/// CTX-05 / RESUME-03: keep non-SSE responses of context-bound or resumable procedures private.
+/// CTX-05 / RESUME-03: keep non-SSE responses of context-bound or resumable procedures private
+/// by default, while honoring an explicitly staged `Cache-Control` on cache-eligible `GET`
+/// queries and always merging declared `Vary` names.
 fn apply_private_headers<TCtx>(
     headers: &mut axum::http::HeaderMap,
     method: &Method,
     mapping: &HttpMapping,
     procedure: &Procedure<TCtx>,
+    preserve_cache_control: bool,
 ) {
-    apply_context_headers(headers, method, mapping, procedure.context());
+    if preserve_cache_control {
+        apply_context_vary(headers, method, mapping, procedure.context());
+    } else {
+        apply_context_headers(headers, method, mapping, procedure.context());
+    }
     if procedure.is_resumable() {
         apply_resumable_headers(headers, method);
     }
+}
+
+fn merge_staged_fields(
+    target: &mut axum::http::HeaderMap,
+    mut fields: axum::http::HeaderMap,
+    allow_cache_directives: bool,
+) {
+    if fields.contains_key(header::VARY) {
+        let vary: Vec<String> = fields
+            .get_all(header::VARY)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .map(str::to_owned)
+            .collect();
+        fields.remove(header::VARY);
+        append_vary(target, vary.iter().map(String::as_str));
+    }
+    if !allow_cache_directives {
+        strip_cache_directive_headers(&mut fields);
+    }
+    target.extend(fields);
 }
 
 async fn handle_request<TCtx, TCtxFn, TCtxFnMarker, TState>(
@@ -755,10 +785,15 @@ where
     let trace_id = config.alloc_trace_id();
     let recorder = config.observers.start(key, procedure.kind(), trace_id);
     let span = recorder.span.clone();
-    let response = handle_matched_request(req, state, &config, procedure, trace_id, recorder)
-        .instrument(span)
-        .await;
-    attach_trace_id(response, trace_id, config.expose_trace_id_header)
+    let (response, http_cacheable) =
+        handle_matched_request(req, state, &config, procedure, trace_id, recorder)
+            .instrument(span)
+            .await;
+    attach_trace_id(
+        response,
+        trace_id,
+        config.expose_trace_id_header && !http_cacheable,
+    )
 }
 
 async fn handle_matched_request<TCtx, TCtxFn, TCtxFnMarker, TState>(
@@ -768,7 +803,7 @@ async fn handle_matched_request<TCtx, TCtxFn, TCtxFnMarker, TState>(
     procedure: &Procedure<TCtx>,
     trace_id: Option<u64>,
     mut recorder: CallRecorder,
-) -> Response<Body>
+) -> (Response<Body>, bool)
 where
     TCtx: Clone + Send + Sync + 'static,
     TCtxFn: TCtxFunc<TCtx, TState, TCtxFnMarker>,
@@ -778,8 +813,14 @@ where
     let method = parts.method.clone();
     let reject = |mut resp: Response<Vec<u8>>, mut recorder: CallRecorder| {
         record_json_response(&mut recorder, &resp, classify_response(&resp), None);
-        apply_private_headers(resp.headers_mut(), &method, &config.mapping, procedure);
-        resp.map(Body::from)
+        apply_private_headers(
+            resp.headers_mut(),
+            &method,
+            &config.mapping,
+            procedure,
+            false,
+        );
+        (resp.map(Body::from), false)
     };
     // LIM-04: reject new calls immediately during graceful shutdown without reading body or
     // running application code.
@@ -824,8 +865,12 @@ where
             }
         };
 
+    let allow_http_cache = method == Method::GET && procedure.kind() == ProcedureKind::Query;
     let expected_etag = (procedure.kind() == ProcedureKind::Query)
         .then(|| extract_validator_etag(&parts.headers))
+        .flatten();
+    let if_none_match = allow_http_cache
+        .then(|| extract_if_none_match(&parts.headers))
         .flatten();
 
     if let Some(event) = recorder.event() {
@@ -863,6 +908,8 @@ where
         recorder,
         None,
         expected_etag,
+        allow_http_cache,
+        if_none_match.as_deref(),
     )
     .await;
     match response {
@@ -870,6 +917,7 @@ where
             let wanted = !candidates.is_empty();
             if response.headers().contains_key(header::SET_COOKIE) {
                 // Reads would run with the previous session or workspace.
+                strip_cache_directive_headers(response.headers_mut());
                 response.headers_mut().insert(
                     header::CACHE_CONTROL,
                     HeaderValue::from_static(rspc_http::JSON_PRIVATE_CACHE_CONTROL),
@@ -901,8 +949,14 @@ where
                 }
             }
 
-            apply_private_headers(response.headers_mut(), &method, &config.mapping, procedure);
-            response.map(Body::from)
+            apply_private_headers(
+                response.headers_mut(),
+                &method,
+                &config.mapping,
+                procedure,
+                meta.staged_cache_control,
+            );
+            (response.map(Body::from), meta.http_cacheable)
         }
         CallResponse::Subscription(mut response) => {
             // CTX-05: contextual SSE streams are private, no-store, no-transform and vary on GET.
@@ -916,7 +970,7 @@ where
             if procedure.is_resumable() {
                 apply_resumable_sse_headers(response.headers_mut(), &method);
             }
-            response
+            (response, false)
         }
         CallResponse::RefreshSkipped => unreachable!("primary calls have no refresh budget"),
     }
@@ -982,6 +1036,8 @@ async fn refresh_queries<'a, TCtx: Clone, TCtxFn>(
             recorder,
             Some(read.budget),
             read.etag,
+            false,
+            None,
         );
         async move {
             let CallResponse::Json(reply, meta) = call.instrument(span).await else {
@@ -1065,6 +1121,8 @@ struct UnaryMeta {
     unchanged: bool,
     data_json: Option<String>,
     skip_single_flight: bool,
+    staged_cache_control: bool,
+    http_cacheable: bool,
 }
 
 /// Keep unary bytes available until the request driver commits the HTTP response.
@@ -1104,6 +1162,8 @@ async fn run_call<TCtx, TCtxFn, Fut>(
     mut recorder: CallRecorder,
     refresh_limit: Option<usize>,
     expected_etag: Option<String>,
+    allow_http_cache: bool,
+    if_none_match: Option<&str>,
 ) -> CallResponse
 where
     Fut: Future<Output = Result<TCtx, ()>>,
@@ -1220,7 +1280,7 @@ where
     };
     let stream = match prepared {
         Ok(stream) => stream,
-        Err(frame) => return finish_json(frame, recorder, pending),
+        Err(frame) => return finish_json(frame, recorder, pending, false, None),
     };
 
     // Supervised mutations already hold their shutdown guard.
@@ -1247,7 +1307,7 @@ where
                     HeaderValue::from_static("private, no-store, no-transform"),
                 );
             }
-            response.headers_mut().extend(fields);
+            merge_staged_fields(response.headers_mut(), fields, false);
         }
         return CallResponse::Subscription(response);
     }
@@ -1261,11 +1321,19 @@ where
         expected_etag,
     )
     .on_drop_panic(log_drop_panic);
+    let if_none_match = if_none_match.map(str::to_owned);
     let unary = async move {
         let frame = call
             .unary(unary_deadline.map(tokio::time::sleep_until))
             .await;
-        finish_unary(frame, recorder, tighter.is_some(), pending)
+        finish_unary(
+            frame,
+            recorder,
+            tighter.is_some(),
+            pending,
+            allow_http_cache,
+            if_none_match.as_deref(),
+        )
     };
     if let Some(guard) = in_flight_guard {
         let (tx, rx) = oneshot::channel();
@@ -1292,20 +1360,35 @@ fn finish_unary(
     mut recorder: CallRecorder,
     optional_limit: bool,
     pending: Option<PendingResponse>,
+    allow_http_cache: bool,
+    if_none_match: Option<&str>,
 ) -> CallResponse {
     if optional_limit && frame.limit_exceeded {
         recorder.finish(None, CallOutcome::RefreshSkipped);
         return CallResponse::RefreshSkipped;
     }
-    finish_json(frame, recorder, pending)
+    finish_json(frame, recorder, pending, allow_http_cache, if_none_match)
 }
 
 fn finish_json(
     mut frame: rspc_protocol::Frame,
     mut recorder: CallRecorder,
     pending: Option<PendingResponse>,
+    allow_http_cache: bool,
+    if_none_match: Option<&str>,
 ) -> CallResponse {
     let fields = pending.and_then(|owner| owner.seal(frame.outcome));
+    let has_set_cookie = fields
+        .as_ref()
+        .is_some_and(|f| f.contains_key(header::SET_COOKIE));
+    let cache_eligible = allow_http_cache
+        && frame.outcome == rspc_protocol::Outcome::Ok
+        && !frame.unchanged
+        && !has_set_cookie;
+    let staged_cache_control = cache_eligible
+        && fields
+            .as_ref()
+            .is_some_and(|f| f.contains_key(header::CACHE_CONTROL));
     let scoped_fresh = frame.outcome == rspc_protocol::Outcome::Ok
         && frame
             .fresh
@@ -1320,17 +1403,23 @@ fn finish_json(
         unchanged: frame.unchanged,
         data_json: frame.data_json.take(),
         skip_single_flight: frame.skip_single_flight,
+        staged_cache_control,
+        http_cacheable: false,
     };
     let log = frame.log_error.take();
     let mut response = frame_response(frame);
-    if scoped_fresh {
+    if scoped_fresh || meta.unchanged || has_set_cookie {
         response.headers_mut().insert(
             header::CACHE_CONTROL,
             HeaderValue::from_static(JSON_PRIVATE_CACHE_CONTROL),
         );
     }
     if let Some(fields) = fields {
-        response.headers_mut().extend(fields);
+        merge_staged_fields(response.headers_mut(), fields, cache_eligible);
+    }
+    meta.http_cacheable = cache_eligible && response_is_http_cacheable(response.headers());
+    if meta.http_cacheable {
+        apply_http_cache_validator(&mut response, if_none_match);
     }
     record_json_response(&mut recorder, &response, outcome, log);
     if let Some(event) = recorder.event() {
@@ -1633,6 +1722,8 @@ mod tests {
                 config.observers.start(key, procedure.kind(), None),
                 None,
                 None,
+                false,
+                None,
             )
             .await;
             let CallResponse::Json(response, _) = response else {
@@ -1687,6 +1778,8 @@ mod tests {
                 },
                 config.observers.start("events", procedure.kind(), None),
                 None,
+                None,
+                false,
                 None,
             );
             let CallResponse::Json(response, _) =

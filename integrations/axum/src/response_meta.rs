@@ -9,6 +9,29 @@ use rspc_protocol::Outcome;
 
 /// Staged HTTP fields for primary calls, including subscription setup. Install with
 /// [`crate::Endpoint::response_meta`]. The default handle is inactive.
+///
+/// # HTTP and CDN caching
+///
+/// Responses default to `Cache-Control: no-store` (or `private, no-store` for contextual,
+/// resumable, or scoped calls). Successful `GET` queries may opt into HTTP or CDN caching by
+/// staging `Cache-Control`, `CDN-Cache-Control`, targeted `*-CDN-Cache-Control`,
+/// `Surrogate-Control`, `Expires`, `Vary`, or cache-tag headers (`Surrogate-Key`, `Cache-Tag`).
+/// Cache-directive headers are ignored on `POST`, subscriptions, errors, `Set-Cookie`, and
+/// `X-Rspc-Etag` unchanged responses; `Vary` is always merged with transport-managed entries.
+/// Cacheable `GET` queries automatically emit a weak full-body `ETag`, handle `If-None-Match`
+/// with `304 Not Modified`, and omit `X-Rspc-Trace-Id`.
+///
+/// Three rules before enabling shared caching on a query:
+/// - **CDN hits bypass the server**: `ctx_fn`, auth, middleware, and rate limits do not run on a
+///   cache hit, and `Authorization` + `public`/`s-maxage` permits shared storage. Only cache
+///   intentionally shared reads (use a separate `credentials: "omit"` client transport for public
+///   CDN traffic).
+/// - **Do not combine CDN caching with `change_feed()` / versioned queries**: stale cached
+///   revisions trigger client freshness rejections. Use unscoped or `.unversioned()` queries for
+///   CDN-cached endpoints.
+/// - **Prefer `max-age=0, s-maxage=N` (or `CDN-Cache-Control`)**: browser `max-age` survives
+///   logout and ignores CDN purges, and most CDNs ignore `Vary` unless configured in the cache
+///   key.
 #[derive(Clone, Debug, Default)]
 pub struct ResponseMeta {
     staged: Weak<Mutex<Option<Fields>>>,
@@ -81,12 +104,20 @@ impl ResponseMeta {
 
     /// Replace all staged values of an application header in this scope.
     pub fn set(&self, name: &str, value: impl AsRef<str>) -> Result<(), ResponseMetaError> {
-        self.write(application_header(name)?, value.as_ref(), false)
+        self.write(
+            application_header(name, self.rejection.is_some())?,
+            value.as_ref(),
+            false,
+        )
     }
 
     /// Add another value without replacing earlier values.
     pub fn append(&self, name: &str, value: impl AsRef<str>) -> Result<(), ResponseMetaError> {
-        self.write(application_header(name)?, value.as_ref(), true)
+        self.write(
+            application_header(name, self.rejection.is_some())?,
+            value.as_ref(),
+            true,
+        )
     }
 
     /// Append one serialized `Set-Cookie` field. Checks the cookie pair and
@@ -137,7 +168,7 @@ impl ResponseMeta {
     }
 }
 
-fn application_header(name: &str) -> Result<HeaderName, ResponseMetaError> {
+fn application_header(name: &str, is_rejection: bool) -> Result<HeaderName, ResponseMetaError> {
     let name =
         HeaderName::from_bytes(name.as_bytes()).map_err(|_| ResponseMetaError::InvalidName)?;
     if matches!(
@@ -157,22 +188,18 @@ fn application_header(name: &str) -> Result<HeaderName, ResponseMetaError> {
             | "content-type"
             | "content-encoding"
             | "content-range"
-            | "cache-control"
-            | "vary"
-            | "expires"
             | "pragma"
             | "age"
             | "etag"
             | "last-event-id"
             | "last-modified"
-            | "cdn-cache-control"
-            | "surrogate-control"
             | "x-accel-buffering"
             | "x-rspc-trace-id"
             | "traceparent"
             | "tracestate"
             | "set-cookie"
-    ) {
+    ) || (is_rejection && rspc_http::is_cache_directive_header(name.as_str()))
+    {
         return Err(ResponseMetaError::Reserved);
     }
     Ok(name)
