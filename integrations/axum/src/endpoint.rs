@@ -1306,9 +1306,6 @@ fn finish_json(
     pending: Option<PendingResponse>,
 ) -> CallResponse {
     let fields = pending.and_then(|owner| owner.seal(frame.outcome));
-    let etag_header = (frame.outcome == rspc_protocol::Outcome::Ok)
-        .then(|| frame.fresh.as_ref().map(|f| format!("\"{}\"", f.etag)))
-        .flatten();
     let scoped_fresh = frame.outcome == rspc_protocol::Outcome::Ok
         && frame
             .fresh
@@ -1331,11 +1328,6 @@ fn finish_json(
             header::CACHE_CONTROL,
             HeaderValue::from_static(JSON_PRIVATE_CACHE_CONTROL),
         );
-    }
-    if let Some(etag) = etag_header
-        && let Ok(val) = HeaderValue::from_str(&etag)
-    {
-        response.headers_mut().insert(header::ETAG, val);
     }
     if let Some(fields) = fields {
         response.headers_mut().extend(fields);

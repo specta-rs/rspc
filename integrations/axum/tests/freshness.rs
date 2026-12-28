@@ -211,20 +211,13 @@ async fn conditional_x_rspc_etag_and_infinite_cursor_chained_sfm() {
     )
     .mount("/rpc");
 
-    // 1. Fetch count + verify ETag header & conditional X-Rspc-Etag unchanged response.
+    // 1. Fetch count + verify no HTTP ETag on no-store responses & conditional X-Rspc-Etag unchanged response.
     let count_resp = send(&app, "GET", "/rpc/todos.count", &[], None).await;
     assert_eq!(count_resp.status(), StatusCode::OK);
-    let count_etag_hdr = count_resp
-        .headers()
-        .get(header::ETAG)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
+    assert!(count_resp.headers().get(header::ETAG).is_none());
     let count_body = read_json(count_resp).await;
     assert_eq!(count_body["data"], json!(6));
     let count_etag = count_body["fresh"]["etag"].as_str().unwrap().to_owned();
-    assert_eq!(count_etag_hdr, format!("\"{count_etag}\""));
 
     let cond_body = get_json(&app, "/rpc/todos.count", &[("x-rspc-etag", &count_etag)]).await;
     assert_eq!(cond_body["unchanged"], json!(true));
@@ -711,23 +704,16 @@ async fn rfc9110_and_protocol_conformance_matrix() {
     })
     .mount("/rpc");
 
-    // [FRESH-01] Scoped GET carries Cache-Control: private, no-store and ETag matching fresh.etag.
+    // [FRESH-01] Scoped GET carries Cache-Control: private, no-store and omits HTTP ETag.
     let resp = send(&app, "GET", "/rpc/todos.count", &[], None).await;
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(
         resp.headers().get(header::CACHE_CONTROL).unwrap(),
         "private, no-store"
     );
-    let etag_hdr = resp
-        .headers()
-        .get(header::ETAG)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
+    assert!(resp.headers().get(header::ETAG).is_none());
     let body = read_json(resp).await;
     let etag = body["fresh"]["etag"].as_str().unwrap().to_owned();
-    assert_eq!(etag_hdr, format!("\"{etag}\""));
 
     // [FRESH-02] Neither If-None-Match nor If-Modified-Since on GET/POST returns 200 { unchanged: true }.
     for (method, payload) in [

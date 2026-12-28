@@ -1567,21 +1567,18 @@ impl InMemoryChangeLog {
             .and_then(|e| e.from.as_deref())
             .and_then(Revision::parse)
             .map(|r| r.seq);
-        if min_from.is_none_or(|min| parsed.seq < min) {
+        let Some(min) = min_from else {
+            return resync();
+        };
+        if parsed.seq < min {
             return resync();
         }
-
-        let missed: Vec<ChangeEvent> = ring
-            .events
-            .iter()
-            .filter(|e| {
-                e.rev
-                    .as_deref()
-                    .and_then(Revision::parse)
-                    .is_some_and(|r| r.seq > parsed.seq)
-            })
-            .cloned()
-            .collect();
+        debug_assert_eq!(ring.events.len() as u64, ring.seq - min);
+        let start = usize::try_from(parsed.seq - min).unwrap_or(usize::MAX);
+        if start > ring.events.len() {
+            return resync();
+        }
+        let missed: Vec<ChangeEvent> = ring.events.range(start..).cloned().collect();
         ReplayResult::Events(missed)
     }
 }
@@ -2579,5 +2576,59 @@ mod tests {
         for (label, count) in labels.into_iter().zip(cat) {
             assert!(count > 0, "SOMETIMES missed: {label}");
         }
+    }
+
+    #[test]
+    fn in_memory_changelog_since_slices_contiguously_across_wrap_boundaries() {
+        let log = InMemoryChangeLog::new().max_events_per_scope(4);
+        let head0 = log.head_sync("s");
+        assert_eq!(
+            log.since_sync("s", &head0),
+            ReplayResult::Events(Vec::new())
+        );
+
+        let mut revs = vec![head0.clone()];
+        for i in 1..=7 {
+            let ev = log
+                .record_sync("s", vec![format!("T/{i}")], Vec::new())
+                .expect("non-empty tag records event");
+            revs.push(ev.rev.unwrap());
+        }
+        // Retained window holds seq 4, 5, 6, 7 (from = seq 3 ..= 6).
+        assert!(matches!(
+            log.since_sync("s", &revs[0]),
+            ReplayResult::Resync { ref rev } if rev == &revs[7]
+        ));
+        assert!(matches!(
+            log.since_sync("s", &revs[2]),
+            ReplayResult::Resync { ref rev } if rev == &revs[7]
+        ));
+
+        let ReplayResult::Events(all_retained) = log.since_sync("s", &revs[3]) else {
+            panic!("expected contiguous replay from oldest retained boundary");
+        };
+        assert_eq!(all_retained.len(), 4);
+        assert_eq!(all_retained[0].rev.as_deref(), Some(revs[4].as_str()));
+        assert_eq!(all_retained[3].rev.as_deref(), Some(revs[7].as_str()));
+
+        let ReplayResult::Events(last_one) = log.since_sync("s", &revs[6]) else {
+            panic!("expected single-event tail slice");
+        };
+        assert_eq!(last_one.len(), 1);
+        assert_eq!(last_one[0].rev.as_deref(), Some(revs[7].as_str()));
+        assert_eq!(last_one[0].tags, vec!["T/7"]);
+
+        assert_eq!(
+            log.since_sync("s", &revs[7]),
+            ReplayResult::Events(Vec::new())
+        );
+        assert!(matches!(
+            log.since_sync("s", "0000000000000000:6"),
+            ReplayResult::Resync { ref rev } if rev == &revs[7]
+        ));
+        assert!(matches!(
+            log.since_sync("s", "not-a-rev"),
+            ReplayResult::Resync { ref rev } if rev == &revs[7]
+        ));
     }
 }

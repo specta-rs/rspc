@@ -1486,9 +1486,10 @@ fn freshness_unary_collector_headers_and_exact_sfm_tag_classification() {
     };
 
     let fresh_meta: QueryFreshness = *fresh_a.expect("fresh metadata should be returned");
-    assert_eq!(
-        resp_a.headers()[header::ETAG].to_str().unwrap(),
-        format!("\"{}\"", fresh_meta.etag)
+    assert!(!fresh_meta.etag.is_empty());
+    assert!(
+        resp_a.headers().get(header::ETAG).is_none(),
+        "default no-store responses must not emit a data-only HTTP ETag header"
     );
     assert_eq!(
         resp_a.headers()[header::CACHE_CONTROL],
