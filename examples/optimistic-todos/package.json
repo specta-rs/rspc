@@ -10,20 +10,20 @@
   "dependencies": {
     "@rspc/client": "workspace:*",
     "@rspc/tanstack-query": "workspace:*",
-    "@solidjs/web": "^2.0.5",
-    "@tanstack/query-core": "^5.108.7",
-    "@tanstack/react-query": "^5.108.7",
+    "@solidjs/web": "^2.0.6",
+    "@tanstack/query-core": "^5.109.0",
+    "@tanstack/react-query": "^5.109.0",
     "@tanstack/solid-query": "6.0.0-rc.6",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "solid-js": "^2.0.5"
+    "solid-js": "^2.0.6"
   },
   "devDependencies": {
     "@solidjs/vite-plugin": "^3.0.1",
-    "@types/react": "^19.3.3",
+    "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "happy-dom": "^21.0.4",
-    "typescript": "^7.1.1-rc",
+    "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   }
 }

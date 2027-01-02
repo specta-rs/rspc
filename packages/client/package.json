@@ -48,8 +48,8 @@
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
-    "tsdown": "^0.23.10",
-    "typescript": "^7.1.1-rc",
+    "tsdown": "^0.23.13",
+    "typescript": "^7.1.2",
     "vitest": "^5.1.2"
   },
   "engines": {

@@ -12,17 +12,17 @@
   "dependencies": {
     "@rspc/client": "workspace:*",
     "@rspc/tanstack-query": "workspace:*",
-    "@solidjs/web": "^2.0.5",
-    "@tanstack/react-query": "^5.108.7",
+    "@solidjs/web": "^2.0.6",
+    "@tanstack/react-query": "^5.109.0",
     "@tanstack/solid-query": "6.0.0-rc.6",
-    "astro": "7.5.1",
+    "astro": "7.5.8",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "solid-js": "^2.0.5"
+    "solid-js": "^2.0.6"
   },
   "devDependencies": {
-    "@astrojs/react": "^7.1.10",
+    "@astrojs/react": "^7.1.13",
     "@astrojs/solid-js": "^8.0.1",
-    "@types/react": "^19.3.3"
+    "@types/react": "^19.3.4"
   }
 }
