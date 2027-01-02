@@ -10,8 +10,8 @@ futures-util = { version = "0.3", default-features = false }
 pin-project-lite = { version = "0.2", default-features = false }
 serde = { version = "1", default-features = false }
 serde_json = { version = "1", default-features = false }
-specta = { version = "=2.0.0-rc.29", default-features = false }
-specta-typescript = { version = "=0.0.16", default-features = false }
+specta = { version = "2.0.0", default-features = false }
+specta-typescript = { version = "0.1.0", default-features = false }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
